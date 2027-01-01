@@ -9,7 +9,9 @@ pub struct WebPage {
     pub of: str = "",
     line: str = "", frame: str = "", pub slot: i32 = 0, pub win: i32 = 0, wid: i64 = -1,
     /// Until when its window is looked for, and when next.
-    hunt: u64 = 0, next: u64 = 0, pub at: Rect = rect(0, 0, 0, 0), cut: Vec<i32> = [], deaf: bool = false, pub shown: bool = false, lit: bool = false,
+    hunt: u64 = 0, next: u64 = 0, pub at: Rect = rect(0, 0, 0, 0), cut: Vec<i32> = [], deaf: bool = false, pub shown: bool = false, lit: bool = false, pub icon: str = "", icon_of: str = "", part: str = "",
+    /// Its players: by session and number, whether each plays and has sound; how many of a document can't be heard, and calls that can. `held`: what was muted.
+    plays: Vec<(str, str, bool, bool)> = [], quiet: Vec<(str, i64, i64, i64)> = [], pub loud: bool = false, pub mute: bool = false, held: Vec<(str, str)> = [],
     pub loading: bool = false, pub back: i64 = -1, pub fwd: i64 = -1, pub zoom: f32 = 0.0, pub hand: bool = false, told: i32 = 999,
     pub fault: i32 = 0, pub why: str = "", pub bad: str = "", goes: bool = false, retried: bool = false, pub said: bool = false,
     /// How it looked when something came over the whole window.
@@ -26,7 +28,7 @@ pub struct Web {
     k: f32 = 1.0, began: u64 = 0, heard: bool = false, idle: u64 = 0, low: bool = false, engine: str = "", ends: Vec<i32> = [],
     /// Whose page has the keyboard, whose address is typed, and where the picture of this moment has its pages.
     pub typing: str = "", pub editing: str = "", pub dock: str = "", pub docks: Vec<(str, str, f32)> = [], pub says: Vec<WebSays> = [], pub asked: bool = false,
-    files: Vec<(str, str)> = [], others: u64 = 0, pub hush: bool = false, hushed: Vec<str> = [], spoke: Vec<(str, u64)> = [], opened: Vec<(str, str)> = [], pub behind: bool = false, pub past: Option<Past> = Option<Past>.None, pub get: Option<WebGet> = Option<WebGet>.None,
+    files: Vec<(str, str)> = [], others: u64 = 0, pub hush: bool = false, hushed: Vec<str> = [], spoke: Vec<(str, u64)> = [], opened: Vec<(str, str)> = [], pub behind: bool = false, pub found: Vec<(str, str)> = [], pub have: str = "", pub swap: bool = false, pub filled: str = "", worlds: Vec<(str, i64)> = [], pub past: Option<Past> = Option<Past>.None, pub get: Option<WebGet> = Option<WebGet>.None,
 }
 /// The browser as it is started. `$0`: where things are kept, 1 the browser that was chosen, 2 how large it draws, 3 whether memory is short, 4 its errors.
 const BROWSER: str = "[ -s \"$$0/shell-path\" ] && PATH=$$(cat \"$$0/shell-path\"):$$PATH\nfind_it() { for b in \"$$@\"; do e=$$(command -v \"$$b\" 2>/dev/null) && [ -x \"$$e\" ] && return 0; done; return 1; }\ne=$$1\n[ -n \"$$e\" ] && [ -x \"$$e\" ] || { e=$$0/chromium/$$(cat \"$$0/chromium/current\" 2>/dev/null)/chrome; [ -x \"$$e\" ]; } || find_it google-chrome-stable google-chrome google-chrome-beta chromium chromium-browser brave-browser brave-browser-stable brave microsoft-edge-stable microsoft-edge vivaldi-stable vivaldi || exit 44\nn=$$(basename \"$$e\")\nd=$$0/browsers/$$n\nr=$$(readlink -f \"$$e\")\ncase \"$$r\" in */snap|/snap/*) d=$$HOME/snap/chromium/common/terminalvibe;; esac\nmkdir -p \"$$d\" || exit 45\nl=$$(readlink \"$$d/SingletonLock\" 2>/dev/null); p=$${l##*-}\ncase \"$$p\" in ''|*[!0-9]*) ;; *) if tr '\\\\0' '\\\\n' <\"/proc/$$p/cmdline\" 2>/dev/null | grep -qxF -- \"--user-data-dir=$$d\"; then kill \"$$p\"; i=0; while [ -d \"/proc/$$p\" ] && [ $$i -lt 30 ]; do sleep 0.1; i=$$((i+1)); done; fi;; esac\nfind \"$$d/Default/Sessions\" \"$$d/Default/Sessions_Encrypted\" -type f -delete 2>/dev/null\nset -- \"$$2\" \"$$3\" \"$$4\"\nk=$$1; low=$$2; err=$$3\nset -- --kiosk --window-position=-32000,-32000 --disable-infobars --ozone-platform=x11 --remote-debugging-pipe --no-first-run --no-default-browser-check --no-startup-window --disable-backgrounding-occluded-windows --hide-crash-restore-bubble \"--simulate-outdated-no-au=Tue, 31 Dec 2099 23:59:59 GMT\" --disable-component-update --disable-background-networking --disable-sync --disable-domain-reliability --no-pings --disable-extensions --disable-features=BackForwardCache,SpareRendererForSitePerProcess,AutofillServerCommunication,AimServerEligibilityEnabled,AimServerRequestOnStartupEnabled,AimEnabled,NetworkTimeServiceQuerying,PreconnectToSearch,OptimizationHints,MediaRouter,Translate,CalculateNativeWinOcclusion,PreloadTopChromeWebUI,BraveWorkaroundNewWindowFlash,InitialWebUI,WebUIReloadButton,WebUIOmniboxPopup --disable-component-extensions-with-background-pages --disable-default-apps \"--user-data-dir=$$d\" \"--force-device-scale-factor=$$k\" --disable-blink-features=AutomationControlled\n[ \"$$low\" = 1 ] && set -- \"$$@\" --renderer-process-limit=1 --process-per-site --enable-low-end-device-mode\nexec 3<&0 4>&1\nexec \"$$e\" \"$$@\" </dev/null >/dev/null 2>\"$$err\""
@@ -213,9 +215,17 @@ fn App.web_over(mut a: App, code: i32) needs { FrameSys, std.sys.Fs } {
         a.web.pages[i].shown = false
         a.web.pages[i].loading = false
         a.web.pages[i].goes = false
-        a.web.pages[i].fault = if code == 44 { 3 } else { 4 }
+        a.web.pages[i].plays = []
+        a.web.pages[i].quiet = []
+        a.web.pages[i].loud = false
+        a.web.pages[i].held = []
+        a.web.pages[i].loading = a.web.swap && !is_blank(a.web.pages[i].url)
+        a.web.pages[i].fault = if a.web.swap { 0 } else if code == 44 { 3 } else { 4 }
         a.web.pages[i].why = t.clone()
     }
+    a.web.swap = false
+    a.web.worlds = []
+    if a.web.filled != "" { a.web_fill(a.web.filled.clone(), false) }
     a.web.pages.retain({ p => p.of == "" })
     a.web.docks = []
     a.web.typing = ""
@@ -246,7 +256,7 @@ fn App.web_join(mut a: App, id: str, target: str) {
 }
 /// What every page, and every frame that has a process of its own, is told at first.
 fn Web.settle(mut w: Web, l: str) {
-    for m in ["Page.enable", "Runtime.enable"] { w.go(l, m, nothing()) }
+    for m in ["Page.enable", "Runtime.enable", "Media.enable"] { w.go(l, m, nothing()) }
     w.go(l, "Runtime.addBinding", ob([("name", js("__tv")), ("executionContextName", js("terminalvibe"))]))
     w.go(l, "Page.addScriptToEvaluateOnNewDocument", ob([("source", js("${SOUND_JS}globalThis.__tvOwn = true;${WATCH_JS}")), ("worldName", js("terminalvibe")), ("runImmediately", .Bool(true))]))
     w.go(l, "Page.addScriptToEvaluateOnNewDocument", ob([("source", js(OPEN_JS)), ("runImmediately", .Bool(true))]))
@@ -469,6 +479,12 @@ fn App.web_got(mut a: App, v: Json) needs { FrameSys, std.sys.Random, std.sys.Fs
         "Target.detachedFromTarget" => {
             let s = p.text("sessionId")
             a.web.lines.retain({ l => l.0 != s })
+            a.web.worlds.retain({ l => l.0 != s })
+            for i in 0..a.web.pages.len() {
+                a.web.pages[i].plays.retain({ x => x.0 != s })
+                a.web.pages[i].quiet.retain({ x => x.0 != s })
+                a.web_heard(a.web.pages[i].id.clone())
+            }
         }
         "Target.targetCreated" => {
             let t = p.of("targetInfo")
@@ -512,12 +528,44 @@ fn App.web_got(mut a: App, v: Json) needs { FrameSys, std.sys.Random, std.sys.Fs
                 a.all = true
             } }
         }
+        "Runtime.executionContextCreated" => if p.of("context").text("name") == "terminalvibe" {
+            let c = p.of("context").num("id", 0.0).to_i64()
+            a.web.worlds.push((line.clone(), c))
+            if a.web_at(id) is .Some(i) { if a.web.pages[i].mute { a.web.go(line, "Runtime.evaluate", ob([("expression", js("globalThis.__tvHush?.(true)")), ("contextId", int_js(c))])) } }
+        },
+        "Runtime.executionContextDestroyed" => {
+            let c = p.num("executionContextId", 0.0).to_i64()
+            a.web.worlds.retain({ x => x.0 != line || x.1 != c })
+            if a.web_at(id) is .Some(i) { a.web.pages[i].quiet.retain({ x => x.0 != line || x.1 != c }) }
+            a.web_heard(id)
+        }
+        "Runtime.executionContextsCleared" => {
+            a.web.worlds.retain({ x => x.0 != line })
+            if a.web_at(id) is .Some(i) {
+                a.web.pages[i].quiet.retain({ x => x.0 != line })
+                a.web.pages[i].plays.retain({ x => x.0 != line })
+            }
+            a.web_heard(id)
+        }
+        "Media.playerEventsAdded" => {
+            for e in p.of("events").items() {
+                let w = Json.parse(e.text("value")).text("event")
+                if w == "kPlay" { a.web_plays(id, line, p.text("playerId"), 1) } else if w == "kPause" { a.web_plays(id, line, p.text("playerId"), 0) } else if w == "kWebMediaPlayerDestroyed" { a.web_plays(id, line, p.text("playerId"), -1) }
+            }
+            a.web_heard(id)
+        }
+        "Media.playerPropertiesChanged" => {
+            for e in p.of("properties").items() { if e.text("name") == "kAudioTracks" { a.web_plays(id, line, p.text("playerId"), if e.text("value") == "" || e.text("value") == "[]" { 2 } else { 3 }) } }
+            a.web_heard(id)
+        }
         "Page.frameNavigated" => {
             let f = p.of("frame")
             if !main || f.text("parentId") != "" { return }
             let i = a.web_at(id) ?? return
             if a.web.pages[i].of != "" { return }
             a.web.pages[i].count = -1
+            a.web.pages[i].icon = ""
+            a.web.pages[i].icon_of = ""
             if f.text("unreachableUrl") != "" {
                 a.web.pages[i].bad = f.text("unreachableUrl")
                 a.web.ask(line, "Runtime.evaluate", run_js("globalThis.loadTimeDataRaw?.errorCode || ''"), "fault", id, "")
@@ -590,6 +638,38 @@ fn App.web_answer(mut a: App, w: WebWait, v: Json) needs { FrameSys, std.sys.Ran
         }
         "set" => if a.web_at(id) is .Some(i) { a.web.ask(a.web.pages[i].line.clone(), "Page.navigate", ob([("url", js(w.more))]), "went", id, w.more) },
         "window" => a.web_window(id, r),
+        "icon" => {
+            let s = r.of("resource")
+            let i = a.web_at(id) ?? return
+            if s.yes("success") && s.text("stream") != "" {
+                a.web.pages[i].part = ""
+                a.web.ask(a.web.pages[i].line.clone(), "IO.read", ob([("handle", js(s.text("stream")))]), "piece", id, "${s.text("stream")}\t${w.more}")
+            }
+        }
+        // Each piece is whole letters of its own, or a text.
+        "piece" => {
+            let i = a.web_at(id) ?? return
+            let m = std.text.split(w.more, "\t")
+            if a.web.pages[i].icon_of != m[1] || a.web.pages[i].part.len() > 1048576 { return a.web.go(a.web.pages[i].line.clone(), "IO.close", ob([("handle", js(m[0]))])) }
+            let d = r.text("data")
+            if r.yes("base64Encoded") {
+                // (Only a whole number of threes joins on: more than one piece is a large one, and no icon.)
+                a.web.pages[i].part = if a.web.pages[i].part == "" { "data:image/png;base64,${d}" } else if d == "" { a.web.pages[i].part.clone() } else { "${a.web.pages[i].part}${d}" }
+            } else if d != "" { a.web.pages[i].part = if a.web.pages[i].part == "" { "data:image/svg+xml,${std.text.replace(d, "%", "%25")}" } else { "${a.web.pages[i].part}${std.text.replace(d, "%", "%25")}" } }
+            if r.yes("eof") {
+                a.web.go(a.web.pages[i].line.clone(), "IO.close", ob([("handle", js(m[0]))]))
+                a.web.pages[i].icon = a.web.pages[i].part.clone()
+                a.web.pages[i].part = ""
+                a.all = true
+            } else { a.web.ask(a.web.pages[i].line.clone(), "IO.read", ob([("handle", js(m[0]))]), "piece", id, w.more) }
+        }
+        // The players a page shows nowhere: only the browser knows of them.
+        "hush" => if r.of("result").text("objectId") != "" { a.web.ask(w.more, "Runtime.queryObjects", ob([("prototypeObjectId", js(r.of("result").text("objectId"))), ("objectGroup", js("tv-mute"))]), "hush2", id, w.more) },
+        "hush2" => if r.of("objects").text("objectId") != "" { a.web.ask(w.more, "Runtime.callFunctionOn", ob([("objectId", js(r.of("objects").text("objectId"))), ("objectGroup", js("tv-mute")), ("functionDeclaration", js("function () { return this.filter(e => { try { return !e.isConnected && !e.muted && (e.muted = true); } catch {} }); }"))]), "hush3", id, w.more) },
+        "hush3" => if r.of("result").text("objectId") != "" { if a.web_at(id) is .Some(i) {
+            a.web.pages[i].held.push((w.more.clone(), r.of("result").text("objectId")))
+            if !a.web.pages[i].mute { a.web_hush(id, false) }
+        } },
         "full" => a.web_in(id),
         "went" => {
             let t = if r.text("errorText") != "" { r.text("errorText") } else { v.of("error").text("message") }
@@ -667,11 +747,79 @@ fn App.web_told(mut a: App, id: str, line: str, p: Json, main: bool) needs { Fra
             FrameSys.mouse(mut a.mx, mut a.my)
             a.web_page_menu(id, v)
         }
-        "pick" => {
+        "quiet" => {
+            let c = p.num("executionContextId", 0.0).to_i64()
+            a.web.pages[i].quiet.retain({ x => x.0 != line || x.1 != c })
+            a.web.pages[i].quiet.push((line.clone(), c, v.num("n", 0.0).to_i64(), v.num("live", 0.0).to_i64()))
+            a.web_heard(id)
         }
+        "full" => a.web_fill(id, v.yes("on")),
+        "icon" => if main && v.text("url") != a.web.pages[i].icon_of {
+            let u = v.text("url")
+            a.web.pages[i].icon_of = u.clone()
+            a.web.pages[i].icon = if u.starts_with("data:") && u.len() > 20 { u.clone() } else { "" }
+            a.all = true
+            if u != "" && !u.starts_with("data:") { a.web.ask(line, "Network.loadNetworkResource", ob([("frameId", js(a.web.pages[i].frame)), ("url", js(u)), ("options", ob([("disableCache", .Bool(false)), ("includeCredentials", .Bool(true))]))]), "icon", id, u) }
+        },
         "taken" | "copied" => if v.text("text") != "" { a.to_clip = .Some(v.text("text")) },
         _ => {}
     }
+}
+/// A player: 1 it plays, 0 it stands, -1 it is gone, 2 it has no sound, 3 it has.
+fn App.web_plays(mut a: App, id: str, line: str, n: str, what: i32) {
+    let i = a.web_at(id) ?? return
+    let x = (line.clone(), n.clone(), false, false)
+    for q in a.web.pages[i].plays { if q.0 == line && q.1 == n { x = q.clone() } }
+    a.web.pages[i].plays.retain({ q => q.0 != line || q.1 != n })
+    if what < 0 || a.web.pages[i].plays.len() > 200 { return }
+    a.web.pages[i].plays.push(if what < 2 { (x.0, x.1, what == 1, x.3) } else { (x.0, x.1, x.2, what == 3) })
+}
+fn App.web_heard(mut a: App, id: str) {
+    let i = a.web_at(id) ?? return
+    let n: i64 = 0
+    let calls = false
+    for q in a.web.pages[i].plays { if q.2 && q.3 { n += 1 } }
+    for q in a.web.pages[i].quiet {
+        n -= q.2
+        if q.3 > 0 { calls = true }
+    }
+    let on = n > 0 || calls
+    if on != a.web.pages[i].loud {
+        a.web.pages[i].loud = on
+        a.all = true
+    }
+}
+/// The browser has no way to mute a tab from here: every player in it is, and only those go loud again.
+pub fn App.web_hush(mut a: App, id: str, on: bool) {
+    let i = a.web_at(id) ?? return
+    a.web.pages[i].mute = on
+    a.all = true
+    if !on {
+        for h in a.web.pages[i].held.clone() {
+            a.web.go(h.0, "Runtime.callFunctionOn", ob([("objectId", js(h.1)), ("functionDeclaration", js("function () { for (const e of this) e.muted = false; }"))]))
+            a.web.go(h.0, "Runtime.releaseObjectGroup", ob([("objectGroup", js("tv-mute"))]))
+        }
+        a.web.pages[i].held = []
+    }
+    for l in a.web.lines.clone() { if l.1 == id {
+        for w in a.web.worlds.clone() { if w.0 == l.0 { a.web.go(l.0, "Runtime.evaluate", ob([("expression", js("globalThis.__tvHush?.(${on})")), ("contextId", int_js(w.1))])) } }
+        if on { a.web.ask(l.0, "Runtime.evaluate", ob([("expression", js("HTMLMediaElement.prototype")), ("objectGroup", js("tv-mute"))]), "hush", id, l.0) }
+    } }
+}
+/// A page asked for the whole screen, or gives it back.
+pub fn App.web_fill(mut a: App, id: str, on: bool) needs { FrameSys } {
+    if !on {
+        if a.web.filled != id { return }
+        a.web.filled = ""
+        a.web_go(id, "Runtime.evaluate", ob([("expression", js("document.fullscreenElement && document.exitFullscreen()"))]))
+        FrameSys.full(0)
+        return a.layout()
+    }
+    if a.web.filled != "" || a.pane(id) is .None { return }
+    a.web.filled = id.clone()
+    a.untip()
+    FrameSys.full(1)
+    a.layout()
 }
 /// The element that is to be shown in the developer tools, once they are there.
 pub fn App.web_points(mut a: App, tab: str) {
@@ -805,6 +953,7 @@ pub fn App.web_tick(mut a: App) needs { FrameSys, std.sys.Random, std.sys.Fs } {
         if !a.web.pages[i].goes && a.web.pages[i].fault == 0 && !is_blank(a.web.pages[i].url) { a.web_make(q.tab) }
     } }
     a.web_get_tick()
+    if a.web.filled != "" && a.pane(a.web.filled) is .None { a.web_fill(a.web.filled.clone(), false) }
     if a.web.pid == 0 { return }
     // What is to be told and what it says.
     let n = a.web.out.len()

@@ -137,6 +137,7 @@ pub fn App.follow(mut a: App, k: str) {
         "theme" | "themeColors" | "colorScheme" => a.chores.push(("", "theme")),
         "fontSize" | "lineHeight" | "fontFamily" | "customFonts" => a.fresh_type = true,
         "cursorStyle" | "cursorBlink" => for i in 0..a.screens.len() { a.screens[i].caret_shape(a.set.str("cursorStyle") ?? "block", a.val("cursorBlink").truth()) },
+        "browserEngine" | "browserPath" => a.chores.push(("", "web-swap")),
         "sidebarMode" => {
             a.peek = false
             if a.val(k).words() == "hidden" { a.side = false }
@@ -162,7 +163,11 @@ fn App.options(a: App, key: str) -> Vec<(str, str)> {
             for n in a.set.get("customFonts").obj().keys { l.push((own_font(n), n.clone())) }
             l.push(("__custom__", "Custom CSS font-family…"))
         }
-        "browserEngine" => l = [("", "Automatic"), ("custom", "Another program…")],
+        "browserEngine" => {
+            l = [("", "Automatic")]
+            for b in a.web.found { l.push(b.clone()) }
+            l.push(("custom", "Another program…"))
+        }
         "defaultShell" => {
             l = [("", "System default")]
             for s in a.shells { l.push((s.clone(), last_of(s))) }
@@ -607,7 +612,22 @@ fn Sets.setting(mut s: Sets, a: App, mut cv: Canvas, p: Ink, r: Setting, o: Spot
                 let _ = s.slider(a, mut cv, p, e - p.z(12.0), cy + p.z(18.0), "chatBackgroundOpacity", 0.0, 1.0, pct)
             }
         }
-        _ => {
+        _ => if r.key == "browserGet" {
+            let at = right
+            let line = ""
+            if a.web_gets() is .Some(g) {
+                at = s.button(mut cv, p, at, cy, "Stop", "", .Do(r.key.clone(), "stop"))
+                line = g.0.clone()
+            } else if a.web.have != "" {
+                at = s.button(mut cv, p, at, cy, "Remove", "", .Do(r.key.clone(), "drop"))
+                at = s.button(mut cv, p, at - p.z(8.0), cy, "Update", "", .Do(r.key.clone(), ""))
+                line = a.web.have.clone()
+            } else { at = s.button(mut cv, p, at, cy, "Download", "download-simple", .Do(r.key.clone(), "")) }
+            if line != "" {
+                let w = lo(cv.width(line, REGULAR, 12.5 * k), at - p.z(12.0) - right + p.z(290.0))
+                cv.fit(at - p.z(12.0) - w, cy + p.z(18.4), w + 1, line, REGULAR, 12.5 * k, t.muted)
+            }
+        } else {
             let l = std.text.split(r.arg, ";")
             let glyph = if l.len() > 1 { l[1].clone() } else { "" }
             let said = ""
@@ -617,7 +637,7 @@ fn Sets.setting(mut s: Sets, a: App, mut cv: Canvas, p: Ink, r: Setting, o: Spot
                 let w = cv.width(said, REGULAR, 12.5 * k)
                 let _ = cv.text(right - bw - w, cy + p.z(18.4), said, REGULAR, 12.5 * k, t.muted)
             }
-            let _ = s.button(mut cv, p, right, cy, l[0], if r.key == "browserGet" { "download-simple" } else { glyph }, .Do(r.key.clone(), ""))
+            let _ = s.button(mut cv, p, right, cy, l[0], glyph, .Do(r.key.clone(), ""))
         }
     }
     h
@@ -1284,7 +1304,9 @@ fn App.set_do(mut a: App, what: str, v: str) {
         "ssh-del" => a.ask(Dialog { label: "Delete SSH host \"${v}\" from ~/.ssh/config?", ok: "Delete", danger: true, act: .Setup("ssh-del", v.clone()) }),
         "ssh-own" => {}
         "speech" | "voices" => a.later("Dictation and read aloud"),
-        "browserGet" => a.later("The browser"),
+        "browserGet" => if v == "stop" { a.chores.push(("", "web-halt")) } else if v == "drop" {
+            a.ask(Dialog { ready: true, title: "Remove Chromium ${a.web.have}?", label: "${if a.web_own() { "Open pages load again in another browser, if there is one. " } else { "" }}Its files are deleted from TerminalVibe's own folder. Your logins on websites stay, and you can download it again at any time.", ok: "Remove", danger: true, act: .Setup("browser-del", "") })
+        } else { a.chores.push(("", "web-get")) },
         "mcp-shut" => a.sets.mcp_shut(),
         "mcp-edit" => a.sets.mcp_edit(v),
         "mcp-said" | "skill-row" => {}
@@ -1309,6 +1331,7 @@ pub fn App.set_sure(mut a: App, what: str, v: str, said: str, color: str) {
     }
     if what.starts_with("thread-") { return a.thread_sure(what, v, said) }
     if what == "hub" { return a.hub_did(v) }
+    if what == "browser-del" { return a.chores.push(("", "web-drop")) }
     match what {
         "restore" => for k in a.altered(a.sets.bits[a.sets.cat].clone()) {
             a.put(k, standard(k))
@@ -1503,6 +1526,7 @@ pub fn App.set_chore(mut a: App, what: str, v: str) needs { std.sys.Fs, std.sys.
     match what {
         "open" => {
             a.shells = local_shells()
+            a.web_find()
             a.hosts_again()
             a.show_themes()
             a.set_look()

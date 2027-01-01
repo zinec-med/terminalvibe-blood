@@ -22,7 +22,7 @@ pub const PANEL: u32 = 0xe12a
 @derive(Eq)
 pub enum Hit {
     None, Title, Toggle, Users, Tasks, Threads, Settings, Min, Max, Close, AddWs, AddFolder, Pins, Edge, Outside, Inside, Ok, Cancel, FindPrev, FindNext, FindClose,
-    Ws(str), Folder(str), FolderAdd(str), FolderMore(str), Bar(str), Tab(str), TabClose(str), Plus(str), Globe(str), Right(str), Down(str), Full(str), More(str),
+    Ws(str), Folder(str), FolderAdd(str), FolderMore(str), Bar(str), Tab(str), TabClose(str), Sound(str), Plus(str), Globe(str), Right(str), Down(str), Full(str), More(str),
     Slide(str, i32), Sash(u64), Term(str), Thumb(str), Item(u32), Ask(u32), Toast(u64, u32), Lane(str, str), LockShut(str), Grip(str, i32), Dock(str), Sheet(u32), Turn(u64), Chat(str, On), Flip(str), Beside(str, i32), Page(str, str), Shelf(Rack),
 }
 pub struct Spot2 { pub r: Rect, pub hit: Hit }
@@ -181,7 +181,7 @@ pub struct App {
     /// What the composer of a chat suggests.
     pub hints: Hints,
     /// The agents that are installed, each with its program; none until they were looked for. Their models, while they are shown.
-    pub hub: Hub, pub web: Web,
+    pub hub: Hub, pub web: Web, pub refer: Option<Refer>, pub refer_at: (u64, u64),
     pub agents: Option<Vec<(str, str)>>, pub agents_at: u64, pub looked: u32, pub mods: Vec<(str, Vec<Mod>)>, pub probe: Option<Kid>, pub probing: str, pub sorry: str, pub menu_group: str, pub asked_files: Vec<str>, pub probed: Vec<str>,
     /// Programs that were told to end.
     pub dying: Vec<i32> = [],
@@ -301,5 +301,15 @@ pub fn App.layout(mut a: App) {
     for p in spots { panes.push(Pane { group: p.group.clone(), tab: p.tab.clone(), rect: p.r, area: rect(p.r.x, p.r.y + head, p.r.w, hi(p.r.h - head, 0)), float: false }) }
     for p in a.floating() { panes.push(p.clone()) }
     a.panes = move panes
+    // A page with the whole screen is all there is.
+    if a.web.filled != "" { for q in a.panes.clone() { if q.tab == a.web.filled {
+        let p = q.clone()
+        p.rect = rect(0, 0, a.w, a.h)
+        p.area = p.rect
+        p.float = false
+        a.panes = [p]
+        a.sashes = []
+        break
+    } } }
     a.all = true
 }

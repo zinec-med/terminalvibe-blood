@@ -189,6 +189,7 @@ pub fn App.tips(mut a: App) {
             "${if name == "" { "Group" } else { name }} · ${n} tab${if n == 1 { "" } else { "s" }} · click to ${if v.yes("collapsed") { "expand" } else { "collapse" }}"
         }
         .TabClose(_) => a.with_key("Close", "closeTerminal"),
+        .Sound(t) => if a.web_sounds(t) ?? false { "Unmute tab" } else { "Mute tab" },
         .Toast(_, n) => if n == 1 { "Dismiss" } else { "" },
         .Slide(_, d) => if d < 0 { "Scroll tabs left" } else { "Scroll tabs right" },
         .FindPrev => "Previous (Shift+Enter)",
@@ -441,6 +442,7 @@ pub fn overlay(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logo
     paint_ask(mut a, mut cv, mut hits, mut logos)
     paint_menu(mut a, mut cv, mut hits, mut logos)
     if a.tip.clone() is .Some(t) { paint_tip(a, mut cv, mut logos, t) }
+    paint_refer(a, mut cv)
     a.poke = .None
     if a.toasts.len() > 0 { paint_toasts(a, mut cv, mut hits) }
     paint_carried(a, mut cv)

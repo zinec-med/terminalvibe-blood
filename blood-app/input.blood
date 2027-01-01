@@ -101,6 +101,7 @@ fn App.press(mut a: App, button: Button, clicks: u32) needs { std.sys.Random, Fr
                     a.reveal(t)
                     return
                 }
+                if a.refer_press(t) { return }
                 if a.tell_mouse(t, .Left, .Press) { return }
                 let c = a.cell_at(t) ?? return
                 if a.screen(t) is .Some(i) {
@@ -173,6 +174,7 @@ fn App.click(mut a: App, h: Hit) needs { std.sys.Random, FrameSys } {
             a.touch()
         }
         .TabClose(t) => a.close_tab(t),
+        .Sound(t) => if a.web_sounds(t) is .Some(m) { a.web_hush(t, !m) },
         .Dock(t) => a.dock_tab(t),
         .LockShut(t) => {
             a.unnoted.push(t.clone())
@@ -304,7 +306,7 @@ fn App.roll(mut a: App, dy: f32) {
         .Page(t, w) => a.web_roll(t, w, dy),
         .Shelf(_) => a.glide(5, dy.to_f64()),
         .Bar(g) | .Plus(g) => a.slide(g, dy),
-        .Tab(t) | .TabClose(t) => if a.model.now() is .Some(w) { a.slide(a.model.ws[w].holder(t), dy) },
+        .Tab(t) | .TabClose(t) | .Sound(t) => if a.model.now() is .Some(w) { a.slide(a.model.ws[w].holder(t), dy) },
         _ => if (a.side || a.peek) && a.mx < a.z(a.side_w) && a.my > a.z(TITLE) {
             a.glide(1, dy.to_f64())
         },
@@ -544,6 +546,7 @@ fn App.point(mut a: App, e: Happened) {
     a.my = e.y
     a.peeks()
     a.hovers()
+    a.refer_look()
 }
 /// What the mouse is on may have changed: it moved, or something else is there now.
 pub fn App.hovers(mut a: App) {

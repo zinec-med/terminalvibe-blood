@@ -875,6 +875,8 @@ int32_t tv_frame_maximized(void) {
     return on;
 }
 void tv_frame_maximize(void) { if (C) client("", A.state, S->root, 2, A.max_v, A.max_h, 1, 0); }
+// Over the whole screen, and back.
+void tv_win_full(int32_t on) { if (C) client("", A.state, S->root, on ? 1 : 0, full_screen, 0, 1, 0); }
 void tv_frame_minimize(void) { if (C) client("", A.change, S->root, 3, 0, 0, 0, 0); }
 void tv_frame_raise(void) { if (C) { xcb_map_window(C, W); client("", A.active, S->root, 2, stamp, 0, 0, 0); } }
 void tv_frame_attention(void) { if (C) client("", A.state, S->root, 1, A.attention, 0, 1, 0); }

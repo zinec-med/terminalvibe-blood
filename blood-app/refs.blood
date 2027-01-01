@@ -1,0 +1,290 @@
+//! What the text of a terminal points to: web addresses and picture files. The mouse over one underlines it and shows what it is; Ctrl+click opens it.
+namespace terminalvibe
+
+/// `cells`: the line, counted from the first kept, and the cells from and to. `state` of what it shows: 0 nothing, 1 it is being read, 2 a picture, 3 why not.
+pub struct Refer { pub tab: str, pub row: u64, pub col: u64, pub web: bool, pub to: str, pub label: str, pub cells: Vec<(u64, u64, u64)>, pub state: u32, pub why: str = "", pub pic: Option<Pic> = Option<Pic>.None, pub w: i32 = 0, pub h: i32 = 0, pub x: i32 = 0, pub y: i32 = 0 }
+
+fn ends_word(c: u32, quoted: bool) -> bool {
+    if c < 32 { return true }
+    if quoted { return c == '\'' || c == '"' }
+    c == 32 || c == 160 || c == '"' || c == '\'' || c == '<' || c == '>' || c == '`' || c == '|' || c == '{' || c == '}'
+}
+fn picture_end(t: str) -> bool {
+    let l = t.lower()
+    for e in [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"] { if l.ends_with(e) { return true } }
+    false
+}
+fn scalars_of(l: Vec<u32>, from: u64, to: u64) -> str {
+    let s = ""
+    for i in from..to { s.push_scalar(l[i]) }
+    s
+}
+fn how_often(l: Vec<u32>, from: u64, to: u64, c: u32) -> u64 {
+    let n: u64 = 0
+    for i in from..to { if l[i] == c { n += 1 } }
+    n
+}
+/// The web address around a letter: from and to.
+pub fn address_at(l: Vec<u32>, at: u64) -> Option<(u64, u64)> {
+    if at >= l.len() || ends_word(l[at], false) { return .None }
+    let s = at
+    while s > 0 && !ends_word(l[s - 1], false) { s -= 1 }
+    let e = at
+    while e < l.len() && !ends_word(l[e], false) { e += 1 }
+    let word = scalars_of(l, s, e)
+    let a = std.text.find(word, "http://") ?? word.len()
+    let b = std.text.find(word, "https://") ?? word.len()
+    let first = if a < b { a } else { b }
+    if first >= word.len() { return .None }
+    s += letters_in(word[0..first].clone())
+    loop {
+        let c = l[e - 1]
+        if c == '.' || c == ',' || c == ';' || c == ':' || c == '!' || c == '?' { e -= 1 } else { break }
+        if e <= s { return .None }
+    }
+    while e > s && l[e - 1] == ')' && how_often(l, s, e, ')') > how_often(l, s, e, '(') { e -= 1 }
+    if at < s || at >= e { return .None }
+    .Some((s, e))
+}
+/// A picture's path around a letter, quoted or bare.
+pub fn picture_at(l: Vec<u32>, at: u64) -> Option<(u64, u64)> {
+    if at >= l.len() { return .None }
+    for quoted in [true, false] {
+        let s = at
+        while s > 0 && !ends_word(l[s - 1], quoted) && (quoted || l[s - 1] != '(' && l[s - 1] != '[') { s -= 1 }
+        let e = at
+        while e < l.len() && !ends_word(l[e], quoted) && (quoted || l[e] != ')' && l[e] != ']') { e += 1 }
+        if quoted && (s == 0 || e >= l.len() || l[s - 1] != l[e] || l[e] < 32) { continue }
+        if s >= e { continue }
+        let t = scalars_of(l, s, e)
+        if !quoted && !picture_end(t) && e > s {
+            let c = l[e - 1]
+            if c == '.' || c == ',' || c == ':' || c == ';' || c == '!' || c == '?' {
+                e -= 1
+                t = scalars_of(l, s, e)
+            }
+        }
+        if (t.starts_with("/") || t.starts_with("~/")) && picture_end(t) && at < e { return .Some((s, e)) }
+    }
+    .None
+}
+/// What is at a cell, and the cells it is in.
+pub fn Screen.refer(s: Screen, row: u64, col: u64) -> Option<Refer> {
+    let top = s.top()
+    let rows = s.rows()
+    if row < top || row - top >= rows || col >= s.cols() { return .None }
+    let y = row - top
+    let a = y
+    while a > 0 && s.vt.row_wrapped(a - 1) { a -= 1 }
+    let b = y
+    while b + 1 < rows && s.vt.row_wrapped(b) { b += 1 }
+    let text: Vec<u32> = []
+    let cells: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    for r in a..b + 1 {
+        let l = s.line(top + r)
+        for c in 0..l.len() {
+            if r == y && c <= col { at = text.len() }
+            if l[c] == 0 && c > 0 && s.vt.cell(r, c).width() is .WideTail {
+                if r == y && c == col && at > 0 { at -= 1 }
+                continue
+            }
+            text.push(if l[c] == 0 { 32 } else { l[c] })
+            cells.push((top + r, c))
+        }
+    }
+    let web = true
+    let to = ""
+    let (from, end) = if s.vt.hyperlink_at(y, col) is .Some(h) {
+        to = h.uri.clone()
+        let p = at
+        let q = at
+        while p > 0 && s.links(cells[p - 1], top, to) { p -= 1 }
+        while q < cells.len() && s.links(cells[q], top, to) { q += 1 }
+        (p, q)
+    } else if address_at(text, at) is .Some(f) { f } else if picture_at(text, at) is .Some(f) {
+        web = false
+        f
+    } else { return .None }
+    if to == "" { to = scalars_of(text, from, end) }
+    let out: Vec<(u64, u64, u64)> = []
+    for i in from..end {
+        let c = cells[i]
+        let n = out.len()
+        if n > 0 && out[n - 1].0 == c.0 { out[n - 1] = (c.0, out[n - 1].1, c.1 + 1) } else { out.push((c.0, c.1, c.1 + 1)) }
+    }
+    .Some(Refer { tab: s.id.clone(), row, col, web, to: to.clone(), label: if web { "" } else { end_of_path(to) }, cells: out, state: if web { 0 } else { 1 } })
+}
+fn Screen.links(s: Screen, c: (u64, u64), top: u64, to: str) -> bool { if s.vt.hyperlink_at(c.0 - top, c.1) is .Some(h) { h.uri == to } else { false } }
+/// Whether a cell is in what the mouse points to.
+pub fn Screen.pointed_to(s: Screen, row: u64, col: u64) -> bool {
+    for c in s.refs { if c.0 == row && col >= c.1 && col < c.2 { return true } }
+    false
+}
+
+/// Look at what is under the mouse.
+pub fn App.refer_look(mut a: App) {
+    let t = if a.hover is .Term(t) { t.clone() } else { "" }
+    if t == "" || a.menu is .Some(_) || !(a.drag is .None) { return a.refer_drop() }
+    let c = a.cell_at(t) ?? return a.refer_drop()
+    let i = a.screen(t) ?? return a.refer_drop()
+    if a.refer.clone() is .Some(o) { if o.tab == t && a.refer_at == (c.row, c.col) { return } }
+    if a.refer is .None && a.refer_at == (c.row, c.col) { return }
+    a.refer_at = (c.row, c.col)
+    let r = a.screens[i].refer(c.row, c.col) ?? {
+        a.refer_drop()
+        a.refer_at = (c.row, c.col)
+        return
+    }
+    if a.refer.clone() is .Some(o) { if o.tab == r.tab && o.to == r.to && o.cells == r.cells { return } }
+    a.refer_drop()
+    a.refer_at = (c.row, c.col)
+    a.screens[i].refs = r.cells.clone()
+    r.x = a.mx
+    r.y = a.my
+    if !r.web {
+        a.untip()
+        a.chores.push((r.to.clone(), "refer"))
+    }
+    a.refer = .Some(r)
+    a.all = true
+}
+pub fn App.refer_drop(mut a: App) {
+    a.refer_at = (0, 0)
+    let o = a.refer.clone() ?? return
+    a.refer = .None
+    if a.screen(o.tab) is .Some(i) { a.screens[i].refs = [] }
+    a.all = true
+}
+pub fn App.own_path(a: App, p: str) -> str { if p.starts_with("~/") { "${std.text.split(a.home, "/.terminalvibe")[0]}${p[1..p.len()]}" } else { p.clone() } }
+/// The picture is read, small.
+pub fn App.refer_read(mut a: App, what: str) needs { std.sys.Fs, FrameSys } {
+    let o = a.refer.clone() ?? return
+    if o.to != what { return }
+    a.all = true
+    let p = a.own_path(what)
+    o.state = 3
+    o.why = if !(std.sys.Fs.exists(p) ?? false) { "File not found" } else if weight_of_file(p).to_u64() > 33554432 { "This picture is too large" } else { "This picture can't be read" }
+    if o.why != "This picture can't be read" {
+        a.refer = .Some(o)
+        return
+    }
+    let none: Vec<u8> = []
+    if decode_pic(std.sys.Fs.read(p) ?? none) is .Some(x) {
+        let s = std.f32.min(std.f32.min(350.0 / x.w.to_f32(), 260.0 / x.h.to_f32()), 1.0) * a.scale
+        o.w = x.w
+        o.h = x.h
+        o.pic = .Some(x.sized(hi((x.w.to_f32() * s).to_i32(), 1), hi((x.h.to_f32() * s).to_i32(), 1), false))
+        o.state = 2
+    }
+    a.refer = .Some(o)
+}
+/// A press on what the text points to. True: it is dealt with.
+pub fn App.refer_press(mut a: App, tab: str) -> bool needs { std.sys.Random } {
+    a.refer_look()
+    let o = a.refer.clone() ?? return false
+    if o.tab != tab { return false }
+    if !a.ctrl || a.alt {
+        if o.state != 0 {
+            o.state = 0
+            a.refer = .Some(o)
+            a.all = true
+        }
+        let i = a.screen(tab) ?? return false
+        return !a.shift && a.screens[i].hears_mouse()
+    }
+    a.refer_drop()
+    if o.web { a.open_link(tab, o.to, a.shift) } else if o.state != 3 { a.view_pics([a.own_path(o.to)], a.own_path(o.to)) }
+    true
+}
+/// A web page opens in a tab here or in the system's browser, as the settings have it; `other`: the other way.
+pub fn App.open_link(mut a: App, tab: str, l: str, other: bool) needs { std.sys.Random } {
+    let page = l.starts_with("http://") || l.starts_with("https://")
+    if !page || (a.val("terminalLinkTarget").words() != "external") == other { return a.chores.push((l.clone(), "open")) }
+    let g = if a.model.of_tab(tab) is .Some(w) { a.model.ws[w].holder(tab) } else { "" }
+    let _ = a.add_web(g, l)
+}
+/// The little window at the mouse.
+pub fn paint_refer(a: App, mut cv: Canvas) {
+    let o = a.refer.clone() ?? return
+    if o.state == 0 { return }
+    let t = a.theme.clone()
+    let k = a.scale
+    let sz = 11.0 * k
+    let line = a.z(15.4)
+    let one = hi(a.z(1.0), 1)
+    let hint = "Ctrl+click to open"
+    let gap = a.z(8.0)
+    let w: i32 = 0
+    let h: i32 = 0
+    let foot: i32 = 0
+    let rows: Vec<Vec<Word>> = []
+    let info = ""
+    let two = false
+    if o.state == 2 { if o.pic.clone() is .Some(p) {
+        w = hi(p.w, a.z(110.0))
+        h = p.h
+        info = "${o.w}×${o.h}"
+        two = cv.width(info, REGULAR, sz) + gap + cv.width(hint, REGULAR, sz) > w - a.z(12.0)
+        foot = a.z(8.0) + line * if two { 3 } else { 2 } + a.z(2.0) * if two { 2 } else { 1 }
+    } } else {
+        rows = wrap(mut cv, if o.state == 3 { o.why } else { o.label }, a.z(350.0) - a.z(34.0), sz)
+        for l in rows {
+            let n: i32 = 0
+            for x in l { n += cv.width(x.t, MEDIUM, sz) }
+            w = hi(w, n)
+        }
+        w += a.z(34.0)
+        h = a.z(8.0) + line * hi(rows.len().to_i32(), 1)
+    }
+    let bw = w + 2 * (a.z(4.0) + one)
+    let bh = h + foot + 2 * (a.z(4.0) + one)
+    let y0 = o.y + a.z(14.0)
+    if y0 + bh > a.h - a.z(8.0) { y0 = hi(o.y - bh - a.z(10.0), a.z(8.0)) }
+    let r = rect(hi(lo(o.x - a.z(12.0), a.w - bw - a.z(8.0)), a.z(8.0)), y0, bw, bh)
+    cv.shadow(r, 16.0 * k, 24.0 * k, a.z(8.0), 0.33)
+    cv.round(r, 16.0 * k, t.bg, 1.0, 4.0)
+    cv.frame(r, 16.0 * k, k, t.border)
+    let x = r.x + one + a.z(4.0)
+    let y = r.y + one + a.z(4.0)
+    if o.state != 2 {
+        cv.icon((x + a.z(6.0)).to_f32() + 7.0 * k, (y + h / 2).to_f32(), icon(if o.state == 3 { "warning-circle" } else { "circle-notch" }), 14.0 * k, if o.state == 3 { t.error } else { t.dim }, false)
+        for i in 0..rows.len() {
+            let at = x + a.z(28.0)
+            for q in rows[i] { at += cv.text(at, y + a.z(6.0) + i.to_i32() * line + a.z(11.6), q.t, MEDIUM, sz, t.muted) }
+        }
+        return
+    }
+    if o.pic is .Some(p) { cv.picture(rect(x, y, p.w, p.h), p, 10.0 * k, 4.0, 1.0) }
+    let b = y + h + a.z(6.0) + a.z(11.6)
+    cv.fit(x + a.z(6.0), b, w - a.z(12.0), o.label, MEDIUM, sz, t.muted)
+    b += line + a.z(2.0)
+    let _ = cv.text(x + a.z(6.0), b, info, REGULAR, sz, t.dim)
+    if two { b += line + a.z(2.0) }
+    let _ = cv.text(x + w - a.z(6.0) - cv.width(hint, REGULAR, sz), b, hint, REGULAR, sz, t.dim)
+}
+
+fn code_points(t: str) -> Vec<u32> {
+    let l: Vec<u32> = []
+    for c in std.bytes.of_str(t).view_of() { l.push(c.to_u32()) }
+    l
+}
+fn taken(t: str, at: u64, web: bool) -> str {
+    let l = code_points(t)
+    let f = (if web { address_at(l, at) } else { picture_at(l, at) }) ?? return ""
+    scalars_of(l, f.0, f.1)
+}
+test "addresses in a text" {
+    assert taken("see https://a.org/x?y=1, and", 8, true) == "https://a.org/x?y=1"
+    assert taken("(http://localhost:3000/a_(b))", 5, true) == "http://localhost:3000/a_(b)"
+    assert taken("(http://localhost:3000)", 5, true) == "http://localhost:3000"
+    assert taken("nothing here", 3, true) == ""
+    assert taken("see https://a.org", 1, true) == ""
+}
+test "pictures in a text" {
+    assert taken("at /tmp/a.png.", 6, false) == "/tmp/a.png"
+    assert taken("at '/tmp/a b.JPG' it", 11, false) == "/tmp/a b.JPG"
+    assert taken("~/x.webp", 0, false) == "~/x.webp"
+    assert taken("src/a.png", 4, false) == ""
+    assert taken("/tmp/a.txt", 4, false) == ""
+}

@@ -12,6 +12,7 @@ fn Past.seek(mut p: Past) {
 }
 /// The place of a page in its tab, and of the developer tools beside it with the line between them.
 pub fn App.web_rects(a: App, tab: str, r0: Rect) -> (Rect, Option<(Rect, Rect)>) {
+    if a.web.filled == tab && tab != "" { return (r0, .None) }
     let top = lo(a.z(WEB_BAR), r0.h)
     let r = rect(r0.x, r0.y + top, r0.w, r0.h - top)
     let (dock, part) = a.web_docked(tab) ?? return (r, .None)
@@ -22,6 +23,12 @@ pub fn App.web_rects(a: App, tab: str, r0: Rect) -> (Rect, Option<(Rect, Rect)>)
     if dock == "left" { return (rect(r.x + n + s, r.y, r.w - n - s, r.h), .Some((rect(r.x + n, r.y, s, r.h), rect(r.x, r.y, n, r.h)))) }
     (rect(r.x, r.y, r.w - n - s, r.h), .Some((rect(r.right() - n - s, r.y, s, r.h), rect(r.right() - n, r.y, n, r.h))))
 }
+/// Whether the page of a tab that can be heard is muted.
+pub fn App.web_sounds(a: App, id: str) -> Option<bool> {
+    let i = a.web_at(id) ?? return .None
+    if a.web.pages[i].loud || a.web.pages[i].mute { .Some(a.web.pages[i].mute) } else { .None }
+}
+pub fn App.web_icon(a: App, id: str) -> str { if a.web_at(id) is .Some(i) { a.web.pages[i].icon.clone() } else { "" } }
 pub fn App.is_web(a: App, tab: str) -> bool {
     let w = a.model.of_tab(tab) ?? return false
     let t = a.model.ws[w].tab(tab) ?? return false

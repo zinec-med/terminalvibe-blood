@@ -23,6 +23,8 @@ pub struct Screen {
     pub shown: Vec<Own>, pub typed: Vec<Own>, pub going: bool,
     pub vt: vt.Terminal,
     pub mark: Option<Mark>,
+    /// The cells of what the mouse points to.
+    pub refs: Vec<(u64, u64, u64)> = [],
     /// What runs in front of its shell, and where it is.
     pub program: str,
     pub cwd: str,
@@ -379,7 +381,7 @@ pub fn Screen.paint(s: Screen, mut cv: Canvas, t: Theme, ty: Type, area: Rect, x
                     for i in 0..w { if (cx + i - x) / ty.px % (n + n / 2) < n - n / 2 { cv.fill(rect(cx + i, top + u, 1, ty.px).cut(area), under) } }
                 }
                 .Single => cv.fill(rect(cx, top + u, w, ty.px).cut(area), under),
-                .None => if cell.has_hyperlink() { cv.fill(rect(cx, top + u, w, ty.px).cut(area), under) },
+                .None => if cell.has_hyperlink() || s.refs.len() > 0 && s.pointed_to(first + r, c) { cv.fill(rect(cx, top + u, w, ty.px).cut(area), under) },
             }
             if st.attrs & vt.ATTR_STRIKE != 0 { cv.fill(rect(cx, top + ty.base - (ty.size * 0.3).to_i32(), w, ty.px).cut(area), fg) }
             if caret_here && cur_col == c && !(block && caret == Caret.Full) {

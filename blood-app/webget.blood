@@ -19,11 +19,12 @@ pub fn App.web_get(mut a: App) needs { FrameSys } {
     if pid > 0 { a.web.get = .Some(WebGet { pid, to, from, said: "", got: 0, all: 0, part: "", zip: "", next: 0 }) }
     a.all = true
 }
-pub fn App.web_halt(mut a: App) needs { FrameSys } {
+pub fn App.web_halt(mut a: App) needs { FrameSys, std.sys.Fs } {
     let g = a.web.get.clone() ?? return
     FrameSys.kid_end(g.pid, g.to, 1)
     FrameSys.kid_end(0, g.from, 0)
     a.dying.push(g.pid)
+    if g.zip.starts_with("${a.home}/chromium/") && g.zip.ends_with(".zip.part") { std.sys.Fs.remove(g.zip) catch { _ => {} } }
     a.web.get = .None
     a.all = true
 }
@@ -63,10 +64,68 @@ pub fn App.web_get_tick(mut a: App) needs { FrameSys, std.sys.Fs } {
         let v = end[3..end.len()].clone()
         // What was downloaded is unpacked: it isn't needed any more.
         if g.zip == "${a.home}/chromium/${v}.zip.part" { std.sys.Fs.remove(g.zip) catch { _ => {} } }
-        a.toast(.Good, "Chromium ${v} is ready", "Web pages in tabs open in it from now on.", "")
+        if version_like(v) { std.sys.Fs.remove_tree("${a.home}/chromium/${v}.new") catch { _ => {} } }
+        let same = v == a.web.have
+        if same { a.toast(.Good, "Chromium ${v} is the newest version", "", "") } else { a.toast(.Good, "Chromium ${v} is ready", "Web pages in tabs open in it from now on.", "") }
+        // Versions from before.
+        if !same && version_like(a.web.have) { std.sys.Fs.remove_tree("${a.home}/chromium/${a.web.have}") catch { _ => {} } }
+        a.web_find()
         a.choose("browserEngine", js("${a.home}/chromium/${v}/chrome"))
         a.web_again()
     } else { a.toast(.Bad, "Chromium could not be downloaded", if end == "" { "" } else { end[4..end.len()].clone() }, "") }
+}
+fn version_like(v: str) -> bool {
+    let p = std.text.split(v, ".")
+    if p.len() != 4 || v.len() >= 30 { return false }
+    for x in p { if !digits_only(x) { return false } }
+    true
+}
+/// The browsers that are here, for the settings; the one of this program first.
+pub fn App.web_find(mut a: App) needs { std.sys.Fs } {
+    let v = (std.sys.Fs.read_text("${a.home}/chromium/current") ?? "").trim().clone()
+    a.web.have = if version_like(v) && (std.sys.Fs.exists("${a.home}/chromium/${v}/chrome") ?? false) { v } else { "" }
+    let l: Vec<(str, str)> = []
+    if a.web.have != "" { l.push(("${a.home}/chromium/${a.web.have}/chrome", "Chromium (downloaded)")) }
+    let dirs = std.text.split("${(std.sys.Fs.read_text("${a.home}/shell-path") ?? "").trim()}:/usr/local/bin:/usr/bin:/bin:/snap/bin", ":")
+    for b in ["Google Chrome|google-chrome-stable|google-chrome|google-chrome-beta", "Chromium|chromium|chromium-browser", "Brave|brave-browser|brave-browser-stable|brave", "Microsoft Edge|microsoft-edge-stable|microsoft-edge", "Vivaldi|vivaldi-stable|vivaldi"] {
+        let w = std.text.split(b, "|")
+        let got = ""
+        for n in 1..w.len() { for d in dirs { if got == "" && d.starts_with("/") && (std.sys.Fs.exists("${d}/${w[n]}") ?? false) { got = "${d}/${w[n]}" } } }
+        if got != "" { l.push((got, w[0].clone())) }
+    }
+    a.web.found = l
+    a.all = true
+}
+/// Whether pages are shown by the downloaded one.
+pub fn App.web_own(a: App) -> bool {
+    let c = a.set.str("browserEngine") ?? ""
+    a.web.have != "" && (c == "" || c.starts_with("${a.home}/chromium/"))
+}
+/// Another browser was chosen: open pages load again in it.
+pub fn App.web_swap(mut a: App) needs { FrameSys } {
+    let c = a.set.str("browserEngine") ?? ""
+    if c == "custom" { c = (a.set.str("browserPath") ?? "").trim().clone() }
+    if a.web.pid == 0 { return a.web_again() }
+    if c == a.web.engine { return }
+    a.web.swap = true
+    a.web_end()
+}
+/// The downloaded one goes again, out of this program's own folder.
+pub fn App.web_drop(mut a: App) needs { FrameSys, std.sys.Fs } {
+    if a.web.get is .Some(_) || !version_like(a.web.have) { return }
+    let v = a.web.have.clone()
+    let own = a.web_own()
+    std.sys.Fs.remove("${a.home}/chromium/current") catch { _ => {} }
+    a.web.have = ""
+    if own {
+        a.choose("browserEngine", js(""))
+        a.web.engine = "gone"
+        a.web_swap()
+    }
+    let well = true
+    std.sys.Fs.remove_tree("${a.home}/chromium/${v}") catch { _ => { well = false } }
+    a.toast(if well { .Good } else { .Bad }, if well { "Chromium was removed" } else { "Not all of Chromium could be removed" }, "", "")
+    a.web_find()
 }
 /// Pages without a browser try once more.
 pub fn App.web_again(mut a: App) { for i in 0..a.web.pages.len() { if a.web.pages[i].fault >= 3 {

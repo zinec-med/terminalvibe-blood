@@ -179,6 +179,7 @@ fn tab_bar(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, g
         let c = soft(if on || hot { t.fg } else { t.muted }, if on { t.bg } else { hb }, focused)
         let shut = (on || hot) && !a.stays(tab.id)
         let tx = r.x + a.z(12.0)
+        let speaker: Option<Rect> = .None
         if tab.raw.yes("locked") {
             cv.icon(tx.to_f32() + 5.5 * k, r.y.to_f32() + 15.0 * k, icon("lock-simple"), 11.0 * k, soft(t.accent, hb, focused), false)
             tx += a.z(21.0)
@@ -198,7 +199,14 @@ fn tab_bar(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, g
                 cv.round(q, 5.5 * k, if on { t.active } else if hot { t.hover } else { hb }, 1.0, 2.0)
                 cv.icon(q.x.to_f32() + 5.5 * k, q.y.to_f32() + 5.5 * k, icon(sign), 10.0 * k, ink, false)
             }
-        } else if !tab.plain() {
+        } else if tab.web() && a.web_sounds(tab.id) is .Some(mute) {
+            let b = rect(tx + a.z(6.5) - a.z(9.0), r.y + a.z(6.0), a.z(18.0), a.z(18.0))
+            let over_it = a.hover == Hit.Sound(tab.id.clone())
+            if over_it { cv.round(b, 6.0 * k, mix(if on { t.active } else if hot { t.hover } else { hb }, t.fg, 0.1), 1.0, 4.0) }
+            cv.icon(b.x.to_f32() + b.w.to_f32() / 2.0, b.y.to_f32() + b.h.to_f32() / 2.0, icon(if mute { "speaker-x" } else { "speaker-high" }), 14.0 * k, if !mute { t.accent } else if over_it { t.fg } else { t.muted }, false)
+            speaker = .Some(b)
+            tx += a.z(20.0)
+        } else if tab.web() && a.web_icon(tab.id) != "" && cv.shown(rect(tx, r.y + a.z(9.0), a.z(13.0), a.z(13.0)), js(a.web_icon(tab.id)), 0.0, 4.0) { tx += a.z(20.0) } else if !tab.plain() {
             cv.icon(tx.to_f32() + 7.0 * k, r.y.to_f32() + 15.0 * k, if tab.web() { GLOBE } else { CHAT }, 14.0 * k, c, false)
             tx += a.z(20.0)
         } else if agent_name(a.program(tab.id)) != "" {
@@ -209,6 +217,7 @@ fn tab_bar(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, g
         add(mut hits, r.cut(tabs), .Tab(tab.id.clone()))
         let cx = r.right() - a.z(16.0)
         let cy = r.y + a.z(15.0)
+        if speaker is .Some(b) { add(mut hits, b.cut(tabs), .Sound(tab.id.clone())) }
         if shut {
             let d = a.z(20.0)
             let b = rect(cx - d / 2, cy - d / 2, d, d)

@@ -50,6 +50,7 @@ pub extern service FrameSys {
     /// A key that was typed in a page is the app's.
     fn mine() = "tv_win_mine"
     fn mouse(mut x: i32, mut y: i32) = "tv_win_mouse"
+    fn full(on: i32) = "tv_win_full"
     fn pull(edge: i32) = "tv_frame_pull"
     fn icon(px: [u32]) = "tv_frame_icon"
     fn cursor(n: i32) = "tv_frame_cursor"
@@ -138,6 +139,7 @@ pub fn show_icon() needs { FrameSys } {
 }
 /// What the mouse looks like where it is.
 pub fn App.pointed(a: App, cv: Canvas) -> i32 {
+    if a.refer is .Some(_) && a.menu is .None { return 1 }
     let modal = a.menu is .Some(_) || a.dialog is .Some(_)
     match a.drag {
         .None => {
