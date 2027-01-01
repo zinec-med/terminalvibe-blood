@@ -1,0 +1,320 @@
+//! A line one types in, the same everywhere: what is marked in it, how the mouse marks, its keys, and how it looks.
+namespace terminalvibe
+
+pub struct Undo { pub text: str, pub cur: u64 }
+/// `mark`: where what is marked began; it goes to the caret. `all`: everything is. `skip`: how much of it is out of sight at the left.
+/// `off`: one clicked elsewhere, it takes no keys until it is clicked again. `hush`: it shows dots, and gives nothing to the clipboard.
+pub struct Field { pub text: str, pub cur: u64, pub all: bool, pub mark: Option<u64>, pub skip: i32, pub hush: bool, pub off: bool, pub old: Vec<Undo>, pub new: Vec<Undo>, pub row: bool, pub mono: bool }
+
+/// A key, with what is held beside it.
+pub struct Press { pub key: KeyIn, pub ctrl: bool, pub shift: bool, pub alt: bool, pub meta: bool }
+/// What a field wants of the clipboard.
+pub enum Want { Nothing, Copy(str), Paste }
+
+fn space(c: u32) -> bool { c == 32 || (c >= 9 && c <= 13) || c == 0xa0 || (c >= 0x2000 && c <= 0x200a) || c == 0x3000 || c == 0x2028 }
+fn kind_of(c: u32) -> u32 {
+    if space(c) { return 0 }
+    if c < 128 { return if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 { 1 } else { 2 } }
+    if (c < 0xc0 && c != 0xaa && c != 0xb5 && c != 0xba) || c == 0xd7 || c == 0xf7 || (c >= 0x2010 && c <= 0x206f) || (c >= 0x2190 && c <= 0x2bff) || (c >= 0x3001 && c <= 0x3003) { return 2 }
+    1
+}
+/// Its letters, with where each begins.
+struct At { i: u64, c: u32 }
+fn letters_at(t: str) -> Vec<At> {
+    let out: Vec<At> = []
+    let i: u64 = 0
+    for c in std.text.chars(t) {
+        out.push(At { i, c })
+        i += letter_len(c)
+    }
+    out
+}
+pub fn letter_len(c: u32) -> u64 { if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 } }
+/// The word at a place, or the blanks there.
+pub fn word(t: str, i: u64) -> (u64, u64) {
+    let l = letters_at(t)
+    if l.len() == 0 { return (0, 0) }
+    let at = l.len() - 1
+    for n in 0..l.len() { if l[n].i == i { at = n } }
+    // A dot or an apostrophe between letters is part of the word: "index.html", "127.0.0.1".
+    let k = kind_in(l, at)
+    let a = at
+    while a > 0 && kind_in(l, a - 1) == k { a -= 1 }
+    let b = at
+    while b < l.len() && kind_in(l, b) == k { b += 1 }
+    (l[a].i, if b < l.len() { l[b].i } else { t.len() })
+}
+fn kind_in(l: Vec<At>, n: u64) -> u32 {
+    let c = l[n].c
+    if (c == 46 || c == 39 || c == 0x2019) && n > 0 && n + 1 < l.len() && kind_of(l[n - 1].c) == 1 && kind_of(l[n + 1].c) == 1 { 1 } else { kind_of(c) }
+}
+fn back(t: str, i: u64) -> u64 {
+    let l = letters_at(t)
+    let n: u64 = 0
+    while n < l.len() && l[n].i < i { n += 1 }
+    while n > 0 && space(l[n - 1].c) { n -= 1 }
+    if n == 0 { 0 } else {
+        let (a, _) = word(t, l[n - 1].i)
+        a
+    }
+}
+fn on(t: str, i: u64) -> u64 {
+    let l = letters_at(t)
+    let n: u64 = 0
+    while n < l.len() && (l[n].i < i || space(l[n].c)) { n += 1 }
+    if n == l.len() { t.len() } else {
+        let (_, b) = word(t, l[n].i)
+        b
+    }
+}
+pub fn before(t: str, i: u64) -> u64 {
+    if i == 0 { return 0 }
+    let n = i - 1
+    while n > 0 && t.byte(n) & 0xc0 == 0x80 { n -= 1 }
+    n
+}
+pub fn after(t: str, i: u64) -> u64 {
+    if i >= t.len() { return t.len() }
+    let n = i + 1
+    while n < t.len() && t.byte(n) & 0xc0 == 0x80 { n += 1 }
+    n
+}
+
+pub fn Field.new(t: str, all: bool) -> Field { Field { text: t.clone(), cur: t.len(), all: all && t.len() > 0, mark: .None, skip: 0, hush: false, off: false, old: [], new: [], row: false, mono: false } }
+/// What is marked.
+pub fn Field.span(f: Field) -> Option<(u64, u64)> {
+    if f.all { return if f.text.len() > 0 { .Some((0, f.text.len())) } else { .None } }
+    if f.mark is .Some(m) {
+        let a = if m < f.cur { m } else { f.cur }
+        let b = if m < f.cur { f.cur } else { m }
+        if a < b && b <= f.text.len() { return .Some((a, b)) }
+    }
+    .None
+}
+fn Field.keep(mut f: Field, row: bool) {
+    if !(row && f.row) {
+        f.old.push(Undo { text: f.text.clone(), cur: f.cur })
+        if f.old.len() > 100 { let _ = f.old.remove(0) catch { _ => Undo { text: "", cur: 0 } } }
+    }
+    f.new.clear()
+    f.row = row
+}
+fn Field.cut(mut f: Field, a: u64, b: u64) {
+    f.text = "${f.text[0..a]}${f.text[b..f.text.len()]}"
+    f.cur = a
+    f.all = false
+    f.mark = .None
+}
+pub fn Field.put(mut f: Field, t: str) {
+    let s = f.span()
+    if s is .Some(_) { f.keep(false) } else if t.len() > 0 { f.keep(letters_in(t) == 1) }
+    if s is .Some(x) {
+        let (a, b) = x
+        f.cut(a, b)
+    }
+    f.all = false
+    f.mark = .None
+    if f.cur > f.text.len() { f.cur = f.text.len() }
+    f.text = "${f.text[0..f.cur]}${t}${f.text[f.cur..f.text.len()]}"
+    f.cur += t.len()
+}
+/// The caret goes somewhere; with Shift, what is between is marked.
+pub fn Field.go(mut f: Field, to: u64, shift: bool) {
+    f.row = false
+    if shift {
+        if f.all {
+            f.mark = .Some(0)
+            f.cur = f.text.len()
+        }
+        if f.mark is .None { f.mark = .Some(f.cur) }
+    } else { f.mark = .None }
+    f.all = false
+    f.cur = to
+}
+fn Field.turn(mut f: Field, again: bool) {
+    if (if again { f.new.len() } else { f.old.len() }) == 0 { return }
+    let was = Undo { text: f.text.clone(), cur: f.cur }
+    let none = Undo { text: "", cur: 0 }
+    let to = if again { f.new.pop() ?? none } else { f.old.pop() ?? none }
+    if again { f.old.push(was) } else { f.new.push(was) }
+    f.text = to.text.clone()
+    f.cur = to.cur
+    f.all = false
+    f.mark = .None
+    f.row = false
+}
+fn Field.taken(f: Field) -> Want {
+    if f.hush { return .Nothing }
+    if f.span() is .Some(s) {
+        let (a, b) = s
+        return .Copy(f.text[a..b].clone())
+    }
+    .Nothing
+}
+pub fn Field.press(mut f: Field, k: Press) -> Want {
+    if f.off { return .Nothing }
+    if f.cur > f.text.len() { f.cur = f.text.len() }
+    let ctrl = k.ctrl && !k.alt
+    let s = f.span()
+    let one = before(f.text, f.cur)
+    let next = after(f.text, f.cur)
+    match k.key {
+        .Backspace | .Delete => {
+            let del = k.key is .Delete
+            let out: Want = if del && k.shift { f.taken() } else { .Nothing }
+            let (a, b) = if s is .Some(x) { x } else if del { (f.cur, if ctrl { on(f.text, f.cur) } else { next }) } else { (if ctrl { back(f.text, f.cur) } else { one }, f.cur) }
+            if a < b {
+                f.keep(false)
+                f.cut(a, b)
+            }
+            return out
+        }
+        .Left => {
+            let to = if ctrl { back(f.text, f.cur) } else { one }
+            if !k.shift { if s is .Some(x) { let (a, _) = x; to = a } }
+            f.go(to, k.shift)
+        }
+        .Right => {
+            let to = if ctrl { on(f.text, f.cur) } else { next }
+            if !k.shift { if s is .Some(x) { let (_, b) = x; to = b } }
+            f.go(to, k.shift)
+        }
+        .Home | .Up => f.go(0, k.shift),
+        .End | .Down => f.go(f.text.len(), k.shift),
+        .Insert => return if ctrl { f.taken() } else if k.shift { Want.Paste } else { Want.Nothing },
+        .Space => if !ctrl && !k.alt && !k.meta { f.put(" ") },
+        .Char { ch } => if ctrl {
+            let c = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+            if c == 'a' {
+                f.all = f.text.len() > 0
+                f.mark = .None
+                f.cur = f.text.len()
+            } else if c == 'v' { return .Paste } else if c == 'c' { return f.taken() } else if c == 'x' {
+                let w = f.taken()
+                if w is .Copy(_) { if s is .Some(x) {
+                    let (a, b) = x
+                    f.keep(false)
+                    f.cut(a, b)
+                } }
+                return w
+            } else if c == 'z' { f.turn(k.shift) } else if c == 'y' { f.turn(true) }
+        },
+        _ => {}
+    }
+    .Nothing
+}
+/// Which letter is at `x`, for a field that was last painted from there on.
+fn Field.wide(f: Field, mut cv: Canvas, t: str, size: f32) -> i32 { if f.mono { round_i(letters_in(t).to_f32() * 0.6 * size) } else { cv.width(t, REGULAR, size) } }
+pub fn Field.letter_at(f: Field, x: i32, mut cv: Canvas, size: f32) -> u64 {
+    let want = x + f.skip
+    let from = 0
+    let i: u64 = 0
+    while i < f.text.len() {
+        let n = after(f.text, i)
+        let to = f.wide(mut cv, f.text[0..n], size)
+        if want * 2 < from + to { return i }
+        from = to
+        i = n
+    }
+    f.text.len()
+}
+/// The mouse goes down at a letter (`n`: 1 letters, 2 a word, 3 all), or goes on with the button down.
+pub fn Field.take(mut f: Field, i: u64, n: u32, more: bool) {
+    f.all = false
+    f.row = false
+    if more {
+        if f.mark is .None { f.mark = .Some(f.cur) }
+        f.cur = i
+    } else if n == 1 {
+        f.cur = i
+        f.mark = .None
+    } else if n == 2 {
+        let (a, b) = word(f.text, i)
+        f.mark = .Some(a)
+        f.cur = b
+    } else {
+        f.mark = .Some(0)
+        f.cur = f.text.len()
+    }
+}
+/// Where the mouse went into the field that is painted next: which letter that is, is only known there.
+@derive(Copy)
+pub struct Poke { pub x: i32, pub clicks: u32, pub more: bool }
+pub fn Field.poke(mut f: Field, mut at: Option<Poke>, mut cv: Canvas, x: i32, size: f32) {
+    let m = at ?? return
+    at = .None
+    let i = f.letter_at(m.x - x, mut cv, size)
+    f.off = false
+    f.take(i, m.clicks, m.more)
+}
+/// The caret stays in sight, and no more moves than that takes.
+fn Field.slide(f: Field, at: i32, all: i32, w: i32, edge: i32) -> i32 { hi(hi(lo(lo(f.skip, hi(all - w + edge, 0)), at), at - w + edge), 0) }
+fn down(v: f32, k: f32) -> i32 { (v * k).to_i32() }
+pub fn Field.paint(f: Field, mut cv: Canvas, x0: i32, base: i32, w: i32, sz: f32, t: Theme, k: f32) {
+    let text = if f.hush {
+        let d = ""
+        for _ in 0..letters_in(f.text) { d.push("•") }
+        d
+    } else { f.text.clone() }
+    let cur = if f.cur < f.text.len() { f.cur } else { f.text.len() }
+    let at = f.wide(mut cv, text[0..if f.hush { letters_in(f.text[0..cur]) * 3 } else { cur }], sz)
+    let all = f.wide(mut cv, text, sz)
+    let skip = f.slide(at, all, w, down(4.0, k))
+    let was = cv.clip
+    let r = rect(x0, base - down(20.0, k), w, down(28.0, k))
+    cv.clip = r.cut(was)
+    cv.typed.push(cv.clip)
+    cv.spot = .Some(Spot { r, x: x0, skip, size: sz, step: 0.0, off: f.off })
+    let x = x0 - skip
+    let marked = false
+    if !f.off { if f.span() is .Some(s) {
+        let (a, b) = s
+        let n: u64 = if f.hush { 3 } else { 1 }
+        let p = f.wide(mut cv, text[0..if f.hush { letters_in(f.text[0..a]) * n } else { a }], sz)
+        let q = f.wide(mut cv, text[0..if f.hush { letters_in(f.text[0..b]) * n } else { b }], sz)
+        cv.fill(rect(x + p, base - down(14.0, k), q - p, down(19.0, k)), mix(t.bg, t.accent, 0.35))
+        marked = true
+    } }
+    if f.mono { cv.mono(x, base, all + 1, text, sz, t.fg) } else { let _ = cv.text(x, base, text, REGULAR, sz, t.fg) }
+    if !f.off && !marked { cv.caret(rect(x + at, base - down(13.0, k), hi(round_i(k), 1), down(17.0, k)).cut(cv.clip), t.fg) }
+    cv.clip = was
+}
+
+test "what is marked, and words" {
+    let t = "one two-three  four"
+    assert word(t, 5) == (4, 7)
+    assert word(t, 7) == (7, 8)
+    assert word(t, 14) == (13, 15)
+    assert word(t, t.len()) == (15, 19)
+    assert word("", 0) == (0, 0)
+    let u = "http://127.0.0.1/index.html."
+    assert word(u, 9) == (7, 16)
+    assert word(u, 20) == (17, 27)
+    assert word(u, 27) == (27, 28)
+    assert back(t, 15) == 8
+    assert back(t, 7) == 4
+    assert back(t, 2) == 0
+    assert on(t, 0) == 3
+    assert on(t, 3) == 7
+    assert on(t, 13) == 19
+    let f = Field.new(t, false)
+    f.go(4, false)
+    f.go(7, true)
+    f.put("é")
+    assert f.text == "one é-three  four"
+    assert f.cur == 6
+    f.turn(false)
+    assert f.text == t
+    assert f.cur == 7
+    f.turn(true)
+    assert f.cur == 6
+    f.all = true
+    f.go(2, true)
+    f.put("")
+    assert f.text == "e é-three  four"
+    let g = Field.new("", false)
+    assert g.slide(200, 200, 100, 4) == 104
+    g.skip = 104
+    assert g.slide(150, 200, 100, 4) == 104
+    assert g.slide(90, 200, 100, 4) == 90
+}

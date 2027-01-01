@@ -1,0 +1,966 @@
+//! Text laid out to be read: paragraphs, lists, tables, code. It is laid out once and drawn as often as needed.
+namespace terminalvibe
+
+/// What a click on a part of a chat does.
+@derive(Eq)
+pub enum Deed { None, Link(str), Copy(str), Fold(str), Older, Run(str), Diff(str), Skill(str), Thread(str), Sign(str), Reply(str), Fork(u64, u64), Say(str), Sub(u64, u64), Pic(str) }
+pub const NO_TEXT: u64 = 0xffffffff
+pub enum Op {
+    Text(f32, i32, str, u32, f32, u32, u64), Mono(f32, i32, str, f32, u32, bool, bool, u64), Shine(f32, i32, str, u32, f32),
+    Fill(Rect, u32), Round(Rect, f32, u32), Frame(Rect, f32, u32), Icon(f32, f32, u32, f32, u32), Spin(f32, f32, f32, u32), Path(Vec<(f32, f32)>, f32, u32), Logo(i32, i32, i32, str, u32),
+    /// One way with the mouse there, another without.
+    Over(Rect, Vec<Op>, Vec<Op>),
+    Links(Vec<Rect>, Vec<Op>),
+    Box(Inner),
+}
+/// A thing with its own scrolling. `end`: it starts at its end, and stays there.
+pub struct Inner { pub key: str, pub r: Rect, pub wide: i32, pub part: Sheaf, pub fade: bool, pub end: bool, pub from: u64, pub to: u64 }
+pub struct Sheaf { pub h: i32 = 0, pub ops: Vec<Op> = [], pub hits: Vec<(Rect, Deed)> = [], pub tips: Vec<(Rect, str)> = [], pub text: str = "", pub moves: bool = false }
+@derive(Copy)
+pub struct Style { pub size: f32, pub lh: f32, pub weight: u32, pub c: u32, pub sent: bool = false }
+struct Parked { part: Sheaf, y: f32 }
+pub struct Lay { pub t: Theme, pub k: f32, pub p: Sheaf, pub y: f32, spots: Vec<(Vec<Rect>, Vec<Op>)>, kept: Vec<Parked>, aside: Vec<Vec<Op>>, pub open: Vec<str> }
+pub fn Lay.new(t: Theme, k: f32, open: Vec<str>) -> Lay { Lay { t: t.clone(), k, p: Sheaf {}, y: 0.0, spots: [], kept: [], aside: [], open: open.clone() } }
+pub fn Lay.z(l: Lay, v: f32) -> i32 { round_i(v * l.k) }
+pub fn Lay.done(mut l: Lay) -> Sheaf {
+    l.p.h = ceil_i(l.y)
+    std.mem.replace(mut l.p, Sheaf {})
+}
+/// Where the letters stand in a line of a height.
+pub fn Lay.base(l: Lay, y: f32, lh: f32, size: f32, mono: bool) -> i32 {
+    let s = size * l.k
+    let a = std.f32.round(s * if mono { 0.955 } else { 0.92 })
+    let d = std.f32.round(s * if mono { 0.245 } else { 0.22 })
+    round_i(y + (lh * l.k - a - d) / 2.0 + a)
+}
+pub fn first_letters(t: str, n: u64) -> str {
+    let i: u64 = 0
+    let m: u64 = 0
+    while i < t.len() && m < n {
+        i += letter_len(letter_from(t, i))
+        m += 1
+    }
+    t[0..i].clone()
+}
+fn Lay.note(mut l: Lay, t: str) -> u64 {
+    let at = l.p.text.len()
+    l.p.text.push(t)
+    at
+}
+pub fn Lay.br(mut l: Lay) { if l.p.text != "" && !l.p.text.ends_with("\n") { l.p.text.push("\n") } }
+pub fn Lay.say(mut l: Lay, f: Fonts, x: f32, base: i32, t: str, weight: u32, size: f32, c: u32) -> f32 {
+    let w = f.measure(t, weight, size * l.k)
+    l.p.ops.push(.Text(x, base, t.clone(), weight, size * l.k, c, NO_TEXT))
+    w
+}
+pub fn short_of(f: Fonts, t: str, weight: u32, size: f32, w: f32) -> str {
+    if t.len() < 400 && f.measure(t, weight, size) <= w { return t.clone() }
+    let ends: Vec<u64> = []
+    let i: u64 = 0
+    let most = (fmax(w, 0.0) / (size * 0.15)).to_u64() + 8
+    while i < t.len() && ends.len() < most {
+        ends.push(i)
+        i += letter_len(letter_from(t, i))
+    }
+    let a: u64 = 0
+    let b = ends.len()
+    while a + 1 < b {
+        let m = (a + b) / 2
+        if f.measure("${t[0..ends[m]].trim_end()}…", weight, size) <= w { a = m } else { b = m }
+    }
+    if ends.len() == 0 { return "" }
+    "${t[0..ends[a]].trim_end()}…"
+}
+pub fn Lay.fit(mut l: Lay, f: Fonts, x: f32, base: i32, w: f32, t: str, weight: u32, size: f32, c: u32) -> f32 { l.say(f, x, base, short_of(f, t, weight, size * l.k, w), weight, size, c) }
+pub fn Lay.mono(mut l: Lay, x: f32, base: i32, w: f32, t: str, size: f32, c: u32) -> f32 {
+    let step = 0.6 * size * l.k
+    let room = fmax(w / step, 0.0).to_u64()
+    let s = if letters_in(t) > room { "${first_letters(t, if room > 0 { room - 1 } else { 0 })}…" } else { t.clone() }
+    let n = letters_in(s).to_f32()
+    l.p.ops.push(.Mono(x, base, s, size * l.k, c, false, false, NO_TEXT))
+    n * step
+}
+pub fn Lay.icon(mut l: Lay, x: f32, cy: f32, name: str, size: f32, c: u32) { l.p.ops.push(.Icon(x + size * l.k / 2.0, cy, icon(name), size * l.k, c)) }
+pub fn Lay.shine(mut l: Lay, f: Fonts, x: f32, base: i32, t: str, weight: u32, size: f32) -> f32 {
+    l.p.ops.push(.Shine(x, base, t.clone(), weight, size * l.k))
+    l.p.moves = true
+    f.measure(t, weight, size * l.k)
+}
+/// What looks different with the mouse over it: `apart`, draw it so, `apart`, draw it otherwise, `over`.
+pub fn Lay.apart(mut l: Lay) { l.aside.push(std.mem.replace(mut l.p.ops, [])) }
+pub fn Lay.over(mut l: Lay, zone: Rect) {
+    let off = std.mem.replace(mut l.p.ops, [])
+    let on = l.aside.pop() catch { _ => [] }
+    l.p.ops = l.aside.pop() catch { _ => [] }
+    l.p.ops.push(.Over(zone, move on, move off))
+}
+/// A part of its own until `put` or `close`.
+pub fn Lay.begin(mut l: Lay) {
+    l.kept.push(Parked { part: std.mem.replace(mut l.p, Sheaf {}), y: l.y })
+    l.y = 0.0
+}
+pub fn Lay.end(mut l: Lay) -> Sheaf {
+    l.br()
+    l.p.h = ceil_i(l.y)
+    let k = l.kept.pop() catch { _ => Parked { part: Sheaf {}, y: 0.0 } }
+    l.y = k.y
+    std.mem.replace(mut l.p, move k.part)
+}
+fn moved_ops(mut ops: Vec<Op>, x: i32, y: i32, at: u64) -> Vec<Op> {
+    let fx = x.to_f32()
+    let fy = y.to_f32()
+    let was = std.mem.replace(mut ops, [])
+    let out: Vec<Op> = Vec.with_capacity(was.len())
+    for o in was { out.push(match o {
+        .Text(a, b, t, w, s, c, n) => Op.Text(a + fx, b + y, t.clone(), w, s, c, if n == NO_TEXT { n } else { n + at }),
+        .Mono(a, b, t, s, c, i, h, n) => Op.Mono(a + fx, b + y, t.clone(), s, c, i, h, if n == NO_TEXT { n } else { n + at }),
+        .Shine(a, b, t, w, s) => Op.Shine(a + fx, b + y, t.clone(), w, s),
+        .Fill(r, c) => Op.Fill(r.by(x, y), c),
+        .Round(r, q, c) => Op.Round(r.by(x, y), q, c),
+        .Frame(r, q, c) => Op.Frame(r.by(x, y), q, c),
+        .Icon(a, b, n, s, c) => Op.Icon(a + fx, b + fy, n, s, c),
+        .Spin(a, b, s, c) => Op.Spin(a + fx, b + fy, s, c),
+        .Path(p, w, c) => {
+            let q: Vec<(f32, f32)> = []
+            for i in p { q.push((i.0 + fx, i.1 + fy)) }
+            Op.Path(q, w, c)
+        },
+        .Logo(a, b, n, s, c) => Op.Logo(a + x, b + y, n, s.clone(), c),
+        .Over(r, a, b) => {
+            let p = a.clone()
+            let q = b.clone()
+            Op.Over(r.by(x, y), moved_ops(mut p, x, y, at), moved_ops(mut q, x, y, at))
+        },
+        .Links(l, a) => {
+            let m: Vec<Rect> = []
+            for r in l { m.push(r.by(x, y)) }
+            let p = a.clone()
+            Op.Links(m, moved_ops(mut p, x, y, at))
+        },
+        .Box(b) => {
+            let c = b.clone()
+            c.r = b.r.by(x, y)
+            c.from += at
+            c.to += at
+            Op.Box(move c)
+        },
+    }) }
+    out
+}
+pub fn Rect.by(r: Rect, x: i32, y: i32) -> Rect { rect(r.x + x, r.y + y, r.w, r.h) }
+fn Lay.take_in(mut l: Lay, move p0: Sheaf, x: i32, y: i32) {
+    let p = move p0
+    let at = l.p.text.len()
+    for o in moved_ops(mut p.ops, x, y, at) { l.p.ops.push(o.clone()) }
+    for h in p.hits { l.p.hits.push((h.0.by(x, y), h.1.clone())) }
+    for h in p.tips { l.p.tips.push((h.0.by(x, y), h.1.clone())) }
+    l.p.text.push(p.text)
+    l.p.moves = l.p.moves || p.moves
+}
+/// Puts something laid out apart in, where the pen is.
+pub fn Lay.put(mut l: Lay, move p: Sheaf, x: i32) {
+    let h = p.h
+    l.take_in(move p, x, round_i(l.y))
+    l.y += h.to_f32()
+}
+/// The same as a thing with a height it may not pass: what is over that scrolls. `most`: 0 for none. `wide`: how wide what is in it is.
+pub fn Lay.close(mut l: Lay, key: str, x: f32, w: f32, most: f32, tall: bool, wide: f32, fade: bool, end: bool) -> Rect {
+    let part = l.end()
+    let y = l.y
+    let m = (most * l.k).to_i32()
+    let h = if most <= 0.0 { part.h } else if tall { m } else { lo(part.h, m) }
+    let r = rect(round_i(x), round_i(y), round_i(w), h)
+    if ceil_i(wide) <= r.w && part.h <= h { l.take_in(move part, r.x, r.y) } else {
+        let from = l.p.text.len()
+        l.p.text.push(part.text)
+        l.p.moves = l.p.moves || part.moves
+        part.text = ""
+        l.p.ops.push(.Box(Inner { key: key.clone(), r, wide: hi(ceil_i(wide), r.w), part: move part, fade, end, from, to: l.p.text.len() }))
+    }
+    l.y = y + h.to_f32()
+    r
+}
+
+// ── Words onto lines ──
+fn wide_letter(c: u32) -> bool { c >= 0x2e80 && c <= 0x9fff || c >= 0xac00 && c <= 0xd7af || c >= 0xf900 && c <= 0xfaff || c >= 0xff66 && c <= 0xff9d || c >= 0x1f300 && c <= 0x1faff || c >= 0x20000 && c <= 0x3ffff }
+fn one_in(c: u32, l: str) -> bool { c < 128 && c > 0 && std.text.contains(l, std.text.from_scalar(c)) }
+/// Whether a line may end between two letters, as browsers do it.
+fn breaks(before: u32, a: u32, b: u32) -> bool {
+    if a == 32 || a == 10 { return true }
+    if one_in(b, "!,./:;?]}) \n") || b == 0x2026 || b == 0x3001 || b == 0x3002 || b == 0x300d || b == 0x300f || b == 0xff09 || b == 0xff01 || b == 0xff0c || b == 0xff1a || b == 0xff1b || b == 0xff1f { return false }
+    if a == '-' { return before != 32 && before != '-' }
+    if a == 0x2013 { return true }
+    if a == '?' { return b != '"' && b != 39 }
+    if one_in(a, "!\"#%&)*+,.:;=>\\]|}~") { return one_in(b, "(<[{") }
+    if a == 0x300c || a == 0x300e || a == 0xff08 { return false }
+    wide_letter(a) && b != '"' && b != 39 && b != 0x2019 && b != 0x201d || wide_letter(b) && !one_in(a, "([{\"'") && a != 0x201c && a != 0x2018
+}
+fn broken(t: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let before: u32 = 32
+    let a: u32 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let c = letter_from(t, i)
+        if i > 0 {
+            if breaks(before, a, c) {
+                out.push(t[from..i].clone())
+                from = i
+            }
+            before = a
+        }
+        a = c
+        i += letter_len(c)
+    }
+    out.push(t[from..t.len()].clone())
+    out
+}
+pub fn letter_cells(c: u32) -> u64 {
+    if c < 0x300 { 1 } else if c <= 0x36f || c >= 0x200b && c <= 0x200f || c >= 0xfe00 && c <= 0xfe0f || c >= 0x20d0 && c <= 0x20ff { 0 }
+    else if c >= 0x1100 && c <= 0x115f || c >= 0x2e80 && c <= 0x303e || c >= 0x3041 && c <= 0xa4cf || c >= 0xac00 && c <= 0xd7a3 || c >= 0xf900 && c <= 0xfaff || c >= 0xfe30 && c <= 0xfe6f || c >= 0xff00 && c <= 0xff60 || c >= 0xffe0 && c <= 0xffe6 || c >= 0x1f300 && c <= 0x1f64f || c >= 0x1f680 && c <= 0x1f6ff || c >= 0x1f900 && c <= 0x1f9ff || c >= 0x20000 && c <= 0x3fffd { 2 } else { 1 }
+}
+pub fn cells_of(t: str) -> u64 {
+    let n: u64 = 0
+    for c in std.text.chars(t) { n += letter_cells(c) }
+    n
+}
+struct Spell { link: u64, x: f32, w: f32, t: str, whole: str, d: Dress, lead: f32, a: bool, b: bool }
+fn size_of_bit(d: Dress, size: f32, k: f32) -> f32 { if d.small { size * 0.85 } else if d.code { size - k } else { size } }
+fn weight_of(d: Dress, w: u32) -> u32 { (if d.bold { SEMIBOLD } else { w }) | if d.italic { ITALIC } else { 0 } }
+fn bit_width(f: Fonts, t: str, d: Dress, w: u32, sz: f32) -> f32 { if d.code { cells_of(t).to_f32() * 0.6 * sz } else { f.measure(t, weight_of(d, w), sz) } }
+/// How wide what follows is that can't go to the next line alone: a comma after a link.
+fn tail_of(f: Fonts, l: Vec<Bit>, from: u64, st: Style, size: f32, k: f32) -> f32 {
+    let sum: f32 = 0.0
+    let was = l[from].t.clone()
+    for i in from + 1..l.len() {
+        let s = l[i].clone()
+        if s.d.chip != "" { break }
+        if s.t == "" { continue }
+        if breaks(letter_to(was, was.len() - std.num.min(was.len(), letter_len(letter_to(was, was.len())))), letter_to(was, was.len()), letter_from(s.t, 0)) { break }
+        let w = broken(s.t)
+        let t = w[0].trim_end().clone()
+        sum += bit_width(f, t, s.d, st.weight, size_of_bit(s.d, size, k)) + if s.d.code { 10.0 * k } else { 0.0 }
+        if s.d.link != "" && !s.d.code && l[i - 1].d.link != s.d.link { sum += 17.0 * k }
+        if w.len() > 1 || t.len() < w[0].len() { break }
+        was = s.t.clone()
+    }
+    sum
+}
+/// Styled text onto lines of a width, from where the pen is.
+pub fn Lay.rich(mut l: Lay, f: Fonts, bits: Vec<Bit>, x0: f32, w: f32, st: Style) {
+    let k = l.k
+    let size = st.size * k
+    let x: f32 = 0.0
+    let runs: Vec<Spell> = []
+    for nth in 0..bits.len() {
+        let s = bits[nth].clone()
+        if s.d.math {
+            s.t = tex(s.t)
+            s.d.math = false
+            s.d.italic = true
+            s.d.code = false
+        }
+        let sz = size_of_bit(s.d, size, k)
+        let pad = if s.d.code { 5.0 * k } else { 0.0 }
+        // The icon of a link or a chip stays with its first word.
+        let goes_on = s.d.chip == "" && s.d.link != "" && nth > 0 && bits[nth - 1].d.link == s.d.link && bits[nth - 1].d.chip == ""
+        let lead = if s.d.chip != "" || s.d.link != "" && !s.d.code && !goes_on { 17.0 * k } else { 0.0 }
+        if s.d.link != "" && !(goes_on && l.spots.len() > 0) { l.spots.push(([], [])) }
+        let link = if s.d.link != "" { l.spots.len() } else { 0 }
+        let glued = s.d.chip != "" || lead > 0.0 && s.t != "" && !s.t.contains(" ") && !s.t.contains("\n") && (nth + 1 >= bits.len() || bits[nth + 1].d.link != s.d.link)
+        let tail = tail_of(f, bits, nth, st, size, k)
+        if glued {
+            let t = short_of(f, s.t, weight_of(s.d, st.weight), sz, fmin(280.0 * k, w - lead))
+            if t != s.t {
+                let n = bit_width(f, t, s.d, st.weight, sz)
+                if x > 0.0 && x + lead + n + tail > w {
+                    l.lined_up(f, mut runs, x0, st)
+                    x = 0.0
+                }
+                runs.push(Spell { link, x: x + lead, w: n, t, whole: s.t.clone(), d: s.d.clone(), lead, a: true, b: true })
+                x += lead + n
+                continue
+            }
+        }
+        let words = if glued { [s.t.clone()].to_vec() } else { broken(s.t) }
+        let first = true
+        for i in 0..words.len() {
+            let last = i + 1 == words.len()
+            let end = words[i].ends_with("\n")
+            let word = if end { words[i][0..words[i].len() - 1].clone() } else { words[i].clone() }
+            let full = bit_width(f, word, s.d, st.weight, sz)
+            let n = if word.ends_with(" ") { bit_width(f, word.trim_end(), s.d, st.weight, sz) } else { full }
+            let extra = if first { lead + pad } else { 0.0 }
+            if x > 0.0 && x + extra + n + (if last { pad + tail } else { 0.0 }) > w {
+                l.lined_up(f, mut runs, x0, st)
+                x = 0.0
+            }
+            if extra + n > w && w > 4.0 * size {
+                // Longer than a line: cut where the line ends.
+                let from: u64 = 0
+                let at = x + extra
+                let px = at
+                let piece = ""
+                let q: u64 = 0
+                while q < word.len() {
+                    let c = letter_from(word, q)
+                    let cw = bit_width(f, std.text.from_scalar(c), s.d, st.weight, sz)
+                    if at + cw > w && q > from {
+                        runs.push(Spell { link, x: px, w: at - px, t: piece.clone(), whole: "", d: s.d.clone(), lead: if from == 0 && first { lead } else { 0.0 }, a: first && from == 0, b: false })
+                        l.lined_up(f, mut runs, x0, st)
+                        piece = ""
+                        at = 0.0
+                        px = 0.0
+                        from = q
+                    }
+                    piece.push_scalar(c)
+                    at += cw
+                    q += letter_len(c)
+                }
+                runs.push(Spell { link, x: px, w: at - px, t: piece, whole: "", d: s.d.clone(), lead: if from == 0 && first { lead } else { 0.0 }, a: first && from == 0, b: last })
+                x = at
+            } else {
+                let m = runs.len()
+                if !first && m > 0 && runs[m - 1].d == s.d {
+                    runs[m - 1].t.push(word)
+                    runs[m - 1].w += full
+                    runs[m - 1].b = last
+                    x += full
+                } else {
+                    runs.push(Spell { link, x: x + extra, w: full, t: word, whole: "", d: s.d.clone(), lead: if first { lead } else { 0.0 }, a: first, b: last })
+                    x += extra + full
+                }
+            }
+            first = false
+            if end {
+                l.lined_up(f, mut runs, x0, st)
+                l.br()
+                x = 0.0
+            }
+        }
+        x += pad
+    }
+    l.lined_up(f, mut runs, x0, st)
+    for s in std.mem.replace(mut l.spots, []) { l.p.ops.push(.Links(s.0.clone(), s.1.clone())) }
+}
+/// The colour of a chip: files blue, skills yellow, threads green.
+fn chip_ink(to: str, t: Theme) -> u32 { if to.starts_with("skill:") { t.palette[3] } else if to.starts_with("thread:") { t.palette[2] } else { t.palette[4] } }
+fn Lay.lined_up(mut l: Lay, f: Fonts, mut runs: Vec<Spell>, x0: f32, st: Style) {
+    let k = l.k
+    let lh = st.lh * k
+    let y = l.y
+    let base = l.base(y, st.lh, st.size, false)
+    for r in std.mem.replace(mut runs, []) {
+        let x = x0 + r.x
+        let size = if r.d.small { st.size * 0.85 } else if r.d.code { st.size - 1.0 } else { st.size }
+        let at = l.note(if r.whole != "" { r.whole } else { r.t })
+        let to = r.d.link
+        let web = to.starts_with("http")
+        let t = l.t.clone()
+        let c = if r.d.chip != "" { if to.starts_with("cite:") || picture_file(to) { t.accent } else { chip_ink(to, t) } } else if to != "" { if st.sent && web { t.palette[6] } else { t.accent } } else if r.d.strike { t.muted } else { st.c }
+        if r.d.code {
+            let from = x - if r.a { 5.0 * k } else { 0.0 }
+            let end = x + r.w + if r.b { 5.0 * k } else { 0.0 }
+            let back = mix(t.bg, t.fg, if st.sent { 0.17 } else { 0.09 })
+            let b = rect(round_i(from), floor_i(y + (lh - 16.0 * k) / 2.0), round_i(end - from), l.z(16.0))
+            let half = b.w / 2
+            if r.a || r.b { l.p.ops.push(.Round(b, 6.0 * k, back)) }
+            if !r.a { l.p.ops.push(.Fill(rect(b.x, b.y, half + 1, b.h), back)) }
+            if !r.b { l.p.ops.push(.Fill(rect(b.x + half, b.y, b.w - half, b.h), back)) }
+        }
+        if r.d.mark { l.p.ops.push(.Round(rect(round_i(x), y.to_i32() + l.z(2.0), round_i(r.w), lh.to_i32() - l.z(4.0)), 4.0 * k, mix(t.bg, warning(t), 0.3))) }
+        if r.lead > 0.0 {
+            let (name, ink) = if r.d.chip != "" { (r.d.chip.clone(), if r.d.ink == 0 { chip_ink(to, t) } else { r.d.ink }) } else if web { ("globe", t.muted) } else { file_look(to, is_dark(t.bg)) }
+            l.icon(x - r.lead, y + lh / 2.0, name, if r.d.chip != "" { 13.0 } else { 14.0 }, ink)
+        }
+        let one = hi(round_i(k), 1)
+        let under = rect(round_i(x), base, round_i(r.w), one)
+        if r.d.code { l.p.ops.push(.Mono(x, base, r.t.clone(), size * k, c, r.d.italic, r.d.bold, at)) } else { l.p.ops.push(.Text(x, base, r.t.clone(), weight_of(r.d, st.weight), size * k, c, at)) }
+        if r.d.strike { l.p.ops.push(.Fill(under.by(0, round_i(-st.size * 0.3 * k)), c)) }
+        if r.d.under { l.p.ops.push(.Fill(under.by(0, round_i(2.0 * k)), c)) }
+        if to != "" {
+            let zone = rect((x - r.lead).to_i32(), y.to_i32(), (r.w + r.lead).to_i32() + 1, lh.to_i32())
+            if r.link > 0 && r.link <= l.spots.len() {
+                let s = l.spots[r.link - 1].clone()
+                s.0.push(zone)
+                s.1.push(.Fill(under.by(0, round_i(3.0 * k)), c))
+                l.spots[r.link - 1] = s
+            }
+            if to.starts_with("skill:") { l.p.hits.push((zone, .Skill(to[6..to.len()].clone()))) } else if to.starts_with("thread:") { l.p.hits.push((zone, .Thread(to[7..to.len()].clone()))) } else {
+                l.p.hits.push((zone, .Link(to.clone())))
+                l.p.tips.push((zone, if to.starts_with("cite:") { to[5..to.len()].clone() } else if web || r.d.chip != "" { to.clone() } else { end_of_path(to) }))
+            }
+        }
+    }
+    l.y += lh
+}
+pub fn end_of_path(p: str) -> str {
+    let out = p.clone()
+    for s in std.text.split(p, "/") { if s != "" { out = s.clone() } }
+    out
+}
+/// A file's icon, and its colour.
+pub fn file_look(p0: str, dark_: bool) -> (str, u32) {
+    let p = std.text.split(p0, "#")[0].clone()
+    if p.ends_with("/") { return ("folder", if dark_ { 0xdcb67a } else { 0xb88428 }) }
+    let b = std.text.ascii_lower_str(std.text.split(end_of_path(p), ":")[0].clone())
+    let parts = std.text.split(b, ".")
+    let e = if parts.len() > 1 { parts[parts.len() - 1].clone() } else { "" }
+    let env = b == ".env" || b.starts_with(".env.")
+    let kind = if env { "file-env" } else { match e {
+        "js" | "mjs" | "cjs" => "file-js", "jsx" => "file-jsx", "ts" | "mts" | "cts" => "file-ts", "tsx" => "file-tsx", "html" | "htm" => "file-html", "xml" => "file-xml", "css" | "scss" | "sass" | "less" => "file-css", "md" | "mdx" | "rst" => "file-md", "json" | "jsonc" | "json5" => "file-json",
+        "yml" | "yaml" => "file-yml", "env" | "ini" | "toml" | "conf" | "cfg" => "file-env", "py" => "file-py", "rs" => "file-rs", "go" => "file-go", "c" | "h" => "file-c", "cpp" | "cc" | "hpp" => "file-cpp", "cs" => "file-cs", "java" | "kt" | "kts" | "scala" => "file-java", "rb" => "file-rb", "php" => "file-php",
+        "sh" | "bash" | "zsh" | "fish" | "ps1" | "bat" | "cmd" => "file-sh", "vue" => "file-vue", "svelte" => "file-svelte", "csv" | "tsv" => "file-csv", "sql" | "db" | "sqlite" | "sqlite3" | "parquet" => "file-sql", "svg" => "file-svg", "pdf" => "file-pdf", "txt" | "log" => "file-txt",
+        "xlsx" | "xls" | "ods" => "file-xls", "docx" | "doc" | "odt" | "rtf" => "file-doc", "ppt" | "pptx" | "odp" | "key" => "file-ppt", "mp3" | "wav" | "ogg" | "opus" | "flac" | "m4a" | "aac" => "file-audio", "mp4" | "m4v" | "mov" | "webm" | "mkv" | "avi" => "file-video",
+        "png" => "file-png", "jpg" | "jpeg" => "file-jpg", "gif" | "webp" | "bmp" | "avif" | "ico" => "file-image", "zip" | "gz" | "tar" | "tgz" | "rar" | "7z" | "xz" | "bz2" => "file-archive", "" => "file", _ => "file-code",
+    } }
+    let (d, l): (u32, u32) = match e {
+        "js" | "mjs" | "cjs" | "json" | "jsonc" | "json5" | "svg" => (0xe5c04b, 0xb58900), "ts" | "mts" | "cts" | "css" | "scss" | "sass" | "less" | "py" | "c" | "h" | "cpp" | "cc" | "hpp" | "cs" | "md" | "mdx" | "txt" | "rst" | "log" => (0x5ca8e6, 0x2574b8), "jsx" | "tsx" | "go" => (0x56c8e0, 0x128ca6),
+        "html" | "htm" | "xml" | "rs" | "gitignore" | "gitattributes" | "gitmodules" | "zip" | "gz" | "tar" | "tgz" | "rar" | "7z" | "xz" | "bz2" => (0xe3824c, 0xc95b22), "vue" | "sh" | "bash" | "zsh" | "fish" | "ps1" | "bat" | "cmd" | "sql" | "db" | "sqlite" | "sqlite3" | "parquet" => (0x69c183, 0x2e8b52),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "avif" => (0x5bc0a8, 0x1d8a72), "java" | "kt" | "kts" | "scala" | "rb" | "pdf" | "svelte" => (0xe06c75, 0xc43b47),
+        "php" | "yml" | "yaml" | "toml" | "ini" | "env" | "conf" | "lock" | "cfg" | "npmrc" | "mp3" | "wav" | "ogg" | "flac" | "m4a" | "aac" | "mp4" | "mov" | "webm" | "mkv" | "avi" | "m4v" => (0xa882dd, 0x7a4eb8),
+        "doc" | "docx" | "odt" | "rtf" => (0x4b8fe8, 0x1f5fb8), "ppt" | "pptx" | "odp" | "key" => (0xe26d47, 0xc44720), "xls" | "xlsx" | "ods" => (0x3fb96c, 0x1d7a42), "csv" | "tsv" => (0x8fd18b, 0x469b57),
+        _ => if env || b.ends_with("-lock") || b == "lock" { (0xa882dd, 0x7a4eb8) } else if b.starts_with("dockerfile") || b.starts_with("license") { (0x5ca8e6, 0x2574b8) } else if b == "makefile" { (0x69c183, 0x2e8b52) } else { (0x80929a, 0x64747d) },
+    }
+    (kind, if dark_ { d } else { l })
+}
+
+// ── Code ──
+fn code_ink(t: Theme, o: syntax.Tone, base: u32) -> (u32, bool) {
+    let p = t.palette
+    match o {
+        .Keyword => (p[6], false), .StringLit | .Addition => (p[2], false), .Number | .Type => (p[3], false), .Variable | .Constant | .Property => (p[5], false),
+        .Function => (p[4], false), .Operator => (base, false), .Deletion => (p[1], false), .Info => (t.muted, false), .Comment => (t.dim, true), _ => (base, false),
+    }
+}
+/// Lines in the fixed-width font in the colours of a language; what is wider scrolls, or goes on below when it wraps. How wide they are.
+pub fn Lay.code_lines(mut l: Lay, t: str, tag: str, x: f32, w: f32, size: f32, lh: f32, c: u32, wrap: bool) -> f32 {
+    let step = 0.6 * size * l.k
+    let room = if wrap { std.num.max((w / step).to_u64(), 4u64) } else { 0xffffffffu64 }
+    let most: u64 = 0
+    let lex = syntax.start(tag)
+    let n: u64 = 0
+    let all = std.text.split(t, "\n")
+    for line0 in all {
+        if n > 0 { l.p.text.push("\n") }
+        let line = line0.clone()
+        let spans: Vec<syntax.Span> = []
+        if tag != "" && line.len() < 2000 { syntax.lex_line(mut lex, line, mut spans) }
+        if spans.len() == 0 && line != "" { spans.push(syntax.Span { start: 0, end: line.len(), tone: .Plain }) }
+        // A macro of Rust has the colour of what is built in, its mark too.
+        if tag == "rust" || tag == "rs" { for i in 0..spans.len() {
+            let e = spans[i].end
+            if i + 1 < spans.len() && e < line.len() && e > spans[i].start && line.byte(e) == 33 && in_a_word(line.byte(e - 1).to_u32()) && !(spans[i].tone is .Comment | .StringLit) && (e + 1 >= line.len() || line.byte(e + 1) != 61) {
+                spans[i].tone = .Type
+                spans[i].end = e + 1
+                spans[i + 1].start = e + 1
+            }
+        } }
+        let col: u64 = 0
+        for s in spans {
+            let (ink, italic) = code_ink(l.t, s.tone, c)
+            let run = ""
+            let from = col
+            let i = s.start
+            while i < s.end {
+                let u = letter_from(line, i)
+                // Words stay whole where they can.
+                let cut = false
+                if wrap && u != 32 && col > 0 && (i == 0 || line.byte(i - 1) == 32) {
+                    let e = i
+                    let m = col
+                    while e < line.len() && line.byte(e) != 32 {
+                        m += letter_cells(letter_from(line, e))
+                        e += letter_len(letter_from(line, e))
+                    }
+                    cut = m > room && m - col < room
+                }
+                let m: u64 = if u == 9 { 4 - col % 4 } else { letter_cells(u) }
+                if cut || col + m > room && u != 32 {
+                    if run != "" {
+                        let at = l.note(run)
+                        l.p.ops.push(.Mono(x + from.to_f32() * step, l.base(l.y, lh, size, true), run.clone(), size * l.k, ink, italic, false, at))
+                    }
+                    run = ""
+                    l.y += lh * l.k
+                    col = 0
+                    from = 0
+                }
+                if u == 9 { for _j in 0..m { run.push(" ") } } else { run.push_scalar(u) }
+                col += m
+                if u != 32 { most = std.num.max(most, std.num.min(col, room)) }
+                i += letter_len(u)
+            }
+            if run != "" {
+                let at = l.note(run)
+                l.p.ops.push(.Mono(x + from.to_f32() * step, l.base(l.y, lh, size, true), run, size * l.k, ink, italic, false, at))
+            }
+        }
+        n += 1
+        if n < all.len() { l.y += lh * l.k }
+    }
+    l.y += lh * l.k
+    l.br()
+    most.to_f32() * step
+}
+/// A small button that shows while the mouse is over what it belongs to.
+pub fn Lay.tool(mut l: Lay, zone: Rect, b: Rect, name: str, size: f32, tip: str, move act: Deed) {
+    let on: Vec<Op> = [.Round(b, 10.0 * l.k, l.t.hover), .Icon(b.cx(), b.cy(), icon(name), size * l.k, l.t.fg)]
+    let off: Vec<Op> = [.Icon(b.cx(), b.cy(), icon(name), size * l.k, l.t.muted)]
+    l.p.ops.push(.Over(zone, [.Over(b, move on, move off)], []))
+    l.p.hits.push((b, move act))
+    l.p.tips.push((b, tip.clone()))
+}
+fn Lay.code(mut l: Lay, f: Fonts, tag: str, text: str, x: f32, w: f32, key: str) {
+    let k = l.k
+    let y = l.y
+    let back = l.p.ops.len()
+    l.p.ops.push(.Fill(rect(0, 0, 0, 0), 0))
+    let label = std.text.split(std.text.split(tag, " ")[0], "{")[0].clone()
+    l.y += 10.0 * k
+    if label != "" {
+        let b = l.base(l.y, 16.0, 11.0, false)
+        let _ = l.say(f, x + 12.0 * k, b, label, MEDIUM, 11.0, l.t.dim)
+        l.y += 22.0 * k
+    }
+    l.begin()
+    let wide = l.code_lines(text, label, 0.0, 0.0, 12.0, 20.8, l.t.fg, false)
+    let _ = l.close(key, x + 12.0 * k, w - 24.0 * k, 0.0, false, wide, false, false)
+    l.y += 10.0 * k
+    let r = rect(x.to_i32(), y.to_i32(), w.to_i32(), (l.y - y).to_i32())
+    l.p.ops[back] = .Round(r, 13.0 * k, mix(l.t.bg, l.t.fg, 0.05))
+    let b = rect(r.right() - l.z(30.0), r.y + l.z(6.0), l.z(24.0), l.z(24.0))
+    l.tool(r, b, "copy", 13.0, "Copy code", .Copy(text.clone()))
+    if text.trim() != "" { match label { "sh" | "bash" | "zsh" | "shell" | "console" | "fish" => l.tool(r, b.by(-l.z(28.0), 0), "play", 13.0, "Run in terminal", .Run(text.clone())), _ => {} } }
+}
+
+// ── Tables and blocks ──
+fn Lay.table(mut l: Lay, f: Fonts, align: Vec<u32>, rows: Vec<Vec<Vec<Bit>>>, source: str, x: f32, w: f32, st: Style, key: str) {
+    let k = l.k
+    let n = std.num.max(align.len(), rows[0].len())
+    let size = st.size - 0.5
+    let y0 = l.y
+    let most: Vec<f32> = Vec.filled(n, 0.0)
+    let least: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..rows.len() { for c in 0..rows[i].len() {
+        let all: f32 = 0.0
+        let one: f32 = 0.0
+        for p in rows[i][c] {
+            let d = p.d.clone()
+            d.italic = false
+            d.bold = i == 0 || p.d.bold
+            let sz = (if p.d.code { size - 1.0 } else { size }) * k
+            let extra = if p.d.code { 10.0 * k } else if p.d.link != "" { 17.0 * k } else { 0.0 }
+            all += bit_width(f, p.t, d, REGULAR, sz) + extra
+            for word in std.text.split(p.t, " ") { one = fmax(one, bit_width(f, word, d, REGULAR, sz) + extra) }
+        }
+        most[c] = fmax(most[c], all + 16.0 * k + 1.0)
+        least[c] = fmax(least[c], fmin(one, 260.0 * k) + 16.0 * k + 1.0)
+    } }
+    let sm: f32 = 0.0
+    let sl: f32 = 0.0
+    for i in 0..n {
+        sm += most[i]
+        sl += least[i]
+    }
+    let cols: Vec<f32> = []
+    let total: f32 = 0.0
+    for i in 0..n {
+        cols.push(if sm <= w { most[i] * w / fmax(sm, 1.0) } else if sl >= w { least[i] } else { least[i] + (w - sl) * (most[i] - least[i]) / (sm - sl) })
+        total += cols[i]
+    }
+    l.begin()
+    for i in 0..rows.len() {
+        let y = l.y
+        let end = y
+        let cx: f32 = 0.0
+        for c in 0..rows[i].len() {
+            l.y = y + 8.0 * k
+            let room = cols[c] - 16.0 * k
+            let look = Style { size, lh: size * 1.6, weight: if i == 0 { SEMIBOLD } else { REGULAR }, c: st.c, sent: st.sent }
+            let from = l.p.ops.len()
+            if rows[i][c].len() == 0 { l.y += size * 1.6 * k } else { l.rich(f, rows[i][c], cx, room, look) }
+            let a = if c < align.len() { align[c] } else { 0 }
+            if a > 0 { l.set_over(f, from, cx, room, a == 1) }
+            if c + 1 < rows[i].len() { l.p.text.push("\t") }
+            end = fmax(end, l.y)
+            cx += cols[c]
+        }
+        l.y = end + 8.0 * k
+        l.p.ops.push(.Fill(rect(0, round_i(l.y), round_i(total), hi(l.z(1.0), 1)), l.t.line))
+        l.y += k
+        l.p.text.push("\n")
+    }
+    let _ = l.close(key, x, w, 0.0, false, if total <= w + 1.0 { 0.0 } else { total }, false, false)
+    l.y += 4.0 * k
+    let b = rect((x + w).to_i32() - l.z(24.0), l.y.to_i32(), l.z(24.0), l.z(24.0))
+    l.y += 24.0 * k
+    l.tool(rect(x.to_i32(), y0.to_i32(), w.to_i32(), (l.y - y0).to_i32()), b, "copy", 13.0, "Copy table as markdown", .Copy(source.clone()))
+}
+/// What was put since `from` to the middle or the right, as one.
+fn Lay.set_over(mut l: Lay, f: Fonts, from: u64, x: f32, room: f32, middle: bool) {
+    let right: f32 = 0.0
+    for i in from..l.p.ops.len() { match l.p.ops[i] {
+        .Text(a, _, t, w, s, _, _) => right = fmax(right, a + f.measure(t.trim_end(), w, s)),
+        .Mono(a, _, t, s, _, _, _, _) => right = fmax(right, a + cells_of(t.trim_end()).to_f32() * 0.6 * s),
+        _ => {},
+    } }
+    let d = fmax(x + room - right, 0.0) * if middle { 0.5 } else { 1.0 }
+    let tail: Vec<Op> = []
+    for i in from..l.p.ops.len() { tail.push(l.p.ops[i].clone()) }
+    l.p.ops.truncate(from)
+    for o in moved_ops(mut tail, round_i(d), 0, 0) { l.p.ops.push(o.clone()) }
+}
+fn plain_piece(b: Piece) -> bool {
+    if b is .Text(l) {
+        for s in l { for x in s { if x.d != (Dress {}) || x.t.contains("://") { return false } } }
+        return true
+    }
+    false
+}
+fn Lay.space(mut l: Lay, last: f32, top: f32) { if last >= 0.0 { l.y += fmax(last, top) * l.k } }
+/// Markdown's blocks. `key`: what its scrolling and folding is known by.
+pub fn Lay.blocks(mut l: Lay, f: Fonts, b: Vec<Piece>, x: f32, w: f32, st: Style, key0: str) {
+    let k = l.k
+    let last: f32 = -1.0
+    let own = !key0.contains("/")
+    let first: i64 = -1
+    let end: i64 = -1
+    if own { for i in 0..b.len() { if !plain_piece(b[i]) {
+        if first < 0 { first = i.to_i64() }
+        end = i.to_i64()
+    } } }
+    if own && b.len() > 0 { if b[0] is .Head(h, _) { l.y += (if h < 3 { 16.0 } else { 12.0 }) * k } }
+    for n in 0..b.len() {
+        // In a message itself, the first and the last thing that is more than plain words have no room of their own on that side.
+        let bare = if b[n] is .Points(_) { 3.0 } else { 0.0 }
+        let at_top = first == n.to_i64()
+        let eight = if at_top { bare } else { 8.0 }
+        l.br()
+        let key = "${key0}/${n}"
+        match b[n] {
+            .Text(lines) => {
+                l.space(last, 0.0)
+                for s in lines {
+                    if s.len() == 0 {
+                        l.y += st.lh * k
+                        l.p.text.push("\n")
+                    } else {
+                        l.rich(f, s, x, w, st)
+                        l.br()
+                    }
+                }
+                last = 0.0
+            },
+            .Head(h, s) => {
+                let size = if h == 1 { 18.0 } else if h == 2 { 15.0 } else { st.size }
+                l.space(last, if h < 3 { 16.0 } else { 12.0 })
+                l.rich(f, s, x, w, Style { size, lh: size * 1.35, weight: SEMIBOLD, c: st.c, sent: st.sent })
+                last = 8.0
+            },
+            .Rule => {
+                l.space(last, eight)
+                l.p.ops.push(.Fill(rect(x.to_i32(), round_i(l.y), w.to_i32(), hi(l.z(1.0), 1)), l.t.line))
+                l.y += k
+                last = 8.0
+            },
+            .Points(items) => {
+                if last < 0.0 { l.y += 3.0 * k }
+                l.space(last, eight)
+                for i in 0..items.len() {
+                    let it = items[i].clone()
+                    if i > 0 { l.y += 3.0 * k }
+                    let left = x + (20.0 + 22.0 * it.depth.to_f32()) * k
+                    let cy = l.y + st.lh * k / 2.0
+                    l.p.text.push(std.text.repeat("  ", it.depth))
+                    if it.num >= 0 {
+                        let t = "${it.num}."
+                        let base = l.base(l.y, st.lh, st.size, false)
+                        let _ = l.say(f, left - f.measure(t, REGULAR, st.size * k) - 3.4 * k, base, t, REGULAR, st.size, l.t.muted)
+                        l.p.text.push("${t} ")
+                    } else {
+                        let d = fmax(std.f32.round(4.0 * k), 3.0)
+                        let r = rect(round_i(left - 13.0 * k - d / 2.0), round_i(cy - d / 2.0 + 0.5 * k), d.to_i32(), d.to_i32())
+                        l.p.ops.push(if it.depth == 0 { Op.Round(r, -1.0, l.t.muted) } else { Op.Frame(r, -1.0, l.t.muted) })
+                        l.p.text.push("- ")
+                    }
+                    l.rich(f, it.text, left + 2.0 * k, w - (left + 2.0 * k - x), st)
+                    l.br()
+                }
+                if n + 1 == b.len() { l.y += 3.0 * k }
+                last = 8.0
+            },
+            .Quote(lines) => {
+                l.space(last, eight)
+                let y = l.y
+                l.y += 2.0 * k
+                let q = Style { size: st.size, lh: st.lh, weight: st.weight, c: mix(l.t.bg, st.c, 0.85), sent: st.sent }
+                for s in lines {
+                    if s.len() == 0 { l.y += st.lh * k } else { l.rich(f, s, x + 12.0 * k, w - 12.0 * k, q) }
+                    l.br()
+                }
+                l.y += 2.0 * k
+                l.p.ops.push(.Fill(rect(x.to_i32(), y.to_i32(), l.z(2.0), (l.y - y).to_i32()), l.t.border))
+                last = 8.0
+            },
+            .Math(m) => {
+                l.space(last, eight)
+                for s in std.text.split(tex(m), "\n") {
+                    let wide = letters_in(s).to_f32() * 0.6 * 14.0 * k
+                    let base = l.base(l.y, 24.0, 14.0, true)
+                    let at = l.note(s)
+                    l.p.ops.push(.Mono(x + fmax((w - wide) / 2.0, 0.0), base, s.clone(), 14.0 * k, st.c, true, false, at))
+                    l.y += 24.0 * k
+                }
+                last = 8.0
+            },
+            .Code(tag, text, _) => {
+                l.space(last, eight)
+                l.code(f, tag, text, x, w, key)
+                last = 8.0
+            },
+            .Table(align, rows, source) => {
+                l.space(last, eight)
+                l.table(f, align, rows, source, x, w, st, key)
+                last = 8.0
+            },
+            .Image(src, _) => {
+                l.space(last, eight)
+                let base = l.base(l.y, 20.0, 12.0, false)
+                l.icon(x, l.y + 10.0 * k, "image", 14.0, l.t.dim)
+                let wide = l.fit(f, x + 20.0 * k, base, w - 20.0 * k, end_of_path(src), REGULAR, 12.0, l.t.muted)
+                l.p.hits.push((rect(x.to_i32(), l.y.to_i32(), (wide + 20.0 * k).to_i32(), l.z(20.0)), .Link(src.clone())))
+                l.y += 20.0 * k
+                last = 8.0
+            },
+            .More(title, was, inner) => {
+                l.space(last, eight)
+                let on = l.open.contains(key) != was
+                let r = rect(x.to_i32(), l.y.to_i32(), w.to_i32(), l.z(32.0))
+                l.icon(x + 2.0 * k, l.y + 16.0 * k, if on { "caret-down" } else { "caret-right" }, 12.0, l.t.muted)
+                l.y += 6.0 * k
+                l.rich(f, title, x + 22.0 * k, w - 22.0 * k, Style { size: st.size, lh: st.lh, weight: MEDIUM, c: st.c, sent: st.sent })
+                l.y = fmax(l.y, r.bottom().to_f32())
+                l.p.hits.push((r, .Fold(key.clone())))
+                if on {
+                    l.y += 4.0 * k
+                    l.blocks(f, inner, x + 22.0 * k, w - 22.0 * k, st, key)
+                    l.y += 6.0 * k
+                }
+                last = 8.0
+            },
+        }
+        if end == n.to_i64() { last = bare }
+    }
+    l.br()
+}
+
+// ── Painting ──
+/// What is marked, where things are scrolled to, and the places that do something, for the window.
+pub struct Glance { pub sel: Option<(u64, u64)>, pub slid: Vec<(str, i32, i32)>, pub time: f32, pub mx: i32, pub my: i32, pub zones: Vec<(Rect, Deed)>, pub tips: Vec<(Rect, str)>, pub dark: bool }
+pub fn Inner.at(b: Inner, slid: Vec<(str, i32, i32)>) -> (i32, i32) {
+    let mx = hi(b.wide - b.r.w, 0)
+    let my = hi(b.part.h - b.r.h, 0)
+    for s in slid { if s.0 == b.key { return (held(s.1, 0, mx), held(s.2, 0, my)) } }
+    (0, if b.end { my } else { 0 })
+}
+/// Draws a part with its corner at a point.
+pub fn show_part(p: Sheaf, mut cv: Canvas, mut s: Glance, mut logos: Logos, t: Theme, k: f32, ox: i32, oy: i32) {
+    let sel = s.sel
+    draw_ops(p.ops, mut cv, mut s, mut logos, t, k, ox, oy, sel)
+    for h in p.hits {
+        let r = h.0.by(ox, oy).cut(cv.clip)
+        if r.w > 0 && r.h > 0 { s.zones.push((r, h.1.clone())) }
+    }
+    for h in p.tips {
+        let r = h.0.by(ox, oy).cut(cv.clip)
+        if r.w > 0 && r.h > 0 { s.tips.push((r, h.1.clone())) }
+    }
+}
+/// What of some words is marked.
+fn part_marked(sel: Option<(u64, u64)>, at: u64, t: str) -> Option<(u64, u64)> {
+    let m = sel ?? return .None
+    if at == NO_TEXT { return .None }
+    let a = std.num.max(m.0, at)
+    let b = std.num.min(m.1, at + t.len())
+    if a >= b { return .None }
+    let f = a - at
+    let e = b - at
+    while f > 0 && !t.is_char_boundary(f) { f -= 1 }
+    while e > 0 && !t.is_char_boundary(e) { e -= 1 }
+    .Some((f, e))
+}
+fn draw_ops(ops: Vec<Op>, mut cv: Canvas, mut s: Glance, mut logos: Logos, t: Theme, k: f32, ox: i32, oy: i32, sel: Option<(u64, u64)>) {
+    let top = cv.clip.y
+    let end = cv.clip.bottom()
+    for o in ops { match o {
+        .Text(x, base, w, weight, size, c, at) => {
+            let b = base + oy
+            let z = size.to_i32()
+            if b + z < top || b - 2 * z > end { continue }
+            let px = round_i(x) + ox
+            if part_marked(sel, at, w) is .Some(m) {
+                let a = cv.width(w[0..m.0], weight, size)
+                cv.fill(rect(px + a, b - (size * 1.15).to_i32(), cv.width(w[0..m.1], weight, size) - a, (size * 1.55).to_i32()), t.selection)
+            }
+            let _ = cv.text(px, b, w, weight, size, c)
+        },
+        .Mono(x, base, w, size, c, italic, bold, at) => {
+            let b = base + oy
+            let z = size.to_i32()
+            if b + z < top || b - 2 * z > end { continue }
+            let step = 0.6 * size
+            if part_marked(sel, at, w) is .Some(m) {
+                let a = cells_of(w[0..m.0]).to_f32() * step
+                cv.fill(rect((x + a).to_i32() + ox, b - (size * 1.15).to_i32(), ceil_i(cells_of(w[0..m.1]).to_f32() * step - a), (size * 1.55).to_i32()), t.selection)
+            }
+            let col: u64 = 0
+            let clip = cv.clip
+            for u0 in std.text.chars(w) {
+                let u: u32 = u0
+                if u != 32 { cv.letter(round_i(x + col.to_f32() * step) + ox, b, u, bold, italic, size, c, clip) }
+                col += letter_cells(u)
+            }
+        },
+        .Shine(x, base, w, weight, size) => {
+            // Light runs over the words, from left to right.
+            let wide = cv.fonts.measure(w, weight, size)
+            let at = s.time / 1.8
+            let mid = wide * ((at - std.f32.floor(at)) * 2.5 - 0.75)
+            let px: f32 = 0.0
+            let i: u64 = 0
+            while i < w.len() {
+                let e = i + letter_len(letter_from(w, i))
+                let nx = cv.fonts.measure(w[0..e], weight, size)
+                let d = std.f32.abs((px + nx) / 2.0 - mid) / fmax(wide * 0.375, 1.0)
+                let _ = cv.text(round_i(x + px) + ox, base + oy, w[i..e], weight, size, mix(t.fg, t.dim, fmin(d, 1.0)))
+                px = nx
+                i = e
+            }
+        },
+        .Fill(r, c) => cv.fill(r.by(ox, oy), c),
+        .Round(r, q, c) => if r.y + oy < end && r.bottom() + oy > top { cv.round(r.by(ox, oy), if q < 0.0 { r.w.to_f32() / 2.0 } else { q }, c, 1.0, if q < 0.0 { 2.0 } else { 4.0 }) },
+        .Frame(r, q, c) => if r.y + oy < end && r.bottom() + oy > top { if q < 0.0 { cv.ring(r.by(ox, oy), fmax(k, 1.0), c) } else { cv.frame(r.by(ox, oy), q, k, c) } },
+        .Icon(x, y, code, size, c) => {
+            let fy = y + oy.to_f32()
+            if fy + size > top.to_f32() && fy - size < end.to_f32() { cv.icon(x + ox.to_f32(), fy, code, size, c, false) }
+        },
+        .Spin(x, y, rad, c) => {
+            let turn = s.time * 6.28
+            let px: f32 = 0.0
+            let py: f32 = 0.0
+            for i in 0i32..15 {
+                let a = turn + i.to_f32() * 0.33
+                let nx = x + ox.to_f32() + rad * std.f32.cos(a)
+                let ny = y + oy.to_f32() + rad * std.f32.sin(a)
+                if i > 0 { cv.stroke(px, py, nx, ny, 1.3 * k, c) }
+                px = nx
+                py = ny
+            }
+        },
+        .Path(p, w, c) => for i in 1..p.len() { cv.stroke(p[i - 1].0 + ox.to_f32(), p[i - 1].1 + oy.to_f32(), p[i].0 + ox.to_f32(), p[i].1 + oy.to_f32(), w, c) },
+        .Logo(x, y, n, name, c) => if y + oy < end && y + n + oy > top { if !logos.put(mut cv, name, x + ox, y + oy, n, c) { cv.icon((x + ox).to_f32() + n.to_f32() / 2.0, (y + oy).to_f32() + n.to_f32() / 2.0, icon("robot"), n.to_f32(), c, false) } },
+        .Over(r0, on, off) => {
+            let r = r0.by(ox, oy).cut(cv.clip)
+            if r.w > 0 && r.h > 0 { s.zones.push((r, .None)) }
+            draw_ops(if r.has(s.mx, s.my) { on } else { off }, mut cv, mut s, mut logos, t, k, ox, oy, sel)
+        },
+        .Links(l, on) => for r in l { if r.by(ox, oy).cut(cv.clip).has(s.mx, s.my) {
+            draw_ops(on, mut cv, mut s, mut logos, t, k, ox, oy, sel)
+            break
+        } },
+        .Box(b) => {
+            let r = b.r.by(ox, oy)
+            if r.y >= end || r.bottom() <= top { continue }
+            let (sx, sy) = b.at(s.slid)
+            let was = cv.clip
+            cv.clip = r.cut(was)
+            if cv.clip.w > 0 && cv.clip.h > 0 {
+                s.zones.push((cv.clip, .None))
+                let inner: Option<(u64, u64)> = .None
+                if sel is .Some(m) { if m.0 < b.to && m.1 > b.from { inner = .Some((std.num.max(m.0, b.from) - b.from, std.num.min(m.1, b.to) - b.from)) } }
+                let kept = s.sel
+                s.sel = inner
+                show_part(b.part, mut cv, mut s, mut logos, t, k, r.x - sx, r.y - sy)
+                s.sel = kept
+                let c = mix(t.bg, t.fg, 0.2)
+                let bar = (6.0 * k).to_i32()
+                if b.part.h > r.h {
+                    let h = lo(hi(r.h * r.h / b.part.h, bar * 4), r.h)
+                    cv.round(rect(r.right() - bar, r.y + (r.h - h) * sy / hi(b.part.h - r.h, 1), bar, h), bar.to_f32() / 2.0, c, 1.0, 2.0)
+                }
+                if b.wide > r.w && r.has(s.mx, s.my) {
+                    let w = lo(hi(r.w * r.w / b.wide, bar * 4), r.w)
+                    cv.round(rect(r.x + (r.w - w) * sx / hi(b.wide - r.w, 1), r.bottom() - bar / 2, w, bar / 2), bar.to_f32() / 4.0, c, 1.0, 2.0)
+                }
+            }
+            cv.clip = was
+        },
+    } }
+}
+/// Scrolls what is under a point, the innermost that can go that way. False: nothing did.
+pub fn slide_part(p: Sheaf, x: i32, y: i32, dx: i32, dy: i32, mut slid: Vec<(str, i32, i32)>) -> bool {
+    for o in p.ops { if o is .Box(b) { if b.r.has(x, y) {
+        let (sx, sy) = b.at(slid)
+        if slide_part(b.part, x - b.r.x + sx, y - b.r.y + sy, dx, dy, mut slid) { return true }
+        let nx = held(sx + dx, 0, hi(b.wide - b.r.w, 0))
+        let ny = held(sy + dy, 0, hi(b.part.h - b.r.h, 0))
+        if nx == sx && ny == sy { return false }
+        let key = b.key.clone()
+        slid.retain({ s => s.0 != key })
+        // At its end again: it stays with what comes.
+        if !(b.end && ny == b.part.h - b.r.h) { slid.push((key, nx, ny)) }
+        return true
+    } } }
+    false
+}
+/// The place in the text nearest to a point, and how far that is.
+pub fn place_in(p: Sheaf, f: Fonts, x: i32, y: i32, slid: Vec<(str, i32, i32)>) -> (i32, i32, u64) {
+    let best_y: i32 = 1000000
+    let best_x: i32 = 1000000
+    let best: u64 = 0
+    for o in p.ops { match o {
+        .Box(b) => if b.from < b.to {
+            let nx = held(x, b.r.x, b.r.right() - 1)
+            let ny = held(y, b.r.y, b.r.bottom() - 1)
+            let fy = hi(y - ny, ny - y)
+            let fx = hi(x - nx, nx - x)
+            if fy < best_y || fy == best_y && fx < best_x {
+                let (sx, sy) = b.at(slid)
+                let (_, _, n) = place_in(b.part, f, nx - b.r.x + sx, ny - b.r.y + sy, slid)
+                best_y = fy
+                best_x = fx
+                best = b.from + n
+            }
+        },
+        .Text(ox, base, t, weight, size, _, at) => if at != NO_TEXT { near_word(f, x, y, ox, base, t, weight, size, at, false, mut best_y, mut best_x, mut best) },
+        .Mono(ox, base, t, size, _, _, _, at) => if at != NO_TEXT { near_word(f, x, y, ox, base, t, 0, size, at, true, mut best_y, mut best_x, mut best) },
+        _ => {},
+    } }
+    (best_y, best_x, best)
+}
+fn near_word(f: Fonts, x: i32, y: i32, ox: f32, base: i32, t: str, weight: u32, size: f32, at: u64, mono: bool, mut best_y: i32, mut best_x: i32, mut best: u64) {
+    let top = base - (size * 1.2).to_i32()
+    let end = base + (size * 0.45).to_i32()
+    let dy = if y < top { top - y } else if y > end { y - end } else { 0 }
+    if dy > best_y { return }
+    let fx = x.to_f32()
+    let w = if mono { cells_of(t).to_f32() * 0.6 * size } else { f.measure(t, weight, size) }
+    let dx = (if fx < ox { ox - fx } else if fx > ox + w { fx - ox - w } else { 0.0 }).to_i32()
+    if dy == best_y && dx >= best_x { return }
+    let n: u64 = 0
+    let px = ox
+    let i: u64 = 0
+    while i < t.len() {
+        let e = i + letter_len(letter_from(t, i))
+        let nx = ox + if mono { cells_of(t[0..e]).to_f32() * 0.6 * size } else { f.measure(t[0..e], weight, size) }
+        if fx < (px + nx) / 2.0 { break }
+        n = e
+        px = nx
+        i = e
+    }
+    best_y = dy
+    best_x = dx
+    best = at + n
+}

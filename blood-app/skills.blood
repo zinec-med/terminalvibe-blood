@@ -1,0 +1,286 @@
+//! Agent skills: any of the user's can be switched off by moving its folder out of the agents' reach.
+namespace terminalvibe
+
+const ORCHESTRA: str = "terminalvibe-orchestration"
+const ORCHESTRA_SAYS: str = "Open agents or browser tabs in existing TerminalVibe splits or new splits, navigate browser panes, arrange panes, inspect terminal output and browser content, send follow-up input, and securely request user secrets (API keys, tokens, passwords) as environment variable names without revealing plaintext values. Use when coordinating TerminalVibe panes/tabs, when the user asks to e2e test, check or try out a web app in the browser, or whenever a command needs a secret or credential from the user."
+pub struct Skill { pub id: str, pub name: str, pub says: str, pub from: str, pub path: str, pub file: str, pub on: bool, pub torn: bool, pub bundled: bool }
+pub struct Skills { pub all: Vec<Skill>, pub known: bool, pub no: str, pub kind: u64 }
+pub fn Skills.new() -> Skills { Skills { all: [], known: false, no: "", kind: 0 } }
+struct Den { id: str, label: str, dir: str, off: str }
+fn dens() -> Vec<Den> needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let all: Vec<(str, str, str)> = [("claude", "Claude", "${std.sys.Env.var_non_empty("CLAUDE_CONFIG_DIR") ?? "${home}/.claude"}/skills"), ("codex", "Shared", "${home}/.agents/skills"), ("opencode", "OpenCode", "${std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "${home}/.config"}/opencode/skills"), ("antigravity", "Antigravity", "${std.sys.Env.var_non_empty("ANTIGRAVITY_CONFIG_DIR") ?? "${home}/.gemini/config"}/skills"), ("gemini", "Gemini", "${home}/.gemini/skills")]
+    let out: Vec<Den> = []
+    for r in all {
+        let twice = false
+        for o in out { if o.dir == r.2 { twice = true } }
+        if out.len() < 2 || !twice { out.push(Den { id: r.0.clone(), label: r.1.clone(), dir: r.2.clone(), off: "${home}/.terminalvibe/disabled-skills/${r.0}" }) }
+    }
+    out
+}
+fn is_there(p: str) -> bool needs { std.sys.Fs } {
+    let _ = std.sys.Fs.lstat(p) catch { _ => return false }
+    true
+}
+fn skill_name(e: str) -> bool {
+    if e == "" || e.len() > 120 || e.starts_with(".") || e == ORCHESTRA { return false }
+    for c in std.text.chars(e) { let u: u32 = c; if u > 127 || !wordy(u, "_.@+-") { return false } }
+    true
+}
+fn is_page(n: str) -> bool { std.text.ascii_lower_str(n).ends_with(".md") }
+fn file_of_skill(p: str, name: str) -> str needs { std.sys.Fs } {
+    if std.sys.Fs.exists("${p}/SKILL.md") ?? false { return "${p}/SKILL.md" }
+    if !is_page(name) { return "" }
+    let _ = std.sys.Fs.list(p) catch { _ => return p.clone() }
+    ""
+}
+fn squeezed(t: str) -> str {
+    let out = ""
+    for w in in_words(t) {
+        if out != "" { out.push(" ") }
+        out.push(w)
+    }
+    out
+}
+/// The front matter's description, else the first line of prose.
+fn said_of(raw: str) -> str {
+    let l = std.text.split(std.text.replace(raw, "\r\n", "\n"), "\n")
+    let from: u64 = 0
+    if l[0] == "---" { for i in 1..l.len() { if l[i].starts_with("---") {
+        from = i + 1
+        break
+    } } }
+    if from > 0 { for i in 1..from - 1 { if l[i].starts_with("description") {
+        let r = l[i][11..l[i].len()].trim().clone()
+        if !r.starts_with(":") { continue }
+        let v = r[1..r.len()].trim().clone()
+        if v == "" || v == ">" || v == "|" || v == ">-" || v == "|-" {
+            v = ""
+            for n in i + 1..from - 1 {
+                if l[n].trim() != "" && !l[n].starts_with(" ") && !l[n].starts_with("\t") { break }
+                v.push(" ${l[n]}")
+            }
+            v = v.trim().clone()
+        }
+        if v.len() > 1 && (v.starts_with("\"") || v.starts_with("'")) { v = v[1..v.len()].clone() }
+        if v.ends_with("\"") || v.ends_with("'") { v = v[0..v.len() - 1].clone() }
+        v = squeezed(v)
+        if v != "" { return v }
+    } } }
+    for i in from..l.len() {
+        let t = l[i].trim().clone()
+        if t == "" || t.starts_with("#") || t.starts_with("```") || t.starts_with("---") { continue }
+        let out = ""
+        let n: u64 = 0
+        for c in std.text.chars(squeezed(t)) {
+            if n < 220 { out.push_scalar(c) }
+            n += 1
+        }
+        return out
+    }
+    ""
+}
+/// No more than the head of the file is read.
+fn head_of(p: str) -> str needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(p, .Read) catch { _ => return "" }
+    let b = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, 4096, mut b) catch { _ => 0 }
+    std.sys.Fs.close(fd) catch { _ => {} }
+    std.text.from_utf8_lossy(b.view_of())
+}
+fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir) catch { _ => return out } { if skill_name(e.name) { out.push(e.name.clone()) } }
+    out.sort()
+    out
+}
+pub fn App.skills_look(mut a: App) needs { std.sys.Fs, std.sys.Env } {
+    let l = dens()
+    let own = Skill { id: "all", name: ORCHESTRA, says: ORCHESTRA_SAYS, from: "Claude · Shared", path: "${l[0].dir}/${ORCHESTRA}", file: "", on: true, torn: false, bundled: true }
+    for i in 0..2 {
+        let (x, y) = (is_there("${l[i].dir}/${ORCHESTRA}"), is_there("${l[i].off}/${ORCHESTRA}"))
+        if !x { own.on = false }
+        if x && y { own.torn = true }
+        if own.file == "" { own.file = file_of_skill("${l[i].dir}/${ORCHESTRA}", ORCHESTRA) }
+    }
+    if own.file != "" {
+        let d = said_of(head_of(own.file))
+        if d != "" { own.says = d }
+    }
+    let all: Vec<Skill> = []
+    for r in l {
+        let on = names_in(r.dir)
+        let off = names_in(r.off)
+        let both = on.clone()
+        for n in off { if !on.contains(n) { both.push(n.clone()) } }
+        for n in both {
+            let active = on.contains(n)
+            let path = if active { "${r.dir}/${n}" } else { "${r.off}/${n}" }
+            let file = file_of_skill(path, n)
+            if file == "" { continue }
+            let id = "skill:${n}"
+            let at: Option<u64> = .None
+            for i in 0..all.len() { if all[i].id == id { at = .Some(i) } }
+            let i = at ?? {
+                all.push(Skill { id, name: if is_page(n) { n[0..n.len() - 3].clone() } else { n.clone() }, says: "", from: "", path: path.clone(), file: file.clone(), on: false, torn: false, bundled: false })
+                all.len() - 1
+            }
+            if all[i].from == "" { all[i].from = r.label.clone() } else { all[i].from.push(" · ${r.label}") }
+            if all[i].says == "" { all[i].says = said_of(head_of(file)) }
+            if active {
+                all[i].file = file
+                all[i].on = true
+                if off.contains(n) { all[i].torn = true }
+            }
+        }
+    }
+    all.sort_by_key({ x => std.text.ascii_lower_str(x.name) })
+    a.sets.skills.all = [own]
+    for x in all { a.sets.skills.all.push(x.clone()) }
+    a.sets.skills.known = true
+}
+fn App.skill_flip(mut a: App, id: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let on = true
+    for x in a.sets.skills.all { if x.id == id {
+        if x.torn { return "" }
+        on = !x.on
+    } }
+    let name = if id == "all" { ORCHESTRA } else if id.starts_with("skill:") && skill_name(id[6..id.len()]) { id[6..id.len()].clone() } else { return "Unknown skill" }
+    let l: Vec<(str, str)> = []
+    let n: u64 = 0
+    for r in dens() {
+        n += 1
+        let (x, y) = ("${r.dir}/${name}", "${r.off}/${name}")
+        let (hx, hy) = (is_there(x), is_there(y))
+        if id == "all" && n > 2 || !hx && !hy { continue }
+        if hx && hy { return "Both active and inactive copies exist. Resolve these copies before toggling." }
+        l.push(if on { (y, x) } else { (x, y) })
+    }
+    if l.len() == 0 { return if id == "all" { "This skill drives TerminalVibe through its control server, which isn't in the Blood version yet" } else { "Unknown skill" } }
+    for m in l {
+        if is_there(m.1) { continue }
+        let dir = m.1[0..m.1.len() - name.len() - 1].clone()
+        std.sys.Fs.make_dir_all(dir) catch { _ => return "${dir} can't be made" }
+        // Keeps the user's own files and links as they are.
+        std.sys.Fs.rename(m.0, m.1) catch { _ => return "${m.0} can't be moved" }
+    }
+    ""
+}
+pub fn App.skill_chore(mut a: App, what: str, v: str) needs { std.sys.Fs, std.sys.Env } {
+    a.sets.skills.no = if what == "skill" { a.skill_flip(v) } else { "" }
+    a.skills_look()
+}
+fn Sets.skills_seen(s: Sets) -> Vec<Skill> {
+    let q = std.text.ascii_lower_str(s.field("skills").trim())
+    let out: Vec<Skill> = []
+    for x in s.skills.all { if (s.skills.kind != 1 || x.on) && (s.skills.kind != 2 || !x.on) && (q == "" || std.text.contains(std.text.ascii_lower_str("${x.name} ${x.says} ${x.from} ${x.path}"), q)) { out.push(x.clone()) } }
+    out
+}
+fn token(mut cv: Canvas, p: Ink, x: i32, y: i32, l: str, c: u32) -> i32 {
+    let w = cv.width(l, REGULAR, 10.5 * p.k) + p.z(12.0)
+    cv.round(rect(x, y, w, p.z(20.0)), 6.0 * p.k, p.t.hover, 1.0, 4.0)
+    let _ = cv.text(x + p.z(6.0), y + p.z(13.6), l, REGULAR, 10.5 * p.k, c)
+    w
+}
+pub fn Sets.skills_page(mut s: Sets, a: App, mut cv: Canvas, p: Ink, x: i32, y: i32, w: i32) -> i32 {
+    let k = p.k
+    let t = p.t
+    let at = y
+    let right = x + w
+    for b0 in [("skill-look", "arrows-clockwise"), ("skill-dir", "folder-open")] {
+        let b = rect(right - p.z(32.0), at, p.z(32.0), p.z(32.0))
+        s.small(mut cv, p, b, b0.1, false, .Do(b0.0.clone(), ""))
+        cv.frame(b, 16.0 * k, k, t.border)
+        right -= p.z(40.0)
+    }
+    let count = "${s.skills.all.len()}"
+    let some = s.skills.all.len() > 0
+    let names: Vec<str> = ["All", "Active", "Disabled"]
+    let wide: Vec<i32> = []
+    let sum = p.z(10.0)
+    for i in 0..3 {
+        let n = cv.width(names[i], MEDIUM, 11.5 * k) + p.z(18.0) + if i == 0 && some { cv.width(count, REGULAR, 11.5 * k) + p.z(5.0) } else { 0 }
+        wide.push(n)
+        sum += n
+    }
+    let r = rect(right - sum, at, sum, p.z(32.0))
+    cv.round(r, 16.0 * k, t.surface, 1.0, 4.0)
+    cv.frame(r, 16.0 * k, k, t.line)
+    let sx = r.x + p.z(3.0)
+    for i in 0..3 {
+        let b = rect(sx, at + p.z(3.0), wide[i], p.z(26.0))
+        let on = s.skills.kind == i
+        let hot = s.can(cv, p, b, .Do("skill-kind", "${i}"))
+        if on { cv.round(b, 10.0 * k, t.hover, 1.0, 4.0) }
+        let tw = cv.text(b.x + p.z(9.0), b.y + p.z(17.0), names[i], MEDIUM, 11.5 * k, if on || hot { t.fg } else { t.muted })
+        if i == 0 && some { let _ = cv.text(b.x + p.z(14.0) + tw, b.y + p.z(17.0), count, REGULAR, 11.5 * k, t.dim) }
+        sx += wide[i] + p.z(2.0)
+    }
+    s.input(mut cv, p, rect(x, at, r.x - x - p.z(8.0), p.z(32.0)), "skills", "Filter skills by name or description…", true)
+    at += p.z(42.0)
+    if s.skills.no != "" {
+        cv.fit(x, at + p.z(12.0), w, s.skills.no, REGULAR, 12.0 * k, t.error)
+        at += p.z(24.0)
+    }
+    at += s.card_on(a, mut cv, p, Chunk { kind: "SkillList", name: "", find: "", rows: [] }, x, at, w, t.bg, t.border)
+    cv.icon(x.to_f32() + 6.5 * k, at.to_f32() + 18.5 * k, icon("info"), 13.0 * k, t.muted, false)
+    cv.fit(x + p.z(20.0), at + p.z(22.6), w - p.z(20.0), "Changes take effect in new agent sessions. Chat threads include TerminalVibe orchestration automatically.", REGULAR, 11.5 * k, t.dim)
+    at + p.z(36.0) - y
+}
+pub fn Sets.skill_list(mut s: Sets, mut cv: Canvas, p: Ink, x: i32, y: i32, w: i32) -> i32 {
+    let k = p.k
+    let t = p.t
+    let one = p.l.one()
+    let at = y
+    let l = s.skills_seen()
+    if l.len() == 0 {
+        let l = if !s.skills.known { "Loading skills…" } else if s.field("skills").trim() != "" || s.skills.kind != 0 { "No skills match your filter" } else { "No skills found" }
+        let tw = cv.width(l, REGULAR, 12.0 * k)
+        let _ = cv.text(x + (w - tw) / 2, at + p.z(34.0), l, REGULAR, 12.0 * k, t.dim)
+        return p.z(60.0)
+    }
+    for v in l {
+        let r = rect(x, at, w, p.z(59.0))
+        at += r.h
+        if r.y > cv.clip.y + cv.clip.h || r.y + r.h < cv.clip.y { continue }
+        let first = r.y == y
+        let down: f32 = if first { 0.0 } else { 0.5 }
+        let over = s.can(cv, p, r, .Do("skill-row", v.id.clone()))
+        let flip = s.can(cv, p, rect(r.x + w - p.z(56.0), r.y, p.z(56.0), r.h), .Do("skill", v.id.clone()))
+        let fr = rect(r.x + w - p.z(82.0), r.y + p.z(16.5 + down), p.z(26.0), p.z(26.0))
+        let look = v.file != "" && s.can(cv, p, fr, .Do("skill-file", v.file.clone()))
+        over = over || flip || look
+        let ground = if over { mix(t.bg, t.hover, 0.55) } else { t.bg }
+        if over {
+            let top = if first { p.z(12.0) } else { 0 }
+            cv.fill(rect(r.x, r.y + top, r.w, r.h - top), ground)
+            if first { cv.round(rect(r.x, r.y, r.w, p.z(30.0)), 15.0 * k, ground, 1.0, 4.0) }
+        }
+        if !first { cv.fill(rect(r.x, r.y, r.w, one), t.line) }
+        let q = rect(r.x + w - p.z(46.0), r.y + p.z(20.5 + down), p.z(30.0), p.z(18.0))
+        p.l.switch(mut cv, q.x, q.y, if v.on { 1.0 } else { 0.0 }, if v.torn { 0.55 } else { 0.0 }, p.l.well())
+        let right = q.x - p.z(10.0)
+        if v.file != "" {
+            if look { cv.round(fr, 10.0 * k, t.hover, 1.0, 4.0) }
+            cv.icon(fr.x.to_f32() + 13.0 * k, fr.y.to_f32() + 13.0 * k, icon("file-text"), 14.0 * k, if look { t.fg } else if over { t.muted } else { mix(ground, t.muted, 0.5) }, false)
+            right = fr.x - p.z(10.0)
+        }
+        if v.from != "" {
+            let cw = cv.width(v.from, REGULAR, 10.5 * k) + p.z(12.0)
+            let _ = token(mut cv, p, right - cw, r.y + p.z(19.6 + down), v.from, t.muted)
+            right -= cw
+        }
+        let nw = cv.text(r.x + p.z(14.0), r.y + p.z(24.0), v.name, MEDIUM, 12.5 * k, if v.on { t.fg } else { t.muted })
+        let cx = r.x + p.z(21.0) + nw
+        if v.bundled { cx += token(mut cv, p, cx, r.y + p.z(10.0), "Bundled", t.muted) + p.z(6.0) }
+        if v.torn { let _ = token(mut cv, p, cx, r.y + p.z(10.0), "Conflict", t.error) }
+        cv.fit(r.x + p.z(14.0), r.y + p.z(44.4), right - r.x - p.z(26.0), v.says, REGULAR, 11.5 * k, if v.on { t.muted } else { t.dim })
+    }
+    at - y
+}
+test "what a skill says of itself" {
+    assert said_of("---\nname: mine\ndescription: >-\n  Does\n  things\nmore: x\n---\nbody") == "Does things"
+    assert said_of("---\ndescription: \"One  two\"\n---\n") == "One two"
+    assert said_of("# Title\n\n```\nFirst line\n") == "First line"
+    assert skill_name("a-b.md") && !skill_name("../x") && !skill_name(".x")
+}

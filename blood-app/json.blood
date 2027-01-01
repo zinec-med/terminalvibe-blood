@@ -1,0 +1,136 @@
+//! JSON that is read, changed and written back: what the app doesn't know in a file stays as it was.
+namespace terminalvibe
+
+@derive(Eq)
+pub enum Json { Null, Bool(bool), Num(str), Str(str), List(Vec<Json>), Map(Obj) }
+/// An object whose members keep their order.
+@derive(Eq)
+pub struct Obj { pub keys: Vec<str>, pub values: Vec<Json> }
+
+pub fn Json.from(v: std.json.Value) -> Json {
+    match v {
+        .Null => .Null,
+        .Bool { value } => .Bool(value),
+        .Number { value } => .Num(v.encode()),
+        .Str { value } => .Str(value.clone()),
+        .List { items } => {
+            let l: Vec<Json> = []
+            for i in 0..items.len() { l.push(Json.from(items[i])) }
+            .List(l)
+        },
+        .Object { keys, values } => {
+            let o = Obj.new()
+            for i in 0..keys.len() { o.set(keys[i], Json.from(values[i])) }
+            .Map(o)
+        },
+    }
+}
+pub fn Json.parse(t: str) -> Json { Json.from(std.json.decode<std.json.Value>(t) ?? .Null) }
+
+priv fn quote(s: str, mut out: str) { out.push(std.json.encode<str>(s)) }
+fn Json.put(v: Json, mut out: str) {
+    match v {
+        .Null => out.push("null"),
+        .Bool(b) => out.push(if b { "true" } else { "false" }),
+        .Num(n) => out.push(n),
+        .Str(s) => quote(s, mut out),
+        .List(l) => {
+            out.push("[")
+            for i in 0..l.len() {
+                if i > 0 { out.push(",") }
+                l[i].put(mut out)
+            }
+            out.push("]")
+        },
+        .Map(o) => {
+            out.push("{")
+            for i in 0..o.keys.len() {
+                if i > 0 { out.push(",") }
+                quote(o.keys[i], mut out)
+                out.push(":")
+                o.values[i].put(mut out)
+            }
+            out.push("}")
+        },
+    }
+}
+pub fn Json.write(v: Json) -> str {
+    let out = ""
+    v.put(mut out)
+    out
+}
+
+pub fn js(s: str) -> Json { .Str(s.clone()) }
+pub fn jn(n: f64) -> Json {
+    if n == std.f64.floor(n) && std.f64.abs(n) < 1e15 { .Num("${n.to_i64()}") } else { .Num("${n}") }
+}
+
+pub fn Obj.new() -> Obj { Obj { keys: [], values: [] } }
+fn Obj.find(o: Obj, k: str) -> Option<u64> {
+    for i in 0..o.keys.len() { if o.keys[i] == k { return .Some(i) } }
+    .None
+}
+pub fn Obj.has(o: Obj, k: str) -> bool { o.find(k) is .Some(_) }
+pub fn Obj.at(o: Obj, k: str) -> Option<view Json> from { o } {
+    if o.find(k) is .Some(i) { return .Some(o.values[i]) }
+    .None
+}
+pub fn Obj.get(o: Obj, k: str) -> Json { if o.find(k) is .Some(i) { o.values[i].clone() } else { .Null } }
+pub fn Obj.set(mut o: Obj, k: str, move v: Json) {
+    if o.find(k) is .Some(i) { o.values[i] = v } else {
+        o.keys.push(k.clone())
+        o.values.push(v)
+    }
+}
+pub fn Obj.drop(mut o: Obj, k: str) {
+    if o.find(k) is .Some(i) {
+        let _ = o.keys.remove(i) catch { _ => "" }
+        let _ = o.values.remove(i) catch { _ => Json.Null }
+    }
+}
+/// The text under a name; none if it is empty or something else.
+pub fn Obj.str(o: Obj, k: str) -> Option<str> {
+    if o.find(k) is .Some(i) { if o.values[i] is .Str(s) { if s.len() > 0 { return .Some(s.clone()) } } }
+    .None
+}
+/// Is it there, and neither null nor false?
+pub fn Obj.is(o: Obj, k: str) -> bool {
+    if o.find(k) is .Some(i) { return match o.values[i] { .Null => false, .Bool(b) => b, _ => true } }
+    false
+}
+pub fn Obj.yes(o: Obj, k: str) -> bool { if o.find(k) is .Some(i) { o.values[i].truth() } else { false } }
+pub fn Obj.num(o: Obj, k: str, or: f64) -> f64 { if o.find(k) is .Some(i) { o.values[i].number() ?? or } else { or } }
+
+/// Is it exactly `true`?
+pub fn Json.truth(v: Json) -> bool { if v is .Bool(b) { b } else { false } }
+pub fn Json.number(v: Json) -> Option<f64> { 
+    if v is .Num(n) {
+        let x = std.json.decode<f64>(n) ?? std.f64.NAN
+        if x == x { return .Some(x) }
+    }
+    .None
+}
+pub fn Json.is_null(v: Json) -> bool { v is .Null }
+/// What is under a name in any value: null if nothing is.
+pub fn Json.of(v: Json, k: str) -> Json { if v is .Map(o) { o.get(k) } else { .Null } }
+pub fn Json.text(v: Json, k: str) -> str { if v is .Map(o) { o.str(k) ?? "" } else { "" } }
+pub fn Json.yes(v: Json, k: str) -> bool { if v is .Map(o) { o.yes(k) } else { false } }
+pub fn Json.num(v: Json, k: str, or: f64) -> f64 { if v is .Map(o) { o.num(k, or) } else { or } }
+pub fn Json.words(v: Json) -> str { if v is .Str(s) { s.clone() } else { "" } }
+pub fn Json.obj(v: Json) -> Obj { if v is .Map(o) { o.clone() } else { Obj.new() } }
+pub fn Json.items(v: Json) -> Vec<Json> { if v is .List(l) { l.clone() } else { [] } }
+pub fn Json.set(mut v: Json, k: str, move x: Json) {
+    let o = v.obj()
+    o.set(k, x)
+    v = .Map(o)
+}
+
+test "json keeps what it doesn't know, in order" {
+    let t = "{\"b\":1.50,\"a\":[1,{\"z\":null,\"y\":\"q\\\"\\n\"}],\"c\":true}"
+    let v = Json.parse(t)
+    assert v.write() == t
+    assert v.num("b", 0.0) == 1.5
+    assert v.yes("c")
+    v.set("b", jn(3.0))
+    assert v.write() == "{\"b\":3,\"a\":[1,{\"z\":null,\"y\":\"q\\\"\\n\"}],\"c\":true}"
+}

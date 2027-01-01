@@ -1,0 +1,439 @@
+//! What lies over the panes: the search, tooltips, short messages, and the frame of a maximized tab.
+namespace terminalvibe
+
+pub struct Find { pub tab: str, pub field: Field, pub found: bool }
+pub struct Hint { pub glyph: u32, pub text: str }
+pub struct Tip { pub at: Rect, pub beside: bool, pub head: str, pub rows: Vec<Hint>, pub programs: Vec<str>, pub agents: Vec<Crew> = [] }
+/// An agent of a thread: its logo, the model, how much it thinks, and its colour.
+pub struct Crew { pub logo: str, pub name: str, pub more: str, pub c: u32 }
+pub enum Tone2 { Plain, Good, Bad, Warn, Info }
+/// `left`: how long it stays, in milliseconds. `show`: the tab its button leads to.
+pub struct Toast { pub id: u64, pub kind: Tone2, pub title: str, pub more: str, pub show: str, pub left: u64 }
+
+// ── Messages ──
+pub fn App.say(mut a: App, t: str) { a.toast(.Plain, t, "", "") }
+pub fn App.toast(mut a: App, move kind: Tone2, title_: str, more: str, show: str) {
+    a.toast_next += 1
+    a.toasts.insert(0, Toast { id: a.toast_next, kind: move kind, title: title_.clone(), more: more.clone(), show: show.clone(), left: 4000 }) catch { _ => {} }
+    a.toasts.truncate(30)
+    a.all = true
+}
+/// Time goes by, but not while the mouse is over them.
+pub fn App.toasts_pass(mut a: App, gone: u64) {
+    if a.toasts.len() == 0 { return }
+    let over = a.hover is .Toast(_, _)
+    if over != a.toasts_open {
+        a.toasts_open = over
+        a.all = true
+    }
+    if over { return }
+    let n = a.toasts.len()
+    for i in 0..n { a.toasts[i].left = if a.toasts[i].left > gone { a.toasts[i].left - gone } else { 0 } }
+    a.toasts.retain({ t => t.left > 0 })
+    if a.toasts.len() != n { a.all = true }
+}
+pub fn App.toast_click(mut a: App, id: u64, n: u32) {
+    let show = ""
+    for t in a.toasts { if t.id == id { show = t.show.clone() } }
+    a.toasts.retain({ t => t.id != id })
+    a.all = true
+    if show.starts_with("undo:") {
+        if n == 2 { a.chores.push((show[5..show.len()].clone(), "thread")) }
+        return
+    }
+    if n == 2 && show.starts_with("/") { a.chores.push((show, "reveal")) } else if n == 2 && show != "" { a.go_to(show) }
+}
+pub fn App.go_to(mut a: App, tab: str) {
+    let i = a.model.of_tab(tab) ?? return
+    let id = a.model.ws[i].id.clone()
+    a.go(id)
+    a.focus(tab)
+}
+struct Card { r: Rect, title: Vec<Vec<Word>>, more: Vec<Vec<Word>> }
+fn paint_toasts(a: App, mut cv: Canvas, mut hits: Vec<Spot2>) {
+    let t = a.theme
+    let k = a.scale
+    let tw = lo(a.z(356.0), a.w - a.z(32.0))
+    if tw < a.z(120.0) { return }
+    let right = a.w - a.z(16.0)
+    let low = a.h - a.z(40.0)
+    let open = a.toasts_open
+    let cards: Vec<Card> = []
+    let up: i32 = 0
+    let front: i32 = 0
+    for i in 0..lo(a.toasts.len().to_i32(), 3).to_u64() {
+        let x = a.toasts[i]
+        let room = tw - a.z(60.0) - if x.kind is .Plain { 0 } else { a.z(26.0) } - if x.show == "" { 0 } else { cv.width(show_word(x.show), MEDIUM, 12.0 * k) + a.z(26.0) }
+        let title_ = wrap(mut cv, x.title, room, 13.0 * k)
+        let more: Vec<Vec<Word>> = if x.more == "" { [] } else { wrap(mut cv, x.more, room, 12.0 * k) }
+        let tall = lo(a.z(20.0) * title_.len().to_i32() + a.z(18.0) * more.len().to_i32() + a.z(28.0), a.h - a.z(60.0))
+        if i == 0 { front = tall }
+        let r = rect(right - tw, low - up - tall, tw, tall)
+        if !open {
+            let s = 1.0 - i.to_f32() * 0.05
+            let sw = (tw.to_f32() * s).to_i32()
+            let sh = (front.to_f32() * s).to_i32()
+            r = rect(right - tw + (tw - sw) / 2, low - front + (front - sh) / 2 - a.z(14.0) * i.to_i32(), sw, sh)
+        }
+        up += tall + a.z(14.0)
+        cards.push(Card { r, title: title_, more })
+    }
+    let i = cards.len()
+    while i > 0 {
+        i -= 1
+        let x = a.toasts[i]
+        let r = cards[i].r
+        cv.shadow(r, 10.0 * k, 12.0 * k, a.z(4.0), 0.2)
+        cv.round(r, 10.0 * k, t.surface, 1.0, 4.0)
+        cv.frame(r, 10.0 * k, std.f32.max(k, 1.0), t.line_side)
+        add(mut hits, if open { rect(r.x, r.y, r.w, r.h + a.z(15.0)) } else { r }, .Toast(x.id, 0))
+        if !open && i > 0 { continue }
+        let tx = r.x + a.z(17.0)
+        let mid = r.y + r.h / 2
+        let (ic, c): (u32, u32) = match x.kind { .Plain => (0, 0), .Good => (icon("check-circle"), t.palette[2]), .Bad => (icon("x-circle"), t.error), .Warn => (icon("warning"), t.palette[3]), .Info => (icon("info"), t.muted) }
+        if ic != 0 {
+            cv.icon(tx.to_f32() + 8.0 * k, mid.to_f32(), ic, 16.0 * k, c, false)
+            tx += a.z(26.0)
+        }
+        let y = r.y + a.z(14.0)
+        for l in cards[i].title {
+            let px = tx
+            for w in l { px += cv.text(px, y + (a.z(20.0).to_f32() * 0.72).to_i32(), w.t, MEDIUM, 13.0 * k, t.fg) }
+            y += a.z(20.0)
+        }
+        for l in cards[i].more {
+            let px = tx
+            for w in l { px += cv.text(px, y + (a.z(18.0).to_f32() * 0.72).to_i32(), w.t, REGULAR, 12.0 * k, t.muted) }
+            y += a.z(18.0)
+        }
+        let b = rect(r.right() - a.z(35.0), mid - a.z(12.0), a.z(24.0), a.z(24.0))
+        let hot = a.hover == Hit.Toast(x.id, 1)
+        if hot { cv.round(b, 10.0 * k, t.hover, 1.0, 4.0) }
+        add(mut hits, b, .Toast(x.id, 1))
+        cv.icon(b.cx(), mid.to_f32(), CLOSE, 14.0 * k, if hot { t.fg } else { t.muted }, false)
+        if x.show != "" {
+            let lw = cv.width(show_word(x.show), MEDIUM, 12.0 * k)
+            let q = rect(b.x - a.z(26.0) - lw, mid - a.z(12.0), lw + a.z(16.0), a.z(24.0))
+            cv.round(q, 10.0 * k, if a.hover == Hit.Toast(x.id, 2) { mix(t.accent, 0xffffff, 0.15) } else { t.accent }, 1.0, 4.0)
+            add(mut hits, q, .Toast(x.id, 2))
+            let _ = cv.text(q.x + a.z(8.0), mid + a.z(4.3), show_word(x.show), MEDIUM, 12.0 * k, ON_ACCENT)
+        }
+    }
+}
+
+// ── Tooltips ──
+pub fn App.untip(mut a: App) {
+    a.tip_at = 0
+    if a.tip is .Some(_) {
+        a.tip = .None
+        a.tip_warm = a.now + 300
+        a.all = true
+    }
+}
+pub fn App.tip_soon(mut a: App) {
+    a.untip()
+    if a.hover is .None | .Term(_) { return }
+    a.tip_at = a.now + if a.tip_warm > a.now { 100 } else { 700 }
+}
+/// What is under the mouse for a while gets explained.
+pub fn App.tips(mut a: App) {
+    if a.tip_at == 0 || a.tip_at > a.now { return }
+    a.tip_at = 0
+    if a.menu is .Some(_) || !(a.drag is .None) || !a.focused { return }
+    let max = if a.model.now() is .Some(i) { a.model.ws[i].max != "" } else { false }
+    let rows: Vec<Hint> = []
+    let programs: Vec<str> = []
+    let beside = false
+    let agents: Vec<Crew> = []
+    let head = match a.hover.clone() {
+        .Toggle => a.with_key("Toggle sidebar", "toggleSidebar"),
+        .Users => a.with_key("Profiles", "profiles"),
+        .Tasks => a.with_key("Task manager", "taskManager"),
+        .Threads => a.with_key("Threads", "threads"),
+        .Settings => "Settings (Ctrl+,)",
+        .Min => "Minimize",
+        .Max => if a.maximized { "Restore" } else { "Maximize" },
+        .Close => "Close",
+        .AddWs => "New workspace",
+        .AddFolder => "New folder",
+        .FolderAdd(_) => "New workspace here",
+        .FolderMore(_) => "Folder actions",
+        .Pins => if a.state.yes("pinnedCollapsed") { "Expand pinned" } else { "Collapse pinned" },
+        .Ask(p) => a.ask_tip(p),
+        .Sheet(p) => a.sheet_tip(p),
+        .Chat(t, on) => a.chat_tip(t, on),
+        .Shelf(on) => {
+            a.shelf_hints(on, mut rows, mut agents)
+            beside = rows.len() > 0
+            a.shelf_tip(on)
+        }
+        .Plus(_) => a.with_key("New terminal in this group", "newTerminal"),
+        .Flip(_) => "Switch between chat and terminal",
+        .Beside(_, n) => if n == 0 { "Show the terminal" } else { "Show the panel" },
+        .Globe(_) => a.with_key("New browser tab", "browserTab"),
+        .Right(_) => a.with_key("Split horizontal", "splitH"),
+        .Down(_) => a.with_key("Split vertical", "splitV"),
+        .Full(_) => a.with_key(if max { "Restore" } else { "Maximize" }, "maximizeTab"),
+        .More(_) => "More actions",
+        .Term(_) => if a.address_here() is .Some(s) { if s { "Click to hide" } else { "Click to show" } } else { "" },
+        .Tab(t) => if a.model.of_tab(t) is .Some(w) { if a.model.ws[w].tab(t) is .Some(x) { a.veil.label(x) } else { "" } } else { "" },
+        .LockShut(_) => "Dismiss",
+        .Dock(_) => "Dock",
+        .Lane(b, l) => {
+            let g = a.bar(b) ?? return
+            let v = g.lane(l) ?? return
+            let n: u64 = 0
+            for t in g.tabs { if t.lane() == l { n += 1 } }
+            let name = v.text("name")
+            "${if name == "" { "Group" } else { name }} · ${n} tab${if n == 1 { "" } else { "s" }} · click to ${if v.yes("collapsed") { "expand" } else { "collapse" }}"
+        }
+        .TabClose(_) => a.with_key("Close", "closeTerminal"),
+        .Toast(_, n) => if n == 1 { "Dismiss" } else { "" },
+        .Slide(_, d) => if d < 0 { "Scroll tabs left" } else { "Scroll tabs right" },
+        .FindPrev => "Previous (Shift+Enter)",
+        .FindNext => "Next (Enter)",
+        .FindClose => "Close (Esc)",
+        .Ws(id) => {
+            let w = a.model.find(id) ?? return
+            beside = true
+            let (terms, chats, pages): (u64, u64, u64) = (0, 0, 0)
+            for t in a.model.ws[w].tabs() {
+                if t.web() { pages += 1 } else if t.plain() { terms += 1 } else { chats += 1 }
+                let p = a.program(t.id)
+                if p != "" && !programs.contains(p) { programs.push(p) }
+            }
+            if terms > 0 { rows.push(Hint { glyph: TERMINAL, text: "${terms} terminal tab${if terms == 1 { "" } else { "s" }}" }) }
+            if chats > 0 { rows.push(Hint { glyph: CHAT, text: "${chats} chat tab${if chats == 1 { "" } else { "s" }}" }) }
+            if pages > 0 { rows.push(Hint { glyph: GLOBE, text: "${pages} browser tab${if pages == 1 { "" } else { "s" }}" }) }
+            if rows.len() == 0 { rows.push(Hint { glyph: 0, text: "No tabs" }) }
+            let n: u64 = 0
+            let l = a.model.shown()
+            for i in 0..l.len() { if l[i] == w { n = i + 1 } }
+            if n > 0 && n < 10 { a.with_key(a.model.ws[w].label(), "switchWs${n}") } else { a.model.ws[w].label() }
+        }
+        _ => return,
+    }
+    if head == "" { return }
+    let i = a.hits.len()
+    while i > 0 {
+        i -= 1
+        if a.hits[i].hit == a.hover {
+            a.tip = .Some(Tip { at: a.hits[i].r, beside, head, rows: move rows, programs: move programs, agents: move agents })
+            a.all = true
+            return
+        }
+    }
+}
+fn paint_tip(a: App, mut cv: Canvas, mut logos: Logos, tip: Tip) {
+    let t = a.theme
+    let k = a.scale
+    let rich = tip.beside
+    let sz = if rich { 12.5 } else { 12.0 } * k
+    let px = a.z(if rich { 13.0 } else { 10.0 })
+    let py = a.z(if rich { 11.0 } else { 6.0 })
+    let lh = a.z(if rich { 17.0 } else { 16.0 })
+    let weight = if rich { MEDIUM } else { REGULAR }
+    let most = lo(a.z(if rich { 320.0 } else { 360.0 }), a.w - a.z(8.0)) - 2 * px
+    let lines = wrap(mut cv, tip.head, most, sz)
+    let tw: i32 = 0
+    for l in lines {
+        let n: i32 = 0
+        for w in l { n += cv.width(w.t, weight, sz) }
+        tw = lo(hi(tw, n), most)
+    }
+    for r in tip.rows { tw = lo(hi(tw, cv.width(r.text, REGULAR, 12.0 * k) + a.z(22.0)), most) }
+    for g in tip.agents { tw = lo(hi(tw, cv.width(g.name, REGULAR, 12.0 * k) + a.z(22.0) + if g.more == "" { 0 } else { cv.width(g.more, REGULAR, 12.0 * k) + a.z(16.0) }), most) }
+    let rows: Vec<Vec<str>> = []
+    let folds: i32 = 0
+    for h in tip.rows {
+        let l: Vec<str> = []
+        for w in wrap(mut cv, h.text, most - a.z(22.0), 12.0 * k) {
+            let s = ""
+            for p in w { s.push(p.t) }
+            l.push(s)
+        }
+        folds += hi(l.len().to_i32(), 1) - 1
+        rows.push(move l)
+    }
+    for p in tip.programs { tw = lo(hi(tw, cv.width(p, REGULAR, 12.0 * k) + a.z(22.0)), most) }
+    let more = (tip.rows.len() + tip.programs.len() + tip.agents.len()).to_i32() * a.z(21.0) + folds * a.z(16.0) + if tip.programs.len() + tip.agents.len() == 0 { 0 } else { a.z(13.0) } + if rich { a.z(6.0) } else { 0 }
+    tw += 2 * px
+    let th = lines.len().to_i32() * lh + 2 * py + more
+    let at = tip.at
+    let x = at.x + at.w / 2 - tw / 2
+    let y = at.y - th - a.z(6.0)
+    if rich {
+        x = if at.right() + a.z(6.0) + tw > a.w { at.x - tw - a.z(6.0) } else { at.right() + a.z(6.0) }
+        y = lo(at.y, a.h - th - a.z(4.0))
+    } else if y < if at.y < a.z(HEAD) { a.z(4.0) } else { a.z(HEAD) + a.z(4.0) } { y = at.bottom() + a.z(6.0) }
+    let r = rect(hi(lo(x, a.w - tw - a.z(4.0)), a.z(4.0)), hi(y, a.z(4.0)), tw, th)
+    cv.shadow(r, 10.0 * k, 18.0 * k, a.z(6.0), 0.4)
+    cv.round(r, 10.0 * k, t.surface, 1.0, 4.0)
+    cv.frame(r, 10.0 * k, k, t.border)
+    let cy = r.y + py
+    for l in lines {
+        let cx = r.x + px
+        for w in l { cx += cv.text(cx, cy + (lh.to_f32() * 0.76).to_i32(), w.t, weight, sz, t.fg) }
+        cy += lh
+    }
+    if rich { cy += a.z(6.0) }
+    for j in 0..tip.rows.len() {
+        let h = tip.rows[j]
+        if h.glyph != 0 { cv.icon((r.x + px).to_f32() + 7.0 * k, cy.to_f32() + 10.0 * k, h.glyph, 14.0 * k, t.dim, false) }
+        for n in 0..rows[j].len() { let _ = cv.text(r.x + px + a.z(22.0), cy + a.z(14.6) + n.to_i32() * a.z(16.0), rows[j][n], REGULAR, 12.0 * k, t.muted) }
+        cy += a.z(21.0) + (hi(rows[j].len().to_i32(), 1) - 1) * a.z(16.0)
+    }
+    if tip.programs.len() + tip.agents.len() > 0 {
+        cv.fill(rect(r.x + px, cy + a.z(6.0), r.w - 2 * px, hi(a.z(1.0), 1)), t.line)
+        cy += a.z(13.0)
+    }
+    for g in tip.agents {
+        if !logos.put(mut cv, g.logo, r.x + px, cy + a.z(3.0), a.z(14.0), g.c) { cv.icon((r.x + px).to_f32() + 7.0 * k, cy.to_f32() + 10.0 * k, icon("robot"), 14.0 * k, g.c, false) }
+        let _ = cv.text(r.x + px + a.z(22.0), cy + a.z(14.6), g.name, REGULAR, 12.0 * k, t.muted)
+        let _ = cv.text(r.right() - px - cv.width(g.more, REGULAR, 12.0 * k), cy + a.z(14.6), g.more, REGULAR, 12.0 * k, t.dim)
+        cy += a.z(21.0)
+    }
+    for p in tip.programs {
+        if !logos.put(mut cv, p, r.x + px, cy + a.z(3.0), a.z(14.0), t.muted) { cv.icon((r.x + px).to_f32() + 7.0 * k, cy.to_f32() + 10.0 * k, TERMINAL, 14.0 * k, t.dim, false) }
+        let _ = cv.text(r.x + px + a.z(22.0), cy + a.z(14.6), p, REGULAR, 12.0 * k, t.muted)
+        cy += a.z(21.0)
+    }
+}
+
+// ── Search ──
+/// The next place a text stands at, backwards from the one that is marked, or from the end.
+pub fn Screen.seek(mut s: Screen, t: str, back: bool) -> bool {
+    if t == "" {
+        s.mark = .None
+        return true
+    }
+    let l = s.vt.find_all(t)
+    if l.len() == 0 {
+        s.mark = .None
+        return false
+    }
+    let n: u64 = if back { l.len() - 1 } else { 0 }
+    if s.mark is .Some(m) {
+        // From the marked one on, around the end.
+        for j in 0..l.len() {
+            let r = l[j].abs_row
+            let c = l[j].start_col
+            let row = m.a.row
+            if back { if r < row || r == row && c < m.a.col { n = j } } else if r > row || r == row && c > m.a.col {
+                n = j
+                break
+            }
+        }
+    }
+    let g = l[n]
+    let row = g.abs_row
+    s.mark = .Some(Mark { clicks: 1, a: Cell { row, col: g.start_col, right: false }, b: Cell { row, col: g.end_col - 1, right: true } })
+    let top = s.top()
+    let rows = s.rows()
+    if row < top || row >= top + rows { s.scroll(top.to_i32() + rows.to_i32() / 2 - row.to_i32()) }
+    true
+}
+pub fn App.seek(mut a: App, back: bool) {
+    let f = a.find.clone() ?? return
+    let i = a.screen(f.tab) ?? return
+    a.all = true
+    f.found = a.screens[i].seek(f.field.text, back)
+    a.find = .Some(move f)
+}
+pub fn App.find_text(mut a: App, t: str) {
+    let f = a.find.clone() ?? return
+    f.field.put(t)
+    a.find = .Some(f.clone())
+    if a.screen(f.tab) is .Some(i) { a.screens[i].mark = .None }
+    a.seek(true)
+}
+pub fn App.find_key(mut a: App, k: Press) {
+    let f = a.find.clone() ?? return
+    a.all = true
+    match k.key {
+        .Escape => {
+            a.find = .None
+            a.sought_is(f)
+        }
+        .Enter => {
+            let read = if a.screen(f.tab) is .Some(i) { a.screens[i].reads is .Some(_) } else { false }
+            if read {
+                a.find = .None
+                a.sought_is(f)
+            } else { a.seek(!k.shift) }
+        }
+        _ => {
+            let was = f.field.text.clone()
+            a.wants(f.field.press(k))
+            let changed = was != f.field.text
+            a.find = .Some(f.clone())
+            if changed {
+                if a.screen(f.tab) is .Some(i) { a.screens[i].mark = .None }
+                a.seek(true)
+            }
+        }
+    }
+}
+fn paint_find(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, move f: Find) {
+    let i = a.pane(f.tab) ?? return
+    let p = a.panes[i].area
+    let t = a.theme
+    let k = a.scale
+    let bw = lo(a.z(320.0), p.w - a.z(16.0))
+    let r = rect(p.right() - bw - a.z(12.0), p.y + a.z(8.0), bw, a.z(40.0))
+    cv.shadow(r, 16.0 * k, 24.0 * k, a.z(8.0), 0.33)
+    cv.round(r, 16.0 * k, t.bg, 1.0, 4.0)
+    cv.frame(r, 16.0 * k, k, t.border)
+    cv.icon(r.x.to_f32() + 19.0 * k, r.y.to_f32() + 20.0 * k, SEARCH, 14.0 * k, t.muted, false)
+    if f.field.text == "" { let _ = cv.text(r.x + a.z(37.0), r.y + a.z(24.6), "Search", REGULAR, 13.0 * k, 0x9ca3af) }
+    let own = t.clone()
+    if !f.found && f.field.text != "" { own.fg = t.error }
+    f.field.poke(mut a.poke, mut cv, r.x + a.z(36.0), 13.0 * k)
+    f.field.paint(mut cv, r.x + a.z(36.0), r.y + a.z(24.6), r.w - a.z(130.0), 13.0 * k, own, k)
+    add(mut hits, r, .Inside)
+    for n in 0..3 {
+        let hit = if n == 0 { Hit.FindPrev } else if n == 1 { Hit.FindNext } else { Hit.FindClose }
+        let b = rect(r.right() - a.z(92.0) + a.z(29.0 * n.to_f32()), r.y + a.z(6.0), a.z(28.0), a.z(28.0))
+        let hot = a.hover == hit
+        if hot { cv.round(b, 10.0 * k, t.hover, 1.0, 4.0) }
+        cv.icon(b.x.to_f32() + 14.0 * k, b.y.to_f32() + 14.0 * k, [0xe070u32, 0xe06d, CLOSE][n], 14.0 * k, if hot { t.fg } else { t.muted }, false)
+        add(mut hits, b, hit)
+    }
+    a.find = .Some(move f)
+}
+/// Whether what is typed goes to the search.
+pub fn App.finding(a: App) -> bool { if a.find is .Some(f) { !f.field.off } else { false } }
+/// A tab that has the whole workspace says so.
+fn paint_maxed(a: App, mut cv: Canvas, p: Pane) {
+    let r = p.rect
+    let t = a.theme
+    let k = a.scale
+    let two = hi(a.z(2.0), 1)
+    for e in [rect(r.x, r.y, r.w, two), rect(r.x, r.bottom() - two, r.w, two), rect(r.x, r.y + two, two, r.h - 2 * two), rect(r.right() - two, r.y + two, two, r.h - 2 * two)] { cv.shade(e, t.accent, 0.7) }
+    let w = cv.width("Maximized", MEDIUM, 11.0 * k) + a.z(15.0)
+    let h = a.z(19.0)
+    let left = rect(r.right() - a.z(80.0), r.bottom() - a.z(24.0), a.z(80.0), a.z(24.0)).has(a.mx, a.my)
+    let tag = rect(if left { r.x + a.z(2.0) } else { r.right() - a.z(2.0) - w }, r.bottom() - a.z(2.0) - h, w, h)
+    let was = cv.clip
+    cv.clip = tag.cut(was)
+    let b = rect(if left { tag.x - a.z(12.0) } else { tag.x }, tag.y, tag.w + a.z(12.0), tag.h + a.z(12.0))
+    cv.fill(rect(if left { tag.x } else { tag.x + a.z(6.0) }, tag.y, tag.w - a.z(6.0), tag.h), t.surface)
+    cv.round(b, 6.0 * k, t.surface, 1.0, 4.0)
+    cv.frame(b, 6.0 * k, hi(a.z(1.0), 1).to_f32(), mix(t.surface, t.accent, 0.35))
+    let _ = cv.text(tag.x + a.z(8.0), tag.y + a.z(14.0), "Maximized", MEDIUM, 11.0 * k, t.accent)
+    cv.clip = was
+}
+pub fn overlay(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos) {
+    if a.find.clone() is .Some(f) { paint_find(mut a, mut cv, mut hits, f) }
+    paint_numbers(a, mut cv)
+    match a.sheet { .Palette => paint_palette(mut a, mut cv, mut hits), .Profiles => paint_profiles(mut a, mut cv, mut hits), .Models => paint_picker(mut a, mut cv, mut hits, mut logos), .Settings => paint_settings(mut a, mut cv, mut hits, mut logos), .Tasks => paint_tasks(mut a, mut cv, mut hits, mut logos), .Usage => paint_usage(mut a, mut cv, mut hits, mut logos), .None => {} }
+    paint_turn(a, mut cv, mut hits, mut logos)
+    paint_ask(mut a, mut cv, mut hits, mut logos)
+    paint_menu(mut a, mut cv, mut hits, mut logos)
+    if a.tip.clone() is .Some(t) { paint_tip(a, mut cv, mut logos, t) }
+    a.poke = .None
+    if a.toasts.len() > 0 { paint_toasts(a, mut cv, mut hits) }
+    paint_carried(a, mut cv)
+}
+
+fn show_word(s: str) -> str { if s.starts_with("undo:open") { "Open" } else if s.starts_with("undo:") { "Undo" } else { "Show" } }

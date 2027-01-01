@@ -1,0 +1,325 @@
+//! SSH hosts: those of ~/.ssh/config, which are added, changed and removed there, tried, and opened in tabs.
+namespace terminalvibe
+
+pub struct Host { pub name: str, pub host: str, pub user: str, pub port: str, pub own: bool }
+/// As it is typed: who, and where.
+pub fn Host.to(h: Host) -> str { "${if h.user == "" { "" } else { "${h.user}@" }}${if h.host == "" { h.name } else { h.host }}" }
+/// A host name reaches ssh as an argument and comes back from saved tabs, so only plain names pass: no options, no shell syntax.
+pub fn plain_host(h: str) -> bool {
+    if h == "" || h.starts_with("-") { return false }
+    for c in std.text.chars(h) { if !wordy(c, "_.@:%-") { return false } }
+    true
+}
+fn wordy(c: u32, more: str) -> bool {
+    if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { return true }
+    for m in std.text.chars(more) { if m == c { return true } }
+    false
+}
+fn all_wordy(s: str, more: str) -> bool {
+    for c in std.text.chars(s) { if !wordy(c, more) { return false } }
+    true
+}
+/// `Key value` or `Key = value`: the value, when the line's key is `key`, in letters of any size.
+fn directive(line: str, key: str) -> str {
+    let l = line.trim()
+    if l.len() <= key.len() || !std.text.ascii_lower_str(l).starts_with(std.text.ascii_lower_str(key)) { return "" }
+    let r = l[key.len()..l.len()].clone()
+    let t = r.trim()
+    if t.starts_with("=") { t[1..t.len()].trim().clone() } else if t.len() < r.len() { t.clone() } else { "" }
+}
+fn in_words(t: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in std.text.split(std.text.replace(t, "\t", " "), " ") { if w != "" { out.push(w.clone()) } }
+    out
+}
+fn first_word(t: str) -> str {
+    let w = in_words(t)
+    if w.len() > 0 { w[0].clone() } else { "" }
+}
+pub fn ssh_names_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in std.text.split(text, "\n") { for n in in_words(directive(l, "Host")) { if plain_host(n) && !out.contains(n) { out.push(n.clone()) } } }
+    out
+}
+struct Lines { top: u64, from: u64, to: u64 }
+fn heads(l: str) -> bool { directive(l, "Host") != "" || directive(l, "Match") != "" }
+/// The lines of a host with its own `Host <name>` line, with the comments right above it, and without the trailing blank
+/// lines and comments that introduce the next one. A name shared on one line isn't ours to edit.
+fn lines_of(l: Vec<str>, name: str) -> Option<Lines> {
+    for i in 0..l.len() {
+        if std.text.ascii_lower_str(directive(l[i], "Host")) != std.text.ascii_lower_str(name) { continue }
+        let to = i + 1
+        while to < l.len() && !heads(l[to]) { to += 1 }
+        while to > i + 1 && (l[to - 1].trim() == "" || l[to - 1].trim().starts_with("#")) { to -= 1 }
+        let top = i
+        while top > 0 && l[top - 1].trim().starts_with("#") { top -= 1 }
+        return .Some(Lines { top, from: i, to })
+    }
+    .None
+}
+fn ssh_hosts_in(text: str) -> Vec<Host> {
+    let out: Vec<Host> = []
+    let l = std.text.split(text, "\n")
+    for n in ssh_names_in(text) {
+        let h = Host { name: n.clone(), host: "", user: "", port: "", own: false }
+        if lines_of(l, n) is .Some(b) {
+            h.own = true
+            for i in b.from + 1..b.to {
+                if h.host == "" { h.host = first_word(directive(l[i], "HostName")) }
+                if h.user == "" { h.user = first_word(directive(l[i], "User")) }
+                if h.port == "" { h.port = first_word(directive(l[i], "Port")) }
+            }
+        }
+        out.push(h)
+    }
+    out
+}
+/// Every field is checked against a strict pattern: a newline or space would let one write extra lines, and a ProxyCommand runs code.
+fn check_host(name: str, host: str, port: str) -> Result<(str, str, str), str> {
+    if !plain_host(name) { return .Err("Name can use letters, digits, \".\", \"-\" and \"_\"") }
+    let p = std.text.split(host, "@")
+    let user = if p.len() > 1 { p[0].clone() } else { "" }
+    let at = if p.len() > 1 { host[user.len() + 1..host.len()].clone() } else { host.clone() }
+    if at == "" || at.starts_with("-") || !all_wordy(at, "_.-:") || !all_wordy(user, "_.-") || (p.len() > 1 && user == "") { return .Err("Host must look like user@192.168.1.10 or example.com") }
+    if port != "" {
+        let n = std.text.parse_u64(port) ?? 0
+        if n == 0 || n > 65535 || !all_digits(port) { return .Err("Port must be a number from 1 to 65535") }
+    }
+    .Ok((at, user, if port == "22" { "" } else { port.clone() }))
+}
+fn all_digits(t: str) -> bool {
+    for c in std.text.chars(t) { if c < 48 || c > 57 { return false } }
+    t != ""
+}
+fn joined(l: Vec<str>) -> str {
+    let out = ""
+    for i in 0..l.len() {
+        if i > 0 { out.push("\n") }
+        out.push(l[i])
+    }
+    out
+}
+fn lead(l: str) -> str {
+    let n: u64 = 0
+    while n < l.len() && (l.byte(n) == 32 || l.byte(n) == 9) { n += 1 }
+    l[0..n].clone()
+}
+/// The file with that host in it: a new one at the end, or `old` changed where it stands.
+fn with_host(text: str, name0: str, host0: str, port0: str, old: str) -> Result<str, str> {
+    let name = name0.trim().clone()
+    let v = check_host(name, host0.trim(), port0.trim())
+    let (host, user, port) = match v { .Ok(x) => x, .Err(e) => return .Err(e) }
+    for n in ssh_names_in(text) { if std.text.ascii_lower_str(n) == std.text.ascii_lower_str(name) && std.text.ascii_lower_str(n) != std.text.ascii_lower_str(old) { return .Err("A host named ${name} already exists") } }
+    let given: Vec<(str, str)> = [("HostName", host), ("User", user), ("Port", port)]
+    if old == "" {
+        let t = text.clone()
+        if t != "" {
+            if !t.ends_with("\n") { t.push("\n") }
+            t.push("\n")
+        }
+        t.push("Host ${name}\n")
+        for g in given { if g.1 != "" { t.push("  ${g.0} ${g.1}\n") } }
+        return .Ok(t)
+    }
+    let l = std.text.split(text, "\n")
+    let .Some(b) = lines_of(l, old) else { return .Err("${old} can only be edited in ~/.ssh/config") }
+    let body: Vec<str> = []
+    let gap = ""
+    for i in b.from + 1..b.to {
+        body.push(l[i].clone())
+        if gap == "" && l[i].trim() != "" { gap = lead(l[i]) }
+    }
+    if gap == "" { gap = "  " }
+    for g in given {
+        let at: Option<u64> = .None
+        for i in 0..body.len() { if at is .None && directive(body[i], g.0) != "" { at = .Some(i) } }
+        if at is .Some(i) {
+            if g.1 == "" { let _ = body.remove(i) catch { _ => "" } } else { body[i] = "${lead(body[i])}${g.0} ${g.1}" }
+        } else if g.1 != "" { body.insert(if g.0 == "HostName" { 0 } else { body.len() }, "${gap}${g.0} ${g.1}") catch { _ => {} } }
+    }
+    let out: Vec<str> = []
+    for i in 0..b.from { out.push(l[i].clone()) }
+    out.push("${lead(l[b.from])}Host ${name}")
+    for x in body { out.push(x.clone()) }
+    for i in b.to..l.len() { out.push(l[i].clone()) }
+    .Ok(joined(out))
+}
+fn without_host(text: str, name: str) -> Result<str, str> {
+    let l = std.text.split(text, "\n")
+    let .Some(b) = lines_of(l, name) else { return .Err("${name} can only be removed in ~/.ssh/config") }
+    let out: Vec<str> = []
+    for i in 0..l.len() { if i < b.top || i >= b.to { out.push(l[i].clone()) } }
+    let t = joined(out)
+    while std.text.contains(t, "\n\n\n") { t = std.text.replace(t, "\n\n\n", "\n\n") }
+    while t.starts_with("\n") { t = t[1..t.len()].clone() }
+    .Ok(t)
+}
+
+// ── The file ──
+/// Written so that only the user can read it.
+pub fn private_text(path: str, t: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) catch { _ => {} }
+    let v: Vec<u8> = []
+    v.push_str(t)
+    let fd = std.sys.Fs.open(path, .CreateNew) catch { _ => return false }
+    std.sys.set_file_mode(fd, 384) catch { _ => {} }
+    let good = true
+    std.sys.Fs.write_all(fd, v) catch { _ => good = false }
+    std.sys.Fs.close(fd) catch { _ => good = false }
+    good
+}
+fn ssh_home() -> str needs { std.sys.Env } { "${std.sys.Env.var("HOME") ?? "/"}/.ssh" }
+fn ssh_text() -> str needs { std.sys.Env, std.sys.Fs } { std.sys.Fs.read_text("${ssh_home()}/config") catch { _ => "" } }
+/// Written through a link, kept private, and the version before stays next to it.
+fn write_ssh(t: str, before_: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let dir = ssh_home()
+    if !(std.sys.Fs.exists(dir) ?? false) {
+        std.sys.Fs.create_dir_mode(dir, 448) catch { _ => return "~/.ssh can't be made" }
+    }
+    let real = std.sys.Fs.resolve("${dir}/config") catch { _ => "${dir}/config" }
+    if before_ != "" && !private_text("${real}.terminalvibe.bak", before_) { return "~/.ssh can't be written" }
+    let tmp = "${real}.tv.tmp"
+    if !private_text(tmp, t) { return "~/.ssh can't be written" }
+    std.sys.Fs.rename(tmp, real) catch { _ => return "~/.ssh/config can't be written" }
+    ""
+}
+/// What is wrong; nothing once it is written.
+pub fn ssh_save(name: str, host: str, port: str, old: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let was = ssh_text()
+    match with_host(was, name, host, port, old) { .Ok(t) => write_ssh(t, was), .Err(e) => e }
+}
+pub fn ssh_remove(name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let was = ssh_text()
+    match without_host(was, name) { .Ok(t) => write_ssh(t, was), .Err(e) => e }
+}
+pub fn ssh_known() -> Vec<str> needs { std.sys.Env, std.sys.Fs } { ssh_names_in(ssh_text()) }
+pub fn App.hosts_again(mut a: App) needs { std.sys.Env, std.sys.Fs } {
+    a.sets.hosts = ssh_hosts_in(ssh_text())
+    a.ssh_names = ssh_known()
+}
+pub fn Sets.host_form(mut s: Sets, old: str, name: str, host: str, port: str) {
+    s.host = old.clone()
+    s.host_no = ""
+    s.fill("sshName", name)
+    s.fill("sshHost", host)
+    s.fill("sshPort", port)
+}
+/// Whether it answers. BatchMode never waits on a prompt, so a host that asks for a password still does: "Permission denied"
+/// means that it was reached.
+pub fn App.ssh_try(mut a: App, name: str) needs { std.sys.Process } {
+    if !plain_host(name) { return }
+    let o = Obj.new()
+    o.set("testing", .Bool(true))
+    a.ssh_says(name, .Map(o))
+    a.errand("ssh-test", name, "t=$$(date +%s%3N); o=$$(timeout 15 ssh -o BatchMode=yes -o ConnectTimeout=8 \"$$1\" true 2>&1 </dev/null); s=$$?; echo \"$$s $$(($$(date +%s%3N)-t))\"; printf '%s' \"$$o\"", [name.clone()])
+}
+fn App.ssh_says(mut a: App, name: str, move v: Json) {
+    a.sets.tests.retain({ x => x.0 != name })
+    a.sets.tests.push((name.clone(), v))
+    a.all = true
+}
+pub fn App.ssh_tried(mut a: App, name: str, text: str) {
+    let l = std.text.split(text, "\n")
+    let head = in_words(l[0])
+    let code = if head.len() > 0 { head[0].clone() } else { "1" }
+    let last = ""
+    for i in 1..l.len() { if l[i].trim() != "" { last = l[i].trim().clone() } }
+    let o = Obj.new()
+    let good = code == "0" || std.text.contains(std.text.ascii_lower_str(last), "permission denied")
+    o.set("ok", .Bool(good))
+    o.set("ms", js(if head.len() > 1 { head[1].clone() } else { "0" }))
+    if last.starts_with("ssh:") { last = last[4..last.len()].trim().clone() }
+    o.set("message", js(if code == "124" { "No answer in 15s" } else if code == "127" { "ssh is not installed" } else if last == "" { "Connection failed" } else { last }))
+    a.ssh_says(name, .Map(o))
+}
+/// The hosts on the settings page, and the fields for one of them.
+pub fn Sets.ssh(mut s: Sets, a: App, mut cv: Canvas, p: Ink, x: i32, y: i32, w: i32) -> i32 {
+    let k = p.k
+    let t = p.t
+    let one = p.l.one()
+    let at = y
+    for h in s.hosts.clone() {
+        let r = rect(x, at, w, p.z(49.0))
+        if s.host == h.name { cv.shade(r, t.accent, 0.08) }
+        cv.fill(rect(r.x, r.y + r.h - one, r.w, one), t.line)
+        cv.icon(x.to_f32() + 24.0 * k, at.to_f32() + 24.0 * k, icon("server"), 16.0 * k, t.muted, false)
+        let nw = cv.text(x + p.z(42.0), at + p.z(28.6), h.name, REGULAR, 12.5 * k, t.fg)
+        let to = h.to()
+        if h.port != "" && h.port != "22" { to.push(":${h.port}") }
+        let right = x + w - p.z(16.0)
+        if !h.own { let _ = s.can(cv, p, r, .Do("ssh-own", "")) }
+        for b in [("ssh-del", "trash"), ("ssh-edit", "pencil-simple"), ("ssh-test", "arrows-clockwise")] {
+            if !h.own && b.0 != "ssh-test" { continue }
+            s.small(mut cv, p, rect(right - p.z(28.0), at + p.z(10.0), p.z(28.0), p.z(28.0)), b.1, b.0 == "ssh-del", .Do(b.0.clone(), h.name.clone()))
+            right -= p.z(38.0)
+        }
+        for v in s.tests { if v.0 == h.name {
+            let busy = v.1.yes("testing")
+            let good = v.1.yes("ok")
+            let l = if busy { "Testing" } else if good { "${v.1.text("ms")} ms" } else { v.1.text("message") }
+            let c = if busy { t.muted } else if good { 0x4fc6a0 } else { t.error }
+            let lw = lo(cv.width(l, REGULAR, 11.5 * k), p.z(220.0))
+            cv.fit(right - lw, at + p.z(28.2), lw + 1, l, REGULAR, 11.5 * k, c)
+            cv.icon((right - lw).to_f32() - 12.0 * k, at.to_f32() + 24.0 * k, icon(if busy { "circle-notch" } else if good { "check-circle" } else { "warning-circle" }), 13.0 * k, c, false)
+            right -= lw + p.z(26.0)
+        } }
+        if to != h.name {
+            let l = to.clone()
+            if a.val("streamer.enabled").truth() {
+                l = ""
+                for _ in 0..letters_in(to) { l.push("•") }
+            }
+            cv.fit(x + p.z(52.0) + nw, at + p.z(28.6), right - x - p.z(60.0) - nw, l, REGULAR, 11.5 * k, t.dim)
+        }
+        at += r.h
+    }
+    let edit = s.host != ""
+    let right = x + w - p.z(16.0)
+    let top = at + p.z(14.0)
+    right = s.button(mut cv, p, right, top + p.z(3.0), if edit { "Save" } else { "Add host" }, "", .Do("ssh-save", "")) - p.z(8.0)
+    if edit { right = s.button(mut cv, p, right, top, "Cancel", "", .Do("ssh-shut", "")) - p.z(8.0) }
+    let room = right - x - p.z(16.0) - p.z(88.0)
+    let n = room * 217 / 521
+    if s.field_at("sshPort") is .None { s.fill("sshPort", "22") }
+    s.input(mut cv, p, rect(x + p.z(16.0), top, n, p.z(34.0)), "sshName", "Name, e.g. phone", false)
+    s.input(mut cv, p, rect(x + p.z(24.0) + n, top, room - n, p.z(34.0)), "sshHost", "user@192.168.1.10", false)
+    s.input(mut cv, p, rect(right - p.z(72.0), top, p.z(72.0), p.z(34.0)), "sshPort", "22", false)
+    at = top + p.z(34.0)
+    if s.host_no != "" {
+        cv.fit(x + p.z(16.0), at + p.z(18.0), w - p.z(32.0), s.host_no, REGULAR, 12.0 * k, t.error)
+        at += p.z(20.0)
+    }
+    let b = at + p.z(20.4)
+    let tx = x + p.z(16.0)
+    tx += cv.text(tx, b, "Saved to ", REGULAR, 11.5 * k, t.dim)
+    cv.mono(tx, b, p.z(100.0), "~/.ssh/config", 11.0 * k, t.muted)
+    tx += (13.0 * 6.6 * k).to_i32()
+    let _ = cv.text(tx, b, ". Open one from the tab bar's right-click menu.", REGULAR, 11.5 * k, t.dim)
+    at + p.z(39.3) - y
+}
+const AGAIN_AND_AGAIN: str = "n=0; while :; do printf \"\\033[2mConnecting to %s...\\033[0m\\r\\n\" \"$$0\"; ssh -t -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \"$$0\" \"$$1\"; s=$$?; [ $$s -eq 255 ] || exit $$s; n=$$((n+1)); printf \"\\033[2mNo connection to %s (attempt %d). Retrying in 5s, Ctrl+C to stop.\\033[0m\\r\\n\\r\\n\" \"$$0\" $$n; sleep 5; done"
+/// The remote side attaches (or creates) a tmux session named after the pane, so a restart or a dropped connection comes
+/// back to the same session. Without tmux on the host it is a plain login shell.
+pub fn ssh_args(host: str, pane: str) -> Vec<str> { ["-c", AGAIN_AND_AGAIN, host.clone(), "command -v tmux >/dev/null 2>&1 && exec tmux new-session -A -s ${session_of(pane)} || exec \"$$SHELL\" -l"] }
+fn session_of(pane: str) -> str {
+    let out = "tv-"
+    for c in std.text.chars(pane) { if out.len() < 11 && wordy(c, "_-") { out.push_scalar(c) } }
+    out
+}
+test "a host is added, changed and removed, and the rest stays" {
+    let t = "# mine\nHost *\n  Compression yes\n\n# the box\nHost box\n\tHostName 10.0.0.2\n\tUser me\n"
+    let .Ok(a) = with_host(t, "pi", "pi@192.168.1.10", "2222", "") else { assert false; return }
+    assert a.ends_with("\n\nHost pi\n  HostName 192.168.1.10\n  User pi\n  Port 2222\n")
+    let .Ok(b) = with_host(a, "crate", "10.0.0.3", "22", "box") else { assert false; return }
+    assert std.text.contains(b, "# the box\nHost crate\n\tHostName 10.0.0.3\n\nHost pi")
+    let .Ok(c) = without_host(b, "crate") else { assert false; return }
+    assert !std.text.contains(c, "the box") && std.text.contains(c, "Compression yes") && std.text.contains(c, "Host pi")
+    let l = ssh_hosts_in(a)
+    assert l.len() == 2 && l[0].name == "box" && l[0].user == "me" && l[0].own && l[1].port == "2222"
+}
+test "nothing but a plain host is taken" {
+    assert !plain_host("-oProxyCommand=x") && !plain_host("a b") && plain_host("user@host.name")
+    for h in ["a b", "a\nProxyCommand x", "@host", "-x", ""] { assert with_host("", "n", h, "22", "") is .Err(_) }
+    for p in ["0", "70000", "2x", "-1"] { assert with_host("", "n", "h", p, "") is .Err(_) }
+    assert with_host("Host n\n", "N", "h", "", "") is .Err(_)
+}

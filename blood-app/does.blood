@@ -1,0 +1,323 @@
+//! What was chosen in a menu or answered in a dialog is done here.
+namespace terminalvibe
+
+fn strong(t: str) -> str { "\x01${std.text.replace(std.text.replace(t, "\x01", ""), "\x02", "")}\x02" }
+/// Of these tabs those that may go, so that each workspace keeps a terminal or a chat.
+pub fn App.spare(a: App, l: Vec<str>) -> Vec<str> {
+    let keep: Vec<str> = []
+    for w in a.model.ws {
+        let rooms: Vec<str> = []
+        for t in w.tabs() { if !t.web() { rooms.push(t.id.clone()) } }
+        let all = rooms.len() > 0
+        for r in rooms { if !l.contains(r) { all = false } }
+        if !all { continue }
+        let one = rooms[0].clone()
+        for r in a.recent { if rooms.contains(r) { one = r.clone() } }
+        if rooms.contains(w.active) { one = w.active.clone() }
+        keep.push(one)
+    }
+    let out: Vec<str> = []
+    for t in l { if !keep.contains(t) { out.push(t.clone()) } }
+    out
+}
+fn App.label_of(a: App, tab: str) -> str {
+    if a.model.of_tab(tab) is .Some(w) { if a.model.ws[w].tab(tab) is .Some(t) { return t.label() } }
+    "Terminal"
+}
+fn App.locked(a: App, tab: str) -> bool {
+    if a.model.of_tab(tab) is .Some(w) { if a.model.ws[w].tab(tab) is .Some(t) { return t.raw.is("locked") } }
+    false
+}
+fn App.unasked(a: App, key: str) -> bool { a.set.get("dontAsk").yes(key) }
+fn App.proc_of(a: App, tab: str) -> Option<Proc> {
+    let p = a.program(tab)
+    if p == "" { return .None }
+    let n = agent_name(p)
+    .Some(Proc { name: if n == "" { p.clone() } else { n }, tip: p })
+}
+pub fn App.change_tab(mut a: App, tab: str, f: |mut Tab| -> ()) {
+    let w = a.model.of_tab(tab) ?? return
+    let h = a.model.ws[w].holder(tab)
+    let _ = a.model.ws[w].change(h, { mut g => for i in 0..g.tabs.len() { if g.tabs[i].id == tab { f(mut g.tabs[i]) } } })
+    a.touch()
+    a.all = true
+}
+fn App.ask_close(mut a: App, id: str) needs { std.sys.Random } {
+    let p = a.proc_of(id) ?? {
+        a.act(.CloseTab(id.clone()), true)
+        return
+    }
+    a.ask(Dialog { title: "Close tab?", label: "${strong(a.label_of(id))} is running:", ok: "Close tab", danger: true, act: .CloseTab(id.clone()), procs: [p], tail: "Closing it will terminate the process." })
+}
+pub fn App.act(mut a: App, what: Act, sure: bool) needs { std.sys.Random } {
+    a.menu = .None
+    a.all = true
+    match what {
+        .Nothing | .MakeWs | .SnippetName | .Snippet(_) => {}
+        .Go(t) => a.go_to(t),
+        .NewTab(g) => a.add_tab(g),
+        .Shell(g, s) => a.add_shell(g, s),
+        .Chat(id, w) => a.chat_act(id, w),
+        .NewChat(g) => a.new_chat(g),
+        .Shelf(w, id) => a.chores.push(("${w}\t${id}", "thread")),
+        .NewWeb(_) => a.later("The browser"),
+        .NewIn(w) => {
+            a.go(w)
+            a.add_tab("")
+        }
+        .NewWs(f) => a.add_ws(f, ""),
+        .AskWs => {
+            let d = Dialog.line("New workspace", a.model.next_name(), .MakeWs)
+            d.color = .Some("")
+            d.icon = .Some(js(""))
+            a.ask(move d)
+        }
+        .AddFolder => {
+            let d = Dialog.line("New folder", "", .RenameFolder(""))
+            d.color = .Some("")
+            a.ask(move d)
+        }
+        .FolderFor(w) => {
+            let d = Dialog.line("New folder", "", .FolderFor(w.clone()))
+            d.color = .Some("")
+            a.ask(move d)
+        }
+        .Rename(id) => {
+            let w = a.model.of_tab(id) ?? return
+            let t = a.model.ws[w].tab(id) ?? return
+            let d = Dialog.line("Edit tab", t.label(), .Rename(id.clone()))
+            d.color = .Some(t.raw.str("color") ?? "")
+            a.ask(move d)
+        }
+        .RenameWs(id) => {
+            let w = a.model.find(id) ?? return
+            let d = Dialog.line("Edit workspace", a.model.ws[w].label(), .RenameWs(id.clone()))
+            d.color = .Some(a.model.ws[w].raw.str("color") ?? "")
+            d.icon = .Some(a.model.ws[w].raw.get("icon"))
+            a.ask(move d)
+        }
+        .RenameFolder(id) => {
+            let f = a.model.folder(id) ?? return
+            let d = Dialog.line("Edit folder", a.model.folders[f].str("label") ?? "Folder", .RenameFolder(id.clone()))
+            d.color = .Some(a.model.folders[f].str("color") ?? "")
+            a.ask(move d)
+        }
+        .Pin(folder, id) => {
+            if folder { if a.model.folder(id) is .Some(f) { if a.model.folders[f].yes("pinned") { a.model.folders[f].drop("pinned") } else { a.model.folders[f].set("pinned", .Bool(true)) } } } else if a.model.find(id) is .Some(w) {
+                if a.model.ws[w].pinned() { a.model.ws[w].raw.drop("pinned") } else { a.model.ws[w].raw.set("pinned", .Bool(true)) }
+            }
+            a.touch()
+        }
+        .Into(w, f) => {
+            let moved = if f != "" { a.model.put(false, w, true, f, 0) } else if a.model.order.len() > 0 {
+                let o = a.model.order[a.model.order.len() - 1].clone()
+                a.model.put(false, w, o.folder, o.id, 1)
+            } else { false }
+            if moved { a.touch() }
+        }
+        .Lock(t) => {
+            a.unnoted.retain({ x => x != t })
+            a.change_tab(t, { mut x => if x.raw.is("locked") { x.raw.drop("locked") } else { x.raw.set("locked", .Bool(true)) } })
+        }
+        .CloseTab(id) => if a.stays(id) { a.say(KEEPS) } else if sure { a.drop_tab(id) } else if a.locked(id) && !a.unasked("closelocked") {
+            a.ask(Dialog { title: "Locked terminal", label: "${strong(a.label_of(id))} is locked. Closing it will close the tab.", ok: "Close tab", danger: true, act: .Unlocked(id.clone()), again: "closelocked" })
+        } else { a.ask_close(id) },
+        .Unlocked(id) => a.ask_close(id),
+        .CloseMany(l) => {
+            let go = a.spare(l)
+            if go.len() == 0 { a.say(KEEPS) } else {
+                let busy: Vec<str> = []
+                let procs: Vec<Proc> = []
+                for t in go {
+                    if a.proc_of(t) is .Some(p) {
+                        procs.push(p)
+                        busy.push(strong(a.label_of(t)))
+                    } else if a.locked(t) { busy.push(strong(a.label_of(t))) }
+                }
+                if sure || busy.len() == 0 { for t in go { a.drop_tab(t) } } else {
+                    let names = ""
+                    for i in 0..busy.len() { names.push(if i > 0 { ", ${busy[i]}" } else { busy[i].clone() }) }
+                    a.ask(Dialog { title: "Close ${go.len()} tab${if go.len() > 1 { "s" } else { "" }}?", label: "${names} ${if busy.len() > 1 { "are" } else { "is" }} still running, locked or showing a page.", ok: "Close tabs", danger: true, act: .CloseMany(move go), procs: move procs })
+                }
+            }
+        }
+        .CloseWs(id) => if a.model.ws.len() <= 1 { a.say("Cannot remove the last workspace") } else if sure { a.drop_ws(id) } else if a.model.find(id) is .Some(w) {
+            let n = a.model.ws[w].tab_count()
+            let more = if n == 0 { "" } else if n == 1 { " and its 1 terminal" } else { " and its ${n} terminals" }
+            a.ask(Dialog { label: "Close \"${a.model.ws[w].label()}\"${more}?", ok: "Close workspace", danger: true, act: .CloseWs(id.clone()) })
+        },
+        .DropFolder(id) => {
+            let f = a.model.folder(id) ?? return
+            let n: u64 = 0
+            for w in a.model.ws { if w.folder() == id { n += 1 } }
+            if !sure {
+                let more = if n == 0 { "" } else if n == 1 { " Its 1 workspace will move to the top level." } else { " Its ${n} workspaces will move to the top level." }
+                a.ask(Dialog { label: "Remove folder \"${a.model.folders[f].str("label") ?? "Folder"}\"?${more}", ok: "Remove", danger: true, act: .DropFolder(id.clone()) })
+                return
+            }
+            let order: Vec<Top> = []
+            let inside: Vec<Top> = []
+            for i in 0..a.model.ws.len() { if a.model.ws[i].folder() == id {
+                a.model.ws[i].raw.drop("folderId")
+                inside.push(Top { folder: false, id: a.model.ws[i].id.clone() })
+            } }
+            for o in a.model.order { if o.folder && o.id == id { for x in inside { order.push(x.clone()) } } else { order.push(o.clone()) } }
+            a.model.order = order
+            a.model.folders.retain({ x => (x.str("id") ?? "") != id })
+            a.touch()
+        }
+        .SplitRight(g) => a.split(g, true),
+        .SplitDown(g) => a.split(g, false),
+        .Full(g) => a.full(g),
+        .Copy(t) => if a.screen(t) is .Some(i) { if a.copied_from(i) is .Some(x) { a.to_clip = .Some(x) } },
+        .Paste(t) => {
+            a.focus(t)
+            a.from_clip = true
+        }
+        .All(t) => if a.screen(t) is .Some(i) { a.screens[i].mark_all() },
+        .Clear(t) => if a.screen(t) is .Some(i) {
+            a.screens[i].mark = .None
+            a.screens[i].vt.clear_scrollback()
+            a.screens[i].out.push(12)
+        },
+        .Find(t) => a.find = .Some(Find { tab: t.clone(), field: Field.new("", false), found: true }),
+        .More(t, w) => a.more(t, w, sure),
+        .Join(t, to) => a.join(t, to),
+        .Part(t) => a.part(t),
+        .Float(t) => a.float(t),
+        .Dock(t) => a.dock_tab(t),
+        .Lane(b, l, w) => a.lane(b, l, w, sure),
+        .LaneName(_, _) => {}
+        .Away(t, w) => a.away(t, w),
+        .Set(k, v) => if v != "?" {
+            if v == "" { a.choose(k, .Bool(!(!a.set.has(k) || a.set.yes(k)))) } else { a.choose(k, js(v)) }
+            if k == "sidebarMode" {
+                a.side = v == "normal"
+                a.layout()
+            }
+        } else { a.open_settings("", k) },
+        .Setup(w, v) => a.set_sure(w, v, "", ""),
+        .Sheet(w, id) => if a.sheet is .Tasks { a.tasks_did(w, id) } else if a.sheet is .Usage { a.usage_did(w, id) } else { a.who_did(w, id, "", "") },
+        .Quit => if sure { a.quit = true } else { a.ask_quit() },
+    }
+}
+pub fn App.ask_quit(mut a: App) {
+    let l = ""
+    let n: u64 = 0
+    for r in a.running {
+        l.push(if n > 0 { ", ${strong(r.name)}" } else { strong(r.name) })
+        n += 1
+    }
+    a.ask(Dialog { title: "Quit TerminalVibe?", label: if n == 0 { "All terminals are idle." } else { "${l} ${if n == 1 { "is" } else { "are" }} still running. Quitting will terminate them." }, ok: "Quit", danger: true, act: .Quit })
+}
+fn App.more(mut a: App, tab: str, what: str, sure: bool) needs { std.sys.Random } {
+    if what == "watchTalk" || what == "watchHush" {
+        let on = false
+        a.change_tab(tab, { mut t => if t.raw.is(what) { t.raw.drop(what) } else {
+            t.raw.set(what, .Bool(true))
+            on = true
+        } })
+        a.say(if !on { "Alert off" } else if what == "watchTalk" { "Tells you when this terminal says something new while you're elsewhere" } else { "Tells you when this terminal has been quiet for 20 seconds" })
+        return
+    }
+    if what != "restart" {
+        a.chores.push((tab.clone(), what.clone()))
+        return
+    }
+    let p = a.program(tab)
+    if !sure && p != "" {
+        a.ask(Dialog { title: "Restart this terminal?", label: "${strong(p)} is running in it and will be stopped.", ok: "Restart", danger: true, act: .More(tab.clone(), what.clone()) })
+        return
+    }
+    // A new shell in the same place and folder, under what the old one had said.
+    let fresh = uuid()
+    if a.screen(tab) is .Some(i) {
+        let cwd = a.screens[i].cwd.clone()
+        a.change_tab(tab, { mut t =>
+            if cwd != "" { t.raw.set("cwd", js(cwd)) }
+            t.raw.set("id", js(fresh))
+            t.id = fresh.clone()
+        })
+    }
+    for i in 0..a.model.ws.len() {
+        if a.model.ws[i].active == tab { a.model.ws[i].active = fresh.clone() }
+        let h = a.model.ws[i].holder(fresh)
+        let _ = a.model.ws[i].change(h, { mut g => if g.active == tab { g.active = fresh.clone() } })
+    }
+    a.end_tab(tab)
+    a.changed()
+}
+fn keep(mut o: Obj, k: str, v: str) { if v == "" { o.drop(k) } else { o.set(k, js(v)) } }
+fn keep_icon(mut o: Obj, v: Json) { if v is .Map(_) { o.set("icon", v.clone()) } else { o.drop("icon") } }
+/// Yes to the dialog.
+pub fn App.answer(mut a: App) needs { std.sys.Random } {
+    let d = a.dialog.clone() ?? return
+    a.unask()
+    a.all = true
+    if d.again != "" && d.ticked {
+        let v = a.set.get("dontAsk").obj()
+        v.set(d.again, .Bool(true))
+        a.choose("dontAsk", .Map(v))
+    }
+    let f = d.field ?? {
+        if d.act is .Setup(w, v) { a.set_sure(w, v, "", d.color ?? "") } else { a.act(d.act, true) }
+        return
+    }
+    let t = f.text.trim().clone()
+    let colour = d.color ?? ""
+    let mark = d.icon ?? Json.Null
+    match d.act {
+        .Rename(id) => a.change_tab(id, { mut x =>
+            if t != "" && t != x.label() {
+                x.raw.set("label", js(t))
+                x.raw.set("pinLabel", .Bool(true))
+            }
+            keep(mut x.raw, "color", colour)
+        }),
+        .MakeWs => {
+            a.add_ws("", t)
+            if a.model.now() is .Some(w) {
+                keep(mut a.model.ws[w].raw, "color", colour)
+                keep_icon(mut a.model.ws[w].raw, mark)
+            }
+        }
+        .RenameWs(id) => if a.model.find(id) is .Some(w) {
+            if t != "" { a.model.ws[w].raw.set("label", js(t)) }
+            keep(mut a.model.ws[w].raw, "color", colour)
+            keep_icon(mut a.model.ws[w].raw, mark)
+        },
+        .RenameFolder(id) => if id == "" { a.make_folder("", t, colour) } else if a.model.folder(id) is .Some(i) {
+            if t != "" { a.model.folders[i].set("label", js(t)) }
+            keep(mut a.model.folders[i], "color", colour)
+        },
+        .FolderFor(w) => a.make_folder(w, t, colour),
+        .LaneName(b, l) => a.lane_named(b, l, t, colour),
+        .SnippetName => if t != "" { a.ask(Dialog.line("Command to insert", "", .Snippet(t))) },
+        .Snippet(n) => if t != "" {
+            a.add_snippet(n, t)
+            a.palette(.Snippets)
+        },
+        .Sheet(w, id) => a.who_did(w, id, t, if mark is .Str(s) { s.clone() } else { "" }),
+        .Setup(w, v) => a.set_sure(w, v, t, ""),
+        _ => {}
+    }
+    a.touch()
+}
+fn App.make_folder(mut a: App, w: str, name: str, colour: str) needs { std.sys.Random } {
+    let id = uuid()
+    let o = Obj.new()
+    o.set("id", js(id))
+    o.set("label", js(if name == "" { "Folder ${a.model.folders.len() + 1}" } else { name }))
+    if colour != "" { o.set("color", js(colour)) }
+    a.model.folders.push(o)
+    a.model.order.push(Top { folder: true, id: id.clone() })
+    if w != "" { let _ = a.model.put(false, w, true, id, 0) }
+}
+/// A setting of the user's: it holds now and is kept.
+pub fn App.choose(mut a: App, k: str, v: Json) {
+    a.set.set(k, v.clone())
+    a.state.set(k, v.clone())
+    a.touch()
+    a.follow(k)
+    a.all = true
+}

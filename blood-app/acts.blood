@@ -1,0 +1,295 @@
+//! What can be done with workspaces and tabs.
+namespace terminalvibe
+
+pub const KEEPS: str = "A workspace keeps at least one terminal or chat"
+
+pub fn App.touch(mut a: App) { a.save_at = a.now + 400 }
+pub fn App.changed(mut a: App) {
+    a.find = .None
+    a.layout()
+    a.touch()
+    a.caret()
+}
+/// The caret shows, and blinks anew.
+pub fn App.caret(mut a: App) {
+    a.blink_on = true
+    a.blink_at = a.now + 530
+    a.all = true
+}
+pub fn App.go(mut a: App, ws: str) {
+    if a.model.active != ws {
+        a.model.active = ws.clone()
+        a.changed()
+    }
+}
+/// The keyboard goes to a tab, which is shown.
+pub fn App.focus(mut a: App, tab: str) {
+    let i = a.model.now() ?? return
+    let h = a.model.ws[i].holder(tab)
+    if h == "" { return }
+    let floats = if a.model.ws[i].tab(tab) is .Some(t) { t.floats() } else { false }
+    let known = a.model.ws[i].active == tab
+    let moved = false
+    a.model.ws[i].active = tab.clone()
+    let _ = a.model.ws[i].change(h, { mut g => {
+        if !floats {
+            moved = g.active != tab
+            g.active = tab.clone()
+        }
+        // A folded group opens for it.
+        for t in g.tabs.clone() { if t.id == tab && t.lane() != "" && !g.on_bar(t) && !floats { g.change_lane(t.lane(), "collapsed", .Bool(false)) } }
+    } })
+    a.recent.retain({ t => t != tab })
+    a.recent.push(tab.clone())
+    a.alerts.retain({ t => t != tab })
+    if moved { a.changed() } else if !known {
+        a.touch()
+        a.caret()
+    }
+}
+fn App.usual(a: App) -> str { a.set.str("defaultTerminalPath") ?? "" }
+fn App.new_tab(a: App, from: str) -> Tab needs { std.sys.Random } {
+    let cwd = ""
+    if a.model.now() is .Some(i) {
+        cwd = a.model.ws[i].raw.str("cwd") ?? ""
+        if cwd == "" { if a.screen(from) is .Some(s) { cwd = a.screens[s].cwd.clone() } }
+        if cwd == "" { if a.model.ws[i].tab(from) is .Some(t) { cwd = t.raw.str("cwd") ?? "" } }
+    }
+    if cwd == "" { cwd = a.usual() }
+    Tab.new(cwd, "")
+}
+pub fn App.add_ws(mut a: App, folder: str, name: str) needs { std.sys.Random } {
+    let w = Ws.new(if name == "" { a.model.next_name() } else { name.clone() }, folder)
+    let t = Tab.new(a.usual(), "")
+    w.active = t.id.clone()
+    w.layout = .Some(Node.group(t))
+    if folder == "" { a.model.order.push(Top { folder: false, id: w.id.clone() }) }
+    a.model.active = w.id.clone()
+    a.model.ws.push(w)
+    a.changed()
+}
+/// A terminal in a group; "" for the one that is typed in.
+pub fn App.add_tab(mut a: App, group: str) needs { std.sys.Random } { a.add_shell(group, "") }
+/// With a shell of its own; "" for the usual one.
+pub fn App.add_shell(mut a: App, group: str, shell: str) needs { std.sys.Random } {
+    let i = a.model.now() ?? {
+        a.add_ws("", "")
+        return
+    }
+    let at = group.clone()
+    let from = ""
+    if at == "" { if a.model.ws[i].focused() is .Some(g) { at = g.id.clone() } }
+    for g in a.model.ws[i].groups() { if g.id == at { from = g.active.clone() } }
+    let t = a.new_tab(from)
+    if shell != "" { t.raw.set("shell", js(shell)) }
+    let id = t.id.clone()
+    let put = a.model.ws[i].change(at, { mut g => {
+        g.active = id.clone()
+        g.tabs.push(t.clone())
+    } })
+    if !put { a.model.ws[i].layout = .Some(Node.group(t.clone())) }
+    a.model.ws[i].active = id
+    a.changed()
+}
+pub fn App.split(mut a: App, group: str, row: bool) needs { std.sys.Random } {
+    let least = 2 * a.z(200.0) + a.z(SASH)
+    let i = a.model.now() ?? return
+    if a.model.ws[i].max != "" {
+        a.say("Cannot split while maximized")
+        return
+    }
+    let from = ""
+    for p in a.panes { if p.group == group {
+        if if row { p.rect.w } else { p.rect.h } < least {
+            a.say("Not enough space")
+            return
+        }
+        from = p.tab.clone()
+    } }
+    let t = a.new_tab(from)
+    a.model.ws[i].active = t.id.clone()
+    if a.model.ws[i].layout is .Some(l) {
+        let n = l.clone()
+        n.divide(group, Node.group(t), row, false, "split-${uuid()}")
+        a.model.ws[i].layout = .Some(n)
+    }
+    a.changed()
+}
+pub fn App.full(mut a: App, group: str) {
+    let i = a.model.now() ?? return
+    if a.model.ws[i].max != "" { a.model.ws[i].max = "" } else if a.model.ws[i].groups().len() > 1 {
+        a.model.ws[i].max = group.clone()
+        for g in a.model.ws[i].groups() { if g.id == group { a.model.ws[i].active = g.active.clone() } }
+    }
+    a.changed()
+}
+pub fn App.end_tab(mut a: App, id: str) {
+    a.keep_closed(id)
+    a.cli.retain({ t => t != id })
+    a.ends.push(id.clone())
+    a.screens.retain({ s => s.id != id })
+    a.running.retain({ r => r.tab != id })
+    a.alerts.retain({ t => t != id })
+    a.recent.retain({ t => t != id })
+    a.front.retain({ t => t != id })
+    a.unnoted.retain({ t => t != id })
+    a.chores.push((id.clone(), "forget"))
+}
+pub fn App.drop_tab(mut a: App, id: str) needs { std.sys.Random } {
+    let i = a.model.of_tab(id) ?? return
+    let cwd = ""
+    if a.screen(id) is .Some(s) { cwd = a.screens[s].cwd.clone() }
+    if cwd == "" { cwd = a.usual() }
+    a.keep_gone(id)
+    a.picked.retain({ t => t != id })
+    let fresh: Option<Tab> = if a.stays(id) { .Some(Tab.new(cwd, "")) } else { .None }
+    a.end_tab(id)
+    let h = a.model.ws[i].holder(id)
+    let recent = a.recent.clone()
+    let next = ""
+    let _ = a.model.ws[i].change(h, { mut g => {
+        let n = g.tabs.len()
+        for k in 0..g.tabs.len() { if g.tabs[k].id == id { n = k } }
+        if n < g.tabs.len() {
+            let _ = g.tabs.remove(n) catch { _ => g.tabs[0].clone() }
+        }
+        if fresh is .Some(t) { g.tabs.push(t.clone()) }
+        if g.active == id && g.tabs.len() > 0 {
+            // The one used before it; else a neighbour.
+            let to = ""
+            for r in recent { if g.holds(r) { to = r.clone() } }
+            if to == "" { to = g.tabs[if n < g.tabs.len() { n } else { g.tabs.len() - 1 }].id.clone() }
+            g.active = to
+        }
+        next = if g.tabs.len() == 0 { "" } else { g.active.clone() }
+    } })
+    if a.model.ws[i].active == id { a.model.ws[i].active = next }
+    if a.model.ws[i].layout is .Some(l) { a.model.ws[i].layout = l.tidy() }
+    let groups = a.model.ws[i].groups()
+    let there = false
+    for g in groups { if g.id == a.model.ws[i].max { there = true } }
+    if !there || groups.len() < 2 { a.model.ws[i].max = "" }
+    if a.model.ws[i].active == "" { if a.model.ws[i].focused() is .Some(g) { a.model.ws[i].active = g.active.clone() } }
+    if groups.len() == 0 && a.model.ws.len() > 1 { a.drop_ws(a.model.ws[i].id.clone()) }
+    a.changed()
+}
+pub fn App.drop_ws(mut a: App, id: str) needs { std.sys.Random } {
+    let i = a.model.find(id) ?? return
+    for t in a.model.ws[i].tabs() { a.end_tab(t.id) }
+    let near = ""
+    let l = a.model.shown()
+    for n in 0..l.len() { if l[n] == i { near = if n + 1 < l.len() { a.model.ws[l[n + 1]].id.clone() } else if n > 0 { a.model.ws[l[n - 1]].id.clone() } else { "" } } }
+    a.model.ws.retain({ w => w.id != id })
+    a.model.order.retain({ o => o.folder || o.id != id })
+    if a.model.active == id { a.model.active = near }
+    if a.model.ws.len() == 0 { a.add_ws("", "") }
+    a.changed()
+}
+pub fn App.next_tab(mut a: App, d: i32) {
+    let i = a.model.now() ?? return
+    let g = a.model.ws[i].focused() ?? return
+    let l: Vec<str> = []
+    for t in g.tabs { if g.on_bar(t) { l.push(t.id.clone()) } }
+    let n = l.len().to_i32()
+    let at: i32 = 0
+    for k in 0..l.len() { if l[k] == g.active { at = k.to_i32() } }
+    if n > 0 { a.focus(l[((at + d + n) % n).to_u64()]) }
+}
+pub fn App.next_ws(mut a: App, d: i32) {
+    let l = a.model.shown()
+    let n = l.len().to_i32()
+    for k in 0..l.len() { if a.model.ws[l[k]].id == a.model.active {
+        a.go(a.model.ws[l[((k.to_i32() + d + n) % n).to_u64()]].id.clone())
+        return
+    } }
+}
+/// The keyboard goes to the next pane in a direction.
+pub fn App.look_to(mut a: App, dx: i32, dy: i32) {
+    let me = a.pane(a.active()) ?? return
+    let r = a.panes[me].rect
+    let best = ""
+    let near: i32 = 1 << 30
+    for p in a.panes {
+        let x = p.rect.x + p.rect.w / 2 - r.x - r.w / 2
+        let y = p.rect.y + p.rect.h / 2 - r.y - r.h / 2
+        if x * dx + y * dy <= 0 { continue }
+        let far = x * dx + y * dy + 2 * abs_i(x * dy + y * dx)
+        if far < near {
+            near = far
+            best = p.tab.clone()
+        }
+    }
+    if best != "" { a.focus(best) }
+}
+/// Bytes for a tab's program.
+pub fn App.send(mut a: App, tab: str, b: [u8]) {
+    if a.locked(tab) { return }
+    let i = a.screen(tab) ?? return
+    a.screens[i].in_at = a.now
+    a.screens[i].typing(a.veil, b)
+    for x in b {
+        a.screens[i].out.push(x)
+        if x == 13 {
+            a.screens[i].used = true
+            if a.screens[i].began == 0 { a.screens[i].began = a.now }
+        }
+    }
+}
+pub fn App.paste(mut a: App, t: str) {
+    if a.dialog is .Some(_) || a.find is .Some(_) {
+        let line = ""
+        for i in 0..t.len() { if t.byte(i) >= 32 { line.push_byte(t.byte(i)) } }
+        if a.dialog is .Some(_) { a.ask_text(line) } else { a.find_text(line) }
+        return
+    }
+    let tab = a.active()
+    if a.shelf.typing > 0 { return a.shelf_text(t) }
+    if a.chat_here() is .Some(i) { return a.chat_text(i, t) }
+    let i = a.screen(tab) ?? return
+    let b = a.screens[i].vt.encode_paste(t)
+    a.send(tab, b.view_of())
+    let _ = a.screens[i].to_bottom()
+}
+/// Turns the sidebar.
+pub fn App.toggle_side(mut a: App) {
+    let was = a.side_px()
+    a.side = a.peek || !a.side
+    a.peek = false
+    a.motion.peep = .None
+    a.slides(was)
+    a.layout()
+    a.touch()
+}
+pub fn App.written(mut a: App) -> str {
+    for w in 0..a.model.ws.len() { for t in a.model.ws[w].tabs() {
+        let i = a.screen(t.id) ?? continue
+        let cwd = a.screens[i].cwd.clone()
+        if cwd == "" { continue }
+        let _ = a.model.ws[w].change(a.model.ws[w].holder(t.id), { mut g => for k in 0..g.tabs.len() { if g.tabs[k].id == t.id { g.tabs[k].raw.set("cwd", js(cwd)) } } })
+    } }
+    let v = a.state.clone()
+    a.model.write(mut v)
+    v.set("sidebarExpanded", .Bool(a.side))
+    v.set("pinnedCollapsed", .Bool(a.state.yes("pinnedCollapsed")))
+    if a.closed.len() > 0 || v.has("closedThreads") { v.set("closedThreads", .List(a.closed.clone())) }
+    v.set("sidebarWidth", jn(std.f32.round(a.side_w).to_f64()))
+    a.state = v.clone()
+    Json.Map(v).write()
+}
+/// A program's title for its window names its tab, unless the user has.
+pub fn App.name_tab(mut a: App, tab: str, title_: str, cwd: str) {
+    let w = a.model.of_tab(tab) ?? return
+    let shell = std.text.contains(title_, "@") && std.text.contains(title_, ":") && !std.text.contains(title_, " - ")
+    let n = short(if shell && cwd != "" { cwd } else { title_.trim() })
+    if n == "" { return }
+    let fresh = false
+    let _ = a.model.ws[w].change(a.model.ws[w].holder(tab), { mut g => for k in 0..g.tabs.len() { if g.tabs[k].id == tab && !g.tabs[k].raw.yes("pinLabel") && g.tabs[k].label() != n {
+        g.tabs[k].raw.set("label", js(n))
+        fresh = true
+    } } })
+    if fresh {
+        a.touch()
+        a.all = true
+    }
+}
+fn abs_i(v: i32) -> i32 { if v < 0 { -v } else { v } }

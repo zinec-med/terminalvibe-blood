@@ -1,0 +1,375 @@
+//! A terminal read with the keyboard: a cursor of its own that marks and copies. The keys are vi's, as in tmux's copy mode.
+namespace terminalvibe
+
+/// A place among all the lines that are kept.
+@derive(Copy, Eq)
+pub struct Dot2 { pub row: u64, pub col: u64 }
+@derive(Copy, Eq)
+enum Kind3 { Cells, Lines, Block }
+
+fn Screen.last_row(s: Screen) -> u64 { s.vt.total_rows() - 1 }
+fn Screen.last_col(s: Screen) -> u64 { s.cols() - 1 }
+/// Whether a line goes on in the next one.
+pub fn Screen.wraps(s: Screen, row: u64) -> bool {
+    if row >= s.vt.total_rows() { return false }
+    if s.alternate() { s.vt.alt.row_meta(row).is_wrapped() } else { s.vt.primary.row_meta(row).is_wrapped() }
+}
+fn Screen.blank(s: Screen, p: Dot2) -> bool {
+    let c = s.letter(p.row, p.col)
+    c == 32 || c == 9
+}
+fn Screen.clear_row(s: Screen, row: u64) -> bool {
+    for c in 0..s.cols() { if s.letter(row, c) != 32 { return false } }
+    true
+}
+/// To the first half of a wide letter.
+fn Screen.head(s: Screen, p: Dot2) -> Dot2 { if p.col > 0 && s.letter(p.row, p.col) == 0 { Dot2 { row: p.row, col: p.col - 1 } } else { p } }
+/// To its second half.
+fn Screen.tail(s: Screen, p: Dot2) -> Dot2 { if p.col < s.last_col() && s.letter(p.row, p.col + 1) == 0 { Dot2 { row: p.row, col: p.col + 1 } } else { p } }
+fn Screen.first_in(s: Screen, row: u64) -> Option<u64> {
+    for c in 0..s.cols() { if !s.blank(Dot2 { row, col: c }) { return .Some(c) } }
+    .None
+}
+fn Screen.last_in(s: Screen, row: u64) -> Option<u64> {
+    let c = s.cols()
+    while c > 0 {
+        c -= 1
+        if !s.blank(Dot2 { row, col: c }) { return .Some(c) }
+    }
+    .None
+}
+fn Screen.at_edge(s: Screen, p: Dot2, right: bool) -> bool { if right { p.row == s.last_row() && p.col >= s.last_col() } else { p.row == 0 && p.col == 0 } }
+fn Screen.step(s: Screen, p: Dot2, right: bool) -> Dot2 {
+    if s.at_edge(p, right) { return p }
+    if right { if p.col < s.last_col() { Dot2 { row: p.row, col: p.col + 1 } } else { Dot2 { row: p.row + 1, col: 0 } } } else if p.col > 0 { Dot2 { row: p.row, col: p.col - 1 } } else { Dot2 { row: p.row - 1, col: s.last_col() } }
+}
+/// To the end of a word, across lines that go on.
+fn Screen.word_end(s: Screen, p: Dot2, right: bool) -> Dot2 {
+    if splits(s.letter(p.row, p.col)) { return p }
+    let at = p
+    while !s.at_edge(at, right) {
+        let n = s.step(at, right)
+        if n.row != at.row && !s.wraps(if right { at.row } else { n.row }) { break }
+        if splits(s.letter(n.row, n.col)) { break }
+        at = n
+    }
+    at
+}
+/// As w, b and e go.
+fn Screen.by_word(s: Screen, from: Dot2, right: bool, end: bool) -> Dot2 {
+    let p = from
+    if !end && right && !s.at_edge(p, right) { p = s.word_end(p, right) }
+    p = if right { s.tail(p) } else { s.head(p) }
+    while !s.at_edge(p, right) && s.blank(s.step(p, right)) { p = s.step(p, right) }
+    if !s.at_edge(p, right) {
+        p = s.step(p, right)
+        if !right { p = s.head(p) }
+    }
+    if end && !s.at_edge(p, right) { p = s.word_end(p, right) }
+    p
+}
+/// As W, B and E go: only spaces part words.
+fn Screen.by_space(s: Screen, from: Dot2, right: bool, end: bool) -> Dot2 {
+    let p = if right { s.tail(from) } else { s.head(from) }
+    if end {
+        while !s.at_edge(p, right) && s.blank(s.step(p, right)) { p = s.step(p, right) }
+        while !s.at_edge(p, right) && !s.blank(s.step(p, right)) { p = s.step(p, right) }
+    } else {
+        while !s.at_edge(p, right) && !s.blank(p) { p = s.step(p, right) }
+        while !s.at_edge(p, right) && s.blank(p) { p = s.step(p, right) }
+    }
+    p
+}
+fn Screen.bracket(s: Screen, p: Dot2) -> Dot2 {
+    let all = "()[]{}<>"
+    let me = s.letter(p.row, p.col)
+    let n: Option<u64> = .None
+    for i in 0..8 { if all.byte(i).to_u32() == me { n = .Some(i) } }
+    let i = n ?? return p
+    let right = i % 2 == 0
+    let other = all.byte(if right { i + 1 } else { i - 1 }).to_u32()
+    let deep: u32 = 0
+    let at = p
+    while !s.at_edge(at, right) {
+        at = s.step(at, right)
+        let c = s.letter(at.row, at.col)
+        if c == other {
+            if deep == 0 { return at }
+            deep -= 1
+        } else if c == me { deep += 1 }
+    }
+    p
+}
+fn Screen.first_of(s: Screen, from: Dot2) -> Dot2 {
+    let p = s.head(from)
+    let last = s.last_col()
+    let here = s.first_in(p.row) ?? last
+    if p.col != here { return Dot2 { row: p.row, col: here } }
+    let out: Option<Dot2> = .None
+    let r = p.row
+    while r > 0 && s.wraps(r - 1) {
+        r -= 1
+        if s.first_in(r) is .Some(c) { out = .Some(Dot2 { row: r, col: c }) }
+    }
+    if out is .Some(o) { return o }
+    r = p.row
+    loop {
+        if s.first_in(r) is .Some(c) { return Dot2 { row: r, col: c } }
+        if !s.wraps(r) { return Dot2 { row: r, col: last } }
+        r += 1
+    }
+    p
+}
+fn Screen.last_of(s: Screen, from: Dot2) -> Dot2 {
+    let p = s.tail(from)
+    let o = s.last_in(p.row) ?? 0
+    if p.col < o { return Dot2 { row: p.row, col: o } }
+    if p.col == s.last_col() && s.wraps(p.row) {
+        let r = p.row
+        while s.wraps(r) { r += 1 }
+        return Dot2 { row: r, col: s.last_in(r) ?? p.col }
+    }
+    Dot2 { row: p.row, col: s.last_col() }
+}
+fn Screen.line_start(s: Screen, from: Dot2) -> Dot2 {
+    let r = from.row
+    if s.head(from).col == 0 { while r > 0 && s.wraps(r - 1) { r -= 1 } }
+    Dot2 { row: r, col: 0 }
+}
+fn Screen.paragraph(s: Screen, p: Dot2, down: bool) -> Dot2 {
+    let end = if down { s.last_row() } else { 0 }
+    let r = p.row
+    let blanks = true
+    loop {
+        if down { if r >= end { break } } else if r == 0 { break }
+        if !down { r -= 1 }
+        if s.clear_row(r) { if !blanks { return Dot2 { row: r, col: 0 } } } else { blanks = false }
+        if down { r += 1 }
+    }
+    Dot2 { row: end, col: 0 }
+}
+fn Screen.moved(s: Screen, c: u32, p: Dot2) -> Option<Dot2> {
+    let low = s.top() + s.rows()
+    let to = match c {
+        'h' => if p.col == 0 || s.head(p).col == 0 { if p.row > 0 && s.wraps(p.row - 1) { Dot2 { row: p.row - 1, col: s.last_col() } } else { Dot2 { row: p.row, col: 0 } } } else { Dot2 { row: p.row, col: s.head(p).col - 1 } },
+        'l' => {
+            let q = s.tail(p)
+            if q.col < s.last_col() { Dot2 { row: q.row, col: q.col + 1 } } else if s.wraps(q.row) { Dot2 { row: q.row + 1, col: 0 } } else { q }
+        }
+        'j' => if p.row < s.last_row() { Dot2 { row: p.row + 1, col: p.col } } else { p },
+        'k' => if p.row > 0 { Dot2 { row: p.row - 1, col: p.col } } else { p },
+        '0' => s.line_start(p),
+        '$' => s.last_of(p),
+        '^' => s.first_of(p),
+        'H' => Dot2 { row: s.top(), col: s.first_in(s.top()) ?? 0 },
+        'M' => {
+            let r = (s.top() + s.rows() / 2).to_i32() - 1
+            Dot2 { row: hi(r, 0).to_u64(), col: s.first_in(hi(r, 0).to_u64()) ?? 0 }
+        }
+        'L' => Dot2 { row: low - 1, col: s.first_in(low - 1) ?? 0 },
+        'w' => s.by_word(p, true, false),
+        'b' => s.by_word(p, false, true),
+        'e' => s.by_word(p, true, true),
+        'W' => s.by_space(p, true, false),
+        'B' => s.by_space(p, false, true),
+        'E' => s.by_space(p, true, true),
+        '%' => s.bracket(p),
+        '{' => s.paragraph(p, false),
+        '}' => s.paragraph(p, true),
+        'g' => Dot2 { row: 0, col: 0 },
+        'G' => Dot2 { row: s.last_row(), col: 0 },
+        _ => return .None,
+    }
+    .Some(to)
+}
+/// The cursor goes there, in sight, and what is marked with it.
+fn Screen.go(mut s: Screen, p: Dot2) {
+    s.reads = .Some(p)
+    let top = s.top()
+    let n = s.rows()
+    if p.row < top { s.scroll(top.to_i32() - p.row.to_i32()) } else if p.row >= top + n { s.scroll(top.to_i32() - (p.row + 1 - n).to_i32()) }
+    if s.mark is .Some(m) {
+        let back = p.row < m.a.row || p.row == m.a.row && p.col < m.a.col
+        s.mark = .Some(Mark { clicks: m.clicks, a: Cell { row: m.a.row, col: m.a.col, right: back }, b: Cell { row: p.row, col: p.col, right: !back }, block: m.block })
+    }
+}
+fn kind3(m: Mark) -> Kind3 { if m.block { .Block } else if m.clicks >= 3 { .Lines } else { .Cells } }
+fn Screen.mark_from(mut s: Screen, k: Kind3) {
+    let p = s.reads ?? return
+    let n: u32 = if k == Kind3.Lines { 3 } else { 1 }
+    if s.mark is .Some(m) {
+        s.mark = if kind3(m) == k && m.clicks != 2 { .None } else { .Some(Mark { clicks: n, a: m.a, b: m.b, block: k == Kind3.Block }) }
+    } else { s.mark = .Some(Mark { clicks: n, a: Cell { row: p.row, col: p.col, right: false }, b: Cell { row: p.row, col: p.col, right: true }, block: k == Kind3.Block }) }
+}
+fn Screen.page(mut s: Screen, n: i32) {
+    let p = s.reads ?? return
+    let to = held(p.row.to_i32() - n, 0, s.last_row().to_i32()).to_u64()
+    s.scroll(n)
+    s.go(Dot2 { row: to, col: p.col })
+}
+/// A match that is marked: the cursor goes there.
+pub fn Screen.to_match(mut s: Screen) {
+    let m = s.span() ?? return
+    s.mark = .None
+    s.go(Dot2 { row: m.r0, col: m.c0 })
+}
+pub fn Screen.read_on(mut s: Screen, on: bool) {
+    if on == (s.reads is .Some(_)) { return }
+    if on {
+        let row = s.caret_row()
+        s.reads = .Some(if row >= s.top() + s.rows() { Dot2 { row: s.top(), col: 0 } } else { Dot2 { row, col: lo(s.vt.cursor().col.to_i32(), s.last_col().to_i32()).to_u64() } })
+    } else {
+        s.reads = .None
+        s.mark = .None
+        let _ = s.to_bottom()
+    }
+}
+/// A key in copy mode. Yes and no: whether it goes on. The text: what was copied.
+pub fn Screen.read_key(mut s: Screen, k: Press, sought: str) -> (bool, Option<str>) {
+    let rows = s.rows().to_i32()
+    let on: (bool, Option<str>) = (true, .None)
+    let c: u32 = match k.key {
+        .Char { ch } => ch,
+        .Space => ' ',
+        .Left => 'h',
+        .Down => 'j',
+        .Up => 'k',
+        .Right => 'l',
+        .Home => '0',
+        .End => '$',
+        .Enter => 'y',
+        .PageUp => {
+            s.page(rows - 1)
+            return on
+        }
+        .PageDown => {
+            s.page(1 - rows)
+            return on
+        }
+        .Escape => {
+            let had = s.mark is .Some(_)
+            s.mark = .None
+            return (had, .None)
+        }
+        _ => return on,
+    }
+    if k.ctrl {
+        match c | 32 {
+            'u' => s.page(rows / 2),
+            'd' => s.page(-(rows / 2)),
+            'b' => s.page(rows - 1),
+            'f' => s.page(1 - rows),
+            'v' => s.mark_from(.Block),
+            'c' => return (false, .None),
+            _ => {}
+        }
+        return on
+    }
+    let p = s.reads ?? return on
+    if s.moved(c, p) is .Some(to) {
+        s.go(to)
+        return on
+    }
+    match c {
+        '[' | ']' => {
+            let to: Option<u64> = .None
+            for r in s.prompts() { if c == '[' { if r < p.row { to = .Some(r) } } else if r > p.row && to is .None { to = .Some(r) } }
+            if to is .Some(r) { s.go(Dot2 { row: r, col: 0 }) }
+        }
+        'v' | ' ' => s.mark_from(.Cells),
+        'V' => s.mark_from(.Lines),
+        'n' | 'N' => if sought != "" {
+            s.mark = .Some(Mark { clicks: 1, a: Cell { row: p.row, col: p.col, right: false }, b: Cell { row: p.row, col: p.col, right: true } })
+            if s.seek(sought, c == 'n') { s.to_match() } else { s.mark = .None }
+        },
+        'y' => {
+            let t = s.marked()
+            return (false, t)
+        }
+        'q' | 'i' => return (false, .None),
+        _ => {}
+    }
+    on
+}
+
+pub fn App.read_mode(mut a: App) {
+    let i = a.screen(a.active()) ?? return
+    let on = a.screens[i].reads is .None
+    a.screens[i].read_on(on)
+    a.all = true
+    if on && !a.store.has("terminalvibe.copy-mode") {
+        a.store.set("terminalvibe.copy-mode", js("1"))
+        a.chores.push(("", "store"))
+        a.say("Arrows or h j k l move, v marks, y copies, / finds, q leaves")
+    }
+}
+/// A key while the terminal is read. No: it isn't.
+pub fn App.reading_key(mut a: App, k: Press) -> bool needs { std.sys.Random, FrameSys } {
+    let id = a.active()
+    let i = a.screen(id) ?? return false
+    if a.screens[i].reads is .None { return false }
+    a.all = true
+    if k.key is .Char { ch } { if ch == '/' || ch == '?' {
+        a.act(.Find(id), false)
+        return true
+    } }
+    let was = if a.veil.on { a.screens[i].marked() ?? "" } else { "" }
+    let clean = if was != "" { a.copied_from(i) ?? "" } else { "" }
+    let r = a.screens[i].read_key(k, a.sought)
+    if !r.0 { a.screens[i].read_on(false) }
+    if r.1 is .Some(t) {
+        a.to_clip = .Some(if t == was && was != "" { clean } else { a.veil.clean(t, true) })
+        a.say("Copied")
+    }
+    true
+}
+/// Letters that came as text.
+pub fn App.reading_text(mut a: App, t: str) -> bool needs { std.sys.Random, FrameSys } {
+    let i = a.screen(a.active()) ?? return false
+    if a.screens[i].reads is .None { return false }
+    for c in std.text.chars(t) { let _ = a.reading_key(Press { key: .Char { ch: c }, ctrl: false, shift: false, alt: false, meta: false }) }
+    true
+}
+/// The search field was left: `n` goes on with what it looked for.
+pub fn App.sought_is(mut a: App, f: Find) {
+    let i = a.screen(f.tab) ?? return
+    if a.screens[i].reads is .Some(_) {
+        a.screens[i].to_match()
+        a.sought = f.field.text.clone()
+    }
+}
+/// The note in the corner of a terminal that is read with the keyboard.
+pub fn read_tag(a: App, mut cv: Canvas, s: Screen, area: Rect) {
+    if s.reads is .None { return }
+    let t = a.theme
+    let k = a.scale
+    let l = "Copy mode  ${s.vt.viewport_offset()}/${s.vt.scrollback_len()}"
+    let w = cv.width(l, MEDIUM, 11.0 * k)
+    let r = rect(area.x + area.w - w - a.z(30.0), area.y + a.z(6.0), w + a.z(16.0), a.z(22.0))
+    cv.fill(r, t.bg)
+    cv.round(r, 7.0 * k, mix(t.surface, t.accent, 0.2), 1.0, 2.0)
+    let _ = cv.text(r.x + a.z(8.0), r.y + a.z(15.0), l, MEDIUM, 11.0 * k, t.fg)
+}
+
+fn keys(mut s: Screen, t: str) -> str {
+    let r: (bool, Option<str>) = (true, .None)
+    for c in std.text.chars(t) { r = s.read_key(Press { key: .Char { ch: c }, ctrl: false, shift: false, alt: false, meta: false }, "beta") }
+    r.1 ?? ""
+}
+test "copies with keys" {
+    let s = Screen.new("t", 20, 5, Theme.named("dark", true), 100, "block", false)
+    s.vt.feed_str("alpha beta\r\ngamma delta\r\n$$ ")
+    s.read_on(true)
+    assert keys(mut s, "k0wvey") == "delta"
+    s.mark = .None
+    assert keys(mut s, "g0Vjy") == "alpha beta\ngamma delta\n"
+    s.mark = .None
+    let _ = keys(mut s, "Gn")
+    assert keys(mut s, "vey") == "beta"
+    s.mark = .None
+    let _ = keys(mut s, "g0l")
+    let _ = s.read_key(Press { key: .Char { ch: 'v' }, ctrl: true, shift: false, alt: false, meta: false }, "")
+    assert keys(mut s, "jly") == "lp\nam"
+    s.read_on(false)
+    assert s.reads is .None && s.mark is .None
+}

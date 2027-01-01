@@ -1,0 +1,358 @@
+//! Pictures the user chose: behind the terminals, of workspaces, of profiles. The saved state names them, and the big ones are files beside it.
+namespace terminalvibe
+
+/// One as it stands in the window. `ground`: mixed with this colour already, and how much of that.
+struct Kept { key: str, src: Json, w: i32, h: i32, ground: Option<u32>, thick: f32, pic: Option<Pic> }
+/// What was decoded, and what the last picture of the window asked for in vain.
+pub struct Pics { l: Vec<Kept>, pub wants: Vec<Kept> }
+pub fn Pics.new() -> Pics { Pics { l: [], wants: [] } }
+fn where_it_is(v: Json) -> str { match v { .Str(s) => s.clone(), _ => if v.text("image") != "" { v.text("image") } else { v.text("file") } } }
+pub fn has_picture(v: Json) -> bool { where_it_is(v) != "" }
+pub fn Pics.find(mut p: Pics, src: Json, w: i32, h: i32, ground: Option<u32>, thick: f32) -> Option<u64> {
+    let id = where_it_is(src)
+    if id == "" || w <= 0 || h <= 0 { return .None }
+    let tail: u64 = 0
+    for b in std.bytes.of_str(id).view_of() { tail = (tail ^ b.to_u64()).wrapping_mul(1099511628211) }
+    let key = "${id.len()} ${tail} ${w} ${h} ${ground ?? 0} ${thick} ${ground is .Some(_)}"
+    for i in 0..p.l.len() { if p.l[i].key == key { return if p.l[i].pic is .Some(_) { .Some(i) } else { .None } } }
+    p.wants.push(Kept { key, src: src.clone(), w, h, ground, thick, pic: .None })
+    .None
+}
+/// Reads what was asked for. True: something came.
+pub fn Pics.bring(mut p: Pics, home: str) -> bool needs { std.sys.Fs } {
+    if p.wants.len() == 0 { return false }
+    let any = false
+    for w in std.mem.replace(mut p.wants, []) {
+        let k = w.clone()
+        if load_pic(home, k.src) is .Some(x) {
+            let s = x.sized(k.w, k.h, false)
+            if k.ground is .Some(bg) {
+                for i in 0..s.px.len() / 4 {
+                    let c = mix(bg, s.px[i * 4].to_u32() << 16 | s.px[i * 4 + 1].to_u32() << 8 | s.px[i * 4 + 2].to_u32(), (1.0 - k.thick) * s.px[i * 4 + 3].to_f32() / 255.0)
+                    s.px[i * 4] = (c >> 16 & 255).to_u8()
+                    s.px[i * 4 + 1] = (c >> 8 & 255).to_u8()
+                    s.px[i * 4 + 2] = (c & 255).to_u8()
+                    s.px[i * 4 + 3] = 255
+                }
+            }
+            k.pic = .Some(s)
+            any = true
+        }
+        if p.l.len() >= 60 { let _ = p.l.remove(0) catch { _ => return any } }
+        p.l.push(move k)
+    }
+    any
+}
+/// Shows one in its place, its corners cut. False: there is none (yet).
+pub fn Canvas.shown(mut cv: Canvas, r: Rect, src: Json, rad: f32, power: f32) -> bool {
+    let i = cv.pics.find(src, r.w, r.h, .None, 0.0) ?? return false
+    let p = cv.pics.l[i].pic.clone() ?? return false
+    cv.picture(r, p, rad, power, 1.0)
+    true
+}
+/// What stands behind a terminal: one of those, over this place.
+@derive(Copy)
+pub struct Back { pub i: u64, pub r: Rect }
+pub fn Canvas.back(mut cv: Canvas, b: Back, strip: Rect) {
+    let q = strip.cut(b.r).cut(cv.room())
+    if q.w <= 0 || q.h <= 0 { return }
+    if cv.pics.l[b.i].pic is .Some(p) {
+        for y in q.y..q.y + q.h {
+            let from = (((y - b.r.y) * p.w + q.x - b.r.x) * 4).to_u64()
+            let to = (y * cv.w + q.x).to_u64()
+            for x in 0..q.w.to_u64() {
+                let i = from + 4 * x
+                cv.px[to + x] = p.px[i].to_u32() << 16 | p.px[i + 1].to_u32() << 8 | p.px[i + 2].to_u32()
+            }
+        }
+    }
+}
+fn bounded(v: Json, or: f64) -> f64 { std.f64.clamp(v.number() ?? or, 0.0, 1.0) }
+/// The picture behind a tab, if there is one.
+pub fn App.back_of(a: App, mut cv: Canvas, tab: str, area: Rect) -> Option<Back> {
+    let mode = a.set.str("backgroundMode") ?? return .None
+    let all = bounded(a.set.get("backgroundOpacity"), 0.85)
+    let r = a.full_rect()
+    let src = Json.Null
+    if mode == "global" { src = a.set.get("globalBackgroundImage") } else {
+        let w = a.model.now() ?? return .None
+        if mode == "per-workspace" { src = a.model.ws[w].raw.get("bgImage") } else if mode == "per-tab" {
+            let t = a.model.ws[w].tab(tab) ?? return .None
+            src = t.raw.get("bgImage")
+            r = area
+        } else { return .None }
+        all = bounded(a.model.ws[w].raw.get("bgOpacity"), all)
+    }
+    let i = cv.pics.find(src, r.w, r.h, .Some(a.theme.bg), all.to_f32()) ?? return .None
+    .Some(Back { i, r })
+}
+
+// ── Reading them ──
+fn plain_name_of(s: str) -> bool { s != "" && !std.text.contains(s, "/") && !s.starts_with(".") }
+fn load_pic(home: str, src: Json) -> Option<Pic> needs { std.sys.Fs } {
+    let none: Vec<u8> = []
+    let file = src.text("file")
+    if src.text("image") != "" {
+        if !plain_name_of(src.text("image")) { return .None }
+        file = "${home}/images/${src.text("image")}"
+    }
+    if file != "" { return decode_pic(std.sys.Fs.read(file) ?? none) }
+    decode_pic(address_bytes(where_it_is(src)))
+}
+fn address_bytes(url: str) -> Vec<u8> {
+    let p = std.text.split_once(url, ",") ?? return []
+    if !p.before.starts_with("data:") { return [] }
+    if p.before.ends_with(";base64") { return data_bytes(url) }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < p.after.len() {
+        let c = p.after.byte(i)
+        i += 1
+        if c == '%' && i + 1 < p.after.len() {
+            if hex_digit(p.after.byte(i)) is .Some(x) { if hex_digit(p.after.byte(i + 1)) is .Some(y) {
+                c = (x * 16 + y).to_u8()
+                i += 2
+            } }
+        }
+        out.push(c)
+    }
+    out
+}
+fn is_drawing(b: Vec<u8>) -> bool {
+    for i in 0..400 {
+        if i + 4 > b.len() { return false }
+        if b[i] == '<' && b[i + 1] == 's' && b[i + 2] == 'v' && b[i + 3] == 'g' { return true }
+    }
+    false
+}
+/// A picture file as plain pixels. A drawing is as big as it says, at least 512 on its longer side.
+pub fn decode_pic(b: Vec<u8>) -> Option<Pic> {
+    if b.len() == 0 { return .None }
+    if is_drawing(b) {
+        let s = svg.render(b.view_of(), 0, 0) catch { _ => return .None }
+        let most = hi(s.width.to_i32(), s.height.to_i32())
+        if most > 0 && most < 512 {
+            let k = std.f32.min(512.0 / most.to_f32(), 64.0)
+            s = svg.render(b.view_of(), (s.width.to_f32() * k).to_u64(), (s.height.to_f32() * k).to_u64()) catch { _ => return .None }
+        }
+        return .Some(Pic { w: s.width.to_i32(), h: s.height.to_i32(), px: s.pixels.clone() })
+    }
+    let i = image.decode(b.view_of(), image.Caps.default()) catch { _ => return .None }
+    .Some(Pic { w: i.w.to_i32(), h: i.h.to_i32(), px: i.pixels.clone() })
+}
+/// Scaled so that it covers `w` × `h` and cut around its middle, or (`whole`) fits inside.
+pub fn Pic.sized(p: Pic, w_: i32, h_: i32, whole: bool) -> Pic {
+    let sw = hi(p.w, 1).to_f32()
+    let sh = hi(p.h, 1).to_f32()
+    let kx = w_.to_f32() / sw
+    let ky = h_.to_f32() / sh
+    let k = if whole { std.f32.min(kx, ky) } else { std.f32.max(kx, ky) }
+    let w = if whole { hi(round_i(sw * k), 1) } else { hi(w_, 1) }
+    let h = if whole { hi(round_i(sh * k), 1) } else { hi(h_, 1) }
+    let ox = (sw - w.to_f32() / k) / 2.0
+    let oy = (sh - h.to_f32() / k) / 2.0
+    let s = 1.0 / k
+    let px: Vec<u8> = Vec.filled((w * h * 4).to_u64(), 0)
+    for y in 0..h {
+        let y0 = std.f32.max(oy + y.to_f32() * s, 0.0)
+        let y1 = std.f32.min(y0 + s, sh)
+        for x in 0..w {
+            let x0 = std.f32.max(ox + x.to_f32() * s, 0.0)
+            let x1 = std.f32.min(x0 + s, sw)
+            let o = ((y * w + x) * 4).to_u64()
+            if s <= 1.0 {
+                // Bigger than it is: between its pixels.
+                let fx = std.f32.max(x0 + s / 2.0 - 0.5, 0.0)
+                let fy = std.f32.max(y0 + s / 2.0 - 0.5, 0.0)
+                let ix = fx.to_i32()
+                let iy = fy.to_i32()
+                let tx = fx - ix.to_f32()
+                let ty = fy - iy.to_f32()
+                let r0 = lo(iy, p.h - 1) * p.w
+                let r1 = lo(iy + 1, p.h - 1) * p.w
+                let c0 = lo(ix, p.w - 1)
+                let c1 = lo(ix + 1, p.w - 1)
+                for c in 0..4 {
+                    let a = p.px[((r0 + c0) * 4).to_u64() + c].to_f32() * (1.0 - tx) + p.px[((r0 + c1) * 4).to_u64() + c].to_f32() * tx
+                    let b = p.px[((r1 + c0) * 4).to_u64() + c].to_f32() * (1.0 - tx) + p.px[((r1 + c1) * 4).to_u64() + c].to_f32() * tx
+                    px[o + c] = (a * (1.0 - ty) + b * ty).to_u32_sat().to_u8()
+                }
+                continue
+            }
+            let sum: [f32; 4] = [0.0; 4]
+            let all: f32 = 0.0
+            for sy in y0.to_i32()..lo(ceil_i(y1), p.h) {
+                let tall = std.f32.min((sy + 1).to_f32(), y1) - std.f32.max(sy.to_f32(), y0)
+                for sx in x0.to_i32()..lo(ceil_i(x1), p.w) {
+                    let m = (std.f32.min((sx + 1).to_f32(), x1) - std.f32.max(sx.to_f32(), x0)) * tall
+                    let i = ((sy * p.w + sx) * 4).to_u64()
+                    let a = p.px[i + 3].to_f32() * m
+                    all += m
+                    for c in 0..3 { sum[c] = sum[c] + p.px[i + c].to_f32() * a }
+                    sum[3] = sum[3] + a
+                }
+            }
+            for c in 0..3 { px[o + c] = (sum[c] / std.f32.max(sum[3], 0.001)).to_u32_sat().to_u8() }
+            px[o + 3] = (sum[3] / std.f32.max(all, 0.001)).to_u32_sat().to_u8()
+        }
+    }
+    Pic { w, h, px }
+}
+
+// ── Keeping them ──
+pub fn base64(b: Vec<u8>) -> str {
+    let d = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let o = ""
+    let i: u64 = 0
+    while i < b.len() {
+        let v = num_at(b, i, 3)
+        if i + 1 >= b.len() { v = v << 16 } else if i + 2 >= b.len() { v = v << 8 }
+        o.push_byte(d.byte(v >> 18 & 63))
+        o.push_byte(d.byte(v >> 12 & 63))
+        o.push_byte(if i + 1 < b.len() { d.byte(v >> 6 & 63) } else { '=' })
+        o.push_byte(if i + 2 < b.len() { d.byte(v & 63) } else { '=' })
+        i += 3
+    }
+    o
+}
+/// What kind of picture a file is, by how it begins.
+fn kind_of_pic(b: Vec<u8>) -> str {
+    let four = num_at(b, 0, 4)
+    if four == 0x89504e47 { "image/png" } else if four >> 8 == 0xffd8ff { "image/jpeg" } else if four == 0x47494638 { "image/gif" } else if four == 0x52494646 && num_at(b, 8, 4) == 0x57454250 { "image/webp" } else if four >> 16 == 0x424d { "image/bmp" } else if four == 0x00000100 { "image/x-icon" } else if is_drawing(b) { "image/svg+xml" } else { "" }
+}
+/// A picture file as an address for the saved state, no bigger than `most` pixels when that makes it smaller.
+fn address(file: str, most: i32) -> Option<str> needs { std.sys.Fs } {
+    let b = std.sys.Fs.read(file) ?? return .None
+    let kind = kind_of_pic(b)
+    if kind == "" { return .None }
+    let plain = "data:${kind};base64,${base64(b)}"
+    if kind != "image/png" && kind != "image/jpeg" && kind != "image/bmp" { return .Some(plain) }
+    let p = decode_pic(b) ?? return .None
+    if hi(p.w, p.h) > most { p = p.sized(most, most, true) }
+    let out = image.png_encode(image.Image { w: p.w.to_u32(), h: p.h.to_u32(), pixels: p.px.clone() }) catch { _ => return .Some(plain) }
+    let small = "data:image/png;base64,${base64(out)}"
+    if small.len() < plain.len() { .Some(small) } else { .Some(plain) }
+}
+/// The name a picture gets: FNV-1a over its address, and what kind it is.
+fn name_of_pic(url: str) -> str {
+    let h: u32 = 0x811c9dc5
+    // (What counts are the UTF-16 units; addresses of pictures are plain letters.)
+    for c in std.text.chars(url) {
+        let v: u32 = c
+        if v > 0xffff {
+            h = (h ^ (0xd7c0 + (v >> 10))).wrapping_mul(0x01000193)
+            v = 0xdc00 + (v & 1023)
+        }
+        h = (h ^ v).wrapping_mul(0x01000193)
+    }
+    let ext = ""
+    if url.starts_with("data:image/") {
+        for c in std.bytes.of_str(url[11..url.len()]) {
+            if c == ';' || c == ',' || c >= 128 { break }
+            ext.push_byte(c)
+        }
+        ext = std.text.lower(ext)
+        if ext == "jpeg" { ext = "jpg" } else if ext == "svg+xml" { ext = "svg" } else { ext = std.text.replace(std.text.replace(std.text.replace(ext, "-", ""), ".", ""), "+", "") }
+    }
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..8 { out.push_byte(digits.byte((h >> (28 - 4 * i).to_u32() & 15).to_u64())) }
+    "${out}.${if ext == "" { "img" } else { ext }}"
+}
+fn no_names() -> Vec<std.sys.DirEntry> { [] }
+/// A picture becomes a file; the state keeps its name. Files that nothing names any more go.
+pub fn App.keep_picture(mut a: App, url: str) -> Json needs { std.sys.Fs } {
+    let id = name_of_pic(url)
+    let dir = "${a.home}/images"
+    std.sys.Fs.make_dir_all(dir) catch { _ => return js(url) }
+    let b = address_bytes(url)
+    std.sys.Fs.write_atomic("${dir}/${id}", b) catch { _ => return js(url) }
+    let said = a.written()
+    if a.dialog is .Some(d) { if d.icon is .Some(i) { said.push(i.write()) } }
+    // Only when every profile could be read: one that couldn't may name them.
+    let files: Vec<str> = ["${a.home}/state.json"]
+    let sure = true
+    for e in std.sys.Fs.list("${a.home}/profiles") catch { _ => {
+        sure = false
+        no_names()
+    } } { files.push("${a.home}/profiles/${e.name}") }
+    for f in files { said.push(std.sys.Fs.read_text(f) catch { _ => {
+        if f != files[0] { sure = false }
+        ""
+    } }) }
+    if sure { for e in std.sys.Fs.list(dir) ?? no_names() { if e.name != id && !std.text.contains(said, e.name) { std.sys.Fs.remove("${dir}/${e.name}") catch { _ => {} } } } }
+    let o = Obj.new()
+    o.set("image", js(id))
+    .Map(o)
+}
+/// `what`: "tab:…", "ws:…" or a setting. Nothing takes it away.
+pub fn App.set_back(mut a: App, what: str, v: Json) {
+    a.all = true
+    if under(what, "tab:") is .Some(t) { a.change_tab(t, { mut x => if v.is_null() { x.raw.drop("bgImage") } else { x.raw.set("bgImage", v.clone()) } }) } else if under(what, "ws:") is .Some(w) {
+        let i = a.model.find(w) ?? return
+        if v.is_null() {
+            a.model.ws[i].raw.drop("bgImage")
+            a.model.ws[i].raw.drop("bgOpacity")
+        } else {
+            a.model.ws[i].raw.set("bgImage", v.clone())
+            let all = a.set.get("backgroundOpacity")
+            if all.number() is .Some(_) { a.model.ws[i].raw.set("bgOpacity", all) }
+        }
+        a.touch()
+    } else { a.choose(what, if v.is_null() { js("") } else { v.clone() }) }
+}
+/// A picture came from the desktop's dialog, or its path was typed.
+pub fn App.picture_came(mut a: App, what: str, file: str) needs { std.sys.Fs } {
+    a.all = true
+    let s = address(file, if what == "icon" { 64 } else { 2560 }) ?? {
+        a.say("This file isn't a picture")
+        return
+    }
+    if what == "icon" {
+        if a.dialog.clone() is .Some(d) { if d.icon is .Some(_) {
+            d.icon = .Some(js(s))
+            a.dialog = .Some(move d)
+        } }
+        return
+    }
+    let v = a.keep_picture(s)
+    a.set_back(what, v)
+}
+/// A font of the user's: it stays in the saved state.
+pub fn App.import_font(mut a: App, file: str) needs { std.sys.Fs } {
+    let base = file.clone()
+    for p in std.text.split(file, "/") { base = p.clone() }
+    let name = base.clone()
+    let ext = ""
+    for i in 1..base.len() { if base.byte(i) == '.' {
+        name = base[0..i].clone()
+        ext = std.text.lower(base[i + 1..base.len()])
+    } }
+    let format = match ext { "ttf" => "truetype", "otf" => "opentype", "woff" => "woff", "woff2" => "woff2", _ => "" }
+    if format == "" {
+        a.say("Fonts are TTF, OTF, WOFF or WOFF2 files")
+        return
+    }
+    let b = std.sys.Fs.read(file) ?? {
+        a.say("This font can't be read")
+        return
+    }
+    if plain_font(b.clone()) is .None {
+        a.say("This font can't be read")
+        return
+    }
+    let f = a.set.get("customFonts").obj()
+    let o = Obj.new()
+    o.set("name", js(name))
+    o.set("dataUrl", js("data:font/${ext};base64,${base64(b)}"))
+    o.set("format", js(format))
+    f.set(name, .Map(o))
+    a.choose("customFonts", .Map(f))
+}
+test "a picture's name is what it holds" {
+    // As the original's own functions name them.
+    assert name_of_pic("data:image/png;base64,AAAA") == "0ce4918c.png"
+    assert name_of_pic("data:image/svg+xml;base64,é") == "32569642.svg"
+    assert name_of_pic("data:,x") == "eb294791.img"
+    assert base64(data_bytes("data:;base64,TWE=")) == "TWE=" && base64(data_bytes("data:;base64,TWFu")) == "TWFu"
+}

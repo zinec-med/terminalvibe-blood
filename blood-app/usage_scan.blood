@@ -1,0 +1,422 @@
+//! What the agents' transcripts say of tokens, and what those would cost at API prices. It is done by a run of its own
+//! (`terminalvibe usage-scan`), so that none of it stays in the app's memory.
+namespace terminalvibe
+
+const A_DAY: f64 = 86400000.0
+struct Rate { input: f64, output: f64, read: f64, cw5: f64, cw1: f64 }
+struct Price { rate: Rate, over: f64, long: Option<Rate> }
+fn rate(input: f64, output: f64, read: f64) -> Rate { Rate { input, output, read, cw5: input * 1.25, cw1: input * 2.0 } }
+/// Used when the live list can't be had: a start of the name, whether the name's word ends there, and its prices.
+const BUILT_IN: [(str, bool, f64, f64, f64, f64, f64, f64, f64); 19] = [
+    ("claude-fable-5-2", false, 8.0, 40.0, 0.2, 0.0, 0.0, 0.0, 0.0), ("claude-mythos-5-2", false, 8.0, 40.0, 0.2, 0.0, 0.0, 0.0, 0.0),
+    ("claude-fable-5", false, 10.0, 50.0, 1.0, 0.0, 0.0, 0.0, 0.0), ("claude-mythos-5", false, 10.0, 50.0, 1.0, 0.0, 0.0, 0.0, 0.0),
+    ("claude-opus-5-5", false, 4.0, 20.0, 0.2, 0.0, 0.0, 0.0, 0.0), ("claude-opus-5", true, 5.0, 25.0, 0.5, 0.0, 0.0, 0.0, 0.0),
+    ("claude-opus-4-5", true, 5.0, 25.0, 0.5, 0.0, 0.0, 0.0, 0.0), ("claude-opus-4-6", true, 5.0, 25.0, 0.5, 0.0, 0.0, 0.0, 0.0), ("claude-opus-4-7", true, 5.0, 25.0, 0.5, 0.0, 0.0, 0.0, 0.0), ("claude-opus-4-8", true, 5.0, 25.0, 0.5, 0.0, 0.0, 0.0, 0.0),
+    ("claude-opus-4", false, 15.0, 75.0, 1.5, 0.0, 0.0, 0.0, 0.0), ("claude-sonnet-5-5", false, 2.0, 10.0, 0.1, 0.0, 0.0, 0.0, 0.0), ("claude-sonnet-5", true, 2.0, 10.0, 0.2, 0.0, 0.0, 0.0, 0.0), ("claude-sonnet-4", false, 3.0, 15.0, 0.3, 0.0, 0.0, 0.0, 0.0),
+    ("claude-haiku-5-5", false, 0.1, 0.5, 0.01, 100000.0, 0.5, 2.5, 0.05), ("claude-haiku-4-5", false, 1.0, 5.0, 0.1, 0.0, 0.0, 0.0, 0.0),
+    ("gpt-5.6-luna", true, 0.2, 1.2, 0.02, 272000.0, 0.4, 1.8, 0.04), ("gemini-4-neon", true, 3.0, 15.0, 0.15, 0.0, 0.0, 0.0, 0.0), ("gemini-3.8-flash", true, 0.75, 3.75, 0.075, 0.0, 0.0, 0.0, 0.0),
+]
+fn starts_word(m: str, p: str, ends: bool) -> bool {
+    if !m.starts_with(p) { return false }
+    if !ends || m.len() == p.len() { return true }
+    !wordy(m.byte(p.len()).to_u32(), "_")
+}
+fn built_in(m: str) -> Option<Price> {
+    for b in BUILT_IN { if starts_word(m, b.0, b.1) { return .Some(Price { rate: rate(b.2, b.3, b.4), over: b.5, long: if b.5 > 0.0 { .Some(rate(b.6, b.7, b.8)) } else { .None } }) } }
+    // "gpt-6-sol", "gpt-6.1-sol".
+    if m.starts_with("gpt-6") {
+        let i: u64 = 5
+        if i < m.len() && m.byte(i) == '.' {
+            i += 1
+            while i < m.len() && m.byte(i) >= '0' && m.byte(i) <= '9' { i += 1 }
+        }
+        if starts_word(m[i..m.len()].clone(), "-sol", true) { return .Some(Price { rate: rate(2.0, 10.0, 0.1), over: 272000.0, long: .Some(rate(4.0, 15.0, 0.2)) }) }
+    }
+    .None
+}
+fn per_million(e: Obj, k: str) -> Option<f64> {
+    let v = e.get(k).number() ?? return .None
+    if v < 0.0 { .None } else { .Some(std.f64.floor(v * 1e15 + 0.5) / 1e9) }
+}
+fn listed_rate(e: Obj, s: str, base: Option<Rate>) -> Option<Rate> {
+    let input = per_million(e, "input_cost_per_token${s}") ?? return .None
+    let output = per_million(e, "output_cost_per_token${s}") ?? if base is .Some(b) { b.output } else { return .None }
+    .Some(Rate { input, output, read: per_million(e, "cache_read_input_token_cost${s}") ?? if base is .Some(b) { b.read } else { input }, cw5: per_million(e, "cache_creation_input_token_cost${s}") ?? input * 1.25, cw1: per_million(e, "cache_creation_input_token_cost_above_1hr${s}") ?? input * 2.0 })
+}
+/// One entry of LiteLLM's list (dollars per token).
+fn listed_price(v: Json) -> Option<Price> {
+    let e = v.obj()
+    let base = listed_rate(e, "", .None) ?? return .None
+    let at: u64 = 0
+    for k in e.keys { if k.starts_with("input_cost_per_token_above_") && k.ends_with("k_tokens") {
+        let n = std.num.parse_u64(k["input_cost_per_token_above_".len()..k.len() - "k_tokens".len()]) catch { _ => continue }
+        if at == 0 || n < at { at = n }
+    } }
+    let long = if at == 0 { Option<Rate>.None } else { listed_rate(e, "_above_${at}k_tokens", .Some(base.clone())) }
+    .Some(Price { rate: base, over: if long is .Some(_) { at.to_f64() * 1000.0 } else { 0.0 }, long })
+}
+fn rate_json(r: Rate) -> Obj {
+    let o = Obj.new()
+    for p in [("input", r.input), ("output", r.output), ("cacheRead", r.read), ("cw5", r.cw5), ("cw1", r.cw1)] { o.set(p.0, jn(p.1)) }
+    o
+}
+fn rate_of(v: Json) -> Rate { Rate { input: v.num("input", 0.0), output: v.num("output", 0.0), read: v.num("cacheRead", 0.0), cw5: v.num("cw5", 0.0), cw1: v.num("cw1", 0.0) } }
+/// The kept list, made anew from one that was just fetched.
+fn take_prices(home: str, now: f64) needs { std.sys.Fs } {
+    let new = "${home}/model-prices.new"
+    let t = std.sys.Fs.read_text(new) catch { _ => return }
+    std.sys.Fs.remove(new) catch { _ => {} }
+    let all = Json.parse(t).obj()
+    let out = Obj.new()
+    let good = false
+    for i in 0..all.keys.len() {
+        let k = all.keys[i].clone()
+        let n = if k.starts_with("gemini/") { k[7..k.len()].clone() } else { k.clone() }
+        let o = n.len() > 1 && n.byte(0) == 'o' && n.byte(1) >= '0' && n.byte(1) <= '9'
+        if !(o || n.starts_with("claude") || n.starts_with("gpt") || n.starts_with("codex") || n.starts_with("gemini")) { continue }
+        let p = listed_price(all.values[i]) ?? continue
+        if k.starts_with("claude-") { good = true }
+        let j = rate_json(p.rate)
+        if p.long is .Some(l) {
+            let q = rate_json(l)
+            q.set("at", jn(p.over))
+            j.set("long", .Map(q))
+        } else { j.set("long", .Null) }
+        out.set(k, .Map(j))
+    }
+    if !good { return }
+    let f = Obj.new()
+    f.set("fetchedAt", jn(now))
+    f.set("source", js("https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"))
+    f.set("prices", .Map(out))
+    let _ = private_text("${home}/model-prices.json", Json.Map(f).write())
+}
+fn price_of(live: Obj, m: str) -> Option<Price> {
+    // Gemini's plain ids are Vertex's rates: Google AI Studio's first, as the CLI bills.
+    let v = if m.starts_with("gemini") && live.has("gemini/${m}") { live.get("gemini/${m}") } else { live.get(m) }
+    if v is .Map(_) {
+        let l = v.of("long")
+        return .Some(Price { rate: rate_of(v), over: l.num("at", 0.0), long: if l is .Map(_) { .Some(rate_of(l)) } else { .None } })
+    }
+    built_in(m)
+}
+
+// ── Records ──
+struct Rec { ts: f64, who: str, session: str, model: str, input: f64, read: f64, cw5: f64, cw1: f64, output: f64, own: f64 }
+/// Input, cache read, cache write, output, saved by the cache. A cost the agent wrote down itself is the total; for a
+/// model without a price its split takes the usual 1 : 5 : 0.1.
+fn Rec.cost(r: Rec, price: Option<Price>) -> Option<[f64; 5]> {
+    let p = price.clone() ?? if r.own < 0.0 { return .None } else { Price { rate: rate(1.0, 5.0, 0.1), over: 0.0, long: .None } }
+    let t = p.rate.clone()
+    if p.long is .Some(l) { if r.input + r.read + r.cw5 + r.cw1 > p.over { t = l.clone() } }
+    let m = 1000000.0f64
+    let c: [f64; 5] = [r.input * t.input / m, r.read * t.read / m, (r.cw5 * t.cw5 + r.cw1 * t.cw1) / m, r.output * t.output / m, r.read * (t.input - t.read) / m]
+    if r.own < 0.0 { return .Some(c) }
+    let sum = c[0] + c[1] + c[2] + c[3]
+    let f = r.own / if sum == 0.0 { 1.0 } else { sum }
+    .Some([c[0] * f, c[1] * f, c[2] * f, c[3] * f, c[4] * f])
+}
+/// "claude-opus-5-5[1m]", "claude-sonnet-4-5-20250929", "gemini-4-neon-high": the id that has a price.
+fn priced_name(m0: str) -> str {
+    let m = if m0 == "" { "unknown" } else { m0.clone() }
+    if m.ends_with("]") { if place_of(m, "[", false) is .Some(i) { m = m[0..i].clone() } }
+    if place_of(m, "-", true) is .Some(i) {
+        let e = m[i + 1..m.len()].clone()
+        let all = e.len() == 8
+        for b in std.bytes.of_str(e) { if b < '0' || b > '9' { all = false } }
+        if all { m = m[0..i].clone() }
+    }
+    if place_of(m, "-", true) is .Some(i) { if one_of(m[i + 1..m.len()].clone(), "minimal low medium high xhigh max") { m = m[0..i].clone() } }
+    m
+}
+fn place_of(t: str, w: str, last: bool) -> Option<u64> { if last { .Some(std.text.rfind(t, w) catch { _ => return .None }) } else { .Some(std.text.find(t, w) catch { _ => return .None }) } }
+fn num_up(v: Json, k: str) -> f64 { std.num.max(v.num(k, 0.0), 0.0f64) }
+fn stem_of(p: str) -> str {
+    let n = last_of(p)
+    if place_of(n, ".", true) is .Some(i) { n[0..i].clone() } else { n }
+}
+struct Heap { recs: Vec<Rec>, at: Map<str, u64> }
+fn Heap.put(mut h: Heap, key: str, move r: Rec) {
+    if h.at.get_cloned_str(key) is .Some(i) { h.recs[i] = move r } else {
+        h.at.insert(key.clone(), h.recs.len())
+        h.recs.push(move r)
+    }
+}
+fn when(t: str) -> f64 { if when_of(t) is .Some(n) { n.to_f64() } else { 0.0 } }
+/// A session resumed or forked has copies of the same lines in several files: each has a name, and counts once.
+fn of_claude(t: str, file: str, mut h: Heap) {
+    for l in std.text.lines(t) {
+        if !std.text.contains(l, "\"usage\"") || !std.text.contains(l, "\"assistant\"") { continue }
+        let v = Json.parse(l)
+        let m = v.of("message")
+        let u = m.of("usage")
+        if v.text("type") != "assistant" || m.text("model") == "<synthetic>" { continue }
+        if u is .Map(_) {} else { continue }
+        let ts = when(v.text("timestamp"))
+        if ts == 0.0 { continue }
+        let cw = num_up(u, "cache_creation_input_tokens")
+        let cw1 = std.num.min(cw, num_up(u.of("cache_creation"), "ephemeral_1h_input_tokens"))
+        let key = "c:${m.text("id")}:${v.text("requestId")}"
+        if m.text("id") == "" { key = "${key}:${file}:${ts}" }
+        h.put(key, Rec { ts, who: "claude", session: if v.text("sessionId") == "" { stem_of(file) } else { v.text("sessionId") }, model: priced_name(m.text("model")), input: num_up(u, "input_tokens"), read: num_up(u, "cache_read_input_tokens"), cw5: cw - cw1, cw1, output: num_up(u, "output_tokens"), own: -1.0 })
+    }
+}
+/// Codex writes running totals: each event adds what they grew by. Cached tokens are inside its input_tokens.
+fn of_codex(t: str, file: str, mut h: Heap) {
+    let model = "unknown"
+    let session = ""
+    let prev: Json = .Null
+    for l in std.text.lines(t) {
+        if !std.text.contains(l, "token_count") && !std.text.contains(l, "turn_context") && !std.text.contains(l, "session_meta") { continue }
+        let v = Json.parse(l)
+        let p = v.of("payload")
+        match v.text("type") {
+            "session_meta" => {
+                if p.text("id") != "" { session = p.text("id") }
+                continue
+            }
+            "turn_context" => {
+                let m = if p.text("model") != "" { p.text("model") } else { p.of("collaboration_mode").of("settings").text("model") }
+                if m != "" { model = priced_name(m) }
+                continue
+            }
+            _ => if p.text("type") != "token_count" { continue },
+        }
+        let all = p.of("info").of("total_token_usage")
+        if all is .Map(_) {} else { continue }
+        // Totals that went down start again from this event's own call.
+        let grown = !prev.is_null() && num_up(all, "total_tokens") >= num_up(prev, "total_tokens")
+        let own = p.of("info").of("last_token_usage")
+        if own is .Map(_) {} else { own = all.clone() }
+        let d: Vec<f64> = []
+        for k in ["input_tokens", "output_tokens", "cached_input_tokens", "cache_write_input_tokens"] { d.push(if grown { num_up(all, k) - num_up(prev, k) } else { num_up(own, k) }) }
+        prev = all.clone()
+        let ts = when(v.text("timestamp"))
+        if ts == 0.0 || d[0] == 0.0 && d[1] == 0.0 { continue }
+        h.put("x:${v.text("timestamp")}:${num_up(all, "total_tokens")}:${num_up(all, "input_tokens")}", Rec { ts, who: "codex", session: if session == "" { stem_of(file) } else { session.clone() }, model: model.clone(), input: std.num.max(d[0] - d[2] - d[3], 0.0f64), read: d[2], cw5: d[3], cw1: 0.0, output: d[1], own: -1.0 })
+    }
+}
+fn of_agy(t: str, file: str, mut h: Heap) {
+    let p = std.text.split(file, "/")
+    let session = if p.len() > 4 { p[p.len() - 4].clone() } else { file.clone() }
+    for l in std.text.lines(t) {
+        if !std.text.contains(l, "\"input_tokens\"") { continue }
+        let v = Json.parse(l)
+        let ts = when(v.text("created_at"))
+        if ts == 0.0 || v.text("model") == "" { continue }
+        h.put("a:${session}:${v.of("step_index").write()}", Rec { ts, who: "antigravity", session: session.clone(), model: priced_name(v.text("model")), input: num_up(v, "input_tokens"), read: num_up(v, "cache_read_tokens"), cw5: 0.0, cw1: 0.0, output: num_up(v, "output_tokens"), own: -1.0 })
+    }
+}
+/// OpenCode's database: 1.x keeps messages in `message`, 2.x in `session_message`, with copies of the older ones.
+fn of_opencode(file: str, since: f64, mut h: Heap) needs { std.sys.Fs } {
+    let db = bsqlite.Database.open(file) catch { _ => return }
+    for t in ["message", "session_message"] {
+        let rows = db.query("SELECT session_id, data FROM ${t} WHERE time_created >= ${since.to_i64()}") catch { _ => continue }
+        for i in 0..rows.len() {
+            let session = if rows.cell(i, 0) is .Some(.Text(s)) { std.text.from_utf8_lossy(s) } else { "" }
+            let d = Json.parse(if rows.cell(i, 1) is .Some(.Text(s)) { std.text.from_utf8_lossy(s) } else { "" })
+            let k = d.of("tokens")
+            let (input, read, cw5, output) = (num_up(k, "input"), num_up(k.of("cache"), "read"), num_up(k.of("cache"), "write"), num_up(k, "output") + num_up(k, "reasoning"))
+            let ts = d.of("time").num("created", 0.0)
+            if ts == 0.0 || input + read + cw5 + output == 0.0 { continue }
+            let m = d.of("model")
+            let model = if m.text("id") != "" { m.text("id") } else { d.text("modelID") }
+            let by = if m.text("providerID") != "" { m.text("providerID") } else { d.text("providerID") }
+            // A cost of 0 is real for OpenCode's own free models; elsewhere it means a subscription or no known price.
+            let cost = d.num("cost", -1.0)
+            h.put("o:${ts}:${input}:${read}:${output}", Rec { ts, who: "opencode", session, model: if model == "" { "unknown" } else { model }, input, read, cw5, cw1: 0.0, output, own: if cost > 0.0 || cost == 0.0 && by == "opencode" { cost } else { -1.0 } })
+        }
+    }
+    bsqlite.Database.close(move db)
+}
+fn untabbed(t: str) -> str { std.text.replace(std.text.replace(t, "\t", " "), "\n", " ") }
+fn Rec.line(r: Rec) -> str {
+    "${r.ts}\t${r.who}\t${untabbed(r.session)}\t${untabbed(r.model)}\t${r.input}\t${r.read}\t${r.cw5}\t${r.cw1}\t${r.output}\t${r.own}\n"
+}
+fn rec_of(l: str) -> Option<Rec> {
+    let c = std.text.split(l, "\t")
+    if c.len() != 10 { return .None }
+    .Some(Rec { ts: num_of(c[0]), who: c[1].clone(), session: c[2].clone(), model: c[3].clone(), input: num_of(c[4]), read: num_of(c[5]), cw5: num_of(c[6]), cw1: num_of(c[7]), output: num_of(c[8]), own: num_of(c[9]) })
+}
+
+// ── One view of it ──
+/// Year, month, day, hour, minute, second, and the day of the week (0: Sunday), here.
+pub fn here(ms: f64) -> [i32; 7] needs { FrameSys } {
+    let o: [i32; 7] = [0, 0, 0, 0, 0, 0, 0]
+    FrameSys.local(std.f64.floor(ms / 1000.0).to_i64(), mut o)
+    o
+}
+pub fn day_start(ms: f64) -> f64 needs { FrameSys } {
+    let t = here(ms)
+    let s = std.f64.floor(ms / 1000.0) - (t[3] * 3600 + t[4] * 60 + t[5]).to_f64()
+    // A change of the clock that day moves it by an hour.
+    let u = here(s * 1000.0)
+    (if u[3] == 0 { s } else if u[3] > 12 { s + ((24 - u[3]) * 3600).to_f64() } else { s - (u[3] * 3600).to_f64() }) * 1000.0
+}
+pub fn two_digits(n: i32) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+fn day_word(t: [i32; 7]) -> str {
+    "${t[0]}-${two_digits(t[1])}-${two_digits(t[2])}"
+}
+struct Sum { key: str, who: str, tokens: f64, cost: f64, sessions: Map<str, bool>, priced: bool }
+fn summed(mut l: Vec<Sum>, key: str, who: str, tokens: f64, cost: f64, session: str, priced: bool) {
+    for i in 0..l.len() { if l[i].key == key && l[i].who == who {
+        l[i].tokens += tokens
+        l[i].cost += cost
+        l[i].sessions.insert(session.clone(), true)
+        return
+    } }
+    let s: Map<str, bool> = Map.new()
+    s.insert(session.clone(), true)
+    l.push(Sum { key: key.clone(), who: who.clone(), tokens, cost, sessions: move s, priced })
+}
+fn summarize(recs: Vec<Rec>, range: str, env: str, who: str, live: Obj, now: f64) -> Obj needs { FrameSys } {
+    let hourly = range == "24h"
+    let days = if hourly { 1.0f64 } else { std.num.max(1.0f64, std.num.min(num_of(range), 90.0f64)) }
+    let from = if hourly { now - A_DAY } else { day_start(now) - (days - 1.0) * A_DAY }
+    let step = if hourly { 3600000.0f64 } else { A_DAY }
+    let first = if hourly { std.f64.floor(from / step) * step } else { from }
+    let marks: Vec<(f64, str, Vec<(str, f64, f64)>)> = []
+    let t = first
+    while t <= now {
+        marks.push((t, if hourly { "" } else { day_word(here(t)) }, []))
+        t += step
+    }
+    let tot: Vec<f64> = Vec.filled(11, 0.0f64)
+    let ids: Map<str, bool> = Map.new()
+    let provs: Vec<Sum> = []
+    let models: Vec<Sum> = []
+    let dates: Vec<Sum> = []
+    let un: Vec<Json> = []
+    let known: Map<str, u64> = Map.new()
+    let prices: Vec<Option<Price>> = []
+    for r in recs {
+        if r.ts < from || r.ts > now || env != "all" && env != "local" || who != "all" && who != r.who { continue }
+        let tokens = r.input + r.read + r.cw5 + r.cw1 + r.output
+        let at = known.get_cloned_str(r.model) ?? {
+            prices.push(price_of(live, r.model))
+            known.insert(r.model.clone(), prices.len() - 1)
+            prices.len() - 1
+        }
+        let c = r.cost(prices[at])
+        let p = c ?? [0.0, 0.0, 0.0, 0.0, 0.0]
+        let cost = p[0] + p[1] + p[2] + p[3]
+        if c is .None {
+            let there = false
+            for u in un { if u.words() == r.model { there = true } }
+            if !there { un.push(js(r.model)) }
+        }
+        let add_: [f64; 11] = [tokens, r.input, r.read, r.cw5 + r.cw1, r.output, cost, p[0], p[1], p[2], p[3], p[4]]
+        for i in 0..11 { tot[i] = tot[i] + add_[i] }
+        let sid = "${r.who}:${r.session}"
+        ids.insert(sid.clone(), true)
+        let day = day_word(here(r.ts))
+        summed(mut provs, r.who, r.who, tokens, cost, sid, true)
+        summed(mut dates, day, "", tokens, cost, sid, true)
+        summed(mut models, r.model, r.who, tokens, cost, "", c is .Some(_))
+        let b: Option<u64> = .None
+        if hourly { b = .Some(((r.ts - first) / step).to_u64()) } else { for i in 0..marks.len() { if marks[i].1 == day { b = .Some(i) } } }
+        if b is .Some(i) { if i < marks.len() {
+            let there = false
+            for q in 0..marks[i].2.len() { if marks[i].2[q].0 == r.who {
+                marks[i].2[q].1 += tokens
+                marks[i].2[q].2 += cost
+                there = true
+            } }
+            if !there { marks[i].2.push((r.who.clone(), tokens, cost)) }
+        } }
+    }
+    provs.sort_by(|a, b| if a.cost != b.cost { if a.cost > b.cost { Ordering.Less } else { Ordering.Greater } } else if a.tokens > b.tokens { Ordering.Less } else if a.tokens < b.tokens { Ordering.Greater } else { Ordering.Equal })
+    dates.sort_by(|a, b| if a.key == b.key { Ordering.Equal } else if a.key > b.key { Ordering.Less } else { Ordering.Greater })
+    let o = Obj.new()
+    o.set("hourly", .Bool(hourly))
+    let tt = Obj.new()
+    let names = std.text.split("tokens input cacheRead cacheWrite output cost costInput costCacheRead costCacheWrite costOutput savings", " ")
+    for i in 0..11 { tt.set(names[i], jn(tot[i])) }
+    tt.set("sessions", jn(ids.len().to_f64()))
+    o.set("totals", .Map(tt))
+    for g in 0..3 {
+        let l: Vec<Json> = []
+        for s in if g == 0 { provs } else if g == 1 { models } else { dates } {
+            let j = Obj.new()
+            j.set(if g == 0 { "id" } else if g == 1 { "model" } else { "day" }, js(s.key))
+            if g == 1 {
+                j.set("provider", js(s.who))
+                j.set("priced", .Bool(s.priced))
+            }
+            j.set("tokens", jn(s.tokens))
+            j.set("cost", jn(std.f64.floor(s.cost * 1000000.0 + 0.5) / 1000000.0))
+            j.set("sessions", jn(s.sessions.len().to_f64()))
+            l.push(.Map(j))
+        }
+        o.set(if g == 0 { "providers" } else if g == 1 { "models" } else { "days" }, .List(l))
+    }
+    let l: Vec<Json> = []
+    for m in marks {
+        let j = Obj.new()
+        j.set("t", jn(m.0))
+        let by = Obj.new()
+        for q in m.2 {
+            let x = Obj.new()
+            x.set("tokens", jn(q.1))
+            x.set("cost", jn(q.2))
+            by.set(q.0, .Map(x))
+        }
+        j.set("byProvider", .Map(by))
+        l.push(.Map(j))
+    }
+    o.set("buckets", .List(l))
+    o.set("unpriced", .List(un))
+    o
+}
+/// `list`: a file with the transcripts, a kind and a path in each line. Without one, what was read before is used.
+pub fn usage_scan(home: str, list: str, range: str, env: str, who: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, FrameSys } {
+    let now = (std.sys.Clock.wall().ns / 1_000_000).to_f64()
+    take_prices(home, now)
+    let kept = "${home}/usage-records"
+    let recs: Vec<Rec> = []
+    let since = now - 91.0 * A_DAY
+    if list != "" {
+        let h = Heap { recs: [], at: Map.new() }
+        let l = std.sys.Fs.read_text(list) catch { _ => "" }
+        for x in std.text.split(l, "\n") {
+            let c = std.text.split(x, "\t")
+            if c.len() != 2 { continue }
+            if c[0] == "opencode" {
+                of_opencode(c[1], since, mut h)
+                continue
+            }
+            let b = std.sys.Fs.read(c[1]) catch { _ => continue }
+            let t = std.text.from_utf8_lossy(b)
+            match c[0] { "claude" => of_claude(t, c[1], mut h), "codex" => of_codex(t, c[1], mut h), _ => of_agy(t, c[1], mut h) }
+        }
+        let out = ""
+        for r in h.recs { if r.ts >= since {
+            out.push(r.line())
+            recs.push(r.clone())
+        } }
+        let _ = private_text(kept, out)
+    } else {
+        let t = std.sys.Fs.read_text(kept) catch { _ => "" }
+        for x in std.text.lines(t) { if rec_of(x) is .Some(r) { recs.push(r) } }
+    }
+    let p = Json.parse(std.sys.Fs.read_text("${home}/model-prices.json") catch { _ => "" })
+    let live = p.of("prices").obj()
+    let o = summarize(recs, range, env, who, live, now)
+    let q = Obj.new()
+    q.set("source", js(if live.keys.len() > 0 { "LiteLLM" } else { "built-in" }))
+    q.set("at", jn(p.num("fetchedAt", 0.0)))
+    o.set("pricing", .Map(q))
+    std.sys.Stdio.write_out(Json.Map(o).write()) catch { _ => {} }
+}
+test "tokens are read and priced" {
+    let h = Heap { recs: [], at: Map.new() }
+    let l = "{\"type\":\"assistant\",\"sessionId\":\"s1\",\"requestId\":\"r\",\"timestamp\":\"2026-12-10T10:00:00Z\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-5[1m]\",\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":1000,\"cache_creation_input_tokens\":300,\"output_tokens\":50,\"cache_creation\":{\"ephemeral_1h_input_tokens\":200}}}}\n"
+    of_claude("${l}${l}", "/a/b.jsonl", mut h)
+    assert h.recs.len() == 1 && h.recs[0].cw5 == 100.0 && h.recs[0].cw1 == 200.0 && h.recs[0].model == "claude-opus-5-5"
+    let c = h.recs[0].cost(built_in("claude-opus-5-5")) ?? [0.0, 0.0, 0.0, 0.0, 0.0]
+    assert std.f64.abs(c[0] - 0.00004) < 1e-12 && std.f64.abs(c[2] - 0.0021) < 1e-12 && std.f64.abs(c[3] - 0.001) < 1e-12
+    of_codex("{\"type\":\"session_meta\",\"payload\":{\"id\":\"q\"}}\n{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6-sol-high\"}}\n{\"type\":\"event_msg\",\"timestamp\":\"2026-12-10T10:00:00Z\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":100,\"cached_input_tokens\":40,\"output_tokens\":5,\"total_tokens\":105}}}}\n{\"type\":\"event_msg\",\"timestamp\":\"2026-12-10T10:01:00Z\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":150,\"cached_input_tokens\":60,\"output_tokens\":9,\"total_tokens\":159}}}}\n", "x", mut h)
+    assert h.recs.len() == 3 && h.recs[1].input == 60.0 && h.recs[2].input == 30.0 && h.recs[2].output == 4.0 && h.recs[2].model == "gpt-6-sol"
+    assert priced_name("claude-sonnet-4-5-20250929") == "claude-sonnet-4-5" && built_in("gpt-6.1-sol") is .Some(_) && built_in("claude-opus-9") is .None
+    assert rec_of(std.text.trim_end(h.recs[0].line())) is .Some(_)
+}

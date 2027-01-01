@@ -1,0 +1,108 @@
+//! Ctrl+Tab by last use: while Ctrl is held a list of the workspace's tabs shows, the last used first, and letting go
+//! opens the one it stands on. A quick press goes to the one before without the list.
+namespace terminalvibe
+
+/// Before the list shows.
+const SOON: u64 = 140
+pub struct Turn { pub l: Vec<str>, pub at: u64, pub since: u64, pub shown: bool }
+
+pub fn App.by_use(a: App) -> bool { (a.set.str("tabSwitch") ?? "") == "recent" }
+/// The workspace's tabs, the one in use first, then as they were used.
+fn App.turns(a: App) -> Vec<str> {
+    let w = a.model.now() ?? return []
+    let all: Vec<str> = []
+    for t in a.model.ws[w].tabs() { all.push(t.id.clone()) }
+    let order: Vec<str> = [a.active()]
+    for i in 0..a.recent.len() { order.push(a.recent[a.recent.len() - 1 - i].clone()) }
+    for t in all { order.push(t.clone()) }
+    let out: Vec<str> = []
+    for t in order { if all.contains(t) && !out.contains(t) { out.push(t.clone()) } }
+    out
+}
+pub fn App.used(mut a: App, d: i64) {
+    if a.turning is .None {
+        let l = a.turns()
+        if l.len() < 2 { return }
+        a.untip()
+        a.turning = .Some(Turn { l, at: 0, since: a.now, shown: false })
+    }
+    if a.turning.clone() is .Some(t) {
+        let n = t.l.len().to_i64()
+        t.at = ((t.at.to_i64() + d + n) % n).to_u64()
+        a.turning = .Some(t)
+    }
+    a.all = true
+}
+/// The list goes; `take`: to the tab it stands on.
+pub fn App.turned(mut a: App, take: bool) -> bool {
+    let t = a.turning.clone() ?? return false
+    a.turning = .None
+    a.all = true
+    if take {
+        let to = t.l[t.at].clone()
+        if a.model.now() is .Some(w) { if a.model.ws[w].tab(to) is .Some(_) { a.focus(to) } }
+    }
+    true
+}
+pub fn App.turn_at(mut a: App, n: u64, take: bool) {
+    let t = a.turning.clone() ?? return
+    if n >= t.l.len() || (t.at == n && !take) { return }
+    t.at = n
+    a.turning = .Some(t)
+    a.all = true
+    if take { let _ = a.turned(true) }
+}
+/// Every key is its own while it is there.
+pub fn App.turn_key(mut a: App, k: Press) {
+    match k.key {
+        .Tab => a.used(if k.shift { -1 } else { 1 }),
+        .Down => a.used(1),
+        .Up => a.used(-1),
+        .Escape => { let _ = a.turned(false) }
+        .Enter | .Space => { let _ = a.turned(true) }
+        _ => {}
+    }
+}
+pub fn App.turn_tick(mut a: App) {
+    let t = a.turning.clone() ?? return
+    if t.shown || a.now < t.since + SOON { return }
+    t.shown = true
+    a.turning = .Some(t)
+    a.all = true
+}
+pub fn paint_turn(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos) {
+    let turn = a.turning.clone() ?? return
+    if !turn.shown { return }
+    let w = a.model.now() ?? return
+    let t = a.theme.clone()
+    let k = a.scale
+    let row = a.z(34.0)
+    let many = turn.l.len().to_i32()
+    let n = lo(many, held((a.h - a.z(120.0)) / row, 1, 12))
+    let top = lo(hi(turn.at.to_i32() + 1 - n, 0), many - n)
+    let wide = lo(a.z(380.0), a.w - a.z(24.0))
+    let h = n * row + a.z(12.0)
+    let r = rect((a.w - wide) / 2, (a.h - h) / 2, wide, h)
+    cv.shadow(r, 16.0 * k, 24.0 * k, a.z(8.0), 0.35)
+    cv.round(r, 16.0 * k, t.bg, 1.0, 4.0)
+    cv.frame(r, 16.0 * k, k, mix(t.bg, t.fg, 0.14))
+    add(mut hits, r, .Inside)
+    for i in top..top + n {
+        let id = turn.l[i.to_u64()].clone()
+        let tab = a.model.ws[w].tab(id) ?? continue
+        let b = rect(r.x + a.z(6.0), r.y + a.z(6.0) + (i - top) * row, r.w - a.z(12.0), row)
+        let on = i == turn.at.to_i32()
+        if on { cv.round(b, 10.0 * k, mix(t.bg, t.accent, 0.16), 1.0, 4.0) }
+        add(mut hits, b, .Turn(i.to_u64()))
+        let ix = b.x + a.z(11.0)
+        let s = a.z(15.0)
+        let ink = if on { t.fg } else { t.muted }
+        let run = a.program(id)
+        if run == "" || !logos.put(mut cv, run, ix, b.y + (row - s) / 2, s, ink) { cv.icon(ix.to_f32() + 7.5 * k, b.y.to_f32() + 17.0 * k, if tab.web() { icon("globe-hemisphere-west") } else if !tab.plain() { CHAT } else { icon("terminal-window") }, 15.0 * k, ink, false) }
+        // What tells tabs of one name apart: what runs there, or its folder.
+        let more = if run != "" { run } else { tab.raw.str("cwd") ?? "" }
+        let mw = lo(cv.width(more, REGULAR, 12.0 * k), b.w * 2 / 5)
+        cv.fit(b.x + b.w - a.z(12.0) - mw, b.y + a.z(21.2), mw + 1, more, REGULAR, 12.0 * k, t.dim)
+        cv.fit(ix + a.z(26.0), b.y + a.z(21.6), b.x + b.w - ix - a.z(48.0) - mw, a.veil.label(tab), if on { MEDIUM } else { REGULAR }, 13.0 * k, if on { t.fg } else { t.muted })
+    }
+}

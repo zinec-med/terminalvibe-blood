@@ -1,0 +1,107 @@
+//! The shells behind the terminals.
+namespace terminalvibe
+
+/// A tab's shell. It has to be closed.
+pub linear struct Shell { pub id: str, pub tty: pty.Pty, pub pid: u32, pub fd: i32, pub cols: i32, pub rows: i32 }
+
+const BASHRC: str = "# Interactive tabs load bashrc once; login profiles may source it again.\n[ ! -r ~/.bashrc ] || source ~/.bashrc\n# What a command ended with. PS0 is only used for a line that has one.\nPS0=\"$${PS0-}\"'$${PWD:$$((__terminal_vibe_ran=1)):0}'\n__terminal_vibe_cwd() {\n  local code=$$?\n  local dir=\"$$PWD\"\n  [ -z \"$${__terminal_vibe_ran-}\" ] || printf \"\\e]133;D;%s\\a\" \"$$code\"\n  __terminal_vibe_ran=\n  printf \"\\e]7;file://%s%s\\a\" \"$${HOSTNAME:-localhost}\" \"$${dir// /%20}\"\n  printf \"\\e]133;A\\a\"\n  return \"$$code\"\n}\nif [[ $$(declare -p PROMPT_COMMAND 2>/dev/null) == \"declare -a \"* ]]; then\n  PROMPT_COMMAND=(__terminal_vibe_cwd \"$${PROMPT_COMMAND[@]}\")\nelse\n  PROMPT_COMMAND=\"__terminal_vibe_cwd$${PROMPT_COMMAND:+;$$PROMPT_COMMAND}\"\nfi\n"
+const ZSHENV: str = "[[ ! -r $${ZDOTDIR:-$$HOME}/.zshenv ]] || source \"$${ZDOTDIR:-$$HOME}/.zshenv\"\ntypeset -g __terminal_vibe_zdotdir_set=$${+ZDOTDIR}\ntypeset -g __terminal_vibe_zdotdir=$${ZDOTDIR-}\ncompinit() { unfunction compinit; autoload -Uz compinit; local ZDOTDIR=$$__terminal_vibe_zdotdir; compinit \"$$@\" }\n"
+const ZSHRC: str = "if (( __terminal_vibe_zdotdir_set )); then\n  export ZDOTDIR=$$__terminal_vibe_zdotdir\nelse\n  unset ZDOTDIR\nfi\n[[ $$functions[compinit] != *__terminal_vibe_zdotdir* ]] || { unfunction compinit; autoload -Uz compinit }\nunset __terminal_vibe_zdotdir_set __terminal_vibe_zdotdir\n[[ ! -r $${ZDOTDIR:-$$HOME}/.zshrc ]] || source \"$${ZDOTDIR:-$$HOME}/.zshrc\"\n__terminal_vibe_ran() { typeset -g __terminal_vibe_ran=1 }\n__terminal_vibe_cwd() {\n  local code=$$?\n  [[ -z $${__terminal_vibe_ran-} ]] || printf \"\\e]133;D;%s\\a\" $$code\n  __terminal_vibe_ran=\n  printf \"\\e]7;file://$${HOST:-localhost}$${PWD}\\a\"\n  printf \"\\e]133;A\\a\"\n}\nprecmd_functions=(__terminal_vibe_cwd $$precmd_functions)\npreexec_functions+=(__terminal_vibe_ran)\n"
+const ZPROFILE: str = "[[ ! -r $${__terminal_vibe_zdotdir:-$$HOME}/.zprofile ]] || source \"$${__terminal_vibe_zdotdir:-$$HOME}/.zprofile\"\n"
+
+fn quoted(v: str) -> str { "'${std.text.replace(v, "'", "'\\''")}'" }
+fn bytes_of(s: str) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push_str(s)
+    v
+}
+/// The folder with the files that make shells say where they are. The user's own files are never touched.
+pub fn hooks() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/tv-shell-${std.text.replace(uuid(), "-", "")[0..10]}"
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch { _ => return "" }
+    let own = if std.sys.Env.var("ZDOTDIR") is .Some(z) { "export ZDOTDIR=${quoted(z)}" } else { "unset ZDOTDIR" }
+    let env = "${own}\n${ZSHENV}export ZDOTDIR=${quoted(dir)}\n"
+    std.sys.Fs.write("${dir}/bashrc", bytes_of(BASHRC)) catch { _ => return "" }
+    std.sys.Fs.write("${dir}/.zshenv", bytes_of(env)) catch { _ => return "" }
+    std.sys.Fs.write("${dir}/.zprofile", bytes_of(ZPROFILE)) catch { _ => return "" }
+    std.sys.Fs.write("${dir}/.zshrc", bytes_of(ZSHRC)) catch { _ => return "" }
+    dir
+}
+/// Starts a tab's shell in a folder. None when that fails.
+pub fn start(id: str, cwd: str, shell: str, hooks_: str, wayland: str, cols: i32, rows: i32) -> Option<Shell> needs { pty.PtySys, std.sys.Env, std.sys.Fs } {
+    let usual = std.sys.Env.var_non_empty("SHELL") ?? "/bin/bash"
+    // A saved shell that is gone: the usual one.
+    let sh = if shell.starts_with("/") && (std.sys.Fs.exists(shell) ?? false) { shell.clone() } else { usual }
+    let far = if shell.starts_with("ssh:") && plain_host(shell[4..shell.len()]) { shell[4..shell.len()].clone() } else { "" }
+    let base = if far != "" { "" } else if std.text.ends_with(sh, "/bash") { "bash" } else if std.text.ends_with(sh, "/zsh") { "zsh" } else { "" }
+    let set: Vec<(str, str)> = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "TerminalVibe"), ("TERM_PROGRAM_VERSION", "0.1.0"), ("CLAUDE_CODE_FORCE_SYNC_OUTPUT", "1")]
+    if std.sys.Env.var("CLAUDE_CODE_NO_FLICKER") is .None { set.push(("CLAUDE_CODE_NO_FLICKER", "1")) }
+    set.push(("TERMINALVIBE_PANE_ID", id.clone()))
+    if wayland != "" { set.push(("WAYLAND_DISPLAY", wayland.clone())) }
+    let args: Vec<str> = []
+    if hooks_ != "" && base == "bash" {
+        args.push("--rcfile")
+        args.push("${hooks_}/bashrc")
+    }
+    if hooks_ != "" && base == "zsh" { set.push(("ZDOTDIR", hooks_.clone())) }
+    let unset: Vec<str> = []
+    for k in ["KITTY_WINDOW_ID", "KITTY_PID", "KONSOLE_VERSION", "KONSOLE_DBUS_SESSION", "KONSOLE_DBUS_WINDOW", "KONSOLE_DBUS_SERVICE", "ITERM_SESSION_ID", "ITERM_PROFILE", "WEZTERM_EXECUTABLE", "WEZTERM_PANE", "WEZTERM_UNIX_SOCKET", "GHOSTTY_RESOURCES_DIR", "WT_Session", "WT_SESSION", "WARP_HONOR_PS1", "VSCODE_INJECTION", "TABBY_CONFIG_DIRECTORY", "COLUMNS", "LINES", "CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_PID", "CLAUDE_AGENT_SDK_VERSION", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "T3CODE_THREAD_ID", "TERMINALVIBE_DIR"] { unset.push(k.clone()) }
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let dir = if cwd != "" && (std.sys.Fs.exists(cwd) ?? false) { cwd.clone() } else { home }
+    if far != "" { args = ssh_args(far, id) }
+    let tty = pty.Pty.spawn(if far != "" { "/bin/sh" } else { sh }, args, pty.SpawnOptions { cwd: dir, env: .Overlay { set, unset }, size: pty.WinSize.new(rows.to_u16(), cols.to_u16()) }) catch { _ => return .None }
+    let pid = tty.process_id().raw()
+    let fd = tty.wait_handle().as_raw_fd() ?? -1
+    .Some(Shell { id: id.clone(), tty: move tty, pid, fd, cols, rows })
+}
+/// What its program said since, up to a good deal. False: it has ended.
+pub fn Shell.read(mut s: Shell, mut into: std.bytes.Bytes) -> bool needs { pty.PtySys, std.os.Libc } {
+    for _ in 0..64 {
+        let n = s.tty.read_within(mut into, std.time.millis(0)) catch { _ => return !s.tty.is_eof() }
+        if n == 0 { return !s.tty.is_eof() }
+        if into.len() > 1 << 20 { break }
+    }
+    true
+}
+pub fn Shell.write(mut s: Shell, b: [u8]) needs { pty.PtySys, std.os.Libc } { s.tty.write_all(b) catch { _ => {} } }
+pub fn Shell.size(mut s: Shell, cols: i32, rows: i32) needs { pty.PtySys } {
+    if s.cols == cols && s.rows == rows { return }
+    s.cols = cols
+    s.rows = rows
+    s.tty.resize(pty.WinSize.new(rows.to_u16(), cols.to_u16())) catch { _ => {} }
+}
+pub fn Shell.end(move s: Shell) needs { pty.PtySys, std.os.Libc } {
+    let Shell { tty, .. } = move s
+    let _ = tty.kill_and_close()
+}
+/// The folder a shell is in.
+pub fn folder_of(pid: u32) -> str needs { std.sys.Fs } { std.sys.Fs.read_link("/proc/${pid}/cwd") ?? "" }
+/// What runs in front of a shell; "" when it waits at its prompt.
+pub fn in_front(pid: u32) -> str needs { std.sys.Fs } {
+    let st = std.sys.Fs.read_text("/proc/${pid}/stat") catch { _ => return "" }
+    // After the name in brackets: state, parent, group, session, terminal, and who is in front.
+    let e: u64 = st.len()
+    while e > 0 && st.byte(e - 1) != ')' { e -= 1 }
+    if e + 1 >= st.len() { return "" }
+    let rest = st[e + 1..st.len()].clone()
+    let p = std.text.split(rest, " ")
+    if p.len() < 6 || p[5] == "${pid}" || p[5] == "-1" { return "" }
+    let n = std.sys.Fs.read_text("/proc/${p[5]}/comm") catch { _ => return "" }
+    n.trim().clone()
+}
+
+/// The shells this computer offers, each once.
+pub fn local_shells() -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let seen: Vec<str> = ["nologin", "false", "git-shell", "tmux", "screen", "rbash", "systemd-home-fallback-shell"]
+    let all = std.sys.Fs.read_text("/etc/shells") ?? ""
+    for l in std.text.split(all, "\n") {
+        let c = l.trim()
+        if !c.starts_with("/") { continue }
+        let n = last_of(c)
+        if seen.contains(n) || !(std.sys.Fs.exists(c) ?? false) { continue }
+        seen.push(n)
+        out.push(c.clone())
+    }
+    out
+}

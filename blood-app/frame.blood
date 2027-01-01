@@ -1,0 +1,148 @@
+//! The window: the app's own, with nothing of a toolkit in between (native/window.c).
+namespace terminalvibe
+
+pub extern service FrameSys {
+    /// The window, `w` by `h`. 1: it is there. Its size in pixels and how large things are drawn come back.
+    fn make(w: i32, h: i32, least_w: i32, least_h: i32, mut out_w: i32, mut out_h: i32, mut out_scale: f32) -> i32 = "tv_win_open"
+    /// Until something happens in the window or on one of `fds`, at most `ms` long.
+    fn wait(fds: [i32], ms: i32) = "tv_win_wait"
+    /// What happened next: 0 when nothing did.
+    fn next(mut what: [i32], mut said: [u8], mut size: u64) -> i32 = "tv_win_next"
+    /// Puts a picture into the window.
+    fn show(px: [u32], w: i32, h: i32) -> i32 = "tv_win_show"
+    /// The same on its way from an old one: `f` of 256 parts there, and a window in it that is `s` as large as it will be, or was.
+    fn blend(old: [u32], px: [u32], w: i32, h: i32, f: i32, gx: i32, gy: i32, gw: i32, gh: i32, s: f32, opens: i32) = "tv_win_blend"
+    /// Some of the picture is gone from the window.
+    fn stale() -> i32 = "tv_win_stale"
+    /// Nobody can see it.
+    fn hidden() -> i32 = "tv_win_hidden"
+    /// Memory that is free goes back to the system.
+    fn rest() = "tv_win_rest"
+    /// Year, month, day, hour, minute, second and day of the week, here, of a time in seconds.
+    fn local(at: i64, mut out: [i32]) = "tv_win_local"
+    fn copy(t: [u8], marked: i32) = "tv_win_copy"
+    fn paste(marked: i32) -> u64 = "tv_win_paste"
+    fn pasted(mut t: [u8]) = "tv_win_pasted"
+    fn maximized() -> i32 = "tv_frame_maximized"
+    fn maximize() = "tv_frame_maximize"
+    fn minimize() = "tv_frame_minimize"
+    /// In front of the others.
+    fn raise() = "tv_frame_raise"
+    /// The taskbar says that something is up.
+    fn attention() = "tv_frame_attention"
+    fn hold() = "tv_frame_hold"
+    fn pull(edge: i32) = "tv_frame_pull"
+    fn icon(px: [u32]) = "tv_frame_icon"
+    fn cursor(n: i32) = "tv_frame_cursor"
+    /// A program with pipes both ways: its number, or -1. `words`: its arguments, each ended by a zero.
+    fn kid(words: [u8], mut to: i32, mut from: i32) -> i32 = "tv_kid_start"
+    fn kid_read(fd: i32, mut b: [u8]) -> i64 = "tv_kid_read"
+    fn kid_write(fd: i32, b: [u8]) -> i64 = "tv_kid_write"
+    fn kid_end(pid: i32, fd: i32, kind: i32) = "tv_kid_end"
+    fn kid_over(pid: i32) -> i32 = "tv_kid_over"
+    /// A piece of a file, and how long the whole is.
+    fn part(path: [u8], at: u64, mut b: [u8], mut whole: u64) -> i64 = "tv_part"
+}
+@derive(Eq, Copy)
+pub enum KeyIn { Tab, Enter, Escape, Backspace, Space, Insert, Delete, Home, End, PageUp, PageDown, Left, Right, Up, Down, F { n: u8 }, Char { ch: u32 } }
+@derive(Eq, Copy)
+pub enum Button { Left, Middle, Right }
+/// One thing that happened in the window.
+pub enum Came { Down(Button, u32), Move, Up, Leave, Wheel(f32, f32), Key(KeyIn), Mods, Text(str), Focus, Blur, Size(i32, i32), Close, Files(Vec<str>), Over(bool) }
+pub struct Happened { pub what: Came, pub x: i32, pub y: i32, pub ctrl: bool, pub shift: bool, pub alt: bool, pub meta: bool }
+
+fn key_in(n: u32) -> KeyIn {
+    if n < 0x110000 { return .Char { ch: n } }
+    match n - 0x110000 {
+        1 => .Tab, 2 => .Enter, 3 => .Escape, 4 => .Backspace, 5 => .Space, 6 => .Insert, 7 => .Delete, 8 => .Home, 9 => .End, 10 => .PageUp, 11 => .PageDown, 12 => .Left, 13 => .Right, 14 => .Up, 15 => .Down,
+        f => .F { n: (f - 100).to_u8() },
+    }
+}
+pub fn next_of(mut room: Vec<u8>) -> Option<Happened> needs { FrameSys } {
+    let w: [i32; 5] = [0, 0, 0, 0, 0]
+    let n: u64 = 0
+    let k = FrameSys.next(mut w, mut room, mut n)
+    while n > room.len() {
+        room = Vec.filled(n, 0)
+        k = FrameSys.next(mut w, mut room, mut n)
+    }
+    let b = if w[3] == 1 { Button.Left } else if w[3] == 2 { Button.Middle } else { Button.Right }
+    let text = if k == 8 || k == 13 { std.text.from_utf8_lossy(room[0..n]) } else { "" }
+    let what: Came = match k {
+        0 => return .None,
+        1 => .Down(b, w[4].to_u32()),
+        2 => .Move,
+        3 => .Up,
+        4 => .Leave,
+        5 => .Wheel(w[4].to_f32(), w[3].to_f32()),
+        6 => .Key(key_in(w[3].to_u32())),
+        7 => .Mods,
+        8 => .Text(text),
+        9 => .Focus,
+        10 => .Blur,
+        11 => .Size(w[3], w[4]),
+        12 => .Close,
+        13 => {
+            let l: Vec<str> = []
+            for p in std.text.split(text, "\n") { if p != "" { l.push(p.clone()) } }
+            .Files(l)
+        }
+        _ => .Over(w[3] == 1),
+    }
+    .Some(Happened { what, x: w[0], y: w[1], ctrl: w[2] & 1 != 0, shift: w[2] & 2 != 0, alt: w[2] & 4 != 0, meta: w[2] & 8 != 0 })
+}
+pub fn clipboard(marked: bool) -> str needs { FrameSys } {
+    let n = FrameSys.paste(if marked { 1 } else { 0 })
+    let b: Vec<u8> = Vec.filled(n, 0)
+    FrameSys.pasted(mut b)
+    std.text.from_utf8_lossy(b)
+}
+fn logo_at(x: f32, y: f32) -> (f32, f32) { (8.0 + (x - 30.0) * 0.109, 16.0 + (y - 55.0) * 0.109) }
+/// The app's picture in the taskbar.
+pub fn show_icon() needs { FrameSys } {
+    let cv = Canvas.new(64, 64)
+    cv.fill(cv.whole(), 0x0d1017)
+    cv.poly([logo_at(35.0, 60.0), logo_at(315.0, 200.0), logo_at(35.0, 340.0), logo_at(35.0, 260.0), logo_at(155.0, 200.0), logo_at(35.0, 140.0)], 0xffffff)
+    for y in [60.0f32, 260.0] { cv.poly([logo_at(228.0, y), logo_at(465.0, y), logo_at(465.0, y + 80.0), logo_at(228.0, y + 80.0)], 0xffffff) }
+    let out: Vec<u32> = [64, 64]
+    for c in cv.px { out.push(c | 0xff000000) }
+    FrameSys.icon(out)
+}
+/// What the mouse looks like where it is.
+pub fn App.pointed(a: App, cv: Canvas) -> i32 {
+    let modal = a.menu is .Some(_) || a.dialog is .Some(_)
+    match a.drag {
+        .None => {
+            let e = if modal { 0 } else { a.rim(a.mx, a.my) }
+            if e != 0 { return match e { 1 => 12, 2 => 13, 4 => 14, 5 => 15, 6 => 16, 8 => 17, 9 => 18, _ => 19 } }
+        }
+        .Edge(_) => return 3,
+        .Sash(i) => return if i < a.sashes.len() && a.sashes[i].row { 3 } else { 4 },
+        .Tab(_, true) | .Lane(_, _, true) | .Side(_, _, true) | .Grip(_, 0, _, _, _) => return 6,
+        .Grip(_, d, _, _, _) => return of_grip(d),
+        .Word | .Select(_) => return 2,
+        .Chat(_, 1) => return 2,
+        .Window | .Frame(_) | .Thumb(_, _) => return 0,
+        _ => {}
+    }
+    match a.hover {
+        .Edge => 3,
+        .Sash(i) => if i < a.sashes.len() && a.sashes[i].row { 3 } else { 4 },
+        .Grip(_, 0) => 5,
+        .Grip(_, d) => of_grip(d),
+        .Term(_) => if a.address_here() is .Some(_) { 1 } else { 2 },
+        .Sheet(p) | .Ask(p) => if on_text(a, cv) { 2 } else if p == 0 { 0 } else { 1 },
+        .Chat(t, on) => a.chat_cursor(t, on),
+        .Shelf(.Edge) => if a.shelf_low() { 4 } else { 3 },
+        .Shelf(.Body) => 0,
+        .Shelf(.Find) => 2,
+        .Inside => if on_text(a, cv) { 2 } else { 0 },
+        .Toast(_, 0) | .None | .Title | .Bar(_) | .Outside | .Thumb(_) => 0,
+        _ => 1,
+    }
+}
+fn on_text(a: App, cv: Canvas) -> bool {
+    for r in cv.typed { if r.has(a.mx, a.my) { return true } }
+    false
+}
+fn of_grip(d: i32) -> i32 { match d { 1 | 2 => 7, 4 | 8 => 8, 5 | 10 => 9, _ => 10 } }

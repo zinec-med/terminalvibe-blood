@@ -1,0 +1,265 @@
+//! Profiles: each has its own workspaces and settings. Choosing one puts the window's tabs away and opens the other's.
+namespace terminalvibe
+
+const BOX: u32 = 100
+const MORE: u32 = 1000
+/// The picture of a profile without one: 5 × 5, the same on both sides, always the same for a name.
+fn dots(seed: str) -> (u32, [bool; 15]) {
+    let colours: [u32; 12] = [0x5b9cf6, 0xe5559f, 0xe85a3c, 0x34c789, 0xebb038, 0x9d74f7, 0x36bfd4, 0xf0843c, 0x84cc3b, 0xf05d7b, 0x6f7cf7, 0x2ec4b6]
+    let h: u32 = 2166136261
+    for c in std.text.chars(seed) { h = (h ^ c).wrapping_mul(16777619) }
+    let (c, h1) = chance(h)
+    h = h1
+    let b: [bool; 15] = [false; 15]
+    for _ in 0..16 {
+        let count: u32 = 0
+        let rows: u32 = 0
+        let cols: [bool; 3] = [false; 3]
+        for y in 0..5 {
+            let lit = false
+            for x in 0..3 {
+                let (v, n) = chance(h)
+                h = n
+                b[y * 3 + x] = v < 0.5
+                if v < 0.5 {
+                    lit = true
+                    count += if x == 2 { 1 } else { 2 }
+                    cols[x] = true
+                }
+            }
+            if lit { rows += 1 }
+        }
+        let many: u32 = 0
+        for x in cols { if x { many += 1 } }
+        if count >= 9 && count <= 17 && rows >= 4 && many > 1 { break }
+    }
+    (colours[(c * 12.0).to_u64()], b)
+}
+fn chance(was: u32) -> (f64, u32) {
+    let h = was.wrapping_add(0x6d2b79f5)
+    let t = (h ^ h >> 15).wrapping_mul(1 | h)
+    t = t.wrapping_add((t ^ t >> 7).wrapping_mul(61 | t)) ^ t
+    ((t ^ t >> 14).to_f64() / 4294967296.0, h)
+}
+fn App.who(a: App) -> Vec<Json> { a.profiles.of("profiles").items() }
+fn App.who_save(mut a: App, move l: Vec<Json>) {
+    a.profiles.set("profiles", .List(l))
+    a.chores.push(("", "profiles"))
+    a.all = true
+}
+pub fn App.open_profiles(mut a: App) {
+    a.menu = .None
+    a.dialog = .None
+    a.untip()
+    if a.who().len() == 0 { a.profiles = Json.parse("{\"active\":\"default\",\"default\":\"default\",\"profiles\":[{\"id\":\"default\",\"name\":\"Default\",\"avatar\":\"\"}]}") }
+    a.who_top = 0
+    a.who_sel = 0
+    let l = a.who()
+    for i in 0..l.len() { if l[i].text("id") == a.profiles.text("active") { a.who_sel = i } }
+    a.sheet = .Profiles
+    a.all = true
+}
+fn App.who_pick(mut a: App, n: u64) {
+    a.who_sel = n
+    let l = a.who()
+    if n < l.len() {
+        a.sheet = .None
+        a.chores.push((l[n].text("id"), "profile"))
+    } else { a.ask(Dialog.line("Profile name", "", .Sheet("new", "")).with_face(js(""))) }
+}
+pub fn App.who_menu(mut a: App, n: u64) {
+    let l = a.who()
+    if n >= l.len() { return }
+    let id = l[n].text("id")
+    let out: Vec<Item> = [item(icon("pencil-simple"), "Edit profile", .Sheet("edit", id.clone()))]
+    if id != a.profiles.text("default") { out.push(item(icon("star"), "Set as default profile", .Sheet("default", id.clone()))) }
+    if l[n].text("avatar") != "" { out.push(item(icon("image"), "Remove picture", .Sheet("bare", id.clone()))) }
+    let d = item(icon("trash"), "Delete profile", .Sheet("ask", id)).bad()
+    d.off = l.len() < 2
+    out.push(move d)
+    a.open_items(move out)
+}
+fn App.who_click(mut a: App, p: u32) {
+    if p >= MORE {
+        a.who_sel = (p - MORE).to_u64()
+        a.who_menu(a.who_sel)
+    } else if p >= BOX { a.who_pick((p - BOX).to_u64()) }
+}
+fn App.who_key(mut a: App, k: Press) {
+    let n = a.who().len() + 1
+    match k.key {
+        .Right => a.who_sel = (a.who_sel + 1) % n,
+        .Left => a.who_sel = (a.who_sel + n - 1) % n,
+        .Down => a.who_sel = (a.who_sel + a.who_cols) % n,
+        .Up => a.who_sel = (a.who_sel + n * a.who_cols - a.who_cols) % n,
+        .Enter | .Space => a.who_pick(a.who_sel),
+        _ => {}
+    }
+}
+fn changed_in(l: Vec<Json>, id: str, key: str, v: str) -> Vec<Json> {
+    let out: Vec<Json> = []
+    for p in l {
+        let x = p.clone()
+        if x.text("id") == id { x.set(key, js(v)) }
+        out.push(move x)
+    }
+    out
+}
+/// What its menu or its question said.
+pub fn App.who_did(mut a: App, what: str, id: str, said: str, pic: str) needs { std.sys.Random } {
+    let l = a.who()
+    let name = ""
+    let face = ""
+    for p in l { if p.text("id") == id {
+        name = p.text("name")
+        face = p.text("avatar")
+    } }
+    match what {
+        "edit" => a.ask(Dialog.line("Edit profile", name, .Sheet("name", id.clone())).with_face(js(face))),
+        "name" => a.who_save(changed_in(changed_in(l, id, "name", cut_to(said, 40)), id, "avatar", pic)),
+        "bare" => a.who_save(changed_in(l, id, "avatar", "")),
+        "default" => {
+            a.profiles.set("default", js(id))
+            a.who_save(l)
+        }
+        "ask" => a.ask(Dialog { label: "Delete profile \"${name}\"?", ready: true, act: .Sheet("delete", id.clone()) }),
+        "delete" => if l.len() > 1 {
+            l.retain({ p => p.text("id") != id })
+            let first = l[0].text("id")
+            if a.profiles.text("default") == id { a.profiles.set("default", js(first)) }
+            let here = a.profiles.text("active") == id
+            a.who_save(l)
+            a.chores.push((id.clone(), "profile-drop"))
+            a.who_sel = 0
+            if here {
+                a.sheet = .None
+                a.chores.push((first, "profile-gone"))
+            }
+        },
+        "new" => {
+            let fresh = uuid()
+            let o = Obj.new()
+            o.set("id", js(fresh))
+            o.set("name", js(if said.trim() == "" { "Profile" } else { cut_to(said, 40) }))
+            o.set("avatar", js(pic))
+            l.push(.Map(o))
+            a.who_save(l)
+            a.sheet = .None
+            a.chores.push((fresh, "profile"))
+        }
+        _ => {}
+    }
+}
+pub fn paint_profiles(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>) {
+    let t = a.theme.clone()
+    let k = a.scale
+    let one = hi(a.z(1.0), 1)
+    let part_on = if a.hover is .Sheet(p) { p.to_i64() } else { -1 }
+    let all = rect(0, 0, a.w, a.h)
+    cv.fill(all, t.bg)
+    add(mut hits, all, .Sheet(0))
+    add(mut hits, rect(0, 0, a.w, a.z(TITLE)), .Title)
+    let list = a.who()
+    let n = list.len().to_i32() + 1
+    let bw = a.z(156.0)
+    let bh = a.z(158.0)
+    let gap = a.z(12.0)
+    let cols = lo(hi((a.w * 4 / 5 + gap) / (bw + gap), 1), n)
+    a.who_cols = cols.to_u64()
+    let rows = (n + cols - 1) / cols
+    let tall = a.z(26.0) + a.z(24.0) + rows * bh + (rows - 1) * gap
+    a.who_tall = hi(tall + a.z(48.0) - a.h, 0)
+    a.who_top = held(a.who_top, 0, a.who_tall)
+    let was = cv.clip
+    cv.clip = all.cut(was)
+    let y = if a.who_tall > 0 { a.z(24.0) - a.who_top } else { (a.h - tall) / 2 }
+    let head = "Choose a profile"
+    cv.text((a.w - cv.width(head, SEMIBOLD, 18.0 * k)) / 2, y + a.z(19.4), head, SEMIBOLD, 18.0 * k, t.fg)
+    y += a.z(50.0)
+    for i in 0..n {
+        let row = i / cols
+        let col = i % cols
+        let here = if row == rows - 1 { n - row * cols } else { cols }
+        let x = (a.w - here * bw - (here - 1) * gap) / 2 + col * (bw + gap)
+        let b = rect(x, y + row * (bh + gap), bw, bh)
+        let known = i < n - 1
+        let who = if known { list[i.to_u64()].clone() } else { Json.Null }
+        let id = who.text("id")
+        let part = BOX + i.to_u32()
+        let over_dots = part_on == (MORE + i.to_u32()).to_i64()
+        let hot = part_on == part.to_i64() || over_dots
+        let sel = a.who_sel == i.to_u64()
+        if sel {
+            cv.round(b.inset(-a.z(4.0)), 23.0 * k, mix(t.bg, t.accent, 0.6), 1.0, 4.0)
+            cv.round(b.inset(-a.z(2.0)), 21.0 * k, t.bg, 1.0, 4.0)
+        }
+        if hot { cv.round(b, 19.0 * k, t.hover, 1.0, 4.0) } else if known { cv.round(b, 19.0 * k, t.sidebar, 1.0, 4.0) }
+        if known && id == a.profiles.text("active") { cv.frame(b, 19.0 * k, k, t.accent) } else if hot { cv.frame(b, 19.0 * k, k, t.muted) }
+        add(mut hits, b.cut(cv.clip), .Sheet(part))
+        let c = rect(b.x + (bw - a.z(64.0)) / 2, b.y + a.z(25.0), a.z(64.0), a.z(64.0))
+        let label = if known { who.text("name") } else { "New profile" }
+        if !known {
+            cv.ring(c, k, t.border)
+            cv.icon(c.x.to_f32() + 32.0 * k, c.y.to_f32() + 32.0 * k, PLUS, 28.0 * k, if hot { t.fg } else { t.muted }, false)
+        } else if !cv.shown(c, who.of("avatar"), c.w.to_f32() / 2.0, 2.0) {
+            cv.round(c, 32.0 * k, if hot { mix(t.bg, t.fg, 0.16) } else { t.surface }, 1.0, 2.0)
+            let (colour, bits) = dots(if id != "" { id } else { label })
+            let q = hi(a.z(7.0), 1)
+            let x0 = c.x + (c.w - 5 * q) / 2
+            let y0 = c.y + (c.h - 5 * q) / 2
+            for j in 0..15 { if bits[j] {
+                let dx = (j % 3).to_i32()
+                let dy = (j / 3).to_i32()
+                cv.fill(rect(x0 + dx * q, y0 + dy * q, q, q), colour)
+                cv.fill(rect(x0 + (4 - dx) * q, y0 + dy * q, q, q), colour)
+            } }
+        }
+        let lw = lo(cv.width(label, MEDIUM, 13.0 * k), a.z(132.0))
+        cv.fit(b.x + (bw - lw) / 2, c.y + a.z(90.0), a.z(132.0), label, MEDIUM, 13.0 * k, t.fg)
+        if known && id == a.profiles.text("default") { cv.text(b.x + (bw - cv.width("Default", REGULAR, 12.0 * k)) / 2, c.y + a.z(112.2), "Default", REGULAR, 12.0 * k, t.dim) }
+        if known && (hot || sel) {
+            let m = rect(b.x + bw - a.z(8.0) - a.z(28.0) - one, b.y + a.z(8.0) + one, a.z(28.0), a.z(28.0))
+            if over_dots { cv.round(m, 10.0 * k, mix(t.bg, t.fg, 0.16), 1.0, 4.0) }
+            cv.icon(m.x.to_f32() + 14.0 * k, m.y.to_f32() + 14.0 * k, icon("dots-three-vertical"), 16.0 * k, if over_dots { t.fg } else { t.dim }, false)
+            add(mut hits, m.cut(cv.clip), .Sheet(MORE + i.to_u32()))
+        }
+    }
+    cv.bar(rect(0, a.z(TITLE), a.w - a.z(4.0), a.h - a.z(TITLE)), a.who_top, a.who_tall, k, t.fg)
+    cv.clip = was
+    window_buttons(a, mut cv, mut hits)
+}
+/// Another profile's workspaces and settings; what ran here ends.
+pub fn App.other_profile(mut a: App, id: str) needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    for w in a.model.ws.clone() { for g in w.groups() { for t in g.tabs { a.end_tab(t.id) } } }
+    a.profiles.set("active", js(id))
+    write_text("${a.home}/profiles.json", a.profiles.write())
+    let b = open_app(a.home)
+    a.model = b.model.clone()
+    a.set = b.set.clone()
+    a.state = b.state.clone()
+    a.theme = b.theme.clone()
+    a.side = b.side
+    a.side_w = b.side_w
+    a.side_top = 0
+    a.recent = []
+    a.gone = []
+    a.picked = []
+    a.slid = []
+    a.find = .None
+    a.fresh_type = true
+    a.save_at = 0
+    a.layout()
+    a.all = true
+}
+pub fn write_text(path: str, t: str) -> bool needs { std.sys.Fs } {
+    let v: Vec<u8> = []
+    v.push_str(t)
+    std.sys.Fs.write_atomic(path, v) catch { _ => return false }
+    true
+}
+test "a profile's picture is always the same" {
+    let (a, b) = dots("default")
+    let (c, d) = dots("default")
+    assert a == c
+    for i in 0..15 { assert b[i] == d[i] }
+}

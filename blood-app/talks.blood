@@ -1,0 +1,464 @@
+//! What was said in a chat with Claude Code, read from the transcript it writes. A long one is read piece by piece, and
+//! only its last messages are kept: what is not shown takes no memory.
+namespace terminalvibe
+
+@derive(Eq, Copy)
+pub enum Who { User, Agent, Tool, Thought, Event }
+/// A file that a call changed.
+pub struct Change { pub path: str, pub add: i64, pub del: i64, pub patch: str }
+/// A question the agent asked, and what was said to it.
+pub struct Reply { pub q: str, pub a: Option<str> }
+/// A command left running.
+pub struct Behind { pub command: str, pub about: str, pub status: str, pub task: str, pub file: str, pub began: i64 }
+/// Another agent it started.
+pub struct Helper { pub about: str, pub status: str, pub ms: f64 }
+pub struct Said {
+    pub who: Who, pub text: str = "", pub at: i64 = 0, pub ver: u32 = 0,
+    pub name: str = "", pub sum: str = "", pub detail: str = "", pub out: Option<str> = Option<str>.None, pub files: Vec<Change> = [], pub bad: bool = false,
+    /// "Stopped by you": "tool" or "reply". A message that came while the agent worked.
+    pub broke: str = "", pub steered: bool = false, pub pics: u32 = 0,
+    /// An event's: compact, agent or bg; how it ended; its title; the code it ended with.
+    pub kind: str = "", pub status: str = "", pub title: str = "", pub in_turn: bool = false,
+    pub qa: Vec<Reply> = [], pub bg: Option<Behind> = Option<Behind>.None, pub helper: Option<Helper> = Option<Helper>.None,
+}
+pub fn Said.starts(m: Said) -> bool { m.who is .User || m.who is .Event && !m.in_turn }
+pub struct Talk {
+    pub path: str, pub items: Vec<Said>,
+    /// Items and messages that were let go before the first one kept.
+    pub gone: u64, pub hidden: u64, pub most: u64,
+    /// The context in use, and by which model.
+    pub used: f64, pub model: str,
+    /// Whether all there was has been read.
+    pub whole: bool,
+    at: u64, rest: std.bytes.Bytes, calls: Vec<(str, u64)>, queued: Vec<str>, ended: Vec<str>, tick: u32,
+}
+pub fn Talk.new(path: str, most: u64) -> Talk { Talk { path: path.clone(), items: [], gone: 0, hidden: 0, most, used: 0.0, model: "", whole: false, at: 0, rest: std.bytes.Bytes.new(), calls: [], queued: [], ended: [], tick: 0 } }
+
+// ── Small things ──
+pub fn flat_line(t: str) -> str {
+    let out = ""
+    let gap = false
+    let i: u64 = 0
+    while i < t.len() {
+        let e = i
+        while e < t.len() && !blank(letter_from(t, e)) { e += letter_len(letter_from(t, e)) }
+        if e > i {
+            if gap { out.push(" ") }
+            out.push(t[i..e])
+            gap = true
+        }
+        i = if e < t.len() { e + letter_len(letter_from(t, e)) } else { e }
+    }
+    out
+}
+/// No more letters than that, and a sign that there were more.
+pub fn limited(t: str, n: u64) -> str {
+    if t.len() <= n { return t.clone() }
+    let s = first_letters(t, n)
+    if s.len() == t.len() { s } else { "${first_letters(t, n - 1)}…" }
+}
+fn clipped(t: str) -> str { limited(flat_line(first_letters(t, 4000)), 160) }
+/// A value as words.
+fn value_text(v: Json) -> str { if v is .Str(s) { s.clone() } else if v is .Null { "" } else { v.write() } }
+pub fn strip_note(t0: str) -> str {
+    let t = t0.trim().clone()
+    if !t.contains("erminal") { return t }
+    if t.ends_with("</terminalvibe_context>") { if find_at(t, "<terminalvibe_context", 0) is .Some(i) { return t[0..i].trim().clone() } }
+    t
+}
+fn argv_text(l: Vec<Json>) -> str {
+    if l.len() == 3 {
+        let p = end_of_path(value_text(l[0]))
+        let f = value_text(l[1])
+        if (p == "sh" || p == "bash" || p == "zsh") && (f == "-c" || f == "-lc") { return value_text(l[2]) }
+    }
+    let out = ""
+    for x in l {
+        if out != "" { out.push(" ") }
+        out.push(value_text(x))
+    }
+    out
+}
+/// One line that says what a call did.
+pub fn call_line(input: Json) -> str {
+    if input is .Str(s) { return clipped(s) }
+    for k in ["command", "cmd", "file_path", "path", "pattern", "query", "url", "description", "prompt"] {
+        let v = input.of(k)
+        if v is .Null { continue }
+        return clipped(if v is .List(l) { argv_text(l) } else { value_text(v) })
+    }
+    if input is .Map(o) { for v in o.values { if v is .Str(s) { return clipped(s) } } }
+    ""
+}
+pub fn call_detail(input: Json) -> str {
+    if input is .Str(s) { return limited(s, 4000) }
+    for k in ["command", "cmd"] {
+        let v = input.of(k)
+        if v is .Str(s) { return limited(s, 4000) }
+        if v is .List(l) { return limited(argv_text(l), 4000) }
+    }
+    if input is .Map(_) { limited(pretty(input, 0), 4000) } else { "" }
+}
+/// JSON over several lines.
+fn pretty(v: Json, deep: u64) -> str {
+    let pad = ""
+    for _i in 0..deep + 1 { pad.push("  ") }
+    let last = pad[0..pad.len() - 2].clone()
+    if v is .Map(o) {
+        if o.keys.len() == 0 { return "{}" }
+        let out = "{\n"
+        for i in 0..o.keys.len() { out.push("${pad}${js(o.keys[i]).write()}: ${pretty(o.values[i].clone(), deep + 1)}${if i + 1 < o.keys.len() { "," } else { "" }}\n") }
+        return "${out}${last}}"
+    }
+    if v is .List(l) {
+        if l.len() == 0 { return "[]" }
+        let out = "[\n"
+        for i in 0..l.len() { out.push("${pad}${pretty(l[i].clone(), deep + 1)}${if i + 1 < l.len() { "," } else { "" }}\n") }
+        return "${out}${last}]"
+    }
+    v.write()
+}
+/// What a call gave, as text, whatever its shape.
+pub fn output_text(v: Json, deep: u32) -> str {
+    if deep > 20 { return "" }
+    if v is .Str(s) { return s.clone() }
+    if v is .List(l) {
+        let out = ""
+        for x in l {
+            let t = output_text(x, deep + 1)
+            if t == "" { continue }
+            if out != "" { out.push("\n") }
+            out.push(t)
+        }
+        return out
+    }
+    if v is .Map(o) {
+        if (o.str("type") ?? "") == "image" { return "" }
+        for k in ["output", "text", "content"] { if o.has(k) { return output_text(o.get(k), deep + 1) } }
+        return v.write()
+    }
+    ""
+}
+fn kept_output(t: str) -> str { if t.len() > 64000 { "${first_letters(t, 64000)}\n… output truncated" } else { t.clone() } }
+pub fn changed_file(path: str, patch: str) -> Change {
+    let c = Change { path: path.clone(), add: 0, del: 0, patch: patch.clone() }
+    for l in std.text.split(patch, "\n") { if l.starts_with("+") { c.add += 1 } else if l.starts_with("-") { c.del += 1 } }
+    c
+}
+fn claude_files(r: Json) -> Vec<Change> {
+    let path = r.text("filePath")
+    if path == "" { return [] }
+    let hunks = r.of("structuredPatch").items()
+    if hunks.len() > 0 {
+        let p = ""
+        for h in hunks {
+            if p != "" { p.push("\n") }
+            p.push("@@ -${h.num("oldStart", 0.0).to_i64()},${h.num("oldLines", 0.0).to_i64()} +${h.num("newStart", 0.0).to_i64()},${h.num("newLines", 0.0).to_i64()} @@")
+            for l in h.of("lines").items() { p.push("\n${value_text(l)}") }
+        }
+        return [changed_file(path, p)]
+    }
+    if r.text("type") == "create" {
+        let p = ""
+        for l in std.text.split(r.text("content"), "\n") {
+            if p != "" { p.push("\n") }
+            p.push("+${l}")
+        }
+        return [changed_file(path, p)]
+    }
+    []
+}
+/// Between two words in a text.
+fn between(t: str, a: str, b: str) -> str {
+    let i = find_at(t, a, 0) ?? return ""
+    let e = find_at(t, b, i + a.len()) ?? return ""
+    t[i + a.len()..e].trim().clone()
+}
+/// The time of a row, in milliseconds.
+pub fn stamp_of(t: str) -> i64 { if t == "" { 0 } else { (when_of(t) ?? 0).to_i64() } }
+
+// ── Claude Code's rows ──
+fn Talk.push(mut k: Talk, move m0: Said) {
+    let m = move m0
+    k.tick += 1
+    m.ver = k.tick
+    k.items.push(move m)
+}
+fn Talk.touch(mut k: Talk, i: u64) {
+    k.tick += 1
+    k.items[i].ver = k.tick
+}
+fn Talk.call_at(k: Talk, id: str) -> Option<u64> {
+    let i = k.calls.len()
+    while i > 0 {
+        i -= 1
+        if k.calls[i].0 == id { return if k.calls[i].1 >= k.gone { .Some(k.calls[i].1 - k.gone) } else { .None } }
+    }
+    .None
+}
+/// A background task ended.
+fn Talk.notified(mut k: Talk, t: str, at: i64) {
+    let task = between(t, "<task-id>", "</task-id>")
+    let tool = between(t, "<tool-use-id>", "</tool-use-id>")
+    let sum = between(t, "<summary>", "</summary>")
+    let st = between(t, "<status>", "</status>")
+    let status = if st == "" || st == "completed" { "completed" } else if st == "failed" { "failed" } else { "stopped" }
+    let key = if task != "" { task } else { tool.clone() }
+    if k.ended.contains(key) { return }
+    k.ended.push(key)
+    let e = Said { who: .Event, at, kind: "bg", status: status.clone(), text: if sum == "" { "Background task ended" } else { sum.clone() } }
+    if k.call_at(tool) is .Some(i) {
+        if k.items[i].bg.clone() is .Some(b) {
+            e.title = if b.about != "" { b.about.clone() } else { b.command.clone() }
+            let n = b.clone()
+            n.status = status.clone()
+            k.items[i].bg = .Some(n)
+        }
+        if k.items[i].helper.clone() is .Some(h) {
+            e.kind = "agent"
+            e.title = h.about.clone()
+            let n = h.clone()
+            if n.status == "running" { n.status = status.clone() }
+            k.items[i].helper = .Some(n)
+        }
+        k.touch(i)
+    } else if sum == "" { return }
+    if k.items.len() > 0 {
+        let p = k.items[k.items.len() - 1].who
+        e.in_turn = p is .Tool | .Thought || p is .Event && k.items[k.items.len() - 1].in_turn
+    }
+    k.push(move e)
+}
+fn Talk.words(mut k: Talk, raw: str, user: bool, r: Json, at: i64) {
+    let t = raw.trim().clone()
+    let cmd = ""
+    if user && (t.starts_with("<command-message>") || t.starts_with("<command-name>")) {
+        cmd = between(t, "<command-name>", "</command-name>")
+        let args = between(t, "<command-args>", "</command-args>")
+        if cmd != "" {
+            let typed = cmd.len() > 1 && args.contains("$$${cmd[1..cmd.len()]}")
+            t = if typed { args } else if args == "" { cmd.clone() } else { "${cmd} ${args}" }
+        }
+    }
+    if !user && r.of("message").text("model") == "<synthetic>" && t.starts_with("No response requested") { return }
+    if user {
+        if t.starts_with("[Request interrupted by user") {
+            if k.items.len() > 0 {
+                let n = k.items.len() - 1
+                k.items[n].broke = if t.contains("tool use") { "tool" } else { "reply" }
+                k.touch(n)
+            }
+            return
+        }
+        if k.queued.len() > 0 { if k.queued[0] == strip_note(t) {
+            k.queued.swap_remove(0) catch { _ => "" }
+            return
+        } }
+        if r.yes("isCompactSummary") || t.starts_with("This session is being continued from a previous conversation") {
+            k.push(Said { who: .Event, kind: "compact", at })
+            return
+        }
+        if t.starts_with("<task-notification>") { return k.notified(t, at) }
+        if t.starts_with("Continue this conversation. The full history with the previous agent is in ") { return }
+    }
+    if t == "" || t.starts_with("<") && !(user && t.contains("<terminalvibe_context")) { return }
+    k.push(Said { who: if user { Who.User } else { Who.Agent }, text: if user { strip_note(t) } else { t }, at })
+}
+fn Talk.call(mut k: Talk, b: Json, at: i64) {
+    let name = b.text("name")
+    let input = b.of("input")
+    let m = Said { who: .Tool, name: if name == "" { "tool" } else { name.clone() }, sum: call_line(input), detail: call_detail(input), at }
+    if name == "AskUserQuestion" { for q in input.of("questions").items() { m.qa.push(Reply { q: if q.text("question") != "" { q.text("question") } else { q.text("header") }, a: .None }) } }
+    if name == "Bash" && input.yes("run_in_background") { m.bg = .Some(Behind { command: input.text("command"), about: input.text("description"), status: "running", task: "", file: "", began: at }) }
+    if name == "Agent" || name == "Task" { m.helper = .Some(Helper { about: input.text("description"), status: "running", ms: 0.0 }) }
+    k.calls.push((b.text("id"), k.gone + k.items.len()))
+    k.push(move m)
+}
+fn Talk.result(mut k: Talk, b: Json, res: Json) {
+    let i = k.call_at(b.text("tool_use_id")) ?? return
+    let bad = b.yes("is_error")
+    let out = kept_output(output_text(b.of("content"), 0))
+    k.items[i].bad = bad
+    if k.items[i].bg.clone() is .Some(g) {
+        let n = g.clone()
+        if bad { n.status = "failed" }
+        n.task = res.text("backgroundTaskId")
+        n.file = between(out, "Output is being written to: ", ".output")
+        if n.file != "" { n.file.push(".output") }
+        k.items[i].bg = .Some(n)
+    }
+    if k.items[i].helper.clone() is .Some(h) {
+        let n = h.clone()
+        let st = res.text("status")
+        n.status = if bad { "failed" } else if st == "" || st == "completed" { "completed" } else if st == "async_launched" { "running" } else { st }
+        n.ms = res.num("totalDurationMs", 0.0)
+        k.items[i].helper = .Some(n)
+        let t = ""
+        for c in res.of("content").items() {
+            let s = c.text("text").trim().clone()
+            if s == "" || s.starts_with("<") { continue }
+            if t != "" { t.push("\n") }
+            t.push(s)
+        }
+        if t != "" { out = t }
+    }
+    for n in 0..k.items[i].qa.len() {
+        let v = res.of("answers").of(k.items[i].qa[n].q.clone())
+        if v is .Null { continue }
+        let a = ""
+        if v is .List(l) { for x in l { a = if a == "" { value_text(x) } else { "${a}, ${value_text(x)}" } } } else { a = value_text(v) }
+        k.items[i].qa[n].a = .Some(a)
+    }
+    if !bad { k.items[i].files = claude_files(res) }
+    k.items[i].out = .Some(out)
+    k.touch(i)
+}
+fn Talk.row(mut k: Talk, r: Json) {
+    let kind = r.text("type")
+    let side = r.yes("isSidechain")
+    let at = stamp_of(r.text("timestamp"))
+    if kind == "attachment" {
+        let q = r.of("attachment")
+        if side || q.text("type") != "queued_command" { return }
+        let p = q.of("prompt")
+        let t = output_text(p, 0).trim().clone()
+        if t.starts_with("<task-notification>") { return k.notified(t, at) }
+        let mode = q.text("commandMode")
+        if (mode == "" || mode == "prompt") && t != "" && !t.starts_with("<") {
+            let s = strip_note(t)
+            k.queued.push(s.clone())
+            k.push(Said { who: .User, text: s, at, steered: true })
+        }
+        return
+    }
+    if kind == "system" && r.text("subtype") == "compact_boundary" && !side {
+        let n = r.of("compactMetadata").num("postTokens", 0.0)
+        if n > 0.0 { k.used = n }
+        return
+    }
+    let user = kind == "user"
+    if !user && kind != "assistant" || r.yes("isMeta") || side { return }
+    let m = r.of("message")
+    if !user && m.text("model") != "<synthetic>" {
+        let u = m.of("usage")
+        if u is .Map(_) {
+            k.used = u.num("input_tokens", 0.0) + u.num("cache_read_input_tokens", 0.0) + u.num("cache_creation_input_tokens", 0.0) + u.num("output_tokens", 0.0)
+            k.model = m.text("model")
+        }
+    }
+    let c = m.of("content")
+    if c is .Str(s) { return k.words(s.clone(), user, r, at) }
+    let from = k.items.len()
+    let pics: u32 = 0
+    for b in c.items() {
+        match b.text("type") {
+            "text" => k.words(b.text("text"), user, r, at),
+            "thinking" => if !user {
+                let t = b.text("thinking").trim().clone()
+                if t != "" { k.push(Said { who: .Thought, text: t, at }) }
+            },
+            "tool_use" => k.call(b, at),
+            "tool_result" => k.result(b, r.of("toolUseResult")),
+            "image" => if user { pics += 1 },
+            _ => {}
+        }
+    }
+    if pics > 0 {
+        let n: i64 = -1
+        for i in from..k.items.len() { if n < 0 && k.items[i].who is .User { n = i.to_i64() } }
+        if n < 0 {
+            k.push(Said { who: .User, at })
+            n = k.items.len().to_i64() - 1
+        }
+        k.items[n.to_u64()].pics = pics
+    }
+}
+/// Whether a row can matter, before it is read.
+fn worth(l: str) -> bool { l.contains("\"user\"") || l.contains("\"assistant\"") || l.contains("\"queued_command\"") || l.contains("\"compact_boundary\"") }
+/// What no message shows is let go.
+fn Talk.trim(mut k: Talk) {
+    if k.most == 0 { return }
+    let n: u64 = 0
+    for m in k.items { if m.starts() { n += 1 } }
+    if n <= k.most { return }
+    let drop = n - k.most
+    let i: u64 = 0
+    let seen: u64 = 0
+    while i < k.items.len() {
+        if k.items[i].starts() {
+            if seen == drop { break }
+            seen += 1
+        }
+        i += 1
+    }
+    k.gone += i
+    k.hidden += drop
+    let left: Vec<Said> = []
+    let was = std.mem.replace(mut k.items, [])
+    let at: u64 = 0
+    for m in move was {
+        if at >= i { left.push(move m) }
+        at += 1
+    }
+    k.items = move left
+    let g = k.gone
+    k.calls.retain({ c => c.1 >= g })
+}
+/// Reads on, at most `pieces` of it. True: something came.
+pub fn Talk.read(mut k: Talk, mut room: Vec<u8>, pieces: u64) -> bool needs { FrameSys } {
+    if k.path == "" { return false }
+    if room.len() < 262144 { room = Vec.filled(262144, 0) }
+    let came = false
+    for _n in 0..pieces {
+        let whole: u64 = 0
+        let n = FrameSys.part(std.bytes.of_str(k.path), k.at, mut room, mut whole)
+        if n < 0 { return came }
+        // It was written anew.
+        if whole < k.at {
+            let most = k.most
+            let p = k.path.clone()
+            k = Talk.new(p, most)
+            came = true
+            continue
+        }
+        if n == 0 {
+            k.whole = true
+            return came
+        }
+        k.at += n.to_u64()
+        let from: u64 = 0
+        for i in 0..n.to_u64() { if room[i] == 10 {
+            let t = if k.rest.len() == 0 { std.text.from_utf8_lossy(room[from..i]) } else {
+                k.rest.push_bytes(room[from..i])
+                let s = std.text.from_utf8_lossy(k.rest.view_of())
+                k.rest = std.bytes.Bytes.new()
+                s
+            }
+            from = i + 1
+            if worth(t) {
+                k.row(Json.parse(t))
+                came = true
+            }
+        } }
+        if from < n.to_u64() { k.rest.push_bytes(room[from..n.to_u64()]) }
+        k.trim()
+        if k.at >= whole { k.whole = true }
+    }
+    came
+}
+
+test "a transcript is read" {
+    let k = Talk.new("", 1)
+    k.row(Json.parse("{\"type\":\"user\",\"timestamp\":\"2026-10-01T10:00:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"first\"}}"))
+    k.row(Json.parse("{\"type\":\"assistant\",\"timestamp\":\"2026-10-01T10:00:02.000Z\",\"message\":{\"model\":\"claude-opus-5-6\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5},\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{\"command\":\"ls  -l\\npwd\"}}]}}"))
+    k.row(Json.parse("{\"type\":\"user\",\"timestamp\":\"2026-10-01T10:00:03.000Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":[{\"type\":\"text\",\"text\":\"a\"},{\"type\":\"text\",\"text\":\"b\"}]}]}}"))
+    assert k.items.len() == 2
+    assert k.items[1].sum == "ls -l pwd"
+    assert (k.items[1].out ?? "") == "a\nb"
+    assert k.used == 15.0
+    k.row(Json.parse("{\"type\":\"user\",\"timestamp\":\"2026-10-01T10:01:00.000Z\",\"message\":{\"role\":\"user\",\"content\":\"second\"}}"))
+    k.trim()
+    assert k.items.len() == 1
+    assert k.hidden == 1
+    assert k.gone == 2
+}

@@ -1,0 +1,464 @@
+//! Workspaces, tabs and splits, read from and written to the file the whole app uses. What this window doesn't know
+//! stays in there as it was.
+namespace terminalvibe
+
+pub struct Tab { pub id: str, pub raw: Obj }
+/// A place for tabs, or several of them in a row or a column.
+pub struct Node {
+    pub id: str,
+    pub split: bool,
+    pub raw: Obj,
+    // A group's
+    pub active: str,
+    pub tabs: Vec<Tab>,
+    // A split's
+    pub row: bool,
+    pub sizes: Vec<f64>,
+    pub kids: Vec<Node>,
+}
+pub struct Ws { pub id: str, pub active: str, pub layout: Option<Node>, pub raw: Obj, pub max: str }
+/// One in the sidebar's top level: a folder or a workspace.
+@derive(Eq)
+pub struct Top { pub folder: bool, pub id: str }
+pub struct Model { pub ws: Vec<Ws>, pub active: str, pub folders: Vec<Obj>, pub order: Vec<Top> }
+
+pub fn uuid() -> str needs { std.sys.Random } {
+    let b = std.sys.Random.bytes(16) catch { _ => Vec.filled(16, 0u8) }
+    let out = ""
+    let digits = "0123456789abcdef"
+    for i in 0..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push("-") }
+        let v = b[i]
+        if i == 6 { v = v & 15 | 64 }
+        if i == 8 { v = v & 63 | 128 }
+        out.push_byte(digits.byte((v >> 4).to_u64()))
+        out.push_byte(digits.byte((v & 15).to_u64()))
+    }
+    out
+}
+
+/// Where a text is in another.
+pub fn at_of(s: str, needle: str) -> Option<u64> {
+    let i = std.text.find(s, needle) catch { _ => return .None }
+    .Some(i)
+}
+priv fn last_part(p: str) -> Option<str> {
+    let e = p.len()
+    while e > 0 && (p.byte(e - 1) == '/' || p.byte(e - 1) == '\\') { e -= 1 }
+    if e == 0 { return .None }
+    let b = e
+    while b > 0 && p.byte(b - 1) != '/' && p.byte(b - 1) != '\\' { b -= 1 }
+    .Some(p[b..e].clone())
+}
+/// A tab's name from its folder, or from a title like "me@host: ~/src".
+pub fn short(t: str) -> str {
+    // Windows names a shell's window after its file, and "cmd.exe - what runs in it".
+    let low = std.text.ascii_lower_str(t)
+    if at_of(low, "cmd.exe - ") is .Some(i) {
+        let rest = t[i + 10..t.len()].trim()
+        if rest.len() > 0 { return rest.clone() }
+    }
+    if low.ends_with(".exe") {
+        let n = last_part(low) ?? low.clone()
+        let m = n[0..n.len() - 4].clone()
+        if m == "powershell" || m == "pwsh" { return "PowerShell" }
+        if m == "cmd" { return "Command Prompt" }
+        if m == "wsl" { return "WSL" }
+        if m == "" { return t.clone() }
+        return t[t.len() - m.len() - 4..t.len() - 4].clone()
+    }
+    let p = t.clone()
+    if std.text.contains(t, "@") { if at_of(t, ":") is .Some(i) { p = t[i + 1..t.len()].trim().clone() } }
+    if p == "~" { return p }
+    last_part(p) ?? p
+}
+
+pub fn Tab.new(cwd: str, label: str) -> Tab needs { std.sys.Random } {
+    let id = uuid()
+    let l = if label.len() > 0 { label.clone() } else if cwd.len() > 0 { short(cwd) } else { "Terminal" }
+    let raw = Obj.new()
+    raw.set("id", js(id))
+    raw.set("label", js(l))
+    if cwd.len() > 0 { raw.set("cwd", js(cwd)) }
+    Tab { id, raw }
+}
+pub fn Tab.label(t: Tab) -> str { t.raw.str("label") ?? "Terminal" }
+pub fn Tab.web(t: Tab) -> bool { (t.raw.str("type") ?? "") == "browser" }
+/// A terminal: neither a web page nor a chat.
+pub fn Tab.plain(t: Tab) -> bool { !t.raw.is("type") && !t.raw.is("threadHistory") && !t.raw.is("chat") }
+
+pub fn Node.group(move t: Tab) -> Node needs { std.sys.Random } { Node { id: "group-${uuid()}", split: false, raw: Obj.new(), active: t.id.clone(), tabs: [t], row: false, sizes: [], kids: [] } }
+/// Where its open tab is.
+pub fn Node.at(g: Node) -> Option<u64> {
+    for i in 0..g.tabs.len() { if g.tabs[i].id == g.active { return .Some(i) } }
+    if g.tabs.len() > 0 { .Some(0) } else { .None }
+}
+pub fn Node.holds(g: Node, tab: str) -> bool {
+    for t in g.tabs { if t.id == tab { return true } }
+    false
+}
+fn Node.read(v: Json) -> Option<Node> {
+    if !(v is .Map(_)) { return .None }
+    let raw = v.obj()
+    if v.text("type") == "split" {
+        let kids: Vec<Node> = []
+        for k in v.of("children").items() { if Node.read(k) is .Some(n) { kids.push(n) } }
+        let sizes: Vec<f64> = []
+        let good = true
+        for s in v.of("sizes").items() { if s.number() is .Some(n) { if n <= 0.0 { good = false }; sizes.push(n) } }
+        if !good || sizes.len() != kids.len() { sizes = Vec.filled(kids.len(), 100.0 / hi(1, kids.len().to_i32()).to_f64()) }
+        raw.drop("children")
+        raw.drop("sizes")
+        if kids.len() == 0 { return .None }
+        if kids.len() == 1 { return .Some(kids.pop() ?? Node { id: "", split: false, raw: Obj.new(), active: "", tabs: [], row: false, sizes: [], kids: [] }) }
+        return .Some(Node { id: v.text("id"), split: true, raw, active: "", tabs: [], row: v.text("direction") != "column", sizes, kids })
+    }
+    let tabs: Vec<Tab> = []
+    for t in v.of("terminals").items() {
+        let id = t.text("id")
+        if id == "" { continue }
+        let tab = Tab { id, raw: t.obj() }
+        // A tab is named after its folder, unless the user has named it.
+        if tab.plain() && !tab.raw.is("pinLabel") { if tab.raw.str("cwd") is .Some(c) { tab.raw.set("label", js(short(c))) } }
+        tabs.push(tab)
+    }
+    if tabs.len() == 0 { return .None }
+    raw.drop("terminals")
+    let g = Node { id: v.text("id"), split: false, raw, active: v.text("activeTermId"), tabs, row: false, sizes: [], kids: [] }
+    if !g.holds(g.active) { g.active = g.tabs[0].id.clone() }
+    .Some(g)
+}
+/// The least it takes across (`wide`) or down: 200 pixels a group, or what was asked for.
+fn Node.least(n: Node, wide: bool, k: f64) -> f64 {
+    let own = n.raw.get("size").num(if wide { "width" } else { "height" }, 0.0) * k
+    let want = 200.0 * k
+    if n.split {
+        want = 0.0
+        for c in n.kids {
+            let l = c.least(wide, k)
+            if n.row == wide { want += l } else if l > want { want = l }
+        }
+        if n.row == wide { want += 4.0 * k * (n.kids.len().to_f64() - 1.0) }
+    }
+    if own > want { own } else { want }
+}
+/// The size it was given in pixels, in a split that is a `row`: across (`wide`) or down.
+pub fn Node.given(n: Node, row: bool, wide: bool, k: f64) -> Option<f64> {
+    if !n.raw.has("size") { return .None }
+    let s = n.raw.get("size")
+    if s.text("width") == "min" && s.text("height") == "min" && row != wide { return .None }
+    let v = s.of(if wide { "width" } else { "height" })
+    if v.is_null() { return .None }
+    let a = n.least(wide, k)
+    let b = (v.number() ?? 0.0) * k
+    .Some(if a > b { a } else { b })
+}
+/// It gives way again: the user has taken a border.
+pub fn Node.free(mut n: Node) {
+    n.raw.drop("size")
+    for i in 0..n.kids.len() { n.kids[i].free() }
+}
+fn Node.write(n: Node) -> Json {
+    let o = Obj.new()
+    o.set("type", js(if n.split { "split" } else { "group" }))
+    o.set("id", js(n.id))
+    if n.split {
+        o.set("direction", js(if n.row { "row" } else { "column" }))
+        let l: Vec<Json> = []
+        for s in n.sizes { l.push(jn(s)) }
+        o.set("sizes", .List(l))
+    } else { o.set("activeTermId", js(n.active)) }
+    for i in 0..n.raw.keys.len() { if !o.has(n.raw.keys[i]) { o.set(n.raw.keys[i], n.raw.values[i].clone()) } }
+    let l: Vec<Json> = []
+    if n.split { for c in n.kids { l.push(c.write()) } } else {
+        if !o.has("history") { o.set("history", .List([])) }
+        for t in n.tabs { l.push(.Map(t.raw.clone())) }
+    }
+    o.set(if n.split { "children" } else { "terminals" }, .List(l))
+    .Map(o)
+}
+/// Each of its groups, in order.
+pub fn Node.each(n: Node, f: |Node| -> ()) { if n.split { for c in n.kids { c.each(f) } } else { f(n) } }
+/// Change the group with this id. False: there is none.
+pub fn Node.change(mut n: Node, id: str, f: |mut Node| -> ()) -> bool {
+    if n.id == id {
+        f(mut n)
+        return true
+    }
+    for i in 0..n.kids.len() { if n.kids[i].change(id, f) { return true } }
+    false
+}
+/// Put a new group beside another one. The new one is right of it, or under it; `first`: left of it, or over it.
+pub fn Node.divide(mut n: Node, at: str, new: Node, row: bool, first: bool, name: str) {
+    if !n.split {
+        if n.id != at { return }
+        let old = n.clone()
+        n = Node { id: name.clone(), split: true, raw: Obj.new(), active: "", tabs: [], row, sizes: [50.0, 50.0], kids: if first { [new.clone(), old] } else { [old, new.clone()] } }
+        return
+    }
+    for i in 0..n.kids.len() {
+        if n.kids[i].split || n.kids[i].id != at || n.row != row { continue }
+        let h = n.sizes[i] / 2.0
+        n.sizes[i] = h
+        n.sizes.insert(i + 1, h) catch { _ => {} }
+        n.kids.insert(if first { i } else { i + 1 }, new.clone()) catch { _ => {} }
+        return
+    }
+    for i in 0..n.kids.len() { n.kids[i].divide(at, new, row, first, name) }
+}
+/// Without empty groups; the space of what is gone goes to its neighbours.
+pub fn Node.tidy(n: Node) -> Option<Node> {
+    if !n.split { return if n.tabs.len() == 0 { .None } else { .Some(n.clone()) } }
+    let kids: Vec<Node> = []
+    let sizes: Vec<f64> = []
+    let sum: f64 = 0.0
+    for i in 0..n.kids.len() {
+        if n.kids[i].tidy() is .Some(k) {
+            kids.push(k)
+            sizes.push(n.sizes[i])
+            sum += n.sizes[i]
+        }
+    }
+    if kids.len() == 0 { return .None }
+    if kids.len() == 1 { return .Some(kids[0].clone()) }
+    for i in 0..sizes.len() { sizes[i] = sizes[i] * 100.0 / sum }
+    .Some(Node { id: n.id.clone(), split: true, raw: n.raw.clone(), active: "", tabs: [], row: n.row, sizes, kids })
+}
+
+pub fn Ws.new(label: str, folder: str) -> Ws needs { std.sys.Random } {
+    let raw = Obj.new()
+    raw.set("label", js(label))
+    if folder.len() > 0 { raw.set("folderId", js(folder)) }
+    Ws { id: uuid(), active: "", layout: .None, raw, max: "" }
+}
+pub fn Ws.label(w: Ws) -> str { if w.raw.has("label") { w.raw.get("label").words() } else { "Workspace" } }
+pub fn Ws.folder(w: Ws) -> str { w.raw.str("folderId") ?? "" }
+pub fn Ws.pinned(w: Ws) -> bool { w.raw.yes("pinned") }
+pub fn Ws.each(w: Ws, f: |Node| -> ()) { if w.layout is .Some(l) { l.each(f) } }
+pub fn Ws.groups(w: Ws) -> Vec<Node> {
+    let out: Vec<Node> = []
+    w.each({ g => out.push(g.clone()) })
+    out
+}
+pub fn Ws.tabs(w: Ws) -> Vec<Tab> {
+    let out: Vec<Tab> = []
+    w.each({ g => for t in g.tabs { out.push(t.clone()) } })
+    out
+}
+pub fn Ws.tab_count(w: Ws) -> u64 {
+    let n: u64 = 0
+    w.each({ g => n += g.tabs.len() })
+    n
+}
+/// How many terminals and chats it has, of which it keeps at least one.
+pub fn Ws.rooms(w: Ws) -> u64 {
+    let n: u64 = 0
+    w.each({ g => for t in g.tabs { if !t.web() { n += 1 } } })
+    n
+}
+pub fn Ws.tab(w: Ws, id: str) -> Option<Tab> {
+    let out: Option<Tab> = .None
+    w.each({ g => for t in g.tabs { if t.id == id { out = .Some(t.clone()) } } })
+    out
+}
+/// The id of the group a tab is in.
+pub fn Ws.holder(w: Ws, tab: str) -> str {
+    let out = ""
+    w.each({ g => if g.holds(tab) { out = g.id.clone() } })
+    out
+}
+/// The group that is typed in.
+pub fn Ws.focused(w: Ws) -> Option<Node> {
+    let g = w.groups()
+    for x in g { if x.holds(w.active) { return .Some(x.clone()) } }
+    if g.len() > 0 { .Some(g[0].clone()) } else { .None }
+}
+pub fn Ws.change(mut w: Ws, group: str, f: |mut Node| -> ()) -> bool {
+    if w.layout is .Some(l) {
+        let n = l.clone()
+        let ok = n.change(group, f)
+        w.layout = .Some(n)
+        return ok
+    }
+    false
+}
+
+pub fn Model.read(v: Json) -> Model {
+    let m = Model { ws: [], active: v.text("activeWsId"), folders: [], order: [] }
+    for f in v.of("folders").items() { m.folders.push(f.obj()) }
+    for w in v.of("workspaces").items() {
+        let id = w.text("id")
+        if id == "" { continue }
+        let raw = w.obj()
+        for k in ["layout", "id", "activeTermId"] { raw.drop(k) }
+        let x = Ws { id, active: w.text("activeTermId"), layout: Node.read(w.of("layout")), raw, max: "" }
+        if x.holder(x.active) == "" { x.active = if x.focused() is .Some(g) { g.active.clone() } else { "" } }
+        m.ws.push(x)
+    }
+    for e in v.of("sideOrder").items() {
+        let t = Top { folder: e.text("t") == "folder", id: e.text("id") }
+        let here = if t.folder { m.folder(t.id) is .Some(_) } else { if m.find(t.id) is .Some(i) { m.ws[i].folder() == "" } else { false } }
+        if here { m.order.push(t) }
+    }
+    for i in 0..m.ws.len() {
+        let t = Top { folder: false, id: m.ws[i].id.clone() }
+        if (m.ws[i].folder() == "" || !(m.folder(m.ws[i].folder()) is .Some(_))) && !m.order.contains(t) { m.order.push(t) }
+    }
+    for i in 0..m.folders.len() {
+        let t = Top { folder: true, id: m.folders[i].str("id") ?? "" }
+        if !m.order.contains(t) { m.order.push(t) }
+    }
+    if !(m.find(m.active) is .Some(_)) { m.active = if m.ws.len() > 0 { m.ws[0].id.clone() } else { "" } }
+    m
+}
+/// Into the saved state; all else in it stays.
+pub fn Model.write(m: Model, mut v: Obj) {
+    v.set("activeWsId", js(m.active))
+    let f: Vec<Json> = []
+    for x in m.folders { f.push(.Map(x.clone())) }
+    v.set("folders", .List(f))
+    let s: Vec<Json> = []
+    for t in m.order {
+        let o = Obj.new()
+        o.set("t", js(if t.folder { "folder" } else { "ws" }))
+        o.set("id", js(t.id))
+        s.push(.Map(o))
+    }
+    v.set("sideOrder", .List(s))
+    let l: Vec<Json> = []
+    for w in m.ws {
+        let o = Obj.new()
+        o.set("id", js(w.id))
+        o.set("label", js(w.label()))
+        o.set("activeTermId", js(w.active))
+        o.set("layout", if w.layout is .Some(n) { n.write() } else { .Null })
+        for i in 0..w.raw.keys.len() { o.set(w.raw.keys[i], w.raw.values[i].clone()) }
+        l.push(.Map(o))
+    }
+    v.set("workspaces", .List(l))
+}
+pub fn Model.find(m: Model, id: str) -> Option<u64> {
+    for i in 0..m.ws.len() { if m.ws[i].id == id { return .Some(i) } }
+    .None
+}
+pub fn Model.folder(m: Model, id: str) -> Option<u64> {
+    for i in 0..m.folders.len() { if (m.folders[i].str("id") ?? "") == id { return .Some(i) } }
+    .None
+}
+/// Where the open workspace is.
+pub fn Model.now(m: Model) -> Option<u64> { m.find(m.active) }
+/// Where the workspace with this tab is.
+pub fn Model.of_tab(m: Model, tab: str) -> Option<u64> {
+    for i in 0..m.ws.len() { if m.ws[i].holder(tab) != "" { return .Some(i) } }
+    .None
+}
+/// What stands at the top level: what is pinned, or the rest.
+pub fn Model.tops(m: Model, pinned: bool) -> Vec<Top> {
+    let out: Vec<Top> = []
+    for t in m.order {
+        let p = if t.folder { if m.folder(t.id) is .Some(i) { m.folders[i].yes("pinned") } else { false } } else { if m.find(t.id) is .Some(i) { m.ws[i].pinned() } else { false } }
+        if p == pinned { out.push(t.clone()) }
+    }
+    out
+}
+/// Workspaces in the order the sidebar shows them, by where they are.
+pub fn Model.shown(m: Model) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for pinned in [true, false] {
+        for t in m.tops(pinned) { for i in 0..m.ws.len() { if (if t.folder { m.ws[i].folder() == t.id } else { m.ws[i].id == t.id }) { out.push(i) } } }
+    }
+    out
+}
+/// Move a folder or a workspace before (-1), into (0) or after (1) another. False: there is nothing to do.
+pub fn Model.put(mut m: Model, folder: bool, id: str, by_folder: bool, by: str, at: i32) -> bool {
+    if id == by { return false }
+    let into = ""
+    if by_folder { if at == 0 { into = by.clone() } } else {
+        let .Some(i) = m.find(by) else { return false }
+        let f = m.ws[i].folder()
+        if m.folder(f) is .Some(_) { into = f }
+    }
+    if folder && into != "" { return false }
+    let rest: Vec<Top> = []
+    for o in m.order { if o.folder != folder || o.id != id { rest.push(o.clone()) } }
+    m.order = rest
+    if !folder {
+        let .Some(i) = m.find(id) else { return false }
+        let w = m.ws[i].clone()
+        let _ = m.ws.remove(i) catch { _ => w.clone() }
+        if into != "" { w.raw.set("folderId", js(into)) } else { w.raw.drop("folderId") }
+        let j = m.ws.len()
+        if !by_folder { if m.find(by) is .Some(b) { j = if at >= 0 { b + 1 } else { b } } }
+        m.ws.insert(j, w) catch { _ => {} }
+    }
+    if into == "" {
+        let j = m.order.len()
+        for i in 0..m.order.len() { if m.order[i].folder == by_folder && m.order[i].id == by { j = if at > 0 { i + 1 } else { i } } }
+        m.order.insert(j, Top { folder, id: id.clone() }) catch { _ => {} }
+    }
+    true
+}
+pub fn Model.next_name(m: Model) -> str {
+    let n: u32 = 1
+    while true {
+        let l = "Workspace ${n}"
+        let taken = false
+        for w in m.ws { if w.label() == l { taken = true } }
+        if !taken { return l }
+        n += 1
+    }
+    ""
+}
+
+const TEST_STATE: str = "{\"theme\":\"nord\",\"activeWsId\":\"a\",\"folders\":[{\"id\":\"f\",\"label\":\"F\",\"color\":\"#fff\"}],\"sideOrder\":[{\"t\":\"ws\",\"id\":\"a\"},{\"t\":\"folder\",\"id\":\"f\"}],\"workspaces\":[{\"id\":\"a\",\"label\":\"A\",\"activeTermId\":\"2\",\"layout\":{\"type\":\"split\",\"id\":\"s\",\"direction\":\"row\",\"sizes\":[60,40],\"children\":[{\"type\":\"group\",\"id\":\"g\",\"activeTermId\":\"1\",\"history\":[\"1\"],\"terminals\":[{\"id\":\"1\",\"label\":\"one\",\"cwd\":\"/x/one\",\"locked\":true}]},{\"type\":\"group\",\"id\":\"h\",\"activeTermId\":\"2\",\"history\":[],\"terminals\":[{\"id\":\"2\",\"label\":\"web\",\"type\":\"browser\",\"url\":\"https://a.b\"}]}]},\"color\":\"#123\"},{\"id\":\"b\",\"label\":\"B\",\"activeTermId\":\"3\",\"layout\":{\"type\":\"group\",\"id\":\"i\",\"activeTermId\":\"3\",\"history\":[],\"terminals\":[{\"id\":\"3\",\"label\":\"chat\",\"chat\":{\"x\":[1,2]}}]},\"folderId\":\"f\"}]}"
+priv fn ids(m: Model) -> str {
+    let s = ""
+    for i in m.shown() { s.push(m.ws[i].id) }
+    s
+}
+test "a saved state is written back as it was" {
+    let o = Json.parse(TEST_STATE).obj()
+    Model.read(Json.parse(TEST_STATE)).write(mut o)
+    assert Json.Map(o).write() == TEST_STATE
+}
+test "workspaces and folders move" {
+    let m = Model.read(Json.parse(TEST_STATE))
+    assert ids(m) == "ab"
+    assert m.put(false, "a", true, "f", 0)
+    assert ids(m) == "ba"
+    assert m.order.len() == 1
+    assert m.put(false, "a", false, "b", -1)
+    assert ids(m) == "ab"
+    assert m.put(false, "b", true, "f", -1)
+    assert m.order.len() == 2
+    assert m.order[0].id == "b"
+    assert m.put(true, "f", false, "b", -1)
+    assert m.order[0].id == "f"
+    assert !m.put(true, "f", false, "a", 1)
+    assert !m.put(true, "f", true, "f", 1)
+}
+test "groups are split and tidied" {
+    let m = Model.read(Json.parse(TEST_STATE))
+    let .Some(l) = m.ws[0].layout else { return }
+    let new = Node { id: "n", split: false, raw: Obj.new(), active: "9", tabs: [Tab { id: "9", raw: Obj.new() }], row: false, sizes: [], kids: [] }
+    let n = l.clone()
+    n.divide("g", new, true, false, "x")
+    assert n.sizes == [30.0, 30.0, 40.0]
+    n.divide("h", new, false, false, "x")
+    let count: u64 = 0
+    n.each({ _ => count += 1 })
+    assert count == 4
+    for id in ["g", "h"] { assert n.change(id, { mut g => g.tabs.clear() }) }
+    let .Some(t) = n.tidy() else { return }
+    assert t.kids.len() == 2
+    assert std.f64.abs(t.sizes[0] + t.sizes[1] - 100.0) < 0.000001
+}
+test "tabs are named after folders and titles" {
+    assert short("me@host: ~/src/app") == "app"
+    assert short("me@host:~") == "~"
+    assert short("/home/me") == "me"
+    assert short("C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe") == "PowerShell"
+    assert short("Administrator: C:\\Windows\\system32\\cmd.exe") == "Command Prompt"
+    assert short("C:\\Windows\\system32\\cmd.exe - npm run dev") == "npm run dev"
+    assert short("C:\\Program Files\\Git\\usr\\bin\\Bash.exe") == "Bash"
+}

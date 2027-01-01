@@ -1,0 +1,614 @@
+//! What the mouse and the keys do in a chat, and its menus.
+namespace terminalvibe
+
+fn chat_item(id: str, glyph: str, label: str, what: str) -> Item { item(icon(glyph), label, .Chat(id.clone(), what.clone())) }
+fn On.spot(c: Chat, x: i32, y: i32) -> Option<Deed> {
+    let i = c.zones.len()
+    while i > 0 {
+        i -= 1
+        if c.zones[i].0.has(x, y) && !(c.zones[i].1 is .None) { return .Some(c.zones[i].1.clone()) }
+    }
+    .None
+}
+/// The letter under the mouse: of which piece, and which in it.
+fn App.chat_place(a: App, c: Chat) -> Option<(u64, u64)> {
+    if c.slabs.len() == 0 { return .None }
+    let y = held(a.my, c.body.y, c.body.bottom() - 1) - c.body.y + c.top - c.col.1
+    let n: u64 = 0
+    for i in 0..c.slabs.len() { if c.slabs[i].y <= y { n = i } }
+    let (_, _, at) = place_in(c.slabs[n].part, a.faces, a.mx - c.col.0, y - c.slabs[n].y, c.slid)
+    .Some((n, at))
+}
+fn ordered(s: ((u64, u64), (u64, u64))) -> ((u64, u64), (u64, u64)) { if s.1.0 < s.0.0 || s.1.0 == s.0.0 && s.1.1 < s.0.1 { (s.1, s.0) } else { s } }
+pub fn Chat.marked(c: Chat) -> str {
+    let (p, q) = ordered(c.sel ?? return "")
+    let l: Vec<str> = []
+    for i in p.0..q.0 + 1 {
+        if i >= c.slabs.len() { break }
+        let t = c.slabs[i].part.text.clone()
+        let e = if i == q.0 { std.num.min(q.1, t.len()) } else { t.len() }
+        let b = if i == p.0 { std.num.min(p.1, e) } else { 0 }
+        let s = t[b..e].clone()
+        if s.trim() != "" { l.push(s) }
+    }
+    std.text.join(l, "\n\n")
+}
+fn App.input_place(a: App, c: Chat) -> u64 { c.edit.place(a.faces, (a.mx - c.input.x).to_f32(), (a.my - c.input.y + c.edit.top).to_f32(), 21.7 * a.scale) }
+pub fn App.chat_press(mut a: App, id: str, on: On, button: Button) needs { std.sys.Random, FrameSys } {
+    a.focus(id)
+    a.caret()
+    a.all = true
+    let i = a.chat_at(id) ?? return
+    if button is .Right { return a.chat_right(i, on) }
+    if button is .Middle {
+        if on is .Input { a.from_mark = true }
+        return
+    }
+    let n = (a.clicks - 1) % 3 + 1
+    match on {
+        .Body | .Zone(_) | .Tray => {
+            let d = On.spot(a.chats[i], a.mx, a.my)
+            let p = a.chat_place(a.chats[i])
+            a.chats[i].moved = false
+            a.chats[i].down = d.clone()
+            let in_tray = false
+            if a.chats[i].tray is .Some(t) { in_tray = t.0.has(a.mx, a.my) }
+            a.chats[i].sel = .None
+            if !in_tray { if p is .Some(at) {
+                if n < 2 { a.chats[i].sel = .Some((at, at)) } else if d is .None {
+                    let t = a.chats[i].slabs[at.0].part.text.clone()
+                    let b = at.1
+                    let e = at.1
+                    if n == 2 {
+                        let (x, y) = word(t, at.1)
+                        b = x
+                        e = y
+                    } else {
+                        while b > 0 && t.byte(b - 1) != 10 { b -= 1 }
+                        while e < t.len() && t.byte(e) != 10 { e += 1 }
+                    }
+                    a.chats[i].sel = .Some(((at.0, b), (at.0, e)))
+                    a.chats[i].moved = true
+                }
+            } }
+            a.drag = .Chat(id.clone(), 0)
+        }
+        .Input => {
+            let at = a.input_place(a.chats[i])
+            a.chats[i].edit.take(at, n, a.shift && n == 1)
+            a.drag = .Chat(id.clone(), 1)
+        }
+        .Bar => {
+            a.chats[i].grab = a.my - a.chats[i].bar.y
+            a.drag = .Chat(id.clone(), 2)
+        }
+        .Hint(n) => a.hint_take(i, n),
+        .Tick(n) => {
+            let m: u64 = 0
+            for s in 0..a.chats[i].slabs.len() { if a.chats[i].slabs[s].asks {
+                if m == n {
+                    a.chats[i].stick = false
+                    a.chats[i].top = a.chats[i].slabs[s].y + a.chats[i].col.1 - a.z(8.0)
+                }
+                m += 1
+            } }
+        }
+        .Btn(b) => a.chat_button(i, b),
+    }
+}
+pub fn App.chat_pull(mut a: App, id: str, what: i32) {
+    let i = a.chat_at(id) ?? return
+    a.all = true
+    if what == 1 {
+        let at = a.input_place(a.chats[i])
+        return a.chats[i].edit.take(at, 1, true)
+    }
+    if what == 2 {
+        let c = a.chats[i].body
+        let most = hi(a.chats[i].tall - c.h, 0)
+        a.chats[i].top = ((a.my - a.chats[i].grab - c.y).to_f32() / hi(c.h - a.chats[i].bar.h, 1).to_f32() * most.to_f32()).to_i32()
+        a.chats[i].stick = a.chats[i].top >= most - 2
+        return
+    }
+    if !a.chats[i].moved && abs_i(a.mx - a.press_x) + abs_i(a.my - a.press_y) <= 4 { return }
+    let p = a.chat_place(a.chats[i])
+    if a.chats[i].sel is .Some(s) { if p is .Some(q) { a.chats[i].sel = .Some((s.0, q)) } } else { return }
+    a.chats[i].moved = true
+    let edge = a.z(24.0)
+    if a.my < a.chats[i].body.y + edge {
+        a.chats[i].top -= edge
+        a.chats[i].stick = false
+    } else if a.my > a.chats[i].body.bottom() - edge { a.chats[i].top += edge }
+}
+pub fn App.chat_release(mut a: App, id: str, what: i32) needs { std.sys.Random, FrameSys } {
+    if what != 0 { return }
+    let i = a.chat_at(id) ?? return
+    a.all = true
+    let d = a.chats[i].down.clone()
+    a.chats[i].down = .None
+    if a.chats[i].moved {
+        let t = a.chats[i].marked()
+        if t == "" { a.chats[i].sel = .None } else { a.to_mark = .Some(t) }
+        return
+    }
+    a.chats[i].sel = .None
+    if d is .Some(x) { a.chat_does(i, x) }
+}
+/// What something that was clicked does.
+fn App.chat_does(mut a: App, i: u64, d: Deed) needs { std.sys.Random, FrameSys } {
+    let id = a.chats[i].id.clone()
+    match d {
+        .Copy(t) => {
+            a.to_clip = .Some(t.clone())
+            a.say("Copied")
+        }
+        .Fold(k) => {
+            if a.chats[i].open.contains(k) { a.chats[i].open.retain({ o => o != k }) } else { a.chats[i].open.push(k.clone()) }
+            a.chats[i].stale = true
+            // What opened is looked at, not what comes after it.
+            if a.chats[i].work() is .None { a.chats[i].stick = false }
+        }
+        .Older => {
+            a.chats[i].most += 20
+            a.chats[i].next = 0
+            a.chats[i].stick = false
+            a.chats[i].stale = true
+        }
+        .Link(l) | .Pic(l) => if !l.starts_with("skill:") {
+            let p = if l.contains("://") || l.starts_with("/") || l.starts_with("mailto:") { l.clone() } else if l.starts_with("~/") { l.clone() } else { "${a.chat_cwd(id)}/${l}" }
+            a.chores.push((p, "open"))
+        },
+        .Run(t) => {
+            a.add_tab("")
+            a.type_in.push((a.active(), t.trim_end().clone()))
+        }
+        .Diff(_) => a.later("The diff view"),
+        .Reply(t) => {
+            let q = ""
+            for s in std.text.split(first_letters(t, 400).trim(), "\n") { q.push("> ${s}\n") }
+            a.chats[i].edit.put("${q}\n", a.now)
+            a.keep_draft(i)
+        }
+        .Say(t) => {
+            let n = std.text.find(t, ":") catch { _ => return }
+            a.chat_word(i, t[0..n].clone(), t[n + 1..t.len()].clone())
+        }
+        _ => {}
+    }
+}
+fn App.chat_word(mut a: App, i: u64, what: str, v: str) {
+    let id = a.chats[i].id.clone()
+    a.all = true
+    a.chats[i].stale = true
+    match what {
+        "again" => {
+            a.chats[i].edit.set(v)
+            a.keep_draft(i)
+        }
+        "askfold" => a.chats[i].folded = !a.chats[i].folded,
+        "ask" => a.chat_answer(id, sum_num(v).to_u64(), ""),
+        "queue-pause" => {
+            let on = a.chat_of(id).yes("queuePaused")
+            a.chat_set(id, { mut o => if on { o.drop("queuePaused") } else { o.set("queuePaused", .Bool(true)) } })
+        }
+        _ => {
+            let text = ""
+            let at: i64 = 0
+            let l: Vec<Json> = []
+            for m in a.chat_of(id).of("queuedMessages").items() { if m.text("id") == v {
+                text = m.text("text")
+                at = m.num("at", 0.0).to_i64()
+            } else { l.push(m.clone()) } }
+            if what == "queue-copy" {
+                a.to_clip = .Some(text)
+                return a.say("Copied")
+            }
+            if what == "queue-edit" {
+                a.chats[i].editing = v.clone()
+                return a.chats[i].edit.set(text)
+            }
+            a.chat_set(id, { mut o => o.set("queuedMessages", .List(l.clone())) })
+            if what == "queue-send" { a.chats[i].todo.push(Note { id: v.clone(), text, at, steer: a.chats[i].work() is .Some(_) }) }
+        }
+    }
+}
+fn App.chat_button(mut a: App, i: u64, b: str) needs { std.sys.Random, FrameSys } {
+    let id = a.chats[i].id.clone()
+    match b {
+        "send" => a.chat_submit(id),
+        "end" => a.chats[i].stick = true,
+        "unedit" => {
+            a.chats[i].editing = ""
+            a.chats[i].edit.set(a.chat_of(id).text("draft"))
+        }
+        "model" => a.pick_open(id),
+        "mode" => {
+            let now = a.pick_of(id)
+            let l: Vec<Item> = []
+            for x in ACCESS {
+                let m = chat_item(id, x.2, x.1, "access:${x.0}")
+                m.on = x.0 == now.access
+                m.danger = x.0 == "bypassPermissions"
+                l.push(move m)
+            }
+            a.open_over(id, "mode", l)
+        }
+        "attach" => a.chores.push((id, "attach")),
+        "mic" => a.later("Dictation"),
+        "genui" => a.later("Interactive UI"),
+        "sum" => a.later("The view of uncommitted changes"),
+        "cwd" => a.cwd_menu(i),
+        "branch" => a.chores.push((id.clone(), "branches")),
+        "about" => {
+            let d = a.chat_cwd(id)
+            a.open_items([chat_item(id, "folder-open", "Open in file manager", "open:${d}"), chat_item(id, "copy", "Copy path", "copy:${d}"), chat_item(id, "terminal", "Terminal", "term:${d}")])
+        }
+        _ => {}
+    }
+}
+fn App.chip_at(a: App, id: str, b: str) -> Rect {
+    for h in a.hits { if h.hit is .Chat(i, .Btn(x)) { if i == id && x == b { return h.r } } }
+    rect(a.mx, a.my, 0, 0)
+}
+/// A menu above a button of the composer, their right edges one under the other.
+pub fn App.open_over(mut a: App, id: str, b: str, move l: Vec<Item>) {
+    let r = a.chip_at(id, b)
+    a.open_items(l)
+    if a.menu.clone() is .Some(m) {
+        m.x = r.right()
+        m.y = r.y - a.z(6.0)
+        m.up = true
+        m.right = true
+        m.pick = true
+        m.chip = Spot1 { chat: id.clone(), button: b.clone() }
+        a.menu = .Some(m)
+    }
+}
+/// A menu under a button of a chat's head.
+pub fn App.open_under(mut a: App, id: str, b: str, move l: Vec<Item>) {
+    let r = a.chip_at(id, b)
+    a.open_items(l)
+    if a.menu.clone() is .Some(m) {
+        m.x = r.x
+        m.y = r.bottom() + a.z(4.0)
+        m.chip = Spot1 { chat: id.clone(), button: b.clone() }
+        a.menu = .Some(m)
+    }
+}
+fn short_path(p: str) -> str needs {} {
+    let l = std.text.split(p, "/")
+    if l.len() > 3 && l[1] == "home" { "~${p[l[1].len() + l[2].len() + 2..p.len()]}" } else { p.clone() }
+}
+fn App.cwd_menu(mut a: App, i: u64) {
+    let id = a.chats[i].id.clone()
+    let now = if a.chat_of(id).yes("scratch") { "" } else { a.chat_cwd(id) }
+    let dirs: Vec<str> = []
+    if now != "" { dirs.push(now.clone()) }
+    for w in a.model.ws {
+        let l: Vec<str> = [w.raw.str("cwd") ?? ""]
+        for t in w.tabs() { l.push(if !t.raw.is("chat") { "" } else if t.raw.is("chat") { if t.raw.get("chat").yes("scratch") { "" } else { t.raw.get("chat").text("cwd") } } else { t.raw.str("cwd") ?? "" }) }
+        for d in l { if d != "" && !dirs.contains(d) && dirs.len() < 12 && !d.contains("/scratch/") { dirs.push(d.clone()) } }
+    }
+    let l: Vec<Item> = [chat_item(id, "selection", "No project", "cwd:")]
+    for n in 0..dirs.len() {
+        let m = chat_item(id, if dirs[n] == now { "folder-open" } else { "folder" }, a.veil.path(short_path(dirs[n])), "cwd:${dirs[n]}")
+        m.sep = n == 0
+        l.push(move m)
+    }
+    l.push(chat_item(id, "folder-plus", "Choose folder…", "pickcwd:").ruled())
+    a.open_under(id, "cwd", l)
+}
+fn App.chat_right(mut a: App, i: u64, on: On) {
+    let id = a.chats[i].id.clone()
+    let l: Vec<Item> = []
+    if on is .Input {
+        let (p, q) = a.chats[i].edit.span()
+        if p < q { l.push(chat_item(id, "copy", "Copy", "copy:${a.chats[i].edit.text[p..q]}")) }
+        l.push(chat_item(id, "clipboard", "Paste", "paste:"))
+    } else if on is .Body | .Zone(_) {
+        let t = a.chats[i].marked()
+        if t != "" { l.push(chat_item(id, "copy", "Copy", "copy:${t}")) }
+        if On.spot(a.chats[i], a.mx, a.my) is .Some(d) { if d is .Link(x) { l.push(chat_item(id, "link", "Copy link", "copy:${x}")) } }
+        l.push(chat_item(id, "arrows-in", "Compact context", "compact:"))
+    }
+    if l.len() > 0 { a.open_items(l) }
+}
+/// What a menu of a chat says.
+pub fn App.chat_act(mut a: App, id: str, what: str) needs { std.sys.Random } {
+    let i = a.chat_at(id) ?? return
+    let n = std.text.find(what, ":") catch { _ => return }
+    let v = what[n + 1..what.len()].clone()
+    a.all = true
+    a.chats[i].stale = true
+    match what[0..n] {
+        "access" => {
+            let p = a.pick_of(id)
+            p.access = v
+            a.pick_set(id, p)
+            if a.chats[i].live.clone() is .Some(k) {
+                k.allow(p.access)
+                a.chats[i].live = .Some(k)
+            }
+        }
+        "cwd" => {
+            a.chat_set(id, { mut o => {
+                if v == "" {
+                    o.set("scratch", .Bool(true))
+                    o.drop("cwd")
+                } else {
+                    o.drop("scratch")
+                    o.set("cwd", js(v))
+                }
+                o.drop("branch")
+            } })
+            if v != "" { a.change_tab(id, { mut t => t.raw.set("cwd", js(v)) }) }
+            a.chats[i].branch_at = 0
+            a.chats[i].sums_at = 0
+            a.chats[i].sums = .None
+        }
+        "pickcwd" => a.chores.push((id.clone(), "pickcwd")),
+        "branch" => {
+            let cwd = a.chat_cwd(id)
+            for j in 0..a.chats.len() { if a.chats[j].work() is .Some(_) && a.chat_cwd(a.chats[j].id.clone()) == cwd { return a.say("Wait for the active thread in this folder to finish before switching branches.") } }
+            a.chores.push(("${id}\t${cwd}\t${v}", "switch"))
+        }
+        "copy" => a.to_clip = .Some(v),
+        "open" => a.chores.push((v, "open")),
+        "paste" => a.from_clip = true,
+        "term" => {
+            a.add_tab("")
+            let t = a.active()
+            a.change_tab(t, { mut x => x.raw.set("cwd", js(v)) })
+        }
+        "compact" => a.chats[i].todo.push(Note { id: uuid(), text: "/compact", at: a.wall, steer: false }),
+        _ => {}
+    }
+}
+pub fn App.chat_scroll(mut a: App, i: u64, by: i32) {
+    let most = hi(a.chats[i].tall - a.chats[i].body.h, 0)
+    a.chats[i].top = held(a.chats[i].top + by, 0, most)
+    a.chats[i].stick = a.chats[i].top >= most - 2
+    a.all = true
+}
+pub fn App.chat_roll(mut a: App, id: str, on: On, dy: f32) {
+    let i = a.chat_at(id) ?? return
+    let by = round_i(dy * a.scale)
+    if on is .Hint(_) {
+        a.hints.top += by
+        a.all = true
+        return
+    }
+    if on is .Input {
+        let most = round_i(a.chats[i].edit.rows.len().to_f32() * 21.7 * a.scale) - a.chats[i].input.h
+        if most > 0 {
+            a.chats[i].edit.top = held(a.chats[i].edit.top + by, 0, most)
+            a.all = true
+            return
+        }
+    }
+    let slid = a.chats[i].slid.clone()
+    let did = false
+    if a.chats[i].tray is .Some(t) { if t.0.has(a.mx, a.my) { did = slide_part(t.1, a.mx - t.0.x, a.my - t.0.y, if a.shift { by } else { 0 }, if a.shift { 0 } else { by }, mut slid) } }
+    if !did {
+        let y = a.my - a.chats[i].body.y + a.chats[i].top - a.chats[i].col.1
+        for s in a.chats[i].slabs { if y >= s.y && y < s.y + s.part.h { did = slide_part(s.part, a.mx - a.chats[i].col.0, y - s.y, if a.shift { by } else { 0 }, if a.shift { 0 } else { by }, mut slid) } }
+    }
+    if did {
+        a.chats[i].slid = slid
+        a.all = true
+        return
+    }
+    a.chats[i].over += 1
+    a.rolled = id.clone()
+    a.glide(4, dy.to_f64())
+}
+/// Text that was typed or pasted.
+pub fn App.chat_text(mut a: App, i: u64, t: str) {
+    // A number picks an answer, while nothing is written.
+    if a.chats[i].edit.text == "" && t.len() == 1 && t.byte(0) >= '1' && t.byte(0) <= '9' { if a.chats[i].live is .Some(k0) { if k0.ask is .Some(q) {
+        let n = (t.byte(0) - '1').to_u64()
+        if n < q.choices.len() { return a.chat_answer(a.chats[i].id.clone(), n, "") }
+    } } }
+    a.chats[i].edit.put(t, a.now)
+    a.chats[i].recall = .None
+    a.keep_draft(i)
+    a.hint(i)
+    a.caret()
+}
+/// Earlier messages come back with the arrow up, as in a shell.
+fn App.chat_recall(mut a: App, i: u64, up: bool) -> bool {
+    let was = a.chats[i].recall.clone()
+    if up && a.chats[i].edit.cur > 0 && was is .None || !up && was is .None { return false }
+    let l: Vec<str> = []
+    for t in a.chats[i].talks { for m in t.items { if m.who is .User && m.text.trim() != "" { l.push(m.text.trim().clone()) } } }
+    if l.len() == 0 { return false }
+    let (n, draft) = was ?? (l.len(), a.chats[i].edit.text.clone())
+    if up {
+        if n == 0 { return true }
+        a.chats[i].edit.set(l[n - 1])
+        a.chats[i].edit.cur = 0
+        a.chats[i].edit.from = 0
+        a.chats[i].recall = .Some((n - 1, draft))
+    } else if n + 1 >= l.len() {
+        a.chats[i].edit.set(draft)
+        a.chats[i].recall = .None
+    } else {
+        a.chats[i].edit.set(l[n + 1])
+        a.chats[i].recall = .Some((n + 1, draft))
+    }
+    true
+}
+pub fn App.chat_key(mut a: App, i: u64, k: Press) needs { std.sys.Random } {
+    let id = a.chats[i].id.clone()
+    let bare = !k.ctrl && !k.alt && !k.shift && !k.meta
+    a.all = true
+    a.caret()
+    let page = a.chats[i].body.h - a.z(120.0)
+    if a.hint_key(i, k) { return }
+    if k.ctrl && !k.alt && !k.shift { if k.key is .Char { ch } { if (ch | 32) == 's' { return a.stash(i) } } }
+    match k.key {
+        .Enter => if !k.shift { return a.chat_submit(id) },
+        .Escape => {
+            if a.chats[i].sel is .Some(_) { a.chats[i].sel = .None } else if a.chats[i].editing != "" {
+                a.chats[i].editing = ""
+                a.chats[i].edit.set(a.chat_of(id).text("draft"))
+            } else if a.chats[i].idea != "" && a.chats[i].edit.text == "" { a.chats[i].idea = "" } else if !a.chats[i].input_there() && a.chats[i].work() is .Some(_) { a.chat_stop(id) }
+            return
+        }
+        .PageUp => return a.chat_scroll(i, -page),
+        .PageDown => return a.chat_scroll(i, page),
+        .Home | .End => if k.ctrl && a.chats[i].edit.text == "" { return a.chat_scroll(i, if k.key is .Home { -100000000 } else { 100000000 }) },
+        .Tab | .Right => if bare && a.chats[i].idea != "" && a.chats[i].edit.text == "" {
+            let t = a.chats[i].idea.clone()
+            a.chats[i].idea = ""
+            return a.chat_text(i, t)
+        } else if k.key is .Tab { return },
+        .Up | .Down => if bare { if a.chat_recall(i, k.key is .Up) { return } },
+        .Char { ch } => if k.ctrl && (ch | 32) == 'c' {
+            let (p, q) = a.chats[i].edit.span()
+            let t = a.chats[i].marked()
+            if p == q && t != "" {
+                a.to_clip = .Some(t)
+                return
+            }
+        },
+        _ => {}
+    }
+    match a.chats[i].edit.press(a.faces, k, a.now) {
+        .Changed => {
+            a.chats[i].recall = .None
+            a.keep_draft(i)
+        }
+        .Copy(t) => {
+            a.to_clip = .Some(t.clone())
+            a.keep_draft(i)
+        }
+        .Paste => a.from_clip = true,
+        _ => {}
+    }
+    a.hint(i)
+}
+pub fn App.chat_tip(a: App, id: str, on: On) -> str {
+    let i = a.chat_at(id) ?? return ""
+    let v = a.chat_of(id)
+    match on {
+        .Btn(b) => match b {
+            "attach" => "Attach files (or drop / paste them)",
+            "model" => a.with_key("Agent, model and reasoning", "pickModel"),
+            "mic" => a.with_key("Dictate", "dictation"),
+            "genui" => "Interactive UI",
+            "ctx" => { let n = a.chat_full(a.chats[i]); if n > 0.0 { "Context ${std.f64.round(n).to_i64()}%" } else { "Context: counted at the next reply" } },
+            "send" => match a.send_mode(a.chats[i], v).0 { "Save queued message" => "Save queued message (Enter)", "Queue message" => "Queue for next turn (Ctrl+Enter)", "Stop" => "Stop (Esc in the agent)", "Steer" => "Steer (Enter) · Queue (Ctrl+Enter)", "Continue" => "Continue (Enter)", _ => "Send (Enter)" },
+            "cwd" => if v.yes("scratch") || a.chat_cwd(id) == "" { "Working folder: a new scratch folder" } else { "Working folder: ${a.veil.path(a.chat_cwd(id))}" },
+            "where" => a.veil.path(a.chat_cwd(id)),
+            "branch" => "Switch branch",
+            "sum" => a.with_key("Uncommitted changes", "openWork"),
+            "about" => "Folder, editor, branch, changes",
+            _ => "",
+        },
+        .Zone(_) | .Body => {
+            let n = a.chats[i].tips.len()
+            while n > 0 {
+                n -= 1
+                if a.chats[i].tips[n].0.has(a.mx, a.my) { return a.chats[i].tips[n].1.clone() }
+            }
+            ""
+        }
+        _ => "",
+    }
+}
+/// What the mouse looks like over a chat.
+pub fn App.chat_cursor(a: App, id: str, on: On) -> i32 {
+    let i = a.chat_at(id) ?? return 0
+    match on {
+        .Input => if a.chats[i].input.has(a.mx, a.my) { 2 } else { 0 },
+        .Bar | .Tray => 0,
+        .Btn(b) => if b == "where" || b == "send" && !a.chats[i].input_there() && a.chats[i].work() is .None { 0 } else { 1 },
+        .Tick(_) | .Hint(_) => 1,
+        .Body | .Zone(_) => if On.spot(a.chats[i], a.mx, a.my) is .Some(_) { 1 } else if a.chats[i].slabs.len() > 0 && a.mx >= a.chats[i].col.0 && a.mx < a.chats[i].col.0 + a.chats[i].laid.0 { 2 } else { 0 },
+    }
+}
+pub fn App.chat_shortcut(mut a: App, name: str) needs { std.sys.Random } {
+    if name == "newChat" { return a.new_chat("") }
+    let i = a.chat_here() ?? return
+    let id = a.chats[i].id.clone()
+    let p = a.pick_of(id)
+    a.all = true
+    match name {
+        "pickModel" => a.pick_open(id),
+        "effortUp" | "effortDown" => {
+            let (l, own) = efforts_of(p.model)
+            let at: i64 = 0
+            for n in 0..l.len() { if l[n] == (if p.effort == "default" { own } else { p.effort.clone() }) { at = n.to_i64() } }
+            at = std.num.max(0i64, std.num.min(at + if name == "effortUp" { 1 } else { -1 }, l.len().to_i64() - 1))
+            p.effort = l[at.to_u64()].clone()
+            a.pick_set(id, p)
+            a.say("Reasoning: ${effort_shown(p)}")
+        }
+        "nextAccess" => {
+            let at: u64 = 0
+            for n in 0..ACCESS.len() { if ACCESS[n].0 == p.access { at = (n + 1) % ACCESS.len() } }
+            a.chat_act(id, "access:${ACCESS[at].0}")
+            a.say(ACCESS[at].1)
+        }
+        "chatDetail" => {
+            let d = a.val("thread.detail").words()
+            let n = if d == "steps" { "all" } else if d == "all" { "reply" } else { "steps" }
+            a.put("thread.detail", js(n))
+            for c in 0..a.chats.len() { a.chats[c].stale = true }
+            a.say(if n == "steps" { "Steps open" } else if n == "all" { "Everything open" } else { "Only the replies" })
+        }
+        _ => a.later("The view of uncommitted changes"),
+    }
+}
+/// The folder that was chosen for a chat.
+/// The branches there are, to choose one from.
+pub fn App.branches_came(mut a: App, id: str, t: str) {
+    let i = a.chat_at(id) ?? return
+    if a.active() != id || !(a.sheet is .None) { return }
+    let saved = a.chat_of(id).text("branch")
+    let now = a.chats[i].branch.clone()
+    let l: Vec<Item> = []
+    for b in std.text.split(t, "\n") { if b != "" {
+        let on = b == now
+        l.push(chat_item(id, "git-branch", "${b}${if on { " (current)" } else { "" }}${if saved == b { " (thread)" } else { "" }}", if on && (saved == b || saved == "") { "none:" } else { "branch:${b}" }))
+    } }
+    if l.len() == 0 { l.push(chat_item(id, "git-branch", "No branches", "none:")) }
+    a.open_over(id, "branch", l)
+    if a.menu.clone() is .Some(m) {
+        m.find = .Some(Field.new("", false))
+        m.hold = "Search branches…"
+        a.menu = .Some(move m)
+    }
+}
+pub fn App.switched(mut a: App, about: str, t: str) {
+    let p = std.text.split(about, "\t")
+    if t.trim() != "ok" { return a.toast(.Bad, "Could not switch branches", t.trim(), "") }
+    for i in 0..a.chats.len() {
+        a.chats[i].branch_at = 0
+        a.chats[i].sums_at = 0
+    }
+    let b = p[2].clone()
+    a.chat_set(p[0], { mut o => o.set("branch", js(b)) })
+    a.touch()
+}
+pub fn App.cwd_came(mut a: App, id: str, dir: str) {
+    let i = a.chat_at(id) ?? return
+    a.chat_set(id, { mut o => {
+        o.drop("scratch")
+        o.drop("branch")
+        o.set("cwd", js(dir))
+    } })
+    a.change_tab(id, { mut t => t.raw.set("cwd", js(dir)) })
+    a.chats[i].branch_at = 0
+    a.chats[i].sums_at = 0
+    a.chats[i].sums = .None
+}
+/// Files for the message: named in it, which the agent reads.
+pub fn App.files_came(mut a: App, id: str, l: Vec<str>) {
+    let i = a.chat_at(id) ?? return
+    let t = if a.chats[i].edit.cur > 0 && !a.chats[i].edit.text[0..a.chats[i].edit.cur].ends_with(" ") { " " } else { "" }
+    for p in l { t.push(if p.contains(" ") { "@\"${p}\" " } else { "@${p} " }) }
+    a.chats[i].edit.put(t, a.now)
+    a.keep_draft(i)
+}

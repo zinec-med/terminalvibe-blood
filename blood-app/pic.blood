@@ -1,0 +1,110 @@
+//! Pictures: small square marks that take the colour of the text or have their own, and whatever else is shown as it is.
+namespace terminalvibe
+
+/// Four bytes for each pixel: red, green, blue, and how much of it covers.
+pub struct Pic { pub px: Vec<u8>, pub w: i32, pub h: i32 }
+/// `shape`: only how much covers, a byte for each pixel; it takes the colour it is drawn with.
+pub struct Logo { pub shape: bool, pub px: Vec<u8>, pub n: i32 }
+
+/// A picture as big as its place, its corners cut.
+pub fn Canvas.picture(mut cv: Canvas, r: Rect, p: Pic, rad_: f32, power: f32, alpha: f32) {
+    let rad = std.f32.min(rad_, std.f32.min(r.w.to_f32(), r.h.to_f32()) / 2.0)
+    let q = r.cut(cv.room())
+    let e = corner(r, rad, power)
+    for y in q.y..q.y + q.h {
+        for x in q.x..q.x + q.w {
+            let px = x - r.x
+            let py = y - r.y
+            if px >= p.w || py >= p.h { continue }
+            let i = ((py * p.w + px) * 4).to_u64()
+            let a = if rad > 0.0 { std.f32.clamp(e.at(x.to_f32() + 0.5, y.to_f32() + 0.5) + 0.5, 0.0, 1.0) } else { 1.0 }
+            let d = (y * cv.w + x).to_u64()
+            cv.px[d] = blend(cv.px[d], p.px[i].to_u32() << 16 | p.px[i + 1].to_u32() << 8 | p.px[i + 2].to_u32(), (p.px[i + 3].to_f32() * a * alpha).to_u32_sat())
+        }
+    }
+}
+/// A part of a picture, from a point in it on.
+pub fn Canvas.tile(mut cv: Canvas, r: Rect, p: Pic, sx: i32, sy: i32) {
+    let q = r.cut(cv.room())
+    for y in q.y..q.y + q.h {
+        for x in q.x..q.x + q.w {
+            let px = x - r.x + sx
+            let py = y - r.y + sy
+            if px < 0 || py < 0 || px >= p.w || py >= p.h { continue }
+            let i = ((py * p.w + px) * 4).to_u64()
+            let d = (y * cv.w + x).to_u64()
+            cv.px[d] = blend(cv.px[d], p.px[i].to_u32() << 16 | p.px[i + 1].to_u32() << 8 | p.px[i + 2].to_u32(), p.px[i + 3].to_u32())
+        }
+    }
+}
+pub fn Canvas.logo(mut cv: Canvas, x: i32, y: i32, n: i32, l: Logo, c: u32) {
+    if l.n != n {
+        cv.logo(x, y, n, l.sized(n), c)
+        return
+    }
+    let room = cv.room()
+    for py in 0..n {
+        for px in 0..n {
+            if !room.has(x + px, y + py) { continue }
+            let i = (py * n + px).to_u64()
+            let d = ((y + py) * cv.w + x + px).to_u64()
+            if l.shape { cv.px[d] = blend(cv.px[d], c, l.px[i].to_u32()) }
+            else { cv.px[d] = blend(cv.px[d], l.px[i * 4].to_u32() << 16 | l.px[i * 4 + 1].to_u32() << 8 | l.px[i * 4 + 2].to_u32(), l.px[i * 4 + 3].to_u32()) }
+        }
+    }
+}
+pub fn Logo.sized(l: Logo, n: i32) -> Logo {
+    if !l.shape { return Logo { shape: false, px: shrink(l.px, l.n, l.n, n, n), n } }
+    let wide: Vec<u8> = Vec.filled(l.px.len() * 4, 0)
+    for i in 0..l.px.len() { wide[i * 4 + 3] = l.px[i] }
+    let small = shrink(wide, l.n, l.n, n, n)
+    let out: Vec<u8> = Vec.filled((n * n).to_u64(), 0)
+    for i in 0..out.len() { out[i] = small[i * 4 + 3] }
+    Logo { shape: true, px: out, n }
+}
+/// The same without its colours and half as strong, for one that rests.
+pub fn Logo.grey(l: Logo) -> Logo {
+    let px = l.px.clone()
+    if !l.shape {
+        for i in 0..px.len() / 4 {
+            let g = ((px[i * 4].to_u32() * 2126 + px[i * 4 + 1].to_u32() * 7152 + px[i * 4 + 2].to_u32() * 722) / 10000).to_u8()
+            px[i * 4] = g
+            px[i * 4 + 1] = g
+            px[i * 4 + 2] = g
+            px[i * 4 + 3] = px[i * 4 + 3] / 2
+        }
+    }
+    Logo { shape: l.shape, px, n: l.n }
+}
+/// A picture made `nw` by `nh` pixels: each is the mean of what it covers.
+pub fn shrink(src: Vec<u8>, w: i32, h: i32, nw: i32, nh: i32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled((nw * nh * 4).to_u64(), 0)
+    if w <= 0 || h <= 0 || src.len() < (w * h * 4).to_u64() { return out }
+    let kx = w.to_f32() / nw.to_f32()
+    let ky = h.to_f32() / nh.to_f32()
+    for y in 0..nh {
+        let y0 = y.to_f32() * ky
+        let y1 = (y + 1).to_f32() * ky
+        for x in 0..nw {
+            let x0 = x.to_f32() * kx
+            let x1 = (x + 1).to_f32() * kx
+            let sum: [f32; 4] = [0.0; 4]
+            let all: f32 = 0.0
+            for sy in y0.to_i32()..lo(ceil_i(y1), h) {
+                let ty = std.f32.min((sy + 1).to_f32(), y1) - std.f32.max(sy.to_f32(), y0)
+                for sx in x0.to_i32()..lo(ceil_i(x1), w) {
+                    let k = (std.f32.min((sx + 1).to_f32(), x1) - std.f32.max(sx.to_f32(), x0)) * ty
+                    let i = ((sy * w + sx) * 4).to_u64()
+                    let a = src[i + 3].to_f32() * k
+                    all += k
+                    for c in 0..3 { sum[c] = sum[c] + src[i + c].to_f32() * a }
+                    sum[3] = sum[3] + a
+                }
+            }
+            let o = ((y * nw + x) * 4).to_u64()
+            for c in 0..3 { out[o + c] = (sum[c] / std.f32.max(sum[3], 0.001)).to_u32_sat().to_u8() }
+            out[o + 3] = (sum[3] / std.f32.max(all, 0.001)).to_u32_sat().to_u8()
+        }
+    }
+    out
+}

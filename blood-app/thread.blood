@@ -1,0 +1,985 @@
+//! What was said in a chat, laid out turn by turn: messages, the steps between them, what changed.
+namespace terminalvibe
+
+/// A message on its way: until the transcript has it.
+pub struct Pending { pub id: str, pub text: str, pub at: i64, pub steer: bool, pub head: str }
+/// An error of the chat, or a stop of it.
+pub struct Fault { pub at: i64, pub text: str }
+/// What the agent is doing now.
+pub struct Doing { pub label: str, pub since: i64, pub wait: bool }
+/// One agent's session, and how it was run.
+pub struct Stint { pub harness: str, pub model: str, pub effort: str, pub since: i64, pub handoff: bool }
+/// A piece of the page, kept until what it stands for changes.
+pub struct Slab { pub key: str, pub sig: u64, pub part: Sheaf, pub y: i32, pub asks: bool }
+/// Everything the page shows.
+pub struct Scene {
+    pub talks: Vec<Talk>, pub parts: Vec<Stint>, pub pending: Vec<Pending>, pub faults: Vec<Fault>, pub stops: Vec<Fault>, pub doing: Option<Doing>,
+    pub awaiting: bool, pub alive: bool, pub born: i64, pub deep: u32, pub open: Vec<str>, pub cwd: str, pub high: i32, pub now: i64, pub zone: i64,
+}
+struct Page { t: Theme, k: f32, w: f32, last: str, deep: u32, open: Vec<str>, high: i32, alive: bool, born: i64, cwd: str, zone: i64, harness: str }
+
+pub fn in_secs(s: i64) -> str { if s < 60 { "${s}s" } else { "${s / 60}m ${s % 60}s" } }
+fn two_signs(n: i64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+/// The time of day, as it is here.
+pub fn day_clock(at: i64, zone: i64) -> str {
+    if at <= 0 { return "" }
+    let s = (at / 1000 + zone) % 86400
+    "${two_signs(s / 3600)}:${two_signs(s / 60 % 60)}"
+}
+// A number that stands for what a piece is made of.
+fn sig_add(h: u64, v: u64) -> u64 {
+    let x = (h ^ v) & 0xffffffffffff
+    let y = x ^ x >> 23
+    y % 0x7fffffff * 0x5bd1e995 + (y >> 16)
+}
+fn sig_str(h0: u64, t: str) -> u64 {
+    let h = sig_add(h0, t.len()) % 0xffffffffffc5
+    for b in std.bytes.of_str(t) { h = (h * 131 + b.to_u64()) % 0xffffffffffc5 }
+    h
+}
+fn low_has(t: str, l: str) -> bool {
+    for w in std.text.split(l, " ") { if t.contains(w) { return true } }
+    false
+}
+pub fn tool_glyph(name: str) -> str {
+    let n = std.text.ascii_lower_str(name)
+    if low_has(n, "view_image viewimage image_view imageview screenshot") { "eye" } else if n.contains("browser") { "globe" } else if low_has(n, "bash shell exec command terminal") { "terminal" } else if low_has(n, "read view cat") { "file-text" } else if low_has(n, "edit write patch update create") { "note-pencil" } else if low_has(n, "grep glob search find list") { "magnifying-glass" } else if low_has(n, "web fetch url") { "globe" } else if low_has(n, "task agent") { "robot" } else { "wrench" }
+}
+fn shell_tool(name: str) -> bool {
+    let n = std.text.ascii_lower_str(name)
+    for p in std.text.split(std.text.replace(n, ".", "_"), "_") { if p == "bash" || p == "shell" || p == "exec" || p == "terminal" { return true } }
+    n.ends_with("run_command") || n.ends_with("exec_command")
+}
+/// Output without the colours and moves a terminal would make of it.
+pub fn tidy_output(t: str) -> str {
+    if !t.contains("\x1b") && !t.contains("\r") { return t.trim_end().clone() }
+    let out: Vec<u8> = []
+    let line: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b == 27 {
+            i += 1
+            if i < t.len() { if t.byte(i) == '[' {
+                i += 1
+                while i < t.len() && (t.byte(i) < '@' || t.byte(i) > '~') { i += 1 }
+            } else if t.byte(i) == ']' { while i < t.len() && t.byte(i) != 7 && t.byte(i) != 27 { i += 1 } } }
+            i += 1
+            continue
+        }
+        if b == 13 {
+            if i + 1 < t.len() && t.byte(i + 1) != 10 { out.truncate(line) }
+            i += 1
+            continue
+        }
+        out.push(b)
+        if b == 10 { line = out.len() }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out).trim_end().clone()
+}
+/// A message as the user wrote it: files and skills in it as chips.
+fn sent_bits(l: Vec<Bit>, mut slash: bool, dark: bool) -> Vec<Bit> {
+    let out: Vec<Bit> = []
+    for s in l {
+        if s.d.code || s.d.link != "" || s.d.math {
+            slash = false
+            out.push(s.clone())
+            continue
+        }
+        let plain = ""
+        let i: u64 = 0
+        while i < s.t.len() {
+            let c = letter_from(s.t, i)
+            let start = i == 0 || blank(letter_to(s.t, i)) || letter_to(s.t, i) == '('
+            if start && (c == '@' || c == '/' || c == '$' || c == '~') {
+                let e = i
+                while e < s.t.len() && !blank(letter_from(s.t, e)) { e += letter_len(letter_from(s.t, e)) }
+                while e > i + 1 && one_in(s.t.byte(e - 1).to_u32(), ",;!?).:") { e -= 1 }
+                let w = s.t[i..e].clone()
+                let chip: Option<Bit> = .None
+                let p = if c == '@' { w[1..w.len()].clone() } else { w.clone() }
+                let skill = (c == '$' || c == '/' && slash) && w.len() > 2 && marked_word(w, 0, w.len()) && !w[1..w.len()].contains("/")
+                if skill {
+                    let b = bit(if c == '$' { w[1..w.len()].clone() } else { w.clone() })
+                    b.d.link = "skill:${w}"
+                    b.d.chip = if c == '$' { "lightning" } else { "terminal" }
+                    chip = .Some(b)
+                } else if c != '$' && p.contains("/") && p.len() > 2 && (c == '@' || end_of_path(p).contains(".")) {
+                    let n = end_of_path(p)
+                    let (g, ink) = file_look(n, dark)
+                    let b = bit(n)
+                    b.d.link = p.clone()
+                    b.d.chip = if picture_file(p) { "image" } else { g }
+                    b.d.ink = ink
+                    chip = .Some(b)
+                }
+                slash = false
+                if chip is .Some(b) {
+                    if plain != "" { out.push(Bit { t: plain, d: s.d.clone() }) }
+                    plain = ""
+                    out.push(b.clone())
+                    i = e
+                    continue
+                }
+            }
+            if !blank(c) { slash = false }
+            plain.push_scalar(c)
+            i += letter_len(c)
+        }
+        if plain != "" { out.push(Bit { t: plain, d: s.d.clone() }) }
+    }
+    out
+}
+fn sent_blocks(t: str, dark: bool) -> Vec<Piece> {
+    let slash = t.trim_start().starts_with("/")
+    let out: Vec<Piece> = []
+    for p in blocks_of(t) { out.push(match p {
+        .Text(l) => {
+            let m: Vec<Vec<Bit>> = []
+            for x in l { m.push(sent_bits(x, mut slash, dark)) }
+            Piece.Text(m)
+        },
+        .Quote(l) => {
+            let m: Vec<Vec<Bit>> = []
+            for x in l { m.push(sent_bits(x, mut slash, dark)) }
+            Piece.Quote(m)
+        },
+        .Head(n, l) => Piece.Head(n, sent_bits(l, mut slash, dark)),
+        .Points(l) => {
+            let m: Vec<Point> = []
+            for x in l { m.push(Point { depth: x.depth, num: x.num, text: sent_bits(x.text, mut slash, dark) }) }
+            Piece.Points(m)
+        },
+        x => x.clone(),
+    }) }
+    out
+}
+/// How wide the words of a part are, and what stands between them.
+fn wide_ops(f: Fonts, ops: Vec<Op>, k: f32) -> f32 {
+    let w: f32 = 0.0
+    for o in ops {
+        let e: f32 = match o {
+            .Text(x, _, t, weight, size, _, _) => x + f.measure(t.trim_end(), weight, size),
+            .Mono(x, _, t, size, _, _, _, _) => x + cells_of(t).to_f32() * 0.6 * size + 5.0 * k,
+            .Round(r, _, _) => r.right().to_f32(),
+            .Box(b) => b.r.right().to_f32(),
+            _ => 0.0,
+        }
+        w = fmax(w, e)
+    }
+    w
+}
+fn Page.shows(p: Page, key: str, from: u32) -> bool { p.open.contains(key) != (p.deep >= from) }
+fn Page.style(p: Page, c: u32) -> Style { Style { size: 13.0, lh: 20.8, weight: REGULAR, c, sent: false } }
+/// Lines at both sides of something in the middle: where that begins.
+fn Page.ruled(p: Page, mut l: Lay, h: f32, wide: f32) -> f32 {
+    let k = p.k
+    let side = fmax((p.w - wide) / 2.0 - 12.0 * k, 8.0 * k)
+    let y = (l.y + h * k / 2.0).to_i32()
+    let one = hi(l.z(1.0), 1)
+    l.p.ops.push(.Fill(rect(0, y, side.to_i32(), one), p.t.line))
+    l.p.ops.push(.Fill(rect((p.w - side).to_i32(), y, side.to_i32(), one), p.t.line))
+    side + 12.0 * k
+}
+/// Whose turn it is from here on: "name|model|effort|id".
+fn Page.header(mut p: Page, mut l: Lay, f: Fonts, head: str) {
+    let k = p.k
+    let h = std.text.split(head, "|")
+    l.y += 8.0 * k
+    let y = l.y
+    let base = l.base(y, 18.0, 12.0, false)
+    let old = std.text.split(p.last, "|")
+    if old.len() == h.len() && old[0] == h[0] && old[1] == h[1] {
+        let a = if old[2] == "" { "Default" } else { old[2].clone() }
+        let b = if h[2] == "" { "Default" } else { h[2].clone() }
+        let wa = f.measure(a, MEDIUM, 12.0 * k)
+        let x = p.ruled(mut l, 18.0, wa + f.measure(b, MEDIUM, 12.0 * k) + 24.0 * k)
+        let _ = l.say(f, x, base, a, MEDIUM, 12.0, p.t.muted)
+        l.icon(x + wa + 6.0 * k, y + 9.0 * k, "arrow-right", 12.0, p.t.dim)
+        let _ = l.say(f, x + wa + 24.0 * k, base, b, MEDIUM, 12.0, p.t.muted)
+    } else {
+        let meta = if h[1] != "" && h[2] != "" { "${h[1]} · ${h[2]}" } else { "${h[1]}${h[2]}" }
+        let n = f.measure(h[0], MEDIUM, 12.0 * k)
+        let m = letters_in(meta).to_f32() * 6.6 * k
+        let x = p.ruled(mut l, 18.0, 20.0 * k + n + if m > 0.0 { m + 6.0 * k } else { 0.0 })
+        let bin = if maker_of(h[3]) is .Some(q) { q.bin.clone() } else { h[3].clone() }
+        let ink = if maker_of(h[3]) is .Some(q) { q.color ?? p.t.fg } else { p.t.fg }
+        l.p.ops.push(.Logo(round_i(x), round_i(y + 2.0 * k), l.z(14.0), bin, ink))
+        let _ = l.say(f, x + 20.0 * k, base, h[0], MEDIUM, 12.0, p.t.muted)
+        if m > 0.0 { let _ = l.mono(x + 26.0 * k + n, base, m + 2.0, meta, 11.0, p.t.dim) }
+    }
+    l.y = y + 22.0 * k
+    p.last = head.clone()
+}
+/// A line that says what happened.
+fn Page.status(p: Page, mut l: Lay, f: Fonts, glyph: str, c: u32, title: str, more0: str) {
+    let ruled = glyph == "archive"
+    let k = p.k
+    l.y += 8.0 * k
+    let y = l.y
+    let tw = f.measure(title, MEDIUM, 12.0 * k)
+    let more = if more0 == "" { "" } else { short_of(f, more0, REGULAR, 12.0 * k, if ruled { p.w * 0.8 - tw } else { p.w - tw - 26.0 * k }) }
+    let mw = if more == "" { 0.0 } else { f.measure(more, REGULAR, 12.0 * k) + 6.0 * k }
+    let x = if ruled { p.ruled(mut l, 16.8, 20.0 * k + tw + mw) } else { 0.0 }
+    let base = l.base(y, 16.8, 12.0, false)
+    l.icon(x, y + 8.4 * k, glyph, 14.0, c)
+    let _ = l.say(f, x + 20.0 * k, base, title, MEDIUM, 12.0, p.t.muted)
+    if more != "" { let _ = l.say(f, x + 26.0 * k + tw, base, more, REGULAR, 12.0, p.t.dim) }
+    l.y = y + 24.8 * k
+}
+/// The buttons and the time under a message, while the mouse is on it.
+fn Page.actions(p: Page, mut l: Lay, f: Fonts, zone: Rect, left: bool, at: i64, copy: str) {
+    let k = p.k
+    l.y += 4.0 * k
+    let y = l.y.to_i32()
+    let t = day_clock(at, p.zone)
+    let tw = f.measure(t, REGULAR, 11.0 * k)
+    let n = l.z(24.0)
+    let x = if left { 0 } else { (p.w - tw - 5.5 * k).to_i32() - n }
+    if !left { l.tool(zone, rect(x - n, y, n, n), "pencil-simple", 13.0, "Edit from here", .Say("again:${copy}")) }
+    l.tool(zone, rect(x, y, n, n), "copy", 13.0, "Copy message", .Copy(copy.clone()))
+    x += n
+    if left {
+        l.tool(zone, rect(x, y, n, n), "reply", 13.0, "Reply", .Reply(copy.clone()))
+        x += n
+    }
+    let base = l.base(l.y, 24.0, 11.0, false)
+    l.p.ops.push(.Over(zone, [.Text(x.to_f32() + 5.5 * k, base, t, REGULAR, 11.0 * k, p.t.dim, NO_TEXT)], []))
+    l.y += 24.0 * k
+}
+fn Page.prompt(p: Page, mut l: Lay, f: Fonts, text: str, pics: u32, kind: str, at: i64) {
+    let k = p.k
+    let t = p.t
+    let y0 = l.y
+    if kind != "" {
+        let w = f.measure(kind, REGULAR, 11.0 * k)
+        let b = l.base(l.y, 15.4, 11.0, false)
+        let _ = l.say(f, p.w - w, b, kind, REGULAR, 11.0, t.dim)
+        l.y += 19.4 * k
+    }
+    let body = text.clone()
+    if pics > 0 { body = "${if pics == 1 { "[Image]" } else { "[${pics} images]" }}${if text == "" { "" } else { " " }}${text}" }
+    if body != "" {
+        let y = l.y
+        let room = p.w * 0.85 - 28.0 * k
+        let look = p.style(t.fg)
+        look.sent = true
+        let back = l.p.ops.len()
+        l.p.ops.push(.Fill(rect(0, 0, 0, 0), 0))
+        l.begin()
+        l.blocks(f, sent_blocks(body, is_dark(t.bg)), 0.0, room, look, "m${at}")
+        let part = l.end()
+        let wide = ceil_i(fmin(wide_ops(f, part.ops, k), room)).to_f32()
+        let x = p.w - wide - 14.0 * k
+        let r = rect((x - 14.0 * k).to_i32(), y.to_i32(), ceil_i(wide + 28.0 * k), part.h + l.z(20.0))
+        l.p.ops[back] = .Round(r, 26.0 * k, mix(t.bg, t.fg, 0.09))
+        l.y = y + 10.0 * k
+        l.put(move part, x.to_i32())
+        l.y = r.bottom().to_f32()
+    }
+    let zone = rect(0, y0.to_i32(), p.w.to_i32(), (l.y - y0 + 28.0 * k).to_i32())
+    p.actions(mut l, f, zone, false, at, text)
+}
+fn Page.reply(p: Page, mut l: Lay, f: Fonts, text0: str, key: str, bad: bool, w: f32) {
+    let k = p.k
+    let c = if bad { p.t.error } else { p.t.fg }
+    let x = if bad { 22.0 * k } else { 0.0 }
+    if bad { l.icon(0.0, l.y + 10.4 * k, "warning-circle", 14.0, c) }
+    l.blocks(f, blocks_of(text0), x, w - x, p.style(c), key)
+}
+fn Page.thought(p: Page, mut l: Lay, f: Fonts, text: str, key: str, w: f32) {
+    let k = p.k
+    let t = p.t
+    let open = p.shows(key, 1)
+    let peek = first_letters(flat_line(first_letters(text, 600)), 140)
+    let y = l.y
+    let zone = rect(0, y.to_i32(), w.to_i32(), (28.0 * k).to_i32())
+    for hot in [true, false] {
+        l.apart()
+        let c = if hot { t.fg } else { t.muted }
+        l.icon(0.0, y + 14.0 * k, "brain", 14.0, c)
+        let b = l.base(y, 28.0, 12.5, false)
+        let n = l.say(f, 22.0 * k, b, "Thought", MEDIUM, 12.5, c)
+        if !open { let _ = l.fit(f, 30.0 * k + n, b, w - 52.0 * k - n, peek, REGULAR, 12.5, t.dim) }
+        l.icon(w - 14.0 * k, y + 14.0 * k, if open { "caret-down" } else { "caret-right" }, 14.0, if hot { t.fg } else { t.dim })
+    }
+    l.over(zone)
+    l.p.hits.push((zone, .Fold(key.clone())))
+    l.y = y + 28.0 * k
+    if open {
+        l.y += 2.0 * k
+        l.blocks(f, blocks_of(text), 22.0 * k, w - 22.0 * k, p.style(t.muted), key)
+        l.y += 8.0 * k
+    }
+}
+fn Page.asked(p: Page, mut l: Lay, f: Fonts, m: Said, key0: str, w: f32) {
+    let k = p.k
+    let t = p.t
+    for n in 0..m.qa.len() {
+        if n > 0 { l.y += 2.0 * k }
+        let key = "${key0}:q${n}"
+        let open = p.open.contains(key)
+        let q = flat_line(m.qa[n].q)
+        let y = l.y
+        let zone = rect(0, y.to_i32(), w.to_i32(), (28.0 * k).to_i32())
+        for hot in [true, false] {
+            l.apart()
+            let c = if hot { t.fg } else { t.muted }
+            l.icon(0.0, y + 14.0 * k, "chat-circle-dots", 14.0, c)
+            let b = l.base(y, 28.0, 12.5, false)
+            let _ = l.fit(f, 22.0 * k, b, w - 44.0 * k, q, REGULAR, 12.5, c)
+            l.icon(w - 14.0 * k, y + 14.0 * k, if open { "caret-down" } else { "caret-right" }, 14.0, if hot { t.fg } else { t.dim })
+        }
+        l.over(zone)
+        l.p.hits.push((zone, .Fold(key)))
+        l.y = y + 28.0 * k
+        if open {
+            l.y += 2.0 * k
+            if m.qa[n].a.clone() is .Some(a) {
+                l.icon(22.0 * k, l.y + 10.4 * k, "arrow-bend-down-right", 14.0, t.dim)
+                l.rich(f, [bit(a)], 44.0 * k, w - 44.0 * k, p.style(t.fg))
+            } else {
+                let b = l.base(l.y, 20.8, 12.5, false)
+                let _ = l.say(f, 22.0 * k, b, "Not answered", REGULAR, 12.5, t.dim)
+                l.y += 20.8 * k
+            }
+            l.y += 8.0 * k
+        }
+    }
+}
+fn plural(n: u64) -> str { if n == 1 { "" } else { "s" } }
+fn Page.behind(p: Page, b: Behind) -> str { if b.status == "running" && !(p.alive && b.began >= p.born - 5000) { "stopped" } else { b.status.clone() } }
+/// Calls that came one after another: what they were in a line, opening to each.
+fn Page.tools(p: Page, mut l: Lay, f: Fonts, run: Vec<Said>, key: str, done: bool, w: f32) {
+    let k = p.k
+    let t = p.t
+    let commands: u64 = 0
+    let failed: u64 = 0
+    let files: Vec<str> = []
+    for x in run {
+        if shell_tool(x.name) { commands += 1 }
+        if x.bad { failed += 1 }
+        for c in x.files { if !files.contains(c.path) { files.push(c.path.clone()) } }
+    }
+    let other = run.len() - commands
+    let words: Vec<str> = []
+    if commands > 0 { words.push("Ran ${commands} command${plural(commands)}") }
+    if other > 0 { words.push("${if commands > 0 { "used" } else { "Used" }} ${other} tool${plural(other)}") }
+    if files.len() > 0 { words.push("changed ${files.len()} file${plural(files.len())}") }
+    if failed > 0 { words.push("${failed} failed") }
+    let label = std.text.join(words, " and ")
+    let last = run[run.len() - 1].clone()
+    let now = flat_line("${last.name} ${last.sum}")
+    let open = p.shows(key, 2)
+    let y = l.y
+    let zone = rect(0, y.to_i32(), w.to_i32(), (28.0 * k).to_i32())
+    for hot in [true, false] {
+        l.apart()
+        let c = if hot { t.fg } else { t.muted }
+        l.icon(0.0, y + 14.0 * k, if done { "hammer" } else { tool_glyph(last.name) }, 14.0, c)
+        let b = l.base(y, 28.0, 12.5, false)
+        let end = w - 22.0 * k
+        if failed > 0 {
+            l.icon(end - 14.0 * k, y + 14.0 * k, "warning-circle", 14.0, t.error)
+            end -= 22.0 * k
+        }
+        if hot && !done && run.len() > 1 {
+            let more = "+${run.len() - 1}"
+            let n = f.measure(more, REGULAR, 11.0 * k)
+            let _ = l.say(f, end - n, b, more, REGULAR, 11.0, t.dim)
+            end -= n + 8.0 * k
+        }
+        if done { let _ = l.fit(f, 22.0 * k, b, end - 22.0 * k, label, REGULAR, 12.5, c) } else { let _ = l.shine(f, 22.0 * k, b, short_of(f, now, MEDIUM, 12.5 * k, end - 22.0 * k), MEDIUM, 12.5) }
+        l.icon(w - 14.0 * k, y + 14.0 * k, if open { "caret-down" } else { "caret-right" }, 14.0, if hot { t.fg } else { t.dim })
+    }
+    l.over(zone)
+    l.p.hits.push((zone, .Fold(key.clone())))
+    l.y = y + 28.0 * k
+    if !open { return }
+    l.y += 2.0 * k
+    let most = fmin(360.0, p.high.to_f32() / k * 0.5)
+    let iw = w - 6.0 * k
+    let line = mix(t.bg, t.fg, 0.22)
+    l.begin()
+    for n in 0..run.len() {
+        if n > 0 { l.y += 2.0 * k }
+        let x = run[n].clone()
+        let top = l.y
+        let one = "${key}:${n}"
+        let opened = p.shows(one, 2)
+        let z = rect(l.z(24.0), top.to_i32(), (iw - 24.0 * k).to_i32(), l.z(24.0))
+        let state = if x.bg is .Some(b) { p.behind(b) } else { "" }
+        for hot in [true, false] {
+            l.apart()
+            let c = if hot { t.fg } else { t.muted }
+            let cy = top + 12.0 * k
+            l.icon(24.0 * k, cy, tool_glyph(x.name), 14.0, t.dim)
+            let b = l.base(top, 24.0, 12.0, false)
+            let nw = l.say(f, 46.0 * k, b, x.name, MEDIUM, 12.0, c)
+            l.icon(iw - 11.0 * k, cy, if opened { "caret-down" } else { "caret-right" }, 11.0, c)
+            let end = iw - 19.0 * k
+            if x.bad {
+                l.icon(end - 14.0 * k, cy, "warning-circle", 14.0, t.error)
+                end -= 22.0 * k
+            }
+            if state == "running" {
+                l.p.ops.push(.Spin(end - 7.0 * k, cy, 5.0 * k, t.dim))
+                l.p.moves = true
+                end -= 22.0 * k
+            } else if state != "" {
+                l.icon(end - 14.0 * k, cy, if state == "failed" { "warning-circle" } else if state == "stopped" { "stop-circle" } else { "check-circle" }, 14.0, if state == "failed" { t.error } else if state == "stopped" { t.dim } else { success(t) })
+                end -= 22.0 * k
+            }
+            if hot && x.at > 0 {
+                let s = day_clock(x.at, p.zone)
+                let m = f.measure(s, REGULAR, 11.5 * k)
+                let _ = l.say(f, end - m, b, s, REGULAR, 11.5, t.dim)
+                end -= m + 8.0 * k
+            }
+            let sx = 54.0 * k + nw
+            let mb = l.base(top, 24.0, 11.5, true)
+            let _ = l.mono(sx, mb, end - sx, flat_line(x.sum), 11.5, t.dim)
+        }
+        l.over(z)
+        l.p.hits.push((z, .Fold(one.clone())))
+        l.y = top + 24.0 * k
+        if opened { p.detail(mut l, f, x, one, iw) }
+        // The branch from the row above.
+        let tx = 7.5 * k
+        let ty = top - 2.0 * k
+        let r = 10.0 * k
+        let cy = ty + 15.0 * k
+        let path: Vec<(f32, f32)> = [(tx, ty)]
+        for i in 0..6 {
+            let a = i.to_f32() / 5.0 * 1.5708
+            path.push((tx + r - r * std.f32.cos(a), cy - r + r * std.f32.sin(a)))
+        }
+        path.push((tx + 12.0 * k, cy))
+        l.p.ops.push(.Path(path, fmax(k, 1.0), line))
+        if n + 1 < run.len() { l.p.ops.push(.Fill(rect((7.0 * k).to_i32(), ty.to_i32(), hi(l.z(1.0), 1), (l.y - ty + 2.0 * k).to_i32()), line)) }
+    }
+    let _ = l.close("${key}|list", 0.0, w, most, false, 0.0, true, false)
+}
+fn Page.detail(p: Page, mut l: Lay, f: Fonts, x: Said, key: str, iw: f32) {
+    let k = p.k
+    let t = p.t
+    let left = 46.0 * k
+    let w = iw - left
+    let own = false
+    for n in 0..x.files.len() {
+        if x.files[n].patch == "" { continue }
+        own = true
+        l.y += 4.0 * k
+        let b = l.base(l.y, 18.0, 12.0, true)
+        let _ = l.mono(left + 8.0 * k, b, w - 16.0 * k, x.files[n].path, 12.0, t.muted)
+        l.y += 22.0 * k
+        patch_lines(mut l, x.files[n].patch, x.files[n].path, left, w, 240.0, "${key}|d${n}")
+        l.y += 8.0 * k
+    }
+    if own { return }
+    let sh = shell_tool(x.name) || std.text.ascii_lower_str(x.name).ends_with("execute")
+    let d = if x.detail != "" { x.detail.clone() } else { x.sum.clone() }
+    l.y += 2.0 * k
+    l.begin()
+    l.y = 10.0 * k
+    let _ = l.code_lines(d, if sh { "bash" } else if d.trim_start().starts_with("{") || d.trim_start().starts_with("[") { "json" } else { "" }, 12.0 * k, w - 24.0 * k, 11.5, 17.25, t.fg, true)
+    l.y += 10.0 * k
+    let _ = l.close("${key}|in", left, w, 240.0, false, 0.0, false, false)
+    l.y += 6.0 * k
+    if sh { if x.out.clone() is .Some(o) {
+        l.begin()
+        l.y = 8.0 * k
+        let n = l.code_lines(if o.trim() == "" { "No output" } else { tidy_output(o) }, "", 12.0 * k, 0.0, 11.5, 17.25, t.fg, false)
+        l.y += 8.0 * k
+        let _ = l.close("${key}|out", left, w, 180.0, true, n + 24.0 * k, false, false)
+        l.y += 8.0 * k
+    } }
+}
+/// A file's changes, line by line.
+pub fn patch_lines(mut l: Lay, patch: str, path: str, x: f32, w: f32, most: f32, key: str) {
+    let k = l.k
+    let t = l.t.clone()
+    let name = end_of_path(path)
+    let parts = std.text.split(name, ".")
+    let ext = if parts.len() > 1 { std.text.ascii_lower_str(parts[parts.len() - 1]) } else { "" }
+    let ok = mix(t.bg, success(t), 0.14)
+    let bad = mix(t.bg, t.error, 0.14)
+    let lines = std.text.split(patch, "\n")
+    let cells: u64 = 0
+    for s in lines { cells = std.num.max(cells, cells_of(s)) }
+    let wide = cells.to_f32() * 7.2 * k + 22.0 * k
+    let full = fmax(wide, w - 2.0 * k)
+    l.begin()
+    l.y = 6.0 * k
+    for s in lines {
+        let c = if s.starts_with("@@") { t.dim } else if s.starts_with("+") || s.starts_with("-") { t.fg } else { t.muted }
+        if s.starts_with("+") || s.starts_with("-") { l.p.ops.push(.Fill(rect(k.to_i32(), round_i(l.y), full.to_i32(), round_i(l.y + 18.6 * k) - round_i(l.y)), if s.starts_with("+") { ok } else { bad })) }
+        if ext != "" && (s.starts_with("+") || s.starts_with("-") || s.starts_with(" ")) {
+            let y = l.y
+            let b = l.base(y, 18.6, 12.0, true)
+            let _ = l.mono(11.0 * k, b, 20.0 * k, s[0..1].clone(), 12.0, c)
+            let _ = l.code_lines(s[1..s.len()].clone(), ext, 18.2 * k, 0.0, 12.0, 18.6, c, false)
+        } else { let _ = l.code_lines(s, "", 11.0 * k, 0.0, 12.0, 18.6, c, false) }
+    }
+    l.y += 6.0 * k
+    let r = l.close(key, x, w, most, false, wide, false, false)
+    let one = hi(l.z(1.0), 1)
+    l.p.ops.push(.Fill(rect(r.x, r.y, one, r.h), t.line))
+    l.p.ops.push(.Fill(rect(r.right() - one, r.y, one, r.h), t.line))
+}
+/// A helper the agent started: its task and how it goes.
+fn Page.helper(p: Page, mut l: Lay, f: Fonts, m: Said, done: bool, w: f32) {
+    let k = p.k
+    let t = p.t
+    let h = m.helper.clone() ?? return
+    let state = if h.status == "running" { if done { "stopped" } else { "running" } } else if h.status == "completed" { "done" } else if h.status == "stopped" { "stopped" } else { "failed" }
+    let y = l.y
+    let cy = y + 22.0 * k
+    let bin = if maker_of(p.harness) is .Some(q) { q.bin.clone() } else { p.harness.clone() }
+    l.p.ops.push(.Logo(round_i(2.0 * k), round_i(cy - 10.0 * k), l.z(20.0), bin, if maker_of(p.harness) is .Some(q) { q.color ?? t.fg } else { t.fg }))
+    let bx = 21.0 * k
+    let by = cy + 9.0 * k
+    l.p.ops.push(.Round(rect((bx - 7.0 * k).to_i32(), (by - 7.0 * k).to_i32(), l.z(14.0), l.z(14.0)), 7.0 * k, t.bg))
+    if state == "running" {
+        l.p.ops.push(.Spin(bx, by, 4.5 * k, t.muted))
+        l.p.moves = true
+    } else { l.p.ops.push(.Icon(bx, by, icon(if state == "done" { "check-circle" } else if state == "failed" { "warning-circle" } else { "stop-circle" }), 12.0 * k, if state == "done" { success(t) } else if state == "failed" { t.error } else { t.muted })) }
+    let end = w - 24.0 * k
+    if h.ms > 0.0 {
+        let s = in_secs(round_i(h.ms.to_f32() / 1000.0).to_i64())
+        let n = f.measure(s, REGULAR, 11.5 * k)
+        let b = l.base(y, 44.0, 11.5, false)
+        let _ = l.say(f, end - n, b, s, REGULAR, 11.5, t.dim)
+        end -= n + 10.0 * k
+    }
+    let said = flat_line(first_letters(m.out ?? "", 400))
+    let more = if state == "running" { "Working" } else if state == "stopped" { "Stopped" } else if said != "" { said } else if state == "failed" { "Failed" } else { "Done" }
+    let tx = 34.0 * k
+    let b = l.base(y + 3.5 * k, 18.75, 12.5, false)
+    let _ = l.fit(f, tx, b, end - tx, if h.about == "" { "Subagent" } else { flat_line(h.about) }, MEDIUM, 12.5, t.fg)
+    let c = l.base(y + 22.25 * k, 17.25, 11.5, false)
+    if state == "running" { let _ = l.shine(f, tx, c, more, REGULAR, 11.5) } else { let _ = l.fit(f, tx, c, end - tx, more, REGULAR, 11.5, if state == "failed" { t.error } else { t.dim }) }
+    l.y = y + 44.0 * k
+}
+/// What happened between a message and its reply, in order.
+fn Page.steps(p: Page, mut l: Lay, f: Fonts, list: Vec<(u64, Said)>, base: str, seg: u64, done: bool, w: f32) {
+    let k = p.k
+    let first = l.y
+    let run: Vec<Said> = []
+    let from: u64 = 0
+    for it in list {
+        let j = it.0
+        let m = it.1.clone()
+        let plain = m.who is .Tool && m.qa.len() == 0 && m.helper is .None
+        if plain {
+            if run.len() == 0 { from = j }
+            run.push(m)
+            continue
+        }
+        if run.len() > 0 {
+            if l.y > first { l.y += 2.0 * k }
+            p.tools(mut l, f, run, "${base}:tools:${from}", true, w)
+            run.clear()
+        }
+        if m.qa.len() > 0 {
+            let any = m.bad
+            for q in m.qa { if q.a is .Some(_) { any = true } }
+            if !any { continue }
+        }
+        if l.y > first { l.y += 2.0 * k }
+        if m.who is .Thought { p.thought(mut l, f, m.text, "${seg}:${j}", w) } else if m.qa.len() > 0 { p.asked(mut l, f, m, "${seg}:${j}", w) } else if m.helper is .Some(_) { p.helper(mut l, f, m, done, w) } else { p.reply(mut l, f, m.text, "${seg}:${j}", false, w) }
+    }
+    if run.len() > 0 {
+        if l.y > first { l.y += 2.0 * k }
+        p.tools(mut l, f, run, "${base}:tools:${from}", done, w)
+    }
+}
+fn Page.changes(p: Page, mut l: Lay, f: Fonts, files: Vec<Change>, key: str) {
+    let all: Vec<Change> = []
+    for c in files {
+        let at: i64 = -1
+        for i in 0..all.len() { if all[i].path == c.path { at = i.to_i64() } }
+        if at < 0 { all.push(c.clone()) } else {
+            let i = at.to_u64()
+            all[i].add += c.add
+            all[i].del += c.del
+            all[i].patch.push("\n${c.patch}")
+        }
+    }
+    if all.len() == 0 { return }
+    let k = p.k
+    let t = p.t
+    l.y += 25.0 * k
+    let top = l.y
+    let at = l.p.ops.len()
+    for _i in 0..3 { l.p.ops.push(.Fill(rect(0, 0, 0, 0), 0)) }
+    let open = p.open.contains(key)
+    let n = hi(l.z(1.0), 1).to_f32()
+    let head = rect((4.0 * k + n).to_i32(), (top + 4.0 * k + n).to_i32(), (p.w - 8.0 * k - 2.0 * n).to_i32(), l.z(32.0))
+    let y = head.y.to_f32()
+    let x = head.x.to_f32() + 8.0 * k
+    l.icon(x, y + 16.0 * k, if open { "caret-down" } else { "caret-right" }, 11.0, t.dim)
+    let base = l.base(y, 32.0, 12.5, false)
+    let w = l.say(f, x + 19.0 * k, base, "${all.len()} changed file${plural(all.len())}", MEDIUM, 12.5, t.fg)
+    let add: i64 = 0
+    let del: i64 = 0
+    for c in all {
+        add += c.add
+        del += c.del
+    }
+    let b = l.base(y, 32.0, 11.5, true)
+    p.counts(mut l, x + 27.0 * k + w, b, add, del)
+    l.p.hits.push((head, .Fold(key.clone())))
+    l.y = y + 32.0 * k
+    if open { for i in 0..all.len() {
+        let c = all[i].clone()
+        let y = l.y
+        let r = rect(head.x, y.to_i32(), head.w, l.z(30.0))
+        let sub = "${key}:${i}"
+        let cwd = if p.cwd == "" { "\n" } else { "${p.cwd}/" }
+        let rel = if c.path.starts_with(cwd) { c.path[cwd.len()..c.path.len()].clone() } else { c.path.clone() }
+        let (glyph, ink) = file_look(c.path, is_dark(t.bg))
+        l.p.ops.push(.Over(r, [.Round(r, 10.0 * k, t.hover)], []))
+        l.icon(x, y + 15.0 * k, glyph, 14.0, ink)
+        let b = l.base(y, 30.0, 11.5, true)
+        let nw = ("${c.add}${c.del}".len().to_f32() + 2.0) * 6.9 * k + 8.0 * k
+        let end = head.right().to_f32() - 8.0 * k
+        p.counts(mut l, end - nw, b, c.add, c.del)
+        let m = l.base(y, 30.0, 12.0, true)
+        let _ = l.mono(x + 22.0 * k, m, end - nw - 30.0 * k - x, rel, 12.0, t.fg)
+        l.p.hits.push((r, .Fold(sub.clone())))
+        l.p.tips.push((r, c.path.clone()))
+        l.y = y + 30.0 * k
+        if p.open.contains(sub) {
+            l.y += 2.0 * k
+            patch_lines(mut l, c.patch, c.path, head.x.to_f32() + 4.0 * k, head.w.to_f32() - 8.0 * k, 240.0, "${sub}|d")
+            l.y += 6.0 * k
+        }
+    } }
+    l.y += 4.0 * k + n
+    let r = rect(0, top.to_i32(), p.w.to_i32(), (l.y - top).to_i32())
+    l.p.ops[at] = .Round(r, 16.0 * k, mix(t.bg, t.fg, 0.03))
+    l.p.ops[at + 1] = .Frame(r, 16.0 * k, t.line)
+    l.p.ops[at + 2] = .Over(r, [.Round(head, 10.0 * k, t.hover)], [])
+    // "Open diff" shows while the mouse is on the card.
+    let bw = f.measure("Open diff", REGULAR, 12.0 * k) + 35.0 * k
+    let q = rect((r.right().to_f32() - 9.0 * k - bw).to_i32(), (top + 8.0 * k).to_i32(), bw.to_i32(), l.z(26.0))
+    l.apart()
+    for hot in [true, false] {
+        l.apart()
+        let c = if hot { t.fg } else { t.muted }
+        if hot { l.p.ops.push(.Round(q, 10.0 * k, mix(t.bg, t.fg, 0.16))) }
+        l.icon(q.x.to_f32() + 8.0 * k, q.cy(), "file-text", 13.0, c)
+        let b = l.base(q.y.to_f32(), 26.0, 12.0, false)
+        let _ = l.say(f, q.x.to_f32() + 27.0 * k, b, "Open diff", REGULAR, 12.0, c)
+    }
+    l.over(q)
+    l.apart()
+    l.over(r)
+    l.p.hits.push((q, .Diff(key.clone())))
+    l.y += 6.0 * k
+}
+fn Page.counts(p: Page, mut l: Lay, x: f32, base: i32, add: i64, del: i64) {
+    let w = l.mono(x, base, 200.0 * p.k, "+${add}", 11.5, success(p.t))
+    let _ = l.mono(x + w + 8.0 * p.k, base, 200.0 * p.k, "-${del}", 11.5, p.t.error)
+}
+fn Page.event(p: Page, mut l: Lay, f: Fonts, m: Said) {
+    let t = p.t
+    if m.kind == "compact" { return p.status(mut l, f, "archive", t.muted, "Context compacted", "· earlier messages summarized") }
+    let code = ""
+    if find_at(m.text, "exit code ", 0) is .Some(i) {
+        let e = i + 10
+        while e < m.text.len() && (m.text.byte(e) >= '0' && m.text.byte(e) <= '9' || m.text.byte(e) == '-') { e += 1 }
+        code = m.text[i + 10..e].clone()
+    }
+    let d = flat_line(m.title)
+    if code != "" && code != "0" { d = if d == "" { "exit code ${code}" } else { "${d} · exit code ${code}" } }
+    p.status(mut l, f, if m.status == "failed" { "warning-circle" } else if m.status == "stopped" { "stop-circle" } else { "check-circle" }, if m.status == "failed" { t.error } else if m.status == "completed" { success(t) } else { t.muted },
+        "${if m.kind == "agent" { "Background subagent" } else { "Background command" }} ${if m.status == "completed" { "finished" } else if m.status == "failed" { "failed" } else { "stopped" }}", if d == "" { "" } else { "· ${d}" })
+}
+fn Page.turn_row(p: Page, mut l: Lay, f: Fonts, key: str, open: bool, label: str, live: bool, time: str) {
+    let k = p.k
+    let t = p.t
+    l.y += 6.0 * k
+    let y = l.y
+    let zone = rect(0, y.to_i32(), p.w.to_i32(), l.z(28.0))
+    for hot in [true, false] {
+        l.apart()
+        let c = if hot { t.fg } else { t.muted }
+        let b = l.base(y, 20.0, 12.5, false)
+        let x = if live { l.shine(f, 0.0, b, label, REGULAR, 12.5) } else { l.say(f, 0.0, b, label, REGULAR, 12.5, c) }
+        if time != "" { x += 8.0 * k + l.say(f, x + 8.0 * k, b, time, REGULAR, 12.5, t.dim) }
+        l.icon(x + 8.0 * k, y + 10.5 * k, if open { "caret-down" } else { "caret-right" }, 11.0, c)
+    }
+    l.over(zone)
+    l.p.ops.push(.Fill(rect(0, (y + 27.0 * k).to_i32(), p.w.to_i32(), hi(l.z(1.0), 1)), t.line))
+    l.p.hits.push((zone, .Fold(key.clone())))
+    l.y = y + 30.0 * k
+}
+/// An answer that says the plan's limit is reached, or that nobody is signed in.
+fn trouble_in(t: str) -> bool {
+    if t.len() > 600 { return false }
+    let l = std.text.ascii_lower_str(t.trim())
+    (l.starts_with("you've hit your") || l.starts_with("you’ve hit your")) && l.contains("limit") || l.starts_with("claude ai usage limit reached") || l.starts_with("claude usage limit reached") || l.contains("usage limit has been reached") || l.starts_with("invalid api key") || l.contains("please run /login") || l.starts_with("not logged in")
+}
+/// A chunk that is there from before, when it stands for the same.
+fn take_old(mut old: Vec<Slab>, key: str, sig: u64) -> Option<Sheaf> {
+    for i in 0..old.len() { if old[i].key == key {
+        let c = old.swap_remove(i) catch { _ => return .None }
+        if c.sig == sig { return .Some(c.part) }
+        return .None
+    } }
+    .None
+}
+/// Lays out what changed since the last time; the rest is kept.
+pub fn lay_thread(v: Scene, heads: Vec<str>, mut old: Vec<Slab>, f: Fonts, t: Theme, k: f32, w: i32) -> Vec<Slab> {
+    let p = Page { t: t.clone(), k, w: w.to_f32(), last: "", deep: v.deep, open: v.open.clone(), high: v.high, alive: v.alive, born: v.born, cwd: v.cwd.clone(), zone: v.zone, harness: "" }
+    let out: Vec<Slab> = []
+    let ground = sig_add(sig_add(sig_add(sig_add(w.to_u64(), v.high.to_u64()), (k * 100.0).to_u64()), t.bg.to_u64() * 7 + t.fg.to_u64()), v.deep.to_u64() + t.accent.to_u64())
+    for o in v.open { ground = sig_str(ground, o) }
+    let hidden: u64 = 0
+    for s in v.talks { hidden += s.hidden }
+    if hidden > 0 {
+        let label = "Load ${hidden} older message${plural(hidden)}"
+        let sig = sig_str(ground, label)
+        let part = take_old(mut old, "older", sig) ?? {
+            let l = Lay.new(t, k, v.open)
+            let n = f.measure(label, MEDIUM, 12.0 * k) + 45.0 * k
+            let r = rect(((p.w - n) / 2.0).to_i32(), 0, n.to_i32(), l.z(28.0))
+            for hot in [true, false] {
+                l.apart()
+                l.p.ops.push(.Round(r, 14.0 * k, if hot { t.hover } else { mix(t.bg, t.fg, 0.05) }))
+                l.p.ops.push(.Frame(r, 14.0 * k, t.line))
+                let c = if hot { t.fg } else { t.muted }
+                l.icon(r.x.to_f32() + 12.0 * k, 14.0 * k, "clock-counter-clockwise", 13.0, c)
+                let b = l.base(0.0, 28.0, 12.0, false)
+                let _ = l.say(f, r.x.to_f32() + 31.0 * k, b, label, MEDIUM, 12.0, c)
+            }
+            l.over(r)
+            l.p.hits.push((r, .Older))
+            l.y = 36.0 * k
+            l.done()
+        }
+        out.push(Slab { key: "older", sig, part: move part, y: 0, asks: false })
+    }
+    let err: u64 = 0
+    for i in 0..v.talks.len() {
+        let items = v.talks[i].items.len()
+        let last_seg = i + 1 == v.talks.len()
+        if items == 0 { continue }
+        p.harness = v.parts[i].harness.clone()
+        let head = if i < heads.len() { heads[i].clone() } else { "" }
+        if head != "" && head != p.last {
+            let sig = sig_str(sig_str(ground, head), p.last)
+            let first = out.len() == 0
+            let part = take_old(mut old, "h${i}", sig) ?? {
+                let l = Lay.new(t, k, v.open)
+                if !first { l.y = 8.0 * k }
+                p.header(mut l, f, head)
+                l.done()
+            }
+            p.last = head.clone()
+            out.push(Slab { key: "h${i}", sig, part: move part, y: 0, asks: false })
+        }
+        let u: u64 = 0
+        while u < items {
+            let e = u + 1
+            while e < items && !v.talks[i].items[e].starts() { e += 1 }
+            let pj = v.talks[i].gone + u
+            let begins = v.talks[i].items[u].starts()
+            let pts = v.talks[i].items[u].at
+            let live = v.doing is .Some(_) && !v.awaiting && last_seg && e == items
+            let sig = sig_add(ground, pj * 31 + i)
+            for j in u..e { sig = sig_add(sig, v.talks[i].items[j].ver.to_u64()) }
+            let ticks: i64 = 0
+            if live { if v.doing.clone() is .Some(d) {
+                ticks = std.num.max(v.now - d.since, 0i64) / 1000
+                sig = sig_str(sig_add(sig, ticks.to_u64() + if d.wait { 1000000 } else { 2000000 }), d.label)
+            } }
+            sig = sig_add(sig, if v.alive { 3 } else { 5 })
+            let stop = ""
+            let next = if e < items { v.talks[i].items[e].at } else { 0x7fffffffffff }
+            for s in v.stops { if s.at >= pts && s.at < next { stop = s.text.clone() } }
+            sig = sig_str(sig, stop)
+            let key = "${i}:${pj}"
+            let first = out.len() == 0
+            let part = take_old(mut old, key, sig) ?? {
+                let l = Lay.new(t, k, v.open)
+                if !first { l.y = 8.0 * k }
+                p.turn(mut l, f, v, i, u, e, key, begins, live, ticks, stop)
+                l.done()
+            }
+            out.push(Slab { key, sig, part: move part, y: 0, asks: v.talks[i].items[u].who is .User })
+            while err < v.faults.len() && v.faults[err].at < next {
+                p.fault(mut out, mut old, f, v, err, ground)
+                err += 1
+            }
+            u = e
+        }
+    }
+    for m in v.pending {
+        let sig = sig_str(sig_str(ground, m.id), p.last)
+        let first = out.len() == 0
+        let key = "p${m.id}"
+        let part = take_old(mut old, key, sig) ?? {
+            let l = Lay.new(t, k, v.open)
+            if !first { l.y = 8.0 * k }
+            if m.head != "" && m.head != p.last {
+                p.header(mut l, f, m.head)
+                l.y += 8.0 * k
+            }
+            if l.y > 0.0 { l.y += 20.0 * k }
+            p.prompt(mut l, f, m.text, 0, if m.steer { "Steering" } else { "" }, m.at)
+            l.done()
+        }
+        if m.head != "" { p.last = m.head.clone() }
+        out.push(Slab { key, sig, part: move part, y: 0, asks: false })
+    }
+    while err < v.faults.len() {
+        p.fault(mut out, mut old, f, v, err, ground)
+        err += 1
+    }
+    let none = true
+    for s in v.talks { if s.items.len() > 0 { none = false } }
+    if v.doing.clone() is .Some(d) { if v.pending.len() > 0 || v.awaiting || d.wait || none {
+        let n = std.num.max(v.now - d.since, 0i64) / 1000
+        let l = Lay.new(t, k, v.open)
+        if out.len() > 0 { l.y = 8.0 * k }
+        let b = l.base(l.y, 28.0, 12.5, false)
+        if d.wait {
+            l.icon(0.0, l.y + 14.0 * k, "hand-pointing", 14.0, warning(t))
+            let _ = l.say(f, 22.0 * k, b, d.label, REGULAR, 12.5, t.muted)
+        } else {
+            let x = l.shine(f, 0.0, b, d.label, MEDIUM, 12.5)
+            let _ = l.say(f, x + 8.0 * k, b, in_secs(n), REGULAR, 12.0, t.dim)
+        }
+        l.y += 28.0 * k
+        out.push(Slab { key: "work", sig: 0, part: l.done(), y: 0, asks: false })
+    } }
+    let y: i32 = 0
+    for i in 0..out.len() {
+        out[i].y = y
+        y += out[i].part.h
+    }
+    out
+}
+fn Page.fault(p: Page, mut out: Vec<Slab>, mut old: Vec<Slab>, f: Fonts, v: Scene, n: u64, ground: u64) {
+    let e = v.faults[n].clone()
+    let sig = sig_str(ground, e.text)
+    let key = "e${e.at}"
+    let part = take_old(mut old, key, sig) ?? {
+        let l = Lay.new(p.t, p.k, p.open)
+        l.y = (if out.len() > 0 { 20.0 } else { 12.0 }) * p.k
+        l.icon(0.0, l.y + 10.4 * p.k, "warning-circle", 14.0, p.t.error)
+        for s in std.text.split(e.text, "\n") { l.rich(f, [bit(s)], 22.0 * p.k, p.w - 22.0 * p.k, p.style(p.t.error)) }
+        l.y += 12.0 * p.k
+        l.done()
+    }
+    out.push(Slab { key, sig, part: move part, y: 0, asks: false })
+}
+fn Page.turn(p: Page, mut l: Lay, f: Fonts, v: Scene, i: u64, u: u64, e: u64, base: str, begins: bool, live: bool, ticks: i64, stop: str) {
+    let k = p.k
+    let t = p.t
+    let gone = v.talks[i].gone
+    let first = v.talks[i].items[u].clone()
+    let rest: Vec<(u64, Said)> = []
+    for j in (if begins { u + 1 } else { u })..e { rest.push((gone + j, v.talks[i].items[j].clone())) }
+    if !begins {
+        p.steps(mut l, f, rest, base, i, true, p.w)
+        return
+    }
+    if first.who is .Event { p.event(mut l, f, first) } else {
+        if l.y > 0.0 { l.y += 20.0 * k }
+        p.prompt(mut l, f, first.text, first.pics, if first.steered { "Steered" } else { "" }, first.at)
+    }
+    let fin: i64 = -1
+    if !live { for n in 0..rest.len() { if rest[n].1.who is .Agent { fin = n.to_i64() } } }
+    let steps: Vec<(u64, Said)> = []
+    for n in 0..rest.len() { if n.to_i64() != fin { steps.push((rest[n].0, rest[n].1.clone())) } }
+    if live {
+        let key = "live:${base}"
+        let folded = p.open.contains(key)
+        let d = v.doing.clone() ?? return
+        l.y += 8.0 * k
+        p.turn_row(mut l, f, key, !folded, "Working", true, if d.wait { "" } else { in_secs(ticks) })
+        if !folded {
+            l.begin()
+            l.y = 4.0 * k
+            l.begin()
+            p.steps(mut l, f, steps, base, i, false, p.w - 6.0 * k)
+            if !d.wait {
+                if steps.len() > 0 { l.y += 2.0 * k }
+                let b = l.base(l.y, 28.0, 12.5, false)
+                let _ = l.shine(f, 0.0, b, d.label, MEDIUM, 12.5)
+                l.y += 28.0 * k
+            }
+            l.y += 6.0 * k
+            let s = l.end()
+            l.put(move s, (8.0 * k).to_i32())
+            let _ = l.close("${key}|steps", -8.0 * k, p.w + 16.0 * k, fmin(360.0, p.high.to_f32() / k * 0.45), false, 0.0, true, true)
+        }
+        return
+    }
+    let took: i64 = -1
+    if rest.len() > 0 { took = (rest[rest.len() - 1].1.at - first.at + 500) / 1000 }
+    let label = if took >= 0 { "Worked for ${in_secs(took)}" } else { "Steps" }
+    if steps.len() > 0 {
+        let key = "turn:${base}"
+        let open = p.shows(key, 1)
+        l.y += 8.0 * k
+        p.turn_row(mut l, f, key, open, label, false, "")
+        if open {
+            l.begin()
+            l.y = 4.0 * k
+            l.begin()
+            p.steps(mut l, f, steps, base, i, true, p.w - 6.0 * k)
+            l.y += 6.0 * k
+            let s = l.end()
+            l.put(move s, (8.0 * k).to_i32())
+            let _ = l.close("${key}|steps", -8.0 * k, p.w + 16.0 * k, fmin(360.0, p.high.to_f32() / k * 0.45), false, 0.0, true, false)
+        }
+    } else if took >= 0 {
+        l.y += 14.0 * k
+        let b = l.base(l.y, 18.0, 12.0, false)
+        let n = l.say(f, 0.0, b, label, REGULAR, 12.0, t.dim)
+        l.p.ops.push(.Fill(rect((n + 10.0 * k).to_i32(), (l.y + 9.0 * k).to_i32(), (p.w - n - 10.0 * k).to_i32(), hi(l.z(1.0), 1)), t.line))
+        l.y += 20.0 * k
+    }
+    let files: Vec<Change> = []
+    for m in rest { for c in m.1.files { files.push(c.clone()) } }
+    if fin >= 0 {
+        let m = rest[fin.to_u64()].1.clone()
+        l.y += 8.0 * k
+        let y0 = l.y
+        p.reply(mut l, f, m.text, "${i}:${rest[fin.to_u64()].0}", trouble_in(m.text), p.w)
+        p.changes(mut l, f, files, "chg:${base}")
+        let zone = rect(0, y0.to_i32(), p.w.to_i32(), (l.y - y0 + 28.0 * k).to_i32())
+        p.actions(mut l, f, zone, true, m.at, m.text)
+    } else { p.changes(mut l, f, files, "chg:${base}") }
+    let why = first.broke.clone()
+    for m in rest { if m.1.broke != "" { why = m.1.broke.clone() } }
+    if why == "" { why = stop.clone() }
+    if why != "" {
+        l.y += 8.0 * k
+        p.status(mut l, f, "stop-circle", t.error, "Interrupted", if why == "crash" { "· The agent exited unexpectedly. Send a message to continue" } else if why == "tool" { "· Stopped by you during a tool call" } else { "· Stopped by you" })
+    }
+}
+
+test "a thread is laid out" {
+    let f = Fonts.new()
+    let t = Theme.named("", true)
+    let talk = Talk.new("", 20)
+    talk.items.push(Said { who: .User, text: "do /x/y.txt", at: 1000, ver: 1 })
+    talk.items.push(Said { who: .Tool, name: "Bash", sum: "ls", detail: "ls", at: 2000, ver: 2, out: .Some("a") })
+    talk.items.push(Said { who: .Agent, text: "**Done**", at: 5000, ver: 3 })
+    let v = Scene { talks: [talk], parts: [Stint { harness: "claude", model: "opus", effort: "", since: 0, handoff: false }], pending: [], faults: [], stops: [], doing: .None, awaiting: false, alive: false, born: 0, deep: 0, open: [], cwd: "", high: 600, now: 9000, zone: 0 }
+    let none: Vec<Slab> = []
+    let l = lay_thread(v, ["Claude Code|Opus 5.6|Medium|claude"], mut none, f, t, 1.0, 700)
+    assert l.len() == 2
+    assert l[1].y == l[0].part.h
+    assert l[1].part.text.contains("Done")
+    assert tidy_output("a\x1b[31mb\x1b[0m\rc\n") == "c"
+    assert in_secs(62) == "1m 2s"
+    assert day_clock(3660000, 3600) == "02:01"
+}

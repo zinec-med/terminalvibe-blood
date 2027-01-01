@@ -1,0 +1,361 @@
+//! Painting the window.
+namespace terminalvibe
+
+fn bar_button(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, r: Rect, glyph: u32, on: bool, mirror: bool, move hit: Hit, off: u32) {
+    let hot = a.hover == hit
+    if on { cv.round(r, 10.0 * a.scale, a.theme.active, 1.0, 4.0) } else if hot { cv.round(r, 10.0 * a.scale, a.theme.hover, 1.0, 4.0) }
+    cv.icon(r.cx(), r.cy(), glyph, 15.0 * a.scale, if hot || on { a.theme.fg } else { off }, mirror)
+    add(mut hits, r, move hit)
+}
+fn hoop_sharp(mut cv: Canvas, q: Rect, l: i32, c: u32) {
+    cv.fill(rect(q.x, q.y, q.w, l), c)
+    cv.fill(rect(q.x, q.y, l, q.h), c)
+    cv.fill(rect(q.x, q.y + q.h - l, q.w, l), c)
+    cv.fill(rect(q.x + q.w - l, q.y, l, q.h), c)
+}
+/// Minimize, maximize and close.
+fn window_buttons(a: App, mut cv: Canvas, mut hits: Vec<Spot2>) {
+    let t = a.theme
+    let k = a.scale
+    let one = hi(a.z(1.0), 1)
+    let two = hi(a.z(2.0), 2)
+    let dark = is_dark(t.bg)
+    let c = if dark { 0xcdd6f4 } else { t.fg }
+    for i in 0..3 {
+        let hit = if i == 0 { Hit.Min } else if i == 1 { Hit.Max } else { Hit.Close }
+        let x = a.w - a.z(CAPS - 32.0 * i.to_f32())
+        let r = rect(x, 0, a.w - a.z(CAPS - 32.0 * (i + 1).to_f32()) - x, a.z(TITLE) - one)
+        if a.hover == hit {
+            let d = a.z(28.0)
+            cv.round(rect(r.x + (r.w - d) / 2, a.z(2.0), d, d), d.to_f32() / 2.0, if dark { 0xffffff } else { 0 }, 0.077, 2.0)
+        }
+        let n = a.z(10.0)
+        let q = rect(r.x + (r.w - n) / 2, a.z(16.0) - n / 2, n, n)
+        if i == 0 { cv.fill(rect(q.x, q.y + n - two, n, two), c) } else if i == 1 {
+            if !a.maximized { hoop_sharp(mut cv, q, two, c) } else {
+                let s = a.z(7.0)
+                hoop_sharp(mut cv, rect(q.x + n - s, q.y, s, s), two, c)
+                let g = a.z(2.0)
+                cv.fill(rect(q.x, q.y + g, two, n - g), c)
+                cv.fill(rect(q.x, q.y + n - two, n - g, two), c)
+            }
+        } else {
+            let j = 0.7 * k
+            let x0 = q.x.to_f32() + j
+            let y0 = q.y.to_f32() + j
+            let x1 = (q.x + n).to_f32() - j
+            let y1 = (q.y + n).to_f32() - j
+            cv.stroke(x0, y0, x1, y1, 2.0 * k, c)
+            cv.stroke(x1, y0, x0, y1, 2.0 * k, c)
+        }
+        add(mut hits, r, hit)
+    }
+}
+fn title(a: App, mut cv: Canvas, mut hits: Vec<Spot2>) {
+    let t = a.theme
+    let k = a.scale
+    let one = hi(a.z(1.0), 1)
+    let bar = rect(0, 0, a.w, a.z(TITLE))
+    cv.fill(bar, t.sidebar)
+    cv.fill(rect(0, bar.h - one, a.w, one), t.line_side)
+    add(mut hits, bar, .Title)
+    let s = 19.7f32 / 440.0 * k
+    let ox = 12.0 * k - 30.0 * s
+    let oy = 9.0 * k - 55.0 * s
+    cv.poly([(ox + 35.0 * s, oy + 60.0 * s), (ox + 315.0 * s, oy + 200.0 * s), (ox + 35.0 * s, oy + 340.0 * s), (ox + 35.0 * s, oy + 260.0 * s), (ox + 155.0 * s, oy + 200.0 * s), (ox + 35.0 * s, oy + 140.0 * s)], t.fg)
+    for y in [60.0f32, 260.0] { cv.poly([(ox + 228.0 * s, oy + y * s), (ox + 465.0 * s, oy + y * s), (ox + 465.0 * s, oy + (y + 80.0) * s), (ox + 228.0 * s, oy + (y + 80.0) * s)], t.fg) }
+    bar_button(a, mut cv, mut hits, rect(a.z(39.7), a.z(1.5), a.z(28.0), a.z(28.0)), PANEL, a.side, false, .Toggle, t.muted)
+    for i in 0..3 { bar_button(a, mut cv, mut hits, rect(a.w - a.z(CAPS + 110.0) + a.z(36.0 * i.to_f32()), a.z(1.5), a.z(28.0), a.z(28.0)), if i == 0 { 0xe1a4 } else if i == 1 { 0xe4b4 } else { PANEL }, i == 2 && a.shelf.open && !a.shelf_low(), i == 2, if i == 0 { .Users } else if i == 1 { .Tasks } else { .Threads }, t.muted) }
+    window_buttons(a, mut cv, mut hits)
+}
+fn soft(c: u32, on: u32, focused: bool) -> u32 { if focused { c } else { mix(on, c, 0.85) } }
+/// One group's bar of tabs.
+fn tab_bar(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, g: Node, rect_: Rect, split: bool, max: bool, focused: bool) {
+    let t = a.theme.clone()
+    let k = a.scale
+    let one = hi(a.z(1.0), 1)
+    let sz = 13.0 * k
+    let head = rect(rect_.x, rect_.y, rect_.w, a.z(HEAD))
+    let hb = soft(t.sidebar, t.bg, focused)
+    cv.fill(head, hb)
+    cv.fill(rect(head.x, head.bottom() - one, head.w, one), soft(t.line_side, t.bg, focused))
+    add(mut hits, head, .Bar(g.id.clone()))
+    let small = rect_.w < a.z(300.0)
+    let flip = a.flips(g.active)
+    let aw = if small { a.z(73.0) } else { a.z(137.0) + if split { a.z(32.0) } else { 0 } + if flip > 0 { a.z(32.0) } else { 0 } }
+    let tabs = rect(head.x, head.y, hi(head.w - aw, 0), head.h)
+    let was = cv.clip
+    cv.clip = tabs
+    let widths: Vec<i32> = []
+    let chips: Vec<i32> = []
+    let total: i32 = 0
+    let on_at: u64 = 0
+    for i in 0..g.tabs.len() {
+        let x = g.tabs[i]
+        let first = x.lane() != "" && (i == 0 || g.tabs[i - 1].lane() != x.lane())
+        let c: i32 = 0
+        if first { if g.lane(x.lane()) is .Some(l) { c = chip_width(mut cv, l, g.in_lane(x.lane()), k) } }
+        chips.push(c)
+        total += c
+        let agent = agent_name(a.program(x.id)) != ""
+        let n = if !g.on_bar(x) { 0 } else { held(cv.width(a.veil.label(x), MEDIUM, sz) + a.z(12.0) + a.z(34.0) + if !x.plain() || agent { a.z(20.0) } else { 0 } + if x.raw.yes("locked") { a.z(21.0) } else { 0 }, a.z(100.0), a.z(220.0)) }
+        widths.push(n)
+        total += n
+        if x.id == g.active { on_at = i }
+    }
+    // More tabs than fit: they slide, and the active one is brought into sight.
+    let far = hi(total - tabs.w, 0)
+    let wide = if widths.len() > 0 { widths[on_at] } else { 0 }
+    let by: i32 = 0
+    let known = false
+    for s in a.slid { if s.group == g.id {
+        by = s.by
+        known = s.tab == g.active && s.room == tabs.w && s.wide == wide
+    } }
+    if !known {
+        let from: i32 = 0
+        for i in 0..on_at { from += widths[i] + chips[i] }
+        if chips.len() > 0 { from += chips[on_at] }
+        let room = a.z(18.0)
+        let least = hi(from + wide + room - tabs.w, 0)
+        by = held(by, least, hi(from - room, least))
+    }
+    by = held(by, 0, far)
+    a.slid.retain({ s => s.group != g.id })
+    a.slid.push(Slid { group: g.id.clone(), by, tab: g.active.clone(), room: tabs.w, wide })
+    let x = tabs.x - by
+    // One that is dragged is with the mouse: the others make room where it would go.
+    let carried = if a.drag is .Tab(t_, true) { if a.ghost is .Some(_) { t_.clone() } else { "" } } else { "" }
+    let gap = g.tabs.len() + 1
+    let gap_w: i32 = 0
+    if carried != "" { if a.drop_at is .Some(d) {
+        let (b, at) = d
+        if b == g.id {
+            gap = at
+            if a.ghost is .Some(q) { gap_w = q.pic.w }
+        }
+    } }
+    let stops: Vec<(u64, i32)> = []
+    let flat = x
+    let made = false
+    for i in 0..g.tabs.len() {
+        let tab = g.tabs[i]
+        let tw = if tab.id == carried { 0 } else { widths[i] }
+        if tw > 0 {
+            if !made && gap <= i {
+                x += gap_w
+                made = true
+            }
+            stops.push((i, flat))
+            flat += tw + chips[i]
+        }
+        let lane = g.lane(tab.lane())
+        if lane is .Some(l) { if chips[i] > 0 {
+            let n = g.in_lane(tab.lane())
+            let all = chips[i]
+            for j in i..i + n { all += widths[j] }
+            let hit = Hit.Lane(g.id.clone(), tab.lane())
+            let r = rect(x, head.y, all, head.h - one)
+            chip(mut cv, l, n, r, chips[i], a.hover == hit, hb, k, soft(t.dim, hb, focused))
+            add(mut hits, rect(r.x, r.y, chips[i], r.h).cut(tabs), hit)
+            x += chips[i]
+        } }
+        if tw == 0 { continue }
+        let r = rect(x, head.y, tw, head.h - one)
+        x += tw
+        let on = tab.id == g.active
+        let hot = a.hover == Hit.Tab(tab.id.clone()) || a.hover == Hit.TabClose(tab.id.clone())
+        let own = ink_of(tab.raw)
+        let tint: Option<u32> = if lane is .Some(l) { .Some(lane_ink(l)) } else { Option<u32>.None }
+        let plain_on = on && !hot || tint is .Some(_) && on
+        let ground = if own is .Some(c) { mix(if hot { t.hover } else if on { t.bg } else if tint is .Some(l) { mix(hb, l, 0.09) } else { hb }, c, if on { 0.22 } else { 0.12 }) } else if on || hot { if tint is .Some(l) { mix(if plain_on { t.bg } else { hb }, l, if plain_on { 0.16 } else { 0.14 }) } else if plain_on { t.bg } else { t.hover } } else { hb }
+        if on {
+            cv.fill(r, ground)
+            if focused {
+                cv.fill(rect(r.x, r.bottom() - a.z(2.0) - one, r.w, a.z(2.0) + one), t.accent)
+                if own is .Some(c) { cv.fill(rect(r.x, r.bottom() - one, r.w, one), c) } else if tint is .Some(c) { cv.fill(rect(r.x, r.bottom() - one, r.w, one), c) }
+            }
+        } else if hot || own is .Some(_) { cv.fill(r, ground) }
+        let c = soft(if on || hot { t.fg } else { t.muted }, if on { t.bg } else { hb }, focused)
+        let shut = (on || hot) && !a.stays(tab.id)
+        let tx = r.x + a.z(12.0)
+        if tab.raw.yes("locked") {
+            cv.icon(tx.to_f32() + 5.5 * k, r.y.to_f32() + 15.0 * k, icon("lock-simple"), 11.0 * k, soft(t.accent, hb, focused), false)
+            tx += a.z(21.0)
+        }
+        if tab.raw.is("chat") {
+            let (x0, y0) = (tx, r.y + a.z(9.0))
+            let runs = a.agent_lives(tab.id)
+            let own = if maker_of("claude") is .Some(q) { q.color ?? c } else { c }
+            let _ = logos.put(mut cv, if runs { "claude" } else { "~claude" }, x0, y0, a.z(13.0), if runs { own } else { t.dim })
+            tx += a.z(20.0)
+            // How its last answer went, at the logo's corner, until it was seen.
+            let v = a.chat_of(tab.id)
+            let (sign, ink) = if a.chat_asks(tab.id) { ("question", t.accent) } else if v.yes("lastFailed") || v.yes("unseenError") { ("warning-circle", t.error) } else if v.yes("unread") { ("bell", t.accent) } else if v.yes("unseenCompletion") { ("check-circle", success(t)) } else { ("", 0u32) }
+            if sign != "" {
+                let q = rect(x0 + a.z(7.5), y0 + a.z(7.5), a.z(11.0), a.z(11.0))
+                cv.round(q, 5.5 * k, if on { t.active } else if hot { t.hover } else { hb }, 1.0, 2.0)
+                cv.icon(q.x.to_f32() + 5.5 * k, q.y.to_f32() + 5.5 * k, icon(sign), 10.0 * k, ink, false)
+            }
+        } else if !tab.plain() {
+            cv.icon(tx.to_f32() + 7.0 * k, r.y.to_f32() + 15.0 * k, if tab.web() { GLOBE } else { CHAT }, 14.0 * k, c, false)
+            tx += a.z(20.0)
+        } else if agent_name(a.program(tab.id)) != "" {
+            let _ = logos.put(mut cv, a.program(tab.id), tx, r.y + a.z(9.0), a.z(13.0), c)
+            tx += a.z(20.0)
+        }
+        cv.fit(tx, r.y + a.z(19.0), r.right() - tx - a.z(34.0), a.veil.label(tab), if on { MEDIUM } else { REGULAR }, sz, c)
+        add(mut hits, r.cut(tabs), .Tab(tab.id.clone()))
+        let cx = r.right() - a.z(16.0)
+        let cy = r.y + a.z(15.0)
+        if shut {
+            let d = a.z(20.0)
+            let b = rect(cx - d / 2, cy - d / 2, d, d)
+            let over = a.hover == Hit.TabClose(tab.id.clone())
+            if over { cv.round(b, 10.0 * k, mix(if on { t.bg } else { t.hover }, t.error, 0.2), 1.0, 4.0) }
+            let ink = if over { t.error } else { soft(t.muted, t.bg, focused) }
+            let q = 2.2 * k
+            let fx = cx.to_f32()
+            let fy = cy.to_f32() - 0.5 * k
+            cv.stroke(fx - q, fy - q, fx + q, fy + q, 1.25 * k, ink)
+            cv.stroke(fx + q, fy - q, fx - q, fy + q, 1.25 * k, ink)
+            add(mut hits, b.cut(tabs), .TabClose(tab.id.clone()))
+        } else if a.alerts.contains(tab.id) { cv.round(rect(cx - a.z(3.0), cy - a.z(3.0), a.z(7.0), a.z(7.0)), 3.5 * k, warning(t), 1.0, 2.0) }
+    }
+    stops.push((g.tabs.len(), flat))
+    a.stops.retain({ s => s.group != g.id })
+    a.stops.push(Stops { group: g.id.clone(), at: move stops })
+    if a.lane_at is .Some(l) { if a.drag is .Lane(b, _, _) { if b == g.id { cv.fill(l.r, t.accent) } } }
+    for side_ in 0..2 {
+        let right = side_ == 1
+        if if right { by >= far } else { by <= 0 } { continue }
+        let r = rect(if right { tabs.right() - a.z(18.0) } else { tabs.x }, tabs.y, a.z(18.0), tabs.h - one)
+        let hit = Hit.Slide(g.id.clone(), if right { tabs.w * 4 / 5 } else { -(tabs.w * 4 / 5) })
+        let hot = a.hover == hit
+        cv.fill(r, if hot { t.hover } else { t.surface })
+        cv.fill(rect(if right { r.x } else { r.right() - one }, r.y, one, r.h), t.border)
+        let q = if right { 3.0 * k } else { -3.0 * k }
+        let ink = if hot { t.fg } else { t.muted }
+        cv.stroke(r.cx() - q / 2.0, r.cy() - 3.0 * k, r.cx() + q / 2.0, r.cy(), 1.3 * k, ink)
+        cv.stroke(r.cx() + q / 2.0, r.cy(), r.cx() - q / 2.0, r.cy() + 3.0 * k, 1.3 * k, ink)
+        add(mut hits, r, hit)
+    }
+    cv.clip = was
+    let ax = head.right() - aw
+    cv.fill(rect(ax, head.y, one, head.h - one), soft(t.border, hb, focused))
+    let n: i32 = 0
+    for i in 0..5 {
+        if small && i != 0 || i == 4 && !split { continue }
+        let (glyph, hit) = match i {
+            0 => (PLUS, Hit.Plus(g.id.clone())),
+            1 => (GLOBE, Hit.Globe(g.id.clone())),
+            2 => (SPLIT_H, Hit.Right(g.id.clone())),
+            3 => (SPLIT_V, Hit.Down(g.id.clone())),
+            _ => (if max { SMALL } else { FULL }, Hit.Full(g.id.clone())),
+        }
+        bar_button(a, mut cv, mut hits, rect(ax + a.z(7.0) + a.z(32.0 * n.to_f32()), head.y + a.z(1.5), a.z(28.0), a.z(28.0)), glyph, false, false, hit, soft(t.muted, hb, focused))
+        n += 1
+    }
+    if flip > 0 && !small { bar_button(a, mut cv, mut hits, rect(ax + a.z(7.0) + a.z(32.0 * n.to_f32()), head.y + a.z(1.5), a.z(28.0), a.z(28.0)), icon(if flip == 1 { "terminal-window" } else { "chats-circle" }), false, false, .Flip(g.active.clone()), soft(t.muted, hb, focused)) }
+    if small { bar_button(a, mut cv, mut hits, rect(ax + a.z(7.0) + a.z(32.0), head.y + a.z(1.5), a.z(28.0), a.z(28.0)), DOTS, false, false, .More(g.id.clone()), soft(t.muted, hb, focused)) }
+}
+/// The scroll bar's thumb.
+pub fn App.thumb(a: App, r: Rect, s: Screen) -> Option<Rect> {
+    let h = s.vt.scrollback_len().to_f32()
+    if h == 0.0 || s.alternate() { return .None }
+    let rows = s.rows().to_f32()
+    let len = r.h.to_f32() - a.scale * 8.0
+    let k = std.num.max(len * rows / (rows + h), 24.0 * a.scale)
+    .Some(rect(r.right() - a.z(14.0), r.y + a.z(4.0) + round_i((len - k) * (h - s.vt.viewport_offset().to_f32()) / h), a.z(6.0), k.to_i32()))
+}
+fn pane(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, p: Pane) {
+    let t = a.theme
+    let i = a.screen(p.tab) ?? {
+        cv.fill(p.area, t.bg)
+        if p.tab != "" {
+            let l = "This tab opens in the complete app"
+            let mx = p.area.x + p.area.w / 2
+            let my = p.area.y + p.area.h / 2
+            cv.icon(mx.to_f32(), (my - a.z(26.0)).to_f32(), CHAT, 20.0 * a.scale, t.dim, false)
+            let w = cv.width(l, REGULAR, 13.0 * a.scale)
+            let _ = cv.text(mx - w / 2, my + a.z(5.0), l, REGULAR, 13.0 * a.scale, t.muted)
+        }
+        return
+    }
+    let s = a.screens[i]
+    let focused = a.active() == p.tab
+    let caret = if !focused || !a.focused || a.dialog is .Some(_) || a.finding() || !(a.sheet is .None) { Caret.Hollow } else if a.blink_on || !s.vt.cursor().blink && s.reads is .None { Caret.Full } else { Caret.Hidden }
+    add(mut hits, p.area, .Term(p.tab.clone()))
+    let back = a.back_of(mut cv, p.tab, p.area)
+    if back is .Some(b) { cv.back(b, p.area) }
+    s.paint(mut cv, t, a.ty_of(p.tab), p.area, p.area.x + a.z(8.0), p.area.y + a.z(4.0), caret, back, a.veil)
+    read_tag(a, mut cv, s, p.area)
+    if a.picked.contains(p.tab) { cv.dashes(p.area, a.z(2.0), t.palette[3]) }
+    if a.thumb(p.area, s) is .Some(r) {
+        let hit = Hit.Thumb(p.tab.clone())
+        cv.round(r, a.scale * 3.0, t.fg, if a.hover == hit { 0.25 } else { 0.12 }, 2.0)
+        add(mut hits, r, hit)
+    }
+    if a.locked(p.tab) && !a.unnoted.contains(p.tab) { paint_lock(a, mut cv, mut hits, p.area, p.tab) }
+}
+pub fn App.paint(mut a: App, mut cv: Canvas) {
+    a.haunt(cv)
+    let hits: Vec<Spot2> = []
+    let logos = std.mem.replace(mut a.logos, Logos { paths: .Null, pictures: [], made: [] })
+    cv.fill(rect(0, 0, a.w, a.h), a.theme.bg)
+    title(a, mut cv, mut hits)
+    let was = cv.clip
+    if a.slid_to() is .Some(n) {
+        cv.clip = rect(0, a.z(TITLE), n, a.h - a.z(TITLE))
+        cv.fill(cv.clip, a.theme.sidebar)
+    }
+    if a.side || a.slid_to() is .Some(_) && (a.set.str("sidebarMode") ?? "") == "hidden" {
+        a.side_tall = side(a, mut cv, mut hits, mut logos)
+        a.side_top = lo(a.side_top, a.side_tall)
+    } else if a.side_px() > 0 { strip(a, mut cv, mut hits) }
+    cv.clip = was
+    if a.model.now() is .Some(w) {
+        let groups = a.model.ws[w].groups()
+        let max = a.model.ws[w].max != ""
+        let act = a.active()
+        for i in 0..a.panes.len() {
+            let p = a.panes[i].clone()
+            if p.float { continue }
+            for g in groups { if g.id == p.group { tab_bar(mut a, mut cv, mut hits, mut logos, g, p.rect, max || groups.len() > 1, max, g.holds(act)) } }
+            if a.is_chat(p.tab) { paint_chat(mut a, mut cv, mut hits, mut logos, p) } else { pane(a, mut cv, mut hits, p) }
+            if max { paint_maxed(a, mut cv, p) }
+        }
+    }
+    for i in 0..a.sashes.len() {
+        let hit = Hit.Sash(i)
+        cv.fill(a.sashes[i].rect, if a.hover == hit { a.theme.accent } else { a.theme.line })
+        add(mut hits, a.sashes[i].rect, hit)
+    }
+    for i in 0..a.panes.len() { if a.panes[i].float {
+        let p = a.panes[i].clone()
+        paint_window(a, mut cv, mut hits, p.rect, p.tab)
+        if a.is_chat(p.tab) { paint_chat(mut a, mut cv, mut hits, mut logos, p) } else { pane(a, mut cv, mut hits, p) }
+    } }
+    if a.peek || a.motion.peep is .Some(_) {
+        let r = rect(0, a.z(TITLE), a.peep_px(), a.h - a.z(TITLE))
+        cv.shadow(r, 0.0, 24.0 * a.scale, a.z(4.0), 0.45)
+        let was = cv.clip
+        cv.clip = r
+        add(mut hits, r, .Inside)
+        a.side_tall = side(a, mut cv, mut hits, mut logos)
+        a.side_top = lo(a.side_top, a.side_tall)
+        cv.clip = was
+    }
+    if a.shelf_px() > 0 || a.shelf_low() && (a.side || a.peek) { paint_shelf(mut a, mut cv, mut hits, mut logos) }
+    overlay(mut a, mut cv, mut hits, mut logos)
+    a.logos = move logos
+    a.hits = move hits
+    a.all = false
+}
+
+/// How many tabs of a bar are in a group.
+pub fn Node.in_lane(g: Node, id: str) -> u64 {
+    let n: u64 = 0
+    for t in g.tabs { if t.lane() == id { n += 1 } }
+    n
+}

@@ -1,0 +1,420 @@
+//! What a chat runs with, and the Claude Code that runs behind it: started, told things, heard.
+namespace terminalvibe
+
+@derive(Eq)
+pub struct Pick { pub harness: str, pub model: str, pub effort: str, pub access: str, pub fast: bool, pub ultra: bool }
+/// What the agent may do: its name for it, what the button says, the button's icon.
+pub const ACCESS: [(str, str, str); 5] = [("default", "Ask first", "shield"), ("auto", "Auto", "magic-wand"), ("acceptEdits", "Accept edits", "pencil-simple"), ("plan", "Plan only", "list-checks"), ("bypassPermissions", "Full access", "shield-slash")]
+const LATEST: [str; 4] = ["opus", "sonnet", "haiku", "fable"]
+fn latest(m: str) -> bool {
+    for x in LATEST { if x == m { return true } }
+    false
+}
+
+// ── Models ──
+pub fn claude_models() -> Vec<(str, str)> { pairs(MODEL_LINES) }
+/// How hard a model can think, and what it does when nothing was said.
+pub fn efforts_of(model: str) -> (Vec<str>, str) {
+    if model == "claude-haiku-4-5" { return (["default"], "default") }
+    if model == "claude-opus-4-6" { return (["default", "low", "medium", "high", "max"], "default") }
+    for m in LATEST { if m == model { return (["low", "medium", "high", "xhigh", "max"], "medium") } }
+    (["default", "low", "medium", "high", "xhigh", "max"], "default")
+}
+pub fn effort_name(e: str) -> str { match e { "low" => "Low", "medium" => "Medium", "high" => "High", "xhigh" => "Extra High", "max" => "Max", "none" => "None", _ => "Default" } }
+/// The level as shown: the model's own when none was picked.
+pub fn effort_shown(p: Pick) -> str {
+    let e = if p.effort == "" || p.effort == "default" { efforts_of(p.model).1 } else { p.effort.clone() }
+    if e == "default" { "" } else { effort_name(e) }
+}
+pub fn model_title(id: str, short: bool) -> str {
+    for m in claude_models() { if m.0 == id { return if short && m.1.starts_with("Claude ") { m.1[7..m.1.len()].clone() } else { m.1.clone() } } }
+    // "claude-opus-4-5-20251101", which isn't listed.
+    let l = std.text.split(id, "-")
+    if l.len() > 1 && l[0] == "claude" && latest(l[1]) {
+        let v = ""
+        for i in 2..l.len() { if l[i].len() < 3 { v = if v == "" { l[i].clone() } else { "${v}.${l[i]}" } } }
+        let n = "${std.text.ascii_upper_str(l[1][0..1].clone())}${l[1][1..l[1].len()].clone()} ${v}".trim().clone()
+        return if short { n } else { "Claude ${n}" }
+    }
+    "Claude Code"
+}
+fn pick_from(o: Json) -> Pick {
+    let p = Pick { harness: "claude", model: o.text("model"), effort: o.text("effort"), access: o.text("access"), fast: o.yes("fast"), ultra: o.yes("ultra") }
+    let there = false
+    for m in claude_models() { if m.0 == p.model { there = true } }
+    if !there { p.model = "opus" }
+    let (l, own) = efforts_of(p.model)
+    if p.effort == "" { p.effort = "default" }
+    if p.effort != "default" && !l.contains(p.effort) { p.effort = own }
+    let may = false
+    for x in ACCESS { if x.0 == p.access { may = true } }
+    if !may { p.access = "bypassPermissions" }
+    p
+}
+pub fn Pick.json(p: Pick) -> Json {
+    let o = Obj.new()
+    o.set("harness", js(p.harness))
+    o.set("model", js(p.model))
+    o.set("effort", js(p.effort))
+    o.set("access", js(p.access))
+    o.set("fast", .Bool(p.fast))
+    o.set("ultra", .Bool(p.ultra))
+    .Map(o)
+}
+/// What a chat is, as it is kept with its tab.
+pub fn App.chat_of(a: App, id: str) -> Json {
+    let w = a.model.of_tab(id) ?? return .Null
+    if a.model.ws[w].tab(id) is .Some(t) { t.raw.get("chat") } else { .Null }
+}
+pub fn App.chat_set(mut a: App, id: str, f: |mut Obj| -> ()) { a.change_tab(id, { mut t =>
+    let c = t.raw.get("chat").obj()
+    f(mut c)
+    t.raw.set("chat", .Map(c))
+}) }
+/// What a chat runs with: its own picks, or its last agent's, or the last picks made anywhere, with full access.
+pub fn App.pick_of(a: App, id: str) -> Pick {
+    let c = a.chat_of(id)
+    if c.of("opts") is .Map(_) { return pick_from(c.of("opts")) }
+    let l = c.of("segments").items()
+    let i = l.len()
+    while i > 0 {
+        i -= 1
+        if l[i].yes("used") { return pick_from(l[i]) }
+    }
+    let o = Json.parse(a.store.str("tv-chat-opts") ?? "")
+    o.set("access", .Null)
+    pick_from(o)
+}
+pub fn App.pick_set(mut a: App, id: str, p: Pick) {
+    a.chat_set(id, { mut c => c.set("opts", p.json()) })
+    a.store.set("tv-chat-opts", js(p.json().write()))
+    a.chores.push(("", "store"))
+}
+
+// ── A running Claude Code ──
+pub struct Answer { pub label: str, pub desc: str, pub on: Option<bool> }
+/// What the agent wants to know before it goes on.
+pub struct Query { pub req: str, pub tool: str, pub head: str, pub q: str, pub detail: str, pub choices: Vec<Answer>, pub multi: bool, pub own: bool, input: Json, sugg: Json, qs: Vec<Json>, at: u64, answers: Obj }
+pub enum Heard { Error(str), Over(str), Idea(str), Session(str), Steered }
+pub struct Kid {
+    pub pid: i32, to: i32, pub from: i32, out: std.bytes.Bytes, gone: u64, rest: std.bytes.Bytes, pub sid: str, pub pick: Pick, n: u32,
+    pub busy: bool, pub compacting: bool, pub ask: Option<Query>, waits: Vec<Json>, pub born: i64, pub since: i64, pub idle_at: i64, pub steers: u32, pub stopping: i64, pub err: str, pub heard: bool,
+}
+pub const START: str = "unset KITTY_WINDOW_ID KITTY_PID KONSOLE_VERSION ITERM_SESSION_ID WEZTERM_PANE COLUMNS LINES CLAUDECODE CLAUDE_CODE_CHILD_SESSION CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_SESSION_ID CLAUDE_CODE_SESSION_ATTENDED CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_PID CLAUDE_AGENT_SDK_VERSION CODEX_SANDBOX CODEX_SANDBOX_NETWORK_DISABLED T3CODE_THREAD_ID TERMINALVIBE_DIR\n[ -s \"$$1/shell-path\" ] && PATH=$$(cat \"$$1/shell-path\"):$$PATH\nPATH=$$PATH:$$HOME/.local/bin:$$HOME/.bun/bin:$$HOME/.npm-global/bin:/usr/local/bin; export PATH\n. \"$$2\"\ncase \"$$2\" in \"$$1\"/env-*) unlink \"$$2\" ;; esac\nexec 2>\"$$3\"\ncd \"$$4\" || exit 1\nb=$$5; shift 5\ncase $$b in '~/'*) b=$$HOME/$${b#??};; esac\nexec \"$$b\" \"$$@\""
+/// Where Claude Code writes what was said.
+pub fn transcript_of(dir: str, cwd: str, sid: str) -> str {
+    let n = ""
+    for i in 0..cwd.len() {
+        let c = cwd.byte(i)
+        if c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' { n.push_byte(c) } else if c < 0x80 || c >= 0xc0 { n.push("-") }
+    }
+    "${dir}/projects/${n}/${sid}.jsonl"
+}
+pub fn start_kid(home: str, env: str, bin: str, cwd: str, sid: str, resume: bool, p: Pick, now: i64) -> Option<Kid> needs { FrameSys } {
+    let err = "${home}/chat-${sid}.err"
+    let l: Vec<str> = ["/bin/sh", "-c", START.clone(), "sh", home.clone(), env.clone(), err.clone(), cwd.clone(), if bin == "" { "claude" } else { bin.clone() },
+        "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--replay-user-messages", "--permission-prompt-tool", "stdio", "--allow-dangerously-skip-permissions", "--model", p.model.clone()]
+    if p.effort != "default" {
+        l.push("--effort")
+        l.push(p.effort.clone())
+    }
+    l.push("--permission-mode")
+    l.push(if p.access == "default" { "manual" } else { p.access.clone() })
+    let s = Obj.new()
+    if p.fast { s.set("fastMode", .Bool(true)) }
+    if p.ultra { s.set("ultracode", .Bool(true)) }
+    if p.access == "bypassPermissions" { s.set("skipDangerousModePermissionPrompt", .Bool(true)) }
+    if s.keys.len() > 0 {
+        l.push("--settings")
+        l.push(Json.Map(s).write())
+    }
+    l.push(if resume { "--resume" } else { "--session-id" })
+    l.push(sid.clone())
+    let words: Vec<u8> = []
+    for x in l {
+        words.push_str(x)
+        words.push(0)
+    }
+    let to: i32 = -1
+    let from: i32 = -1
+    let pid = FrameSys.kid(words, mut to, mut from)
+    if pid <= 0 { return .None }
+    let k = Kid { pid, to, from, out: std.bytes.Bytes.new(), gone: 0, rest: std.bytes.Bytes.new(), sid: sid.clone(), pick: p.clone(), n: 0, busy: false, compacting: false, ask: .None, waits: [], born: now, since: now, idle_at: 0, steers: 0, stopping: 0, err, heard: false }
+    let o = Obj.new()
+    o.set("subtype", js("initialize"))
+    o.set("promptSuggestions", .Bool(true))
+    k.control(o)
+    .Some(k)
+}
+fn Kid.say_line(mut k: Kid, v: Json) {
+    k.out.push_bytes(std.bytes.of_str(v.write()))
+    k.out.push_bytes(std.bytes.of_str("\n"))
+}
+pub fn Kid.control(mut k: Kid, move r: Obj) {
+    k.n += 1
+    let o = Obj.new()
+    o.set("type", js("control_request"))
+    o.set("request_id", js("tv-${k.n}"))
+    o.set("request", .Map(r))
+    k.say_line(.Map(o))
+}
+/// What may be done from now on.
+pub fn Kid.allow(mut k: Kid, access: str) {
+    let o = Obj.new()
+    o.set("subtype", js("set_permission_mode"))
+    o.set("mode", js(if access == "default" { "manual" } else { access }))
+    k.control(o)
+    k.pick.access = access.clone()
+}
+pub fn Kid.tell(mut k: Kid, t: str, id: str, now: i64, steer: bool) {
+    let m = Obj.new()
+    m.set("role", js("user"))
+    m.set("content", js(t))
+    let o = Obj.new()
+    o.set("type", js("user"))
+    o.set("message", .Map(m))
+    o.set("uuid", js(id))
+    o.set("parent_tool_use_id", .Null)
+    o.set("session_id", js(k.sid))
+    k.say_line(.Map(o))
+    if steer { k.steers += 1 } else {
+        k.busy = true
+        k.since = now
+    }
+}
+fn Kid.reply(mut k: Kid, req: str, move r: Obj) {
+    let i = Obj.new()
+    i.set("subtype", js("success"))
+    i.set("request_id", js(req))
+    i.set("response", .Map(r))
+    let o = Obj.new()
+    o.set("type", js("control_response"))
+    o.set("response", .Map(i))
+    k.say_line(.Map(o))
+}
+fn Kid.deny(mut k: Kid, req: str, stop: bool) {
+    let o = Obj.new()
+    o.set("behavior", js("deny"))
+    o.set("message", js("The user denied this."))
+    if stop { o.set("interrupt", .Bool(true)) }
+    k.reply(req, o)
+}
+/// Stops what it does; the process stays for the next message.
+pub fn Kid.interrupt(mut k: Kid, now: i64) {
+    if k.ask.clone() is .Some(q) { k.deny(q.req, true) }
+    for w in k.waits.clone() { k.deny(w.text("request_id"), true) }
+    k.ask = .None
+    k.waits = []
+    let o = Obj.new()
+    o.set("subtype", js("interrupt"))
+    k.control(o)
+    k.stopping = now
+}
+fn of_question(q: Json, mut out: Query) {
+    out.head = q.text("header")
+    out.q = q.text("question")
+    out.multi = q.yes("multiSelect")
+    out.own = true
+    out.choices = []
+    for o in q.of("options").items() { out.choices.push(Answer { label: o.text("label"), desc: o.text("description"), on: if out.multi { .Some(false) } else { .None } }) }
+}
+fn asked_by(r: Json) -> Query {
+    let v = r.of("request")
+    let tool = v.text("tool_name")
+    let input = v.of("input")
+    let q = Query { req: r.text("request_id"), tool: tool.clone(), head: "", q: "", detail: "", choices: [], multi: false, own: false, input: input.clone(), sugg: v.of("permission_suggestions"), qs: [], at: 0, answers: Obj.new() }
+    if tool == "AskUserQuestion" && input.of("questions").items().len() > 0 {
+        q.qs = input.of("questions").items()
+        let first = q.qs[0].clone()
+        of_question(first, mut q)
+    } else if tool == "ExitPlanMode" {
+        q.q = "Start with this plan?"
+        q.detail = input.text("plan")
+        q.choices = [Answer { label: "Yes, start", desc: "", on: .None }, Answer { label: "No, keep planning", desc: "", on: .None }]
+    } else {
+        q.q = "Allow ${tool}?"
+        let l: Vec<str> = []
+        for x in [v.text("description"), call_line(input), v.text("decision_reason")] { if x.trim() != "" && !l.contains(x) { l.push(x.clone()) } }
+        q.detail = std.text.join(l, "\n")
+        q.choices = [Answer { label: "Yes", desc: "", on: .None }]
+        if q.sugg.items().len() > 0 { q.choices.push(Answer { label: "Yes, and don't ask again", desc: "", on: .None }) }
+        q.choices.push(Answer { label: "No", desc: "", on: .None })
+    }
+    q
+}
+fn Kid.next_ask(mut k: Kid) {
+    k.ask = .None
+    if k.waits.len() > 0 {
+        let r = k.waits.remove(0) catch { _ => return }
+        k.ask = .Some(asked_by(r))
+    }
+}
+/// The user picked one, or said it in words (`own`).
+pub fn Kid.answer(mut k: Kid, i: u64, own: str) {
+    let q = k.ask.clone() ?? return
+    if q.qs.len() > 0 {
+        if q.multi && own == "" && i < q.choices.len() {
+            q.choices[i].on = .Some(!(q.choices[i].on ?? false))
+            k.ask = .Some(q)
+            return
+        }
+        let said = own.clone()
+        if said == "" {
+            let l: Vec<str> = []
+            if q.multi { for c in q.choices { if c.on ?? false { l.push(c.label.clone()) } } } else if i < q.choices.len() { l.push(q.choices[i].label.clone()) }
+            said = std.text.join(l, ", ")
+        }
+        if said == "" { return }
+        q.answers.set(q.q, js(said))
+        q.at += 1
+        if q.at < q.qs.len() {
+            let n = q.qs[q.at].clone()
+            of_question(n, mut q)
+            k.ask = .Some(q)
+            return
+        }
+        q.input.set("answers", .Map(q.answers.clone()))
+        let o = Obj.new()
+        o.set("behavior", js("allow"))
+        o.set("updatedInput", q.input.clone())
+        k.reply(q.req, o)
+        k.next_ask()
+        return
+    }
+    if i >= q.choices.len() { return }
+    let l = q.choices[i].label.clone()
+    if l.starts_with("No") { k.deny(q.req, false) } else {
+        let o = Obj.new()
+        o.set("behavior", js("allow"))
+        o.set("updatedInput", q.input.clone())
+        if l.contains("don't ask") { o.set("updatedPermissions", q.sugg.clone()) }
+        k.reply(q.req, o)
+        if q.tool == "ExitPlanMode" { k.allow("default") }
+    }
+    k.next_ask()
+}
+fn Kid.line(mut k: Kid, r: Json, now: i64, mut out: Vec<Heard>) {
+    k.heard = true
+    match r.text("type") {
+        "assistant" => if !k.busy {
+            k.busy = true
+            k.since = now
+        },
+        "system" => match r.text("subtype") {
+            "init" => {
+                let s = r.text("session_id")
+                if s != "" && s != k.sid {
+                    k.sid = s.clone()
+                    out.push(.Session(s))
+                }
+            }
+            "status" => k.compacting = r.text("status") == "compacting",
+            "compact_boundary" => k.compacting = false,
+            _ => {}
+        },
+        "user" => if r.yes("isReplay") && k.steers > 0 {
+            k.steers -= 1
+            out.push(.Steered)
+        },
+        "result" => {
+            k.compacting = false
+            k.stopping = 0
+            if k.steers == 0 {
+                k.busy = false
+                k.idle_at = now
+            }
+            let why = ""
+            if r.yes("is_error") || r.text("subtype").starts_with("error") {
+                why = r.text("result")
+                if why == "" { for e in r.of("errors").items() { why = if why == "" { e.words() } else { "${why}\n${e.words()}" } } }
+            }
+            if r.text("subtype") == "error_during_execution" { why = "" }
+            out.push(.Over(why))
+        }
+        "prompt_suggestion" => out.push(.Idea(r.text("suggestion"))),
+        "control_request" => if r.of("request").text("subtype") == "can_use_tool" {
+            if k.ask is .None { k.ask = .Some(asked_by(r)) } else { k.waits.push(r.clone()) }
+        } else {
+            let i = Obj.new()
+            i.set("subtype", js("error"))
+            i.set("request_id", js(r.text("request_id")))
+            i.set("error", js("Not supported"))
+            let o = Obj.new()
+            o.set("type", js("control_response"))
+            o.set("response", .Map(i))
+            k.say_line(.Map(o))
+        },
+        "control_cancel_request" => {
+            let id = r.text("request_id")
+            k.waits.retain({ w => w.text("request_id") != id })
+            if k.ask.clone() is .Some(q) { if q.req == id { k.next_ask() } }
+        }
+        _ => {}
+    }
+}
+/// Writes what waits and reads what came. False: it is gone.
+pub fn Kid.pump(mut k: Kid, now: i64, mut out: Vec<Heard>) -> bool needs { FrameSys } {
+    let n = k.out.len()
+    if n > k.gone {
+        let w = FrameSys.kid_write(k.to, k.out.view_of()[k.gone..n])
+        if w > 0 { k.gone += w.to_u64() }
+        if k.gone >= n {
+            k.out = std.bytes.Bytes.new()
+            k.gone = 0
+        }
+    }
+    let b: Vec<u8> = Vec.filled(32768, 0)
+    for _i in 0..32 {
+        let n = FrameSys.kid_read(k.from, mut b)
+        if n == 0 { return true }
+        if n < 0 { return false }
+        let from: u64 = 0
+        for i in 0..n.to_u64() { if b[i] == 10 {
+            k.rest.push_bytes(b[from..i])
+            from = i + 1
+            let t = std.text.from_utf8_lossy(k.rest.view_of())
+            k.rest = std.bytes.Bytes.new()
+            // (Words as they are written come in the transcript: of those only that there are some matters.)
+            if t.starts_with("{\"type\":\"stream_event\"") { continue }
+            k.line(Json.parse(t), now, mut out)
+        } }
+        if from < n.to_u64() { k.rest.push_bytes(b[from..n.to_u64()]) }
+    }
+    true
+}
+pub fn Kid.waits_to_write(k: Kid) -> bool { k.out.len() > k.gone }
+/// Lets it go.
+pub fn Kid.close(mut k: Kid, hard: bool) needs { FrameSys } {
+    FrameSys.kid_end(k.pid, k.to, if hard { 2 } else { 1 })
+    FrameSys.kid_end(0, k.from, 0)
+}
+/// The last words of why it ended.
+pub fn why_ended(t: str, code: i32) -> str {
+    let l: Vec<str> = []
+    for s in std.text.split(t, "\n") { if s.trim() != "" { l.push(s.trim().clone()) } }
+    if code == 127 { return "Claude Code isn't installed, or its program was not found" }
+    if l.len() == 0 { return if code > 0 { "It ended with exit code ${code}" } else { "It ended" } }
+    let out = ""
+    for i in (if l.len() > 4 { l.len() - 4 } else { 0 })..l.len() { out = if out == "" { l[i].clone() } else { "${out}\n${l[i]}" } }
+    out
+}
+
+test "picks and answers" {
+    let p = pick_from(Json.parse("{\"model\":\"opus\",\"effort\":\"nope\",\"access\":\"x\"}"))
+    assert p.access == "bypassPermissions"
+    assert effort_shown(p) == "Medium"
+    assert model_title("opus", true) == "Opus 5.6"
+    assert model_title("claude-opus-4-5-20251101", true) == "Opus 4.5"
+    assert transcript_of("/h", "/a/b.c", "s") == "/h/projects/-a-b-c/s.jsonl"
+    let k = Kid { pid: 0, to: -1, from: -1, out: std.bytes.Bytes.new(), gone: 0, rest: std.bytes.Bytes.new(), sid: "s", pick: p, n: 0, busy: false, compacting: false, ask: .None, waits: [], born: 0, since: 0, idle_at: 0, steers: 0, stopping: 0, err: "", heard: false }
+    let l: Vec<Heard> = []
+    k.line(Json.parse("{\"type\":\"control_request\",\"request_id\":\"r1\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Bash\",\"input\":{\"command\":\"ls\"}}}"), 5, mut l)
+    assert k.ask is .Some(_)
+    k.answer(0, "")
+    assert k.ask is .None
+    assert std.text.from_utf8_lossy(k.out.view_of()).contains("\"behavior\":\"allow\"")
+    k.busy = true
+    k.line(Json.parse("{\"type\":\"result\",\"subtype\":\"success\"}"), 9, mut l)
+    assert !k.busy
+    assert k.idle_at == 9
+}

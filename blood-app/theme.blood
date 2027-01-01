@@ -1,0 +1,182 @@
+//! Colours: the themes, and what is derived from them.
+namespace terminalvibe
+
+/// 0xRRGGBB everywhere.
+@derive(Eq)
+pub struct Theme {
+    pub bg: u32,
+    pub fg: u32,
+    pub cursor: u32,
+    pub selection: u32,
+    pub palette: [u32; 16],
+    pub accent: u32,
+    pub muted: u32,
+    pub dim: u32,
+    pub border: u32,
+    pub sidebar: u32,
+    pub surface: u32,
+    pub hover: u32,
+    pub active: u32,
+    pub line: u32,
+    pub line_side: u32,
+    pub error: u32,
+}
+
+priv fn mixed(a: u32, b: u32, s: u32, t: f32) -> u32 {
+    let x = ((a >> s) & 255).to_f32()
+    let y = ((b >> s) & 255).to_f32()
+    (std.f32.round(x + (y - x) * t).to_u32_sat() & 255) << s
+}
+
+pub fn mix(a: u32, b: u32, t: f32) -> u32 { mixed(a, b, 16, t) | mixed(a, b, 8, t) | mixed(a, b, 0, t) }
+
+pub fn hex_digit(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a').to_u32() + 10) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A').to_u32() + 10) }
+    .None
+}
+
+/// `#rrggbb`, and whatever comes after that.
+pub fn hex(s: str) -> Option<u32> {
+    let h = s.trim()
+    if h.len() < 7 || h.byte(0) != '#' { return .None }
+    let v: u32 = 0
+    for i in 1..7 {
+        let .Some(d) = hex_digit(h.byte(i)) else { return .None }
+        v = v << 4 | d
+    }
+    .Some(v)
+}
+
+pub fn hex_of(c: u32) -> str {
+    let out = "#"
+    let digits = "0123456789abcdef"
+    for i in 0..6 { out.push_byte(digits.byte(((c >> (20 - 4 * i.to_u32())) & 15).to_u64())) }
+    out
+}
+
+priv fn light(c: u32, s: u32) -> f32 {
+    let v = ((c >> s) & 255).to_f32() / 255.0
+    if v <= 0.04045 { v / 12.92 } else { std.f32.pow((v + 0.055) / 1.055, 2.4) }
+}
+pub fn luminance(c: u32) -> f32 { light(c, 16) * 0.2126 + light(c, 8) * 0.7152 + light(c, 0) * 0.0722 }
+pub fn is_dark(c: u32) -> bool { luminance(c) < 0.4 }
+priv fn contrast(a: u32, b: u32) -> f32 {
+    let x = luminance(a)
+    let y = luminance(b)
+    (std.f32.max(x, y) + 0.05) / (std.f32.min(x, y) + 0.05)
+}
+priv fn readable(c: u32, fg: u32, bg: u32, ratio: f32) -> u32 {
+    for i in 0..21 {
+        let m = mix(c, fg, i.to_f32() / 20.0)
+        if contrast(m, bg) >= ratio { return m }
+    }
+    fg
+}
+priv fn quiet(f: u32, b: u32, ratio: f32) -> u32 {
+    for i in 0..21 {
+        let m = mix(f, b, (20 - i).to_f32() / 20.0)
+        if contrast(m, b) >= ratio { return m }
+    }
+    f
+}
+priv fn colour_at(v: std.json.Value, k: str) -> Option<u32> {
+    let .Some(x) = v.get_view(k) else { return .None }
+    let .Some(s) = x.as_str() else { return .None }
+    hex(s)
+}
+
+/// A theme as it is written down: a dark one becomes a light one when `dark` is false, and the other way round.
+pub fn Theme.from_json(t: std.json.Value, dark: bool) -> Theme {
+    let bg = colour_at(t, "bg") ?? 0x0d1017
+    let fg = colour_at(t, "fg") ?? 0xe8ecf4
+    let palette: [u32; 16] = [fg; 16]
+    if t.get_view("palette") is .Some(p) {
+        for i in 0..16 {
+            if p.at_view(i) is .Some(x) { if x.as_str() is .Some(s) { palette[i] = hex(s) ?? fg } }
+        }
+    }
+    let ui: std.json.Value = .Null
+    if t.get_view("ui") is .Some(u) { ui = u.to_owned() }
+    let accent = colour_at(ui, "accent") ?? palette[4]
+    let cursor = colour_at(t, "cursor") ?? fg
+    let selection = colour_at(t, "selection") ?? 0x273249
+    let foreign = (luminance(bg) < 0.4) != dark
+    let muted = colour_at(ui, "mutedText") ?? (if dark { 0xa0a9bb } else { 0x505b70 })
+    let dim = colour_at(ui, "dimText") ?? (if dark { 0x707b90 } else { 0x667085 })
+    let border = colour_at(ui, "border") ?? (if dark { 0x2a3240 } else { 0xd9dde6 })
+    if foreign {
+        bg = if dark { 0x10131a } else { 0xf7f8fb }
+        fg = if dark { 0xe8ecf4 } else { 0x202432 }
+        accent = readable(accent, fg, bg, 4.5)
+        for i in 0..16 { palette[i] = readable(palette[i], fg, bg, 3.0) }
+        cursor = accent
+        selection = if dark { 0x303b55 } else { 0xd8dff5 }
+        muted = if dark { 0xa0a9bb } else { 0x505b70 }
+        dim = if dark { 0x8994a8 } else { 0x667085 }
+        border = if dark { 0x2a3240 } else { 0xd9dde6 }
+        ui = .Null
+    }
+    let sidebar = colour_at(ui, "sidebarBg") ?? mix(bg, fg, 0.03)
+    Theme {
+        bg, fg, cursor, selection, palette, accent, muted, dim, border, sidebar,
+        surface: colour_at(ui, "surfaceBg") ?? mix(bg, fg, 0.06),
+        hover: colour_at(ui, "hoverBg") ?? mix(bg, fg, 0.10),
+        active: colour_at(ui, "activeBg") ?? mix(bg, accent, 0.14),
+        line: mix(bg, border, 0.65),
+        line_side: mix(sidebar, border, 0.65),
+        error: if dark { 0xf07882 } else { 0xb52c42 },
+    }
+}
+
+/// All that come with the program.
+pub fn theme_list() -> std.json.Value { std.json.decode<std.json.Value>(unpack_text(ASSET_THEMES, ASSET_THEMES_LEN)) ?? .Null }
+
+pub fn Theme.named(name: str, dark: bool) -> Theme {
+    let all = theme_list()
+    if all.get_view(name) is .Some(own) { return Theme.from_json(own, dark) }
+    if all.get_view("graphite") is .Some(own) { return Theme.from_json(own, dark) }
+    Theme.from_json(all, dark)
+}
+
+/// With colours of the user's own: what is made from them goes along.
+pub fn Theme.tinted(move t: Theme, bg: Option<u32>, fg: Option<u32>, accent: Option<u32>) -> Theme {
+    if bg is .None && fg is .None && accent is .None { return t }
+    if accent is .Some(c) {
+        t.cursor = c
+        t.accent = c
+    }
+    if fg is .Some(c) {
+        if t.cursor == t.fg { t.cursor = c }
+        t.fg = c
+    }
+    if bg is .Some(_) || fg is .Some(_) {
+        t.bg = bg ?? t.bg
+        let b = t.bg
+        let f = t.fg
+        t.muted = quiet(f, b, 6.0)
+        t.dim = quiet(f, b, 4.0)
+        t.border = mix(b, f, 0.14)
+        t.sidebar = mix(b, f, 0.03)
+        t.surface = mix(b, f, 0.06)
+        t.hover = mix(b, f, 0.10)
+        t.line = mix(b, t.border, 0.65)
+        t.line_side = mix(t.sidebar, t.border, 0.65)
+        t.error = if is_dark(b) { 0xf07882 } else { 0xb52c42 }
+    }
+    t.active = mix(t.bg, t.accent, 0.14)
+    t.selection = mix(t.bg, t.accent, 0.28)
+    t
+}
+
+/// One of the terminal's 256 colours.
+pub fn Theme.index(t: Theme, i: u32) -> u32 {
+    if i < 16 { return t.palette[i.to_u64()] }
+    if i < 232 {
+        let n = i - 16
+        return cube(n / 36) << 16 | cube(n / 6 % 6) << 8 | cube(n % 6)
+    }
+    (i - 232) * 10 * 0x010101 + 0x080808
+}
+priv fn cube(v: u32) -> u32 { if v == 0 { 0 } else { v * 40 + 55 } }

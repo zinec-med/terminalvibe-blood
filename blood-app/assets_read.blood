@@ -1,0 +1,8 @@
+//! What assets.blood carries, unpacked.
+namespace terminalvibe
+
+pub fn unpack(s: str, n: u64) -> Vec<u8> {
+    let z = std.enc.base64_decode_vec(std.bytes.of_str(s).view_of(), .Standard) ?? []
+    std.compress.deflate.inflate_raw(z.view_of(), n) ?? []
+}
+pub fn unpack_text(s: str, n: u64) -> str { unpack(s, n).into_str_lossy() }

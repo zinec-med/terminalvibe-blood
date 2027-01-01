@@ -1,0 +1,347 @@
+//! Panes as tmux has them: set out in one go, typed into all at once, told apart by a number, moved and sized with keys; and tabs that were closed come back.
+namespace terminalvibe
+
+const PLANS: [(str, str); 5] = [("layoutColumns", "Layout: even columns"), ("layoutRows", "Layout: even rows"), ("layoutMainLeft", "Layout: this pane left, the others beside it"), ("layoutMainTop", "Layout: this pane on top, the others below"), ("layoutTiled", "Layout: tiles")]
+/// A tab that was closed: where it was, and what its terminal had said.
+pub struct Gone { pub tab: Tab, pub ws: str, pub group: str, pub at: u64, pub text: str }
+
+fn lined(move kids: Vec<Node>, row: bool, move sizes: Vec<f64>) -> Node needs { std.sys.Random } {
+    if kids.len() == 1 { return kids[0].clone() }
+    let n = kids.len()
+    Node { id: "split-${uuid()}", split: true, raw: Obj.new(), active: "", tabs: [], row, sizes: if sizes.len() == n { sizes } else { Vec.filled(n, 100.0 / n.to_f64()) }, kids }
+}
+/// The same panes, in their order, set out by a plan. `main`: the one that gets the most room, where one does.
+fn plan(l: Vec<Node>, p: u64, main: u64) -> Node needs { std.sys.Random } {
+    if p < 2 { return lined(l.clone(), p == 0, []) }
+    if p < 4 {
+        let rest: Vec<Node> = []
+        for i in 0..l.len() { if i != main { rest.push(l[i].clone()) } }
+        if rest.len() == 0 { return l[main].clone() }
+        return lined([l[main].clone(), lined(rest, p == 3, [])], p == 2, [60.0, 40.0])
+    }
+    let cols = side_of(l.len())
+    let rows: Vec<Node> = []
+    let i: u64 = 0
+    while i < l.len() {
+        let r: Vec<Node> = []
+        for j in i..i + cols { if j < l.len() { r.push(l[j].clone()) } }
+        rows.push(lined(r, true, []))
+        i += cols
+    }
+    lined(rows, false, [])
+}
+fn side_of(n: u64) -> u64 {
+    let c: u64 = 1
+    while c * c < n { c += 1 }
+    c
+}
+fn same(a: Node, b: Node) -> bool {
+    if a.split != b.split { return false }
+    if !a.split { return a.id == b.id }
+    if a.row != b.row || a.kids.len() != b.kids.len() { return false }
+    for i in 0..a.kids.len() { if !same(a.kids[i], b.kids[i]) { return false } }
+    true
+}
+fn many(n: Node, row: bool) -> u64 {
+    if !n.split { return 1 }
+    let out: u64 = 0
+    for k in n.kids {
+        let m = many(k, row)
+        if n.row == row { out += m } else if m > out { out = m }
+    }
+    out
+}
+/// Every pane as wide as the others beside it, and as high as those below it.
+fn spread(mut n: Node) {
+    if !n.split { return }
+    let t: u64 = 0
+    for k in n.kids { t += many(k, n.row) }
+    for i in 0..n.kids.len() {
+        n.sizes[i] = many(n.kids[i], n.row).to_f64() * 100.0 / t.to_f64()
+        spread(mut n.kids[i])
+    }
+}
+/// Its groups, one after the other, become these.
+fn put_all(mut n: Node, l: Vec<Node>, mut at: u64) {
+    if !n.split {
+        n = l[at].clone()
+        at += 1
+        return
+    }
+    for i in 0..n.kids.len() { put_all(mut n.kids[i], l, mut at) }
+}
+fn App.here_in(a: App, w: u64, l: Vec<Node>) -> Option<u64> {
+    let f = a.model.ws[w].focused() ?? return .None
+    for i in 0..l.len() { if l[i].id == f.id { return .Some(i) } }
+    .None
+}
+fn App.plans(mut a: App, p: u64, here: bool) needs { std.sys.Random } {
+    let w = a.model.now() ?? return
+    let l = a.model.ws[w].groups()
+    let n = l.len().to_i32()
+    if n < 2 {
+        a.say("Split first: there is one pane")
+        return
+    }
+    let least = a.z(120.0)
+    let area = a.full_rect()
+    let main = if here { a.here_in(w, l) ?? 0 } else { 0 }
+    let side = side_of(l.len()).to_i32()
+    let room = match p { 0 => area.w / n >= least, 1 => area.h / n >= least, 2 => area.h / (n - 1) >= least, 3 => area.w / (n - 1) >= least, _ => area.w / side >= least && area.h / side >= least }
+    if !room {
+        a.say("Not enough space")
+        return
+    }
+    a.model.ws[w].max = ""
+    a.model.ws[w].layout = .Some(plan(l, p, main))
+    a.changed()
+}
+/// The next of the plans, as tmux's Ctrl+B Space.
+fn App.next_plan(mut a: App) needs { std.sys.Random } {
+    let w = a.model.now() ?? return
+    let l = a.model.ws[w].groups()
+    if l.len() < 2 {
+        a.say("Split first: there is one pane")
+        return
+    }
+    let was = a.model.ws[w].layout.clone() ?? return
+    let from: u64 = 0
+    let now: u64 = 9
+    for i in 0..5 { if now == 9 && same(plan(l, i, 0), was) { now = i } }
+    if now != 9 { from = now + 1 }
+    for i in 0..5 {
+        let p = (from + i) % 5
+        if p == now || same(plan(l, p, 0), was) { continue }
+        a.plans(p, false)
+        if a.model.ws[w].layout is .Some(x) { if !same(x, was) {
+            a.say(PLANS[p].1)
+            return
+        } }
+    }
+}
+/// The panes go round, or this one changes places with its neighbour.
+fn App.trade(mut a: App, on: bool, round: bool) {
+    let w = a.model.now() ?? return
+    let l = a.model.ws[w].groups()
+    let n = l.len()
+    if n < 2 { return }
+    let to: Vec<Node> = []
+    if round { for i in 0..n { to.push(l[(i + n - 1) % n].clone()) } } else {
+        let i = a.here_in(w, l) ?? return
+        let j = (i + if on { 1 } else { n - 1 }) % n
+        for x in 0..n { to.push(l[if x == i { j } else if x == j { i } else { x }].clone()) }
+    }
+    if a.model.ws[w].layout.clone() is .Some(x) {
+        let y = x.clone()
+        let at: u64 = 0
+        put_all(mut y, to, mut at)
+        a.model.ws[w].layout = .Some(y)
+    }
+    a.changed()
+}
+/// What is typed goes to every terminal that shows, until this is asked for again or Esc is pressed.
+fn App.type_all(mut a: App) {
+    a.all = true
+    if a.picked.len() > 1 {
+        a.picked = []
+        a.say("Typing in one terminal again")
+        return
+    }
+    let l: Vec<str> = []
+    for p in a.panes { if p.tab != "" && a.screen(p.tab) is .Some(_) && !a.locked(p.tab) { l.push(p.tab.clone()) } }
+    if l.len() < 2 {
+        a.say("There is one terminal here: nothing to type into together")
+        return
+    }
+    if !l.contains(a.active()) { a.focus(l[0]) }
+    a.say("What you type goes to ${l.len()} terminals. Esc ends it")
+    a.picked = l
+}
+/// Where one was before this one, in this workspace: among all tabs, or those that show.
+fn App.last_seat(mut a: App, shown: bool) {
+    let w = a.model.now() ?? return
+    let to = ""
+    for t in a.recent { if t != a.active() && (if shown { a.pane(t) is .Some(_) } else { a.model.ws[w].tab(t) is .Some(_) }) { to = t.clone() } }
+    if to != "" { a.focus(to) }
+}
+/// The border at the side of this pane goes a step: the one right of it or under it, or else the one before it.
+fn App.grow(mut a: App, dx: i32, dy: i32) {
+    let i = a.pane(a.active()) ?? return
+    if a.panes[i].float { return }
+    let p = a.panes[i].rect
+    let row = dx != 0
+    let near = a.z(SASH) + 2
+    for far in [true, false] { for n in 0..a.sashes.len() {
+        let s = a.sashes[n].rect
+        if a.sashes[n].row != row { continue }
+        let touch = if row { s.y < p.y + p.h && s.y + s.h > p.y && abs_i(if far { s.x - p.x - p.w } else { s.x + s.w - p.x }) <= near } else { s.x < p.x + p.w && s.x + s.w > p.x && abs_i(if far { s.y - p.y - p.h } else { s.y + s.h - p.y }) <= near }
+        if touch {
+            a.pull_by(n, (a.z(32.0) * (dx + dy)).to_f64())
+            a.all = true
+            return
+        }
+    } }
+}
+/// The panes in their order, with where each is.
+fn App.numbered(a: App) -> Vec<Pane> {
+    let out: Vec<Pane> = []
+    if a.model.now() is .Some(w) { for g in a.model.ws[w].groups() { for p in a.panes { if p.group == g.id && !p.float { out.push(p.clone()) } } } }
+    out
+}
+pub fn App.number_key(mut a: App, k: Press) -> bool {
+    if a.numbers == 0 { return false }
+    a.numbers = 0
+    a.all = true
+    if k.key is .Char { ch } { if ch >= '0' && ch <= '9' {
+        let l = a.numbered()
+        let i = if ch == '0' { 9u64 } else { (ch - 49).to_u64() }
+        if i < l.len() { a.focus(l[i].tab) }
+    } }
+    true
+}
+pub fn paint_numbers(a: App, mut cv: Canvas) {
+    if a.numbers == 0 { return }
+    let t = a.theme
+    let k = a.scale
+    let l = a.numbered()
+    for i in 0..l.len() {
+        if i >= 10 { break }
+        let r = l[i].rect
+        let on = l[i].tab == a.active()
+        let n = "${(i + 1) % 10}"
+        let sz = std.f32.clamp(lo(r.h, r.w).to_f32() * 0.4, 20.0 * k, 72.0 * k)
+        let w = cv.width(n, MEDIUM, sz)
+        let size = if a.screen(l[i].tab) is .Some(s) { "${a.screens[s].cols()}×${a.screens[s].rows()}" } else { "" }
+        let bw = hi(w + a.z(28.0), (sz * 1.3).to_i32())
+        let bh = (sz * 1.3).to_i32() + if size != "" { a.z(16.0) } else { 0 }
+        let b = rect(r.x + (r.w - bw) / 2, r.y + (r.h - bh) / 2, bw, bh)
+        cv.round(b, 16.0 * k, t.surface, 0.94, 4.0)
+        cv.frame(b, 16.0 * k, if on { 2.0 * k } else { k }, if on { t.accent } else { mix(t.surface, t.fg, 0.25) })
+        cv.text(b.x + (bw - w) / 2, b.y + sz.to_i32(), n, MEDIUM, sz, if on { t.accent } else { t.fg })
+        if size != "" { cv.text(b.x + (bw - cv.width(size, MEDIUM, 11.0 * k)) / 2, b.y + b.h - a.z(9.0), size, MEDIUM, 11.0 * k, t.muted) }
+    }
+}
+/// A tab is about to go: kept for a while, to come back.
+pub fn App.keep_gone(mut a: App, id: str) {
+    let w = a.model.of_tab(id) ?? return
+    for g in a.model.ws[w].groups() { for i in 0..g.tabs.len() { if g.tabs[i].id == id {
+        let tab = g.tabs[i].clone()
+        let text = ""
+        if a.screen(id) is .Some(s) {
+            if a.screens[s].cwd != "" { tab.raw.set("cwd", js(a.screens[s].cwd)) }
+            if !a.screens[s].alternate() { text = vt.format_terminal_vt(a.screens[s].vt, 3000) }
+        }
+        a.gone.push(Gone { tab, ws: a.model.ws[w].id.clone(), group: g.id.clone(), at: i, text })
+        if a.gone.len() > 12 { let _ = a.gone.remove(0) catch { _ => return } }
+    } } }
+}
+/// The tab closed last comes back: where it was, or here if that is gone.
+fn App.reopen(mut a: App) needs { std.sys.Random } {
+    let g = a.gone.pop() ?? {
+        a.say("No tab was closed yet")
+        return
+    }
+    let t = g.tab.clone()
+    t.id = uuid()
+    t.raw.set("id", js(t.id))
+    for k in ["locked", "floating", "float"] { t.raw.drop(k) }
+    if g.text != "" { a.again.push((t.id.clone(), "${g.text}\x1b[0m\r\n\x1b[0;2m[Reopened]\x1b[0m\r\n")) }
+    for w in a.model.ws { if w.id == g.ws { a.model.active = g.ws.clone() } }
+    let w = a.model.now() ?? return
+    let to = ""
+    for x in a.model.ws[w].groups() { if x.id == g.group { to = g.group.clone() } }
+    if to == "" { if a.model.ws[w].focused() is .Some(f) { to = f.id.clone() } }
+    if a.model.ws[w].max != to { a.model.ws[w].max = "" }
+    a.model.ws[w].active = t.id.clone()
+    let put = a.model.ws[w].change(to, { mut n => {
+        n.tabs.insert(if g.at < n.tabs.len() { g.at } else { n.tabs.len() }, t.clone()) catch { _ => {} }
+        n.active = t.id.clone()
+    } })
+    if !put { a.model.ws[w].layout = .Some(Node.group(t.clone())) }
+    a.changed()
+}
+fn App.shift_tab(mut a: App, right: bool) {
+    let w = a.model.now() ?? return
+    let id = a.active()
+    let _ = a.model.ws[w].change(a.model.ws[w].holder(id), { mut g => {
+        for i in 0..g.tabs.len() { if g.tabs[i].id == id {
+            if right && i + 1 < g.tabs.len() || !right && i > 0 {
+                let j = if right { i + 1 } else { i - 1 }
+                let other = g.tabs[j].clone()
+                let own = g.tabs[i].clone()
+                if other.raw.str("tabGroupId") is .Some(l) { own.raw.set("tabGroupId", js(l)) } else { own.raw.drop("tabGroupId") }
+                g.tabs[j] = own
+                g.tabs[i] = other
+            }
+            break
+        } }
+        g.settle()
+    } })
+    a.all = true
+    a.touch()
+}
+pub fn App.pane_key(mut a: App, k: str) -> bool needs { std.sys.Random } {
+    let t = a.active()
+    match k {
+        "nextLayout" => a.next_plan(),
+        "spreadPanes" => {
+            if a.model.now() is .Some(w) { if a.model.ws[w].layout.clone() is .Some(l) {
+                let x = l.clone()
+                x.free()
+                spread(mut x)
+                a.model.ws[w].layout = .Some(x)
+            } }
+            a.changed()
+        }
+        "typeAll" => a.type_all(),
+        "paneNumbers" => if a.numbered().len() > 1 {
+            a.numbers = a.now + 4000
+            a.all = true
+        },
+        "swapNext" => a.trade(true, false),
+        "swapPrev" => a.trade(false, false),
+        "rotatePanes" => a.trade(true, true),
+        "lastPane" => a.last_seat(true),
+        "lastTab" => a.last_seat(false),
+        "growLeft" => a.grow(-1, 0),
+        "growRight" => a.grow(1, 0),
+        "growUp" => a.grow(0, -1),
+        "growDown" => a.grow(0, 1),
+        "reopenTab" => a.reopen(),
+        "moveTabRight" => a.shift_tab(true),
+        "moveTabLeft" => a.shift_tab(false),
+        "nextAlert" => if a.alerts.len() > 0 { a.go_to(a.alerts[0].clone()) } else { a.say("No terminal called") },
+        "prevPrompt" | "nextPrompt" => {
+            let i = a.screen(t) ?? return false
+            if a.screens[i].alternate() { return false }
+            if !a.screens[i].to_prompt(k == "prevPrompt") { a.say("No prompt was seen in this terminal yet") }
+            a.all = true
+        }
+        "pasteHistory" => a.palette(.Clips),
+        "restartTerminal" | "saveOutput" | "logOutput" | "watchTalk" | "watchHush" | "copyOutput" => {
+            if a.screen(t) is .None { return false }
+            a.act(.More(t, if k == "restartTerminal" { "restart" } else { k.clone() }), false)
+        }
+        _ => {
+            for i in 0..5 { if PLANS[i].0 == k {
+                a.plans(i, true)
+                return true
+            } }
+            return false
+        }
+    }
+    true
+}
+test "panes set out by a plan" {
+    provide { std.sys.Host } {
+        let l: Vec<Node> = []
+        for i in 0..5 { l.push(Node { id: "g${i}", split: false, raw: Obj.new(), active: "", tabs: [], row: false, sizes: [], kids: [] }) }
+        let t = plan(l, 4, 0)
+        assert t.kids.len() == 2 && t.kids[0].kids.len() == 3 && t.kids[1].kids.len() == 2
+        assert same(plan(l, 2, 0), plan(l, 2, 0)) && !same(plan(l, 2, 0), plan(l, 3, 0))
+        let m = plan(l, 2, 1)
+        assert m.kids[0].id == "g1" && m.kids[1].kids.len() == 4
+        spread(mut m)
+        assert m.sizes[0] == 50.0
+    }
+}

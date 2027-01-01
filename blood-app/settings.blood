@@ -1,0 +1,1622 @@
+//! The settings, in the original's sections. What is chosen counts at once.
+namespace terminalvibe
+
+/// What is under the pointer: part `PART + i` is the i-th of these.
+@derive(Eq)
+pub enum Hot { Shut, Cat(u64), Found(u64), Flip(str), Pull(str), Open(str), Pick(u64), Type(str), Do(str, str) }
+/// One setting: its name and what it is for, words it is also found by, its control and what that needs.
+pub struct Setting { pub key: str, pub name: str, pub note: str, pub find: str, pub ctl: str, pub arg: str }
+/// A heading, a card of settings, or a part that paints itself.
+pub struct Chunk { pub kind: str, pub name: str, pub find: str, pub rows: Vec<Setting> }
+struct Finding { cat: u64, name: str, goal: str, score: u32 }
+struct DropList { key: str, at: Rect, list: Vec<(str, str)>, sel: u64, top: i32, tall: i32, moved: bool }
+struct Shown { id: str, label: str, t: Theme }
+/// Where a field was painted, and where the mouse went into it: that is looked at when it is painted again.
+struct Aim { id: str, x: i32, clicks: u32, more: bool }
+pub struct Sets {
+    pub cat: u64, pub top: i32, pub tall: i32, nav: Rect, nav_top: i32, nav_tall: i32, pub fields: Vec<(str, Field)>, pub on: str, hot: Vec<Hot>, pop: Option<DropList>, found: Vec<Finding>, pub goal: str, lit: str, lit_until: u64,
+    rects: Vec<(str, Rect)>, bits: Vec<Vec<Chunk>>, pub rec: str, pub themes: Vec<Shown>, pub theme_no: str, pub hosts: Vec<Host>, pub host: str, pub host_no: str, pub tests: Vec<(str, Json)>, pub mcp: Mcps, pub skills: Skills, pub prov: Prov, aim: Option<Aim>,
+    /// While it is painted: what can be clicked, and the pictures.
+    hits: Vec<Spot2>, logos: Logos,
+    /// It is to be painted once more: it had to move.
+    pub again: bool,
+}
+const PART: u32 = 100
+const CATS: [(str, str, str); 9] = [("general", "General", "gear-six"), ("appearance", "Appearance", "sun"), ("terminal", "Terminal", "terminal-window"), ("shortcuts", "Shortcuts", "keyboard"), ("threads", "Threads", "chats-circle"), ("providers", "Providers", "robot"), ("skills", "Skills", "sparkle"), ("mcp", "MCP servers", "puzzle-piece"), ("advanced", "Advanced", "faders-horizontal")]
+pub const OWN_THEMES: [(str, str); 9] = [("carbon", "Carbon"), ("graphite", "Graphite"), ("catppuccin-mocha", "Catppuccin Mocha"), ("dracula", "Dracula"), ("gruvbox", "Gruvbox"), ("tokyo-night", "Tokyo Night"), ("nord", "Nord"), ("solarized-dark", "Solarized Dark"), ("monochrome", "Monochrome")]
+
+fn no_logos() -> Logos { Logos { paths: .Null, pictures: [], made: [] } }
+pub fn Sets.new() -> Sets {
+    Sets { cat: 0, top: 0, tall: 0, nav: rect(0, 0, 0, 0), nav_top: 0, nav_tall: 0, fields: [], on: "find", hot: [], pop: .None, found: [], goal: "", lit: "", lit_until: 0, rects: [], bits: [], rec: "", themes: [], theme_no: "", hosts: [], host: "", host_no: "", tests: [], mcp: Mcps.new(), skills: Skills.new(), prov: Prov.new(), aim: .None, hits: [], logos: no_logos(), again: false }
+}
+fn read_chunks() -> Vec<Vec<Chunk>> {
+    let out: Vec<Vec<Chunk>> = []
+    for l in std.text.split(SETTING_LINES, "\n") {
+        if l == "@" {
+            out.push([])
+            continue
+        }
+        let p = std.text.split(l, "|")
+        let c = out.len() - 1
+        match p[0] {
+            "H" => out[c].push(Chunk { kind: "Head", name: p[1].clone(), find: p[2].clone(), rows: [] }),
+            "B" => out[c].push(Chunk { kind: p[1].clone(), name: "", find: "", rows: [] }),
+            _ => {
+                let n = out[c].len() - 1
+                out[c][n].rows.push(Setting { key: p[1].clone(), name: p[2].clone(), note: p[3].clone(), find: p[4].clone(), ctl: p[5].clone(), arg: p[6].clone() })
+            }
+        }
+    }
+    out
+}
+/// Pairs of a list that is written as lines.
+fn pairs(t: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for l in std.text.split(t, "\n") {
+        let p = std.text.split(l, "|")
+        out.push((p[0].clone(), p[1].clone()))
+    }
+    out
+}
+fn under(key: str, head: str) -> Option<str> { if key.starts_with(head) { .Some(key[head.len()..key.len()].clone()) } else { .None } }
+
+// ── What a setting is ──
+pub fn App.dark(a: App) -> bool { (a.set.str("colorScheme") ?? "") != "light" }
+pub fn App.tint(a: App, k: str) -> str {
+    let c = a.set.get("themeColors").of(if a.dark() { "dark" } else { "light" }).text(k)
+    if hex(c) is .Some(_) { c } else { "" }
+}
+/// One colour of the user's own; none: the theme's again. Without a name all of them go.
+pub fn App.set_tint(mut a: App, k: str, c: str) {
+    let side = if a.dark() { "dark" } else { "light" }
+    let all = a.set.get("themeColors").obj()
+    let o = if k == "" { Obj.new() } else { all.get(side).obj() }
+    if k != "" { if c == "" { o.drop(k) } else { o.set(k, js(c)) } }
+    all.set(side, .Map(o))
+    a.choose("themeColors", .Map(all))
+}
+/// What it is when nothing was chosen.
+fn standard(key: str) -> Json {
+    match key {
+        "thread.place" => js("right"),
+        "thread.layout" => js("status"),
+        "thread.detail" => js("answers"),
+        "thread.branchPrefix" => js("tv/"),
+        "thread.suggest" | "streamer.emails" | "streamer.usernames" | "notifyOnCommandFinish" | "notifyOnAsk" | "warnMemory" | "pageDialogs" | "notificationSound" | "animationsEnabled" | "showWsProcs" | "cursorBlink" | "gpu" => .Bool(true),
+        "notifyWhen" | "terminalLinkTarget" => js("tab"),
+        "tabSwitch" => js("order"),
+        "searchEngine" => js("google"),
+        "sidebarMode" => js("normal"),
+        "backgroundMode" => js("none"),
+        "fontFamily" => js(pairs(FONT_LINES)[0].1),
+        "fontSize" => jn(14.0),
+        "lineHeight" => jn(1.2),
+        "scrollback" => jn(10000.0),
+        "cursorStyle" => js("block"),
+        "backgroundOpacity" | "chatBackgroundOpacity" => jn(0.85),
+        "theme" => js("graphite"),
+        "colorScheme" => js("dark"),
+        "thread.folder" => js("scratch"),
+        "thread.titles" => js("agent"),
+        "thread.markdown" => js("on"),
+        "thread.maxMessages" => js("20"),
+        "thread.usageDisplay" => js("consumed"),
+        "streamer.enabled" | "lowMem" | "keepAwake" | "keepTerminals" | "programPages" => .Bool(false),
+        _ => js(""),
+    }
+}
+/// A setting's value: in the state itself, or among those of the chats or of streamer mode.
+pub fn App.val(a: App, key: str) -> Json {
+    if key == "thread.place" || key == "thread.layout" {
+        let v = a.store.str(if key == "thread.place" { "tv-threads-place" } else { "tv-threads-layout" }) ?? ""
+        return if v == "" { standard(key) } else { js(v) }
+    }
+    if under(key, "tint.") is .Some(k) { return js(a.tint(k)) }
+    let v = if under(key, "thread.") is .Some(k) { a.set.get("threadSettings").of(k) } else if under(key, "streamer.") is .Some(k) { a.set.get("streamerSettings").of(k) } else { a.set.get(key) }
+    if v.is_null() { standard(key) } else { v }
+}
+pub fn App.put(mut a: App, key: str, move v: Json) {
+    if key == "thread.place" || key == "thread.layout" {
+        a.store.set(if key == "thread.place" { "tv-threads-place" } else { "tv-threads-layout" }, v)
+        a.chores.push(("", "store"))
+        a.all = true
+    } else if under(key, "tint.") is .Some(k) { if k != "save" { a.set_tint(k, v.words()) } } else if under(key, "thread.") is .Some(k) {
+        let o = a.set.get("threadSettings").obj()
+        o.set(k, v)
+        a.choose("threadSettings", .Map(o))
+    } else if under(key, "streamer.") is .Some(k) {
+        let o = Obj.new()
+        for x in ["enabled", "emails", "usernames"] { o.set(x, a.val("streamer.${x}")) }
+        o.set(k, v)
+        a.choose("streamerSettings", .Map(o))
+    } else { a.choose(key, v) }
+}
+/// A setting was chosen: what depends on it follows.
+pub fn App.follow(mut a: App, k: str) {
+    match k {
+        "theme" | "themeColors" | "colorScheme" => a.chores.push(("", "theme")),
+        "fontSize" | "lineHeight" | "fontFamily" | "customFonts" => a.fresh_type = true,
+        "cursorStyle" | "cursorBlink" => for i in 0..a.screens.len() { a.screens[i].caret_shape(a.set.str("cursorStyle") ?? "block", a.val("cursorBlink").truth()) },
+        "sidebarMode" => {
+            a.peek = false
+            if a.val(k).words() == "hidden" { a.side = false }
+            a.layout()
+        }
+        _ => {}
+    }
+}
+/// As words, to compare it with a choice.
+fn said_as(v: Json) -> str { if v is .Str(s) { s.clone() } else { v.write() } }
+fn App.options(a: App, key: str) -> Vec<(str, str)> {
+    let l: Vec<(str, str)> = []
+    match key {
+        "tabSwitch" => l = [("order", "The next tab in the bar"), ("recent", "The tab used last")],
+        "notifyWhen" => l = [("tab", "The tab isn't in view"), ("app", "The app isn't in front"), ("always", "Always")],
+        "terminalLinkTarget" => l = [("tab", "Browser tab"), ("external", "System browser")],
+        "searchEngine" => l = [("google", "Google"), ("duckduckgo", "DuckDuckGo"), ("brave", "Brave"), ("startpage", "Startpage"), ("custom", "Custom")],
+        "sidebarMode" => l = [("normal", "Default"), ("hover", "Expand on hover"), ("hidden", "Hidden (toggle button)")],
+        "backgroundMode" => l = [("none", "Disabled"), ("per-tab", "Per tab"), ("per-workspace", "Per workspace"), ("global", "Global window")],
+        "cursorStyle" => l = [("block", "Block"), ("underline", "Underline"), ("bar", "Bar")],
+        "fontFamily" => {
+            for p in pairs(FONT_LINES) { l.push((p.1.clone(), p.0.clone())) }
+            for n in a.set.get("customFonts").obj().keys { l.push((own_font(n), n.clone())) }
+            l.push(("__custom__", "Custom CSS font-family…"))
+        }
+        "browserEngine" => l = [("", "Automatic"), ("custom", "Another program…")],
+        "defaultShell" => {
+            l = [("", "System default")]
+            for s in a.shells { l.push((s.clone(), last_of(s))) }
+            for h in a.ssh_names { l.push(("ssh:${h}", "ssh ${h}")) }
+        }
+        "thread.place" => l = [("right", "Right sidebar"), ("swap", "Left sidebar (workspaces on the right)"), ("left", "Under the workspaces")],
+        "thread.layout" => l = [("status", "By Status"), ("project", "By Project")],
+        "thread.harness" => l = [("", "Last used")],
+        "thread.folder" => l = [("scratch", "No project"), ("workspace", "Workspace folder")],
+        "thread.readAloud" => l = [("", "Automatic")],
+        "thread.titles" | "thread.sideModel" => {
+            l = [if key == "thread.titles" { ("agent", "The thread's agent") } else { ("", "Same as thread") }]
+            for m in pairs(MODEL_LINES) { l.push(("claude|${m.0}", "Claude Code · ${m.1}")) }
+            if key == "thread.titles" { l.push(("off", "Off")) }
+        }
+        "thread.sideEffort" => l = [("", "Same as thread"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra High"), ("max", "Max")],
+        "thread.detail" => l = [("answers", "Answers only"), ("steps", "Steps and thoughts"), ("all", "Everything")],
+        "thread.markdown" => l = [("on", "Rendered"), ("markers", "Show markers"), ("off", "Plain text")],
+        "thread.maxMessages" => l = [("10", "10 messages"), ("20", "20 messages"), ("40", "40 messages"), ("80", "80 messages"), ("150", "150 messages"), ("0", "All messages")],
+        "thread.usageDisplay" => l = [("consumed", "Consumed"), ("remaining", "Remaining")],
+        _ => {}
+    }
+    l
+}
+pub fn own_font(n: str) -> str { "'${std.text.replace(std.text.replace(n, "'", ""), "\"", "").trim()}', monospace" }
+fn App.chosen(a: App, key: str) -> u64 {
+    let v = said_as(a.val(key))
+    let l = a.options(key)
+    for i in 0..l.len() { if l[i].0 == v { return i } }
+    if key == "fontFamily" { l.len() - 1 } else { 0 }
+}
+/// The picture beside a choice.
+fn choice_mark(key: str, id: str, label: str) -> str {
+    match key {
+        "searchEngine" => if id == "custom" { "" } else { "@${id}" },
+        "defaultShell" => if id.starts_with("ssh:") { "@server" } else { shell_logo(label) },
+        "thread.titles" | "thread.sideModel" => if id.starts_with("claude|") { "claude" } else { "" },
+        _ => "",
+    }
+}
+fn thousands(n: i64) -> str {
+    let s = "${n}"
+    let o = ""
+    for i in 0..s.len() {
+        if i > 0 && (s.len() - i) % 3 == 0 { o.push(",") }
+        o.push_byte(s.byte(i))
+    }
+    o
+}
+/// Two figures behind the point, without a nought at the end.
+fn two(v: f64) -> str {
+    let n = std.f64.round(v * 100.0).to_i64()
+    let part_ = n % 100
+    if part_ % 10 == 0 { "${n / 100}.${part_ / 10}" } else if part_ < 10 { "${n / 100}.0${part_}" } else { "${n / 100}.${part_}" }
+}
+/// Those of a section that were changed.
+fn App.altered(a: App, l: Vec<Chunk>) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in l { for r in c.rows { if r.ctl == "Switch" || r.ctl == "Pick" || r.ctl == "Slide" || r.ctl == "Tint" || r.ctl == "Back" {
+        let now = a.val(r.key)
+        let was = standard(r.key)
+        let differs = if r.ctl == "Slide" { now.number() != was.number() } else { said_as(now) != said_as(was) }
+        if differs { out.push(r.key.clone()) }
+    } } }
+    out
+}
+fn norm(t: str) -> str {
+    let out = ""
+    let gap = false
+    for c in std.text.chars(std.text.ascii_lower_str(t)) {
+        if (c >= 48 && c <= 57) || (c >= 97 && c <= 122) || c >= 0xc0 {
+            if gap && out != "" { out.push(" ") }
+            gap = false
+            out.push_scalar(c)
+        } else { gap = true }
+    }
+    out
+}
+
+
+// ── What is typed in ──
+fn Sets.field_at(s: Sets, id: str) -> Option<u64> {
+    for i in 0..s.fields.len() { if s.fields[i].0 == id { return .Some(i) } }
+    .None
+}
+pub fn Sets.field(s: Sets, id: str) -> str { if s.field_at(id) is .Some(i) { s.fields[i].1.text.clone() } else { "" } }
+pub fn Sets.unfield(mut s: Sets, id: str) { s.fields.retain({ f => f.0 != id }) }
+pub fn Sets.fill(mut s: Sets, id: str, t: str) {
+    s.unfield(id)
+    s.fields.push((id.clone(), Field.new(t, false)))
+}
+fn Sets.sure(mut s: Sets, id: str) -> u64 {
+    if s.field_at(id) is .Some(i) { return i }
+    s.fields.push((id.clone(), Field.new("", false)))
+    s.fields.len() - 1
+}
+fn Sets.rect_of(s: Sets, key: str) -> Rect {
+    for r in s.rects { if r.0 == key { return r.1 } }
+    rect(0, 0, 0, 0)
+}
+
+// ── Looking for a setting ──
+fn App.there(a: App, s: Sets, key: str) -> bool {
+    match key {
+        "tint.save" => a.tint("accent") != "" || a.tint("bg") != "" || a.tint("fg") != "",
+        "customSearchUrl" => a.val("searchEngine").words() == "custom",
+        "thread.titleWords" => a.val("thread.titles").words() != "off",
+        "browserPath" => a.val("browserEngine").words() == "custom",
+        "ownFont" => s.field_at("ownFont") is .Some(_) || a.chosen("fontFamily") + 1 == a.options("fontFamily").len(),
+        _ => true,
+    }
+}
+fn Sets.hint(mut s: Sets, q: str, words: Vec<str>, cat: u64, name: str, more: str, goal: str) {
+    let n = norm(name)
+    let d = norm(more)
+    let c = norm(CATS[cat].1)
+    let own = false
+    let score: u32 = if n == q { 100 } else if std.text.contains(n, q) { 20 } else { 0 }
+    for w in words {
+        let here = std.text.contains(n, w)
+        let there = std.text.contains(d, w)
+        if !here && !there && !std.text.contains(c, w) { return }
+        if here || there { own = true }
+        score += if here { 4 } else if there { 2 } else { 0 }
+    }
+    if goal != "" && !own { return }
+    // The best first; those alike in the order they come.
+    let at = s.found.len()
+    while at > 0 && s.found[at - 1].score < score { at -= 1 }
+    s.found.insert(at, Finding { cat, name: name.clone(), goal: goal.clone(), score }) catch { _ => {} }
+}
+fn App.set_search(mut a: App) {
+    let q = norm(a.sets.field("find"))
+    a.sets.found = []
+    if q == "" { return }
+    let words = std.text.split(q, " ")
+    let s = std.mem.replace(mut a.sets, Sets.new())
+    for i in 0..9 {
+        s.hint(q, words, i, CATS[i].1, "", "")
+        for c in s.bits[i].clone() {
+            for r in c.rows {
+                if !a.there(s, r.key) && r.key != "customSearchUrl" && r.key != "ownFont" { continue }
+                let more = "${r.note} ${r.find}"
+                if r.ctl == "Pick" || r.ctl == "Back" { for o in a.options(r.key) { more.push(" ${o.1}") } }
+                s.hint(q, words, i, r.name, more, r.key)
+            }
+        }
+        // (The headings and the lists come after the settings of a section.)
+        for c in s.bits[i].clone() {
+            match c.kind {
+                "Head" => if c.find != "" { s.hint(q, words, i, c.name, c.find, "#${c.name}") },
+                "Themes" => s.hint(q, words, i, "Themes", "color palette import theme", "#Themes"),
+                "Skills" => s.hint(q, words, i, "Skills", "TerminalVibe orchestration agent splits panes skills", "#"),
+                "Mcps" => s.hint(q, words, i, "MCP servers", "mcp server tools connector context protocol command address headers environment variables npx docker", "#"),
+                "Providers" => s.hint(q, words, i, "Providers", "providers agents claude codex antigravity opencode enable binary path config folder CLAUDE_CONFIG_DIR CODEX_HOME launch arguments environment variables account", "#"),
+                "Keys" => {
+                    for k in shortcuts() { s.hint(q, words, i, k.label, a.key_label(k.name), "key:${k.name}") }
+                    s.hint(q, words, i, "Reset to defaults", "restore keyboard shortcuts", "key:")
+                }
+                _ => {}
+            }
+        }
+    }
+    a.sets = move s
+}
+fn App.set_cat(mut a: App, cat: u64) {
+    if a.sets.cat != cat { a.sets.top = 0 }
+    a.sets.cat = cat
+    a.sets.pop = .None
+    a.sets.rec = ""
+    a.sets.on = "find"
+    let i = a.sets.sure("find")
+    a.sets.fields[i].1.off = true
+    a.choose("settingsCategory", js(CATS[cat].0))
+    a.chores.push(("", "set:look"))
+}
+fn App.set_show(mut a: App, i: u64) {
+    if i >= a.sets.found.len() { return }
+    let cat = a.sets.found[i].cat
+    let goal = a.sets.found[i].goal.clone()
+    a.set_cat(cat)
+    a.sets.unfield("keys")
+    a.sets.top = 0
+    if !a.there(a.sets, goal) { goal = match goal { "customSearchUrl" => "searchEngine", "browserPath" => "browserEngine", "ownFont" => "fontFamily", _ => goal } }
+    if goal.len() > 1 { a.sets.goal = goal }
+}
+/// The page opens, at a section or where it was last, and at that setting.
+pub fn App.open_settings(mut a: App, cat: str, goal: str) {
+    a.menu = .None
+    a.dialog = .None
+    a.untip()
+    let c = if cat == "" { a.set.str("settingsCategory") ?? "general" } else { cat.clone() }
+    let s = Sets.new()
+    s.bits = read_chunks()
+    for i in 0..9 { if CATS[i].0 == c { s.cat = i } }
+    s.goal = goal.clone()
+    if goal != "" { for i in 0..9 { for b in s.bits[i] { for r in b.rows { if r.key == goal { s.cat = i } } } } }
+    let _ = s.sure("find")
+    a.sets = move s
+    a.sheet = .Settings
+    a.chores.push(("", "set:open"))
+    a.all = true
+}
+
+// ── Pieces ──
+pub struct Ink { pub t: Theme, pub k: f32, pub l: Look, pub on: i64 }
+pub fn Ink.z(p: Ink, v: f32) -> i32 { round_i(v * p.k) }
+/// A part of the page that can be clicked; whether the pointer is on it.
+pub fn Sets.can(mut s: Sets, cv: Canvas, p: Ink, r: Rect, move h: Hot) -> bool {
+    let n = PART + s.hot.len().to_u32()
+    s.hot.push(h)
+    add(mut s.hits, r.cut(cv.clip), .Sheet(n))
+    p.on == n.to_i64() && s.pop is .None
+}
+pub fn Sets.words(mut s: Sets, mut cv: Canvas, p: Ink, x: i32, base: i32, w: i32, id: str, hint: str, on: bool, size: f32) {
+    let i = s.sure(id)
+    let sz = size * p.k
+    if s.aim is .Some(m) { if m.id == id {
+        let at = s.fields[i].1.letter_at(m.x - x, mut cv, sz)
+        s.fields[i].1.take(at, m.clicks, m.more)
+        s.aim = .None
+    } }
+    if s.fields[i].1.text == "" { cv.fit(x, base, w, hint, REGULAR, sz, p.t.dim) }
+    if on { s.fields[i].1.paint(mut cv, x, base, w, sz, p.t, p.k) } else if s.fields[i].1.text != "" { cv.fit(x, base, w, s.fields[i].1.text, REGULAR, sz, p.t.fg) }
+}
+pub fn Sets.input(mut s: Sets, mut cv: Canvas, p: Ink, r: Rect, id: str, hint: str, lens: bool) {
+    let on = s.on == id && s.rec == ""
+    let lit = on && !(if s.field_at(id) is .Some(i) { s.fields[i].1.off } else { false })
+    let hot = s.can(cv, p, r, .Type(id.clone()))
+    p.l.field_box(mut cv, r, Use { hot: if hot { 1.0 } else { 0.0 }, focus: lit }, false)
+    if lens { cv.icon(r.x.to_f32() + if id == "skills" { 18.0 } else { 19.0 } * p.k, r.cy(), icon("magnifying-glass"), 14.0 * p.k, p.t.dim, false) }
+    let x = r.x + p.z(if id == "skills" { 33.0 } else if lens { 37.0 } else { 13.0 })
+    s.words(mut cv, p, x, r.y + r.h / 2 + p.z(4.8), r.x + r.w - p.z(10.0) - x, id, hint, on, 13.0)
+}
+/// Letters of one width, or hidden ones.
+pub fn Sets.input_mono(mut s: Sets, mut cv: Canvas, p: Ink, r: Rect, id: str, hint: str, hush: bool) {
+    let on = s.on == id && s.rec == ""
+    let i = s.sure(id)
+    s.fields[i].1.mono = true
+    s.fields[i].1.hush = hush
+    let hot = s.can(cv, p, r, .Type(id.clone()))
+    p.l.field_box(mut cv, r, Use { hot: if hot { 1.0 } else { 0.0 }, focus: on && !s.fields[i].1.off }, false)
+    let x = r.x + p.z(13.0)
+    let base = r.y + r.h / 2 + p.z(4.0)
+    let w = r.x + r.w - p.z(10.0) - x
+    let sz = 12.0 * p.k
+    if s.aim is .Some(m) { if m.id == id {
+        let at = s.fields[i].1.letter_at(m.x - x, mut cv, sz)
+        s.fields[i].1.take(at, m.clicks, m.more)
+        s.aim = .None
+    } }
+    let text = s.fields[i].1.text.clone()
+    if text == "" { cv.mono(x, base, w, hint, sz, p.t.dim) }
+    if on {
+        s.fields[i].1.paint(mut cv, x, base, w, sz, p.t, p.k)
+        return
+    }
+    if hush {
+        let n = letters_in(text)
+        text = ""
+        for _ in 0..n { text.push("•") }
+    }
+    let was = cv.clip
+    cv.clip = rect(x, base - p.z(20.0), w, p.z(28.0)).cut(was)
+    cv.mono(x, base, w, text, sz, p.t.fg)
+    cv.clip = was
+}
+/// A button with a frame, ending at `right`. Returns its left edge.
+pub fn Sets.button(mut s: Sets, mut cv: Canvas, p: Ink, right: i32, y: i32, label: str, glyph: str, move h: Hot) -> i32 {
+    let w = p.l.button_width(mut cv, label, glyph)
+    let r = rect(right - w, y, w, p.z(28.0))
+    let hot = s.can(cv, p, r, h)
+    p.l.button(mut cv, r, label, glyph, .Plain, hover(hot))
+    r.x
+}
+pub fn Sets.small(mut s: Sets, mut cv: Canvas, p: Ink, r: Rect, glyph: str, bad: bool, move h: Hot) {
+    let big = h is .Shut
+    let hot = s.can(cv, p, r, h)
+    if hot { cv.round(r, 10.0 * p.k, p.t.hover, 1.0, 4.0) }
+    cv.icon(r.cx(), r.cy(), icon(glyph), (if big { 17.0 } else { 14.0 }) * p.k, if hot && bad { p.t.error } else if hot { p.t.fg } else { p.t.muted }, false)
+}
+fn box_width(mut cv: Canvas, p: Ink, label: str, mark: bool) -> i32 { held(cv.width(label, REGULAR, 14.0 * p.k) + p.z(if mark { 74.0 } else { 50.0 }), p.z(160.0), p.z(300.0)) }
+/// What is chosen of a list, and its picture.
+fn App.pick_now(a: App, key: str) -> (str, str) {
+    let l = a.options(key)
+    let i = a.chosen(key)
+    if i < l.len() { (l[i].1.clone(), choice_mark(key, l[i].0, l[i].1)) } else { ("", "") }
+}
+fn Sets.list_box(mut s: Sets, a: App, mut cv: Canvas, p: Ink, right: i32, y: i32, key: str) -> i32 {
+    let (label, mark) = a.pick_now(key)
+    let w = box_width(mut cv, p, label, mark != "")
+    let r = rect(right - w, y, w, p.z(28.0))
+    let open = if s.pop is .Some(o) { o.key == key } else { false }
+    let hot = s.can(cv, p, r, .Open(key.clone()))
+    s.rects.push((key.clone(), r))
+    p.l.select(mut cv, r, label, if mark != "" { p.z(24.0) } else { 0 }, open, hover(hot))
+    if mark != "" { let _ = s.logos.put(mut cv, mark, r.x + p.z(11.0), r.y + p.z(6.0), p.z(16.0), p.t.fg) }
+    r.x
+}
+fn Sets.slider(mut s: Sets, a: App, mut cv: Canvas, p: Ink, right: i32, mid: i32, key: str, from: f64, to: f64, label: str) -> i32 {
+    let ground = mix(p.t.bg, p.t.fg, 0.03)
+    let r = rect(right - p.z(148.0), mid - p.z(2.0), p.z(148.0), p.z(4.0))
+    let n = letters_in(label).to_f32() * 0.6 * 11.5 * p.k
+    let w = hi(ceil_i(n) + p.z(18.0), p.z(48.0))
+    let b = rect(r.x - p.z(12.0) - w, mid - p.z(12.0), w, p.z(24.0))
+    cv.round(b, 8.0 * p.k, mix(p.t.bg, p.t.fg, 0.07), 1.0, 4.0)
+    cv.mono(b.x + ((w.to_f32() - n) / 2.0).to_i32(), mid + p.z(4.0), w, label, 11.5 * p.k, p.t.fg)
+    let v = std.f64.clamp(((a.val(key).number() ?? from) - from) / (to - from), 0.0, 1.0)
+    p.l.slider(mut cv, r, v.to_f32(), Use {}, ground)
+    let _ = s.can(cv, p, rect(r.x - p.z(4.0), mid - p.z(12.0), r.w + p.z(8.0), p.z(24.0)), .Pull(key.clone()))
+    s.rects.push((key.clone(), r))
+    b.x
+}
+/// The place a picture is chosen in. Returns its left edge.
+fn Sets.picture(mut s: Sets, a: App, mut cv: Canvas, p: Ink, right: i32, y: i32, key: str) -> i32 {
+    let v = a.set.get(key)
+    if has_picture(v) {
+        let r = rect(right - p.z(72.0), y, p.z(72.0), p.z(36.0))
+        let _ = s.can(cv, p, r, .Do("picture", key.clone()))
+        let _ = cv.shown(r, v, 12.0 * p.k, 4.0)
+        cv.frame(r, 12.0 * p.k, p.k, p.t.border)
+        let b = rect(r.right() - p.z(19.0), r.y + p.z(3.0), p.z(16.0), p.z(16.0))
+        cv.round(b, 5.0 * p.k, 0, 0.65, 4.0)
+        cv.icon(b.x.to_f32() + 8.0 * p.k, b.y.to_f32() + 8.0 * p.k, CLOSE, 10.0 * p.k, 0xffffff, false)
+        let _ = s.can(cv, p, b, .Do("unpicture", key.clone()))
+        return r.x
+    }
+    let l = "Select image"
+    let w = cv.width(l, REGULAR, 13.0 * p.k) + p.z(50.0)
+    let r = rect(right - w, y, w, p.z(36.0))
+    let hot = s.can(cv, p, r, .Do("picture", key.clone()))
+    cv.round(r, 16.0 * p.k, p.t.bg, 1.0, 4.0)
+    cv.frame(r, 16.0 * p.k, p.k, if hot { p.t.accent } else { p.t.border })
+    cv.icon(r.x.to_f32() + 21.0 * p.k, r.y.to_f32() + 18.0 * p.k, icon("image"), 16.0 * p.k, p.t.muted, false)
+    let _ = cv.text(r.x + p.z(37.0), r.y + p.z(22.6), l, REGULAR, 13.0 * p.k, p.t.muted)
+    r.x
+}
+/// How much room the control of a setting takes.
+fn App.room_of(a: App, mut cv: Canvas, p: Ink, r: Setting) -> (i32, i32) {
+    match r.ctl {
+        "Switch" => (p.z(30.0), p.z(18.0)),
+        "Pick" | "Back" => {
+            let (l, m) = a.pick_now(r.key)
+            let w = box_width(mut cv, p, l, m != "")
+            let v = a.val(r.key).words()
+            if r.ctl == "Pick" || v == "none" { (w, p.z(28.0)) } else if v == "global" { (p.z(310.0), p.z(78.0)) } else { (w + p.z(270.0), p.z(66.0)) }
+        }
+        "Tint" => (p.z(160.0), p.z(28.0)),
+        "Slide" => (p.z(220.0), p.z(24.0)),
+        "Folder" => (p.z(305.0), p.z(30.0)),
+        "Line" => (p.z(300.0), p.z(30.0)),
+        "ChatBack" => (p.z(310.0), p.z(36.0)),
+        _ => (p.z(if r.key == "speech" || r.key == "voices" { 270.0 } else if r.key == "browserGet" { 290.0 } else { 100.0 }), p.z(28.0)),
+    }
+}
+/// What was looked for: brought into view, and lit for a moment.
+fn Sets.mark(mut s: Sets, a: App, mut cv: Canvas, p: Ink, key: str, r: Rect) {
+    if s.goal == key && key != "" && cv.clip.h > 0 {
+        s.goal = ""
+        s.lit = key.clone()
+        s.lit_until = a.now + 1600
+        let v = cv.clip
+        if r.y < v.y + p.z(12.0) || r.y + r.h > v.y + v.h - p.z(12.0) { s.top = hi(s.top + r.y - v.y - p.z(60.0), 0) }
+    }
+    if s.lit == key && key != "" && a.now < s.lit_until { cv.shade(r, p.t.accent, 0.12) }
+}
+/// Where a setting stands: in a card, or under another one of it (`sub`), and how faded it is.
+@derive(Copy)
+struct Spot3 { x: i32, y: i32, w: i32, first: bool, sub: bool, dim: f32 }
+/// One setting: what it is on the left, its control on the right. Returns how tall it is.
+fn Sets.setting(mut s: Sets, a: App, mut cv: Canvas, p: Ink, r: Setting, o: Spot3) -> i32 {
+    let k = p.k
+    let t = p.t
+    let one = p.l.one()
+    let ground = mix(t.bg, t.fg, 0.03)
+    let (cw, ch) = a.room_of(mut cv, p, r)
+    let tight = o.sub || r.key == "streamer.enabled"
+    let room = hi(lo(o.w - p.z(64.0) - cw, p.z(if tight { 2000.0 } else { 672.0 })), p.z(80.0))
+    let note: Vec<Vec<Word>> = if r.note == "" { [] } else { wrap(mut cv, r.note, room, 12.0 * k) }
+    let text = p.z(20.0) + if note.len() == 0 { 0 } else { p.z(if o.sub { 2.0 } else { 4.0 }) + p.z(18.0) * note.len().to_i32() }
+    let pad = p.z(12.0)
+    let full = hi(text, ch)
+    let h = full + 2 * pad + if o.first { 0 } else { one }
+    if !o.first { cv.fill(rect(o.x, o.y, o.w, one), mix(t.bg, t.fg, 0.065)) }
+    s.mark(a, mut cv, p, r.key, rect(o.x, o.y, o.w, h))
+    let top = o.y + h - pad - full
+    let back = r.ctl == "Back"
+    let ty = if back { top } else { top + (full - text) / 2 }
+    let lx = if o.sub { o.x } else { o.x + p.z(16.0) }
+    let right = if o.sub { o.x + o.w } else { o.x + o.w - p.z(16.0) }
+    cv.fit(lx, ty + p.z(14.6), room, r.name, MEDIUM, (if o.sub { 13.0 } else { 14.0 }) * k, mix(t.fg, ground, o.dim))
+    ty += p.z(if o.sub { 22.0 } else { 24.0 })
+    for l in note {
+        let line = ""
+        for w in l { line.push(w.t) }
+        let _ = cv.text(lx, ty + p.z(13.2), std.text.trim_end(line), REGULAR, 12.0 * k, mix(t.muted, ground, o.dim))
+        ty += p.z(18.0)
+    }
+    let cy = if back { top } else { top + (full - ch) / 2 }
+    match r.ctl {
+        "Switch" => {
+            p.l.switch(mut cv, right - p.z(30.0), cy, if a.val(r.key).truth() { 1.0 } else { 0.0 }, o.dim, p.l.well())
+            let _ = s.can(cv, p, rect(o.x, o.y, o.w, h), .Flip(r.key.clone()))
+        }
+        "Pick" => { let _ = s.list_box(a, mut cv, p, right, cy, r.key) }
+        "Slide" => {
+            let n = reach(r.arg)
+            let v = a.val(r.key).number() ?? n.0
+            let l = match r.key { "fontSize" => "${std.f64.round(v).to_i64()}px", "scrollback" => thousands(v.to_i64()), _ => two(v) }
+            let _ = s.slider(a, mut cv, p, right, cy + p.z(12.0), r.key, n.0, n.1, l)
+        }
+        "Folder" => {
+            let b = s.button(mut cv, p, right, cy + p.z(1.0), "Browse", "folder", .Do("folder", ""))
+            if s.field_at(r.key) is .None { s.fill(r.key, a.val(r.key).words()) }
+            s.input(mut cv, p, rect(b - p.z(218.0), cy, p.z(210.0), p.z(30.0)), r.key, "e.g. ~ or /home/projects", false)
+        }
+        "Line" => {
+            if s.field_at(r.key) is .None { s.fill(r.key, a.val(if r.key == "ownFont" { "fontFamily" } else { r.key }).words()) }
+            s.input(mut cv, p, rect(right - p.z(300.0), cy, p.z(300.0), p.z(30.0)), r.key, r.arg, false)
+        }
+        "Tint" => s.tint(a, mut cv, p, right, cy, r.key[5..r.key.len()].clone()),
+        "Back" => {
+            let b = s.list_box(a, mut cv, p, right, cy, r.key)
+            let m = a.val(r.key).words()
+            let pct = "${std.f64.round((a.val("backgroundOpacity").number() ?? 0.85) * 100.0).to_i64()}%"
+            if m == "global" {
+                let e = s.picture(a, mut cv, p, right, cy + p.z(42.0), "globalBackgroundImage")
+                let _ = s.slider(a, mut cv, p, e - p.z(12.0), cy + p.z(60.0), "backgroundOpacity", 0.0, 1.0, pct)
+            } else if m != "none" {
+                let l = "Right-click a terminal to set its background image"
+                let w = cv.width(l, REGULAR, 10.5 * k) + p.z(16.0)
+                let q = rect(b - p.z(12.0) - w, cy + p.z(5.0), w, p.z(22.0))
+                cv.round(q, 5.0 * k, mix(ground, 0, 0.2), 1.0, 4.0)
+                let _ = cv.text(q.x + p.z(8.0), q.y + p.z(14.6), l, REGULAR, 10.5 * k, t.muted)
+                let _ = s.slider(a, mut cv, p, right, cy + p.z(54.0), "backgroundOpacity", 0.0, 1.0, pct)
+            }
+        }
+        "ChatBack" => {
+            let e = s.picture(a, mut cv, p, right, cy, r.key)
+            if has_picture(a.set.get(r.key)) {
+                let pct = "${std.f64.round((a.val("chatBackgroundOpacity").number() ?? 0.85) * 100.0).to_i64()}%"
+                let _ = s.slider(a, mut cv, p, e - p.z(12.0), cy + p.z(18.0), "chatBackgroundOpacity", 0.0, 1.0, pct)
+            }
+        }
+        _ => {
+            let l = std.text.split(r.arg, ";")
+            let glyph = if l.len() > 1 { l[1].clone() } else { "" }
+            let said = ""
+            if r.key == "speech" { said = "Small · English" } else if r.key == "voices" { said = "None yet" }
+            if said != "" {
+                let bw = cv.width(l[0], MEDIUM, 13.0 * k) + p.z(40.0)
+                let w = cv.width(said, REGULAR, 12.5 * k)
+                let _ = cv.text(right - bw - w, cy + p.z(18.4), said, REGULAR, 12.5 * k, t.muted)
+            }
+            let _ = s.button(mut cv, p, right, cy, l[0], if r.key == "browserGet" { "download-simple" } else { glyph }, .Do(r.key.clone(), ""))
+        }
+    }
+    h
+}
+fn num_of(t: str) -> f64 { std.num.parse_f64(t) catch { _ => 0.0 } }
+/// From, to, and the step of a slider.
+fn reach(arg: str) -> (f64, f64, f64) {
+    let l = std.text.split(arg, ";")
+    if l.len() < 3 { return (0.0, 1.0, 0.01) }
+    (num_of(l[0]), num_of(l[1]), num_of(l[2]))
+}
+fn Sets.tint(mut s: Sets, a: App, mut cv: Canvas, p: Ink, right: i32, cy: i32, kind: str) {
+    let t = p.t
+    let k = p.k
+    let own = a.tint(kind)
+    let c = match kind { "bg" => t.bg, "fg" => t.fg, _ => t.accent }
+    let b = rect(right - p.z(160.0), cy, p.z(160.0), p.z(28.0))
+    let hot = s.can(cv, p, b, .Do("tint", kind.clone()))
+    cv.round(b, 10.0 * k, p.l.well(), 1.0, 4.0)
+    cv.frame(b, 10.0 * k, k, mix(t.bg, t.fg, if hot { 0.24 } else { 0.11 }))
+    let o = rect(b.x + p.z(9.0), b.y + p.z(6.0), p.z(16.0), p.z(16.0))
+    cv.round(o, 8.0 * k, c, 1.0, 2.0)
+    cv.ring(o, k, mix(t.bg, t.fg, 0.25))
+    cv.fit(b.x + p.z(35.0), b.y + p.z(18.6), b.w - p.z(62.0), if own == "" { "From the theme" } else { own }, REGULAR, 13.0 * k, if own != "" { t.fg } else { t.muted })
+    if own != "" {
+        let e = rect(b.x + b.w - p.z(25.0), b.y + p.z(4.0), p.z(20.0), p.z(20.0))
+        let over_ = s.can(cv, p, e, .Do("untint", kind.clone()))
+        cv.icon(e.x.to_f32() + 10.0 * k, e.y.to_f32() + 10.0 * k, icon("x"), 11.0 * k, if over_ { t.fg } else { t.muted }, false)
+    }
+}
+
+// ── Cards ──
+/// What is in a card, painted from a height one point inside its edge. Returns how tall it is.
+fn Sets.inside(mut s: Sets, a: App, mut cv: Canvas, p: Ink, c: Chunk, x: i32, y: i32, w: i32) -> i32 {
+    match c.kind {
+        "Card" => {
+            let at = y
+            for r in c.rows { if a.there(s, r.key) { at += s.setting(a, mut cv, p, r, Spot3 { x, y: at, w, first: at == y, sub: false, dim: 0.0 }) } }
+            at - y
+        }
+        "Streamer" => {
+            let at = y + s.setting(a, mut cv, p, c.rows[0], Spot3 { x, y, w, first: true, sub: false, dim: 0.0 })
+            let dim: f32 = if a.val("streamer.enabled").truth() { 0.0 } else { 0.5 }
+            cv.fill(rect(x, at, w, p.l.one()), p.t.line)
+            at += p.l.one()
+            for i in 1..c.rows.len() { at += s.setting(a, mut cv, p, c.rows[i], Spot3 { x: x + p.z(28.0), y: at, w: w - p.z(44.0), first: i == 1, sub: true, dim }) }
+            at - y
+        }
+        "Type" => s.typography(a, mut cv, p, c, x, y, w),
+        "Keys" => s.keys(a, mut cv, p, x, y, w),
+        "Ssh" => s.ssh(a, mut cv, p, x, y, w),
+        "Usage" => s.usage(mut cv, p, x, y, w),
+        "Mcps" => s.mcps(mut cv, p, x, y, w),
+        "McpsFound" => s.mcps_found(mut cv, p, x, y, w),
+        "Makers" => s.makers_card(a, mut cv, p, x, y, w),
+        "SkillList" => s.skill_list(mut cv, p, x, y, w),
+        _ => s.not_yet(mut cv, p, x, y, w),
+    }
+}
+fn Sets.mcp_page(mut s: Sets, a: App, mut cv: Canvas, p: Ink, c: Chunk, x: i32, y: i32, w: i32) -> i32 {
+    let at = y
+    cv.fit(x, at + p.z(13.0), w, "Tools for your agents. A server is set up once here, and every chat gets it, whichever agent runs in it.", REGULAR, 12.5 * p.k, p.t.muted)
+    at += p.z(30.0)
+    at += s.card(a, mut cv, p, c, x, at, w)
+    if s.mcp.found.len() > 0 {
+        at += p.z(24.0)
+        let _ = cv.text(x, at + p.z(12.0), "Found in your agents", MEDIUM, 13.0 * p.k, p.t.fg)
+        at += p.z(26.0)
+        at += s.card(a, mut cv, p, Chunk { kind: "McpsFound", name: "", find: "", rows: [] }, x, at, w)
+    }
+    at - y
+}
+/// The ground of rows as tall as they turn out, which are painted on it.
+fn Sets.card(mut s: Sets, a: App, mut cv: Canvas, p: Ink, c: Chunk, x: i32, y: i32, w: i32) -> i32 { s.card_on(a, mut cv, p, c, x, y, w, mix(p.t.bg, p.t.fg, 0.025), mix(p.t.bg, p.t.fg, 0.085)) }
+pub fn Sets.card_on(mut s: Sets, a: App, mut cv: Canvas, p: Ink, c: Chunk, x: i32, y: i32, w: i32, ground: u32, edge: u32) -> i32 {
+    let one = p.l.one()
+    let was = cv.clip
+    let goal = s.goal.clone()
+    let n = s.hot.len()
+    let m = s.hits.len()
+    let q = s.rects.len()
+    let aim = s.aim.clone()
+    cv.clip = rect(0, 0, 0, 0)
+    let h = s.inside(a, mut cv, p, c, x + one, y + one, w - 2 * one) + 2 * one
+    cv.clip = was
+    s.goal = goal
+    s.aim = aim
+    s.hot.truncate(n)
+    s.hits.truncate(m)
+    s.rects.truncate(q)
+    let r = rect(x, y, w, h)
+    cv.round(r, 16.0 * p.k, ground, 1.0, 4.0)
+    let _ = s.inside(a, mut cv, p, c, x + one, y + one, w - 2 * one)
+    cv.frame(r, 16.0 * p.k, p.k, edge)
+    h
+}
+fn Sets.not_yet(mut s: Sets, mut cv: Canvas, p: Ink, x: i32, y: i32, w: i32) -> i32 {
+    let l = "This part isn't in the Blood version yet."
+    let tw = cv.width(l, REGULAR, 12.0 * p.k)
+    let _ = cv.text(x + (w - tw) / 2, y + p.z(34.0), l, REGULAR, 12.0 * p.k, p.t.dim)
+    p.z(60.0)
+}
+fn Sets.usage(mut s: Sets, mut cv: Canvas, p: Ink, x: i32, y: i32, w: i32) -> i32 {
+    s.input(mut cv, p, rect(x + p.z(12.0), y + p.z(10.0), w - p.z(24.0), p.z(34.0)), "usage", "Search commands…", false)
+    let q = letters_of(std.text.ascii_lower_str(s.field("usage").trim()))
+    let at = y + p.z(58.0)
+    for l in std.text.split(CLI_USAGE, "\n") {
+        let n: u64 = 0
+        for c in std.text.chars(std.text.ascii_lower_str(l)) { if n < q.len() && q[n] == c { n += 1 } }
+        if n == q.len() && at < cv.clip.y + cv.clip.h + p.z(20.0) && at > cv.clip.y - p.z(20.0) { cv.mono(x + p.z(14.0), at + p.z(12.8), w - p.z(20.0), l, 11.5 * p.k, p.t.muted) }
+        at += p.z(18.7)
+    }
+    at + p.z(14.0) - y
+}
+fn Sets.keys(mut s: Sets, a: App, mut cv: Canvas, p: Ink, x: i32, y: i32, w: i32) -> i32 {
+    let t = p.t
+    let k = p.k
+    let one = p.l.one()
+    let at = y + p.z(10.0)
+    s.input(mut cv, p, rect(x + p.z(16.0), at, w - p.z(32.0), p.z(34.0)), "keys", "Search shortcuts…", true)
+    at += p.z(42.0)
+    let q = std.text.ascii_lower_str(s.field("keys").trim())
+    let any = false
+    for c in shortcuts() {
+        let l = a.key_label(c.name)
+        if q != "" && !std.text.contains(std.text.ascii_lower_str(c.label), q) && !std.text.contains(std.text.ascii_lower_str(l), q) { continue }
+        any = true
+        let r = rect(x + p.z(16.0), at, w - p.z(32.0), p.z(44.0))
+        at += r.h
+        s.mark(a, mut cv, p, "key:${c.name}", r)
+        if r.y > cv.clip.y + cv.clip.h || r.y + r.h < cv.clip.y { continue }
+        cv.fill(rect(r.x, r.y + r.h - one, r.w, one), t.line)
+        let _ = cv.text(r.x, r.y + p.z(26.0), c.label, REGULAR, 13.0 * k, t.fg)
+        let on = s.rec == c.name
+        if on { l = "Press a key…" } else if l == "" { l = "Not set" }
+        let kw = (letters_in(l).to_f32() * 6.6 * k).to_i32() + p.z(22.0)
+        let b = rect(r.x + r.w - p.z(32.0) - kw, r.y + p.z(7.5), kw, p.z(28.0))
+        let hot = s.can(cv, p, b, .Do("rec", c.name.clone()))
+        cv.round(b, 14.0 * k, mix(t.bg, t.fg, 0.03), 1.0, 4.0)
+        cv.frame(b, 14.0 * k, k, if on { t.accent } else { mix(t.bg, t.fg, if hot { 0.24 } else { 0.14 }) })
+        cv.mono(b.x + p.z(11.0), b.y + p.z(18.0), kw, l, 11.0 * k, if on { t.accent } else if hot { t.fg } else { t.muted })
+        s.small(mut cv, p, rect(r.x + r.w - p.z(28.0), r.y + p.z(7.5), p.z(28.0), p.z(28.0)), "arrow-u-up-left", false, .Do("unkey", c.name.clone()))
+    }
+    if !any {
+        let l = "No shortcuts match your search"
+        let tw = cv.width(l, REGULAR, 12.0 * k)
+        let _ = cv.text(x + (w - tw) / 2, at + p.z(24.0), l, REGULAR, 12.0 * k, t.dim)
+        at += p.z(44.0)
+    }
+    let l = "Reset to defaults"
+    let tw = cv.width(l, REGULAR, 12.0 * k)
+    let b = rect(x + w - p.z(24.0) - tw, at + p.z(8.0), tw + p.z(12.0), p.z(26.0))
+    s.mark(a, mut cv, p, "key:", b)
+    let hot = s.can(cv, p, b, .Do("unkeys", ""))
+    let _ = cv.text(b.x + p.z(4.0), b.y + p.z(17.0), l, REGULAR, 12.0 * k, if hot { t.accent } else { t.muted })
+    at + p.z(42.0) - y
+}
+fn Sets.typography(mut s: Sets, a: App, mut cv: Canvas, p: Ink, c: Chunk, x: i32, y: i32, w: i32) -> i32 {
+    let t = p.t
+    let k = p.k
+    let at = y
+    let sz = (a.val("fontSize").number() ?? 14.0).to_f32() - 1.0
+    let lh = sz * (a.val("lineHeight").number() ?? 1.2).to_f32() * 1.25
+    let q = rect(x + p.z(12.0), at + p.z(12.0), w - p.z(24.0), p.z(26.0) + (4.0 * lh * k).to_i32())
+    cv.round(q, 10.0 * k, t.bg, 1.0, 4.0)
+    cv.frame(q, 10.0 * k, k, t.border)
+    let green: u32 = 0x4fc6a0
+    let sample: Vec<(u32, str, u32)> = [(0, "~/projects/terminalvibe ", t.muted), (0, "main", t.accent), (0, " $$ npm run dev", t.fg), (1, "✓", green), (1, " ready in 412ms  →  http://localhost:6969", t.fg), (2, "The quick brown fox jumps over the lazy dog", t.fg), (3, "0O 1lI {} [] () => != === -> <= >=", t.fg)]
+    let n: u64 = 0
+    let row: u32 = 0
+    for l in sample {
+        if l.0 != row { n = 0 }
+        row = l.0
+        let dx = (n.to_f32() * 0.6 * sz * k).to_i32()
+        cv.mono(q.x + p.z(15.0) + dx, q.y + p.z(13.0) + ((row.to_f32() + 0.72) * lh * k).to_i32(), q.w - p.z(20.0) - dx, l.1, sz * k, l.2)
+        n += letters_in(l.1)
+    }
+    at += q.h + p.z(26.0)
+    for r in c.rows {
+        if a.there(s, r.key) { at += s.setting(a, mut cv, p, r, Spot3 { x, y: at, w, first: false, sub: false, dim: 0.0 }) }
+        if r.key != "importFont" { continue }
+        cv.fill(rect(x, at, w, p.l.one()), t.line)
+        let own = a.set.get("customFonts").obj().keys
+        if own.len() == 0 {
+            let _ = cv.text(x + p.z(16.0), at + p.z(23.0), "No custom fonts imported yet.", REGULAR, 11.0 * k, t.dim)
+            at += p.z(37.5)
+            continue
+        }
+        at += p.z(9.0)
+        for f in own {
+            let b = rect(x + p.z(16.0), at, w - p.z(32.0), p.z(32.0))
+            cv.round(b, 6.0 * k, mix(t.bg, 0, 0.2), 1.0, 4.0)
+            cv.frame(b, 6.0 * k, k, t.border)
+            cv.fit(b.x + p.z(10.0), b.y + p.z(20.2), p.z(220.0), f, REGULAR, 12.0 * k, t.fg)
+            let rw = cv.width("Remove", REGULAR, 11.0 * k)
+            let e = rect(b.x + b.w - rw - p.z(16.0), b.y, rw + p.z(16.0), b.h)
+            let hot = s.can(cv, p, e, .Do("unfont", f.clone()))
+            let _ = cv.text(e.x + p.z(6.0), b.y + p.z(20.0), "Remove", REGULAR, 11.0 * k, if hot { 0xff7777 } else { 0xee5555 })
+            at += p.z(38.0)
+        }
+        at += p.z(2.0)
+    }
+    at - y
+}
+/// A small window in the colours of light or dark.
+fn mini(mut cv: Canvas, p: Ink, q: Rect, clip: Rect, bg: u32, line: u32, bar: u32, dot: u32) {
+    let k = p.k
+    let whole = cv.clip
+    cv.clip = clip.cut(whole)
+    cv.round(q, 10.0 * k, bg, 1.0, 4.0)
+    cv.fill(rect(q.x + p.z(52.0), q.y, p.l.one(), q.h), line)
+    cv.frame(rect(q.x + p.z(8.0), q.y + p.z(13.0), p.z(37.5), p.z(8.0)), 4.0 * k, k, line)
+    for y in [32.0f32, 45.0f32] { cv.round(rect(q.x + p.z(8.0), q.y + p.z(y), p.z(37.5), p.z(6.0)), 3.0 * k, bar, 1.0, 4.0) }
+    let r = q.x + q.w - p.z(11.0)
+    cv.round(rect(r - p.z(73.0), q.y + p.z(19.0), p.z(73.0), p.z(10.0)), 4.0 * k, bar, 1.0, 4.0)
+    cv.round(rect(q.x + p.z(63.5), q.y + p.z(38.0), p.z(95.0), p.z(6.0)), 3.0 * k, bar, 1.0, 4.0)
+    cv.round(rect(q.x + p.z(63.5), q.y + p.z(51.0), p.z(65.8), p.z(6.0)), 3.0 * k, bar, 1.0, 4.0)
+    let b = rect(q.x + p.z(63.5), q.y + p.z(85.0), r - q.x - p.z(63.5), p.z(16.0))
+    cv.frame(b, 5.0 * k, k, line)
+    cv.round(rect(b.x + b.w - p.z(13.0), b.y + p.z(4.0), p.z(8.0), p.z(8.0)), 4.0 * k, dot, 1.0, 2.0)
+    cv.frame(q, 10.0 * k, k, line)
+    cv.clip = whole
+}
+fn Sets.schemes(mut s: Sets, a: App, mut cv: Canvas, p: Ink, x: i32, y: i32, w: i32) -> i32 {
+    let k = p.k
+    let cw = (w - 2 * p.z(10.0)) / 3
+    let now = a.val("colorScheme").words()
+    for i in 0..3 {
+        let id = ["system", "light", "dark"][i].clone()
+        let label = ["System", "Light", "Dark"][i].clone()
+        let c = rect(x + i.to_i32() * (cw + p.z(10.0)), y, cw, p.z(156.0))
+        let on = now == id
+        let hot = s.can(cv, p, c, .Do("scheme", id.clone()))
+        cv.round(c, 16.0 * k, mix(p.t.bg, p.t.fg, if hot { 0.06 } else { 0.03 }), 1.0, 4.0)
+        cv.frame(c, 16.0 * k, (if on { 2.0 } else { 1.0 }) * k, if on { p.t.accent } else { p.t.line })
+        let q = rect(c.x + p.z(9.0), c.y + p.z(9.0), c.w - p.z(18.0), p.z(112.0))
+        let half = rect(q.x, q.y, q.w / 2, q.h)
+        let rest = rect(q.x + half.w, q.y, q.w - half.w, q.h)
+        if id != "dark" { mini(mut cv, p, q, if id == "light" { q } else { half }, 0xffffff, 0xdedee5, 0xe4e4e9, 0x4f55dd) }
+        if id != "light" { mini(mut cv, p, q, if id == "dark" { q } else { rest }, 0x151515, 0x333333, 0x2c2c2c, p.t.accent) }
+        let tw = cv.width(label, MEDIUM, 12.0 * k)
+        let _ = cv.text(c.x + (c.w - tw) / 2, c.y + p.z(142.2), label, MEDIUM, 12.0 * k, if on { p.t.fg } else { p.t.muted })
+    }
+    p.z(156.0)
+}
+fn Sets.gallery(mut s: Sets, a: App, mut cv: Canvas, p: Ink, x: i32, y0: i32, w: i32) -> i32 {
+    let k = p.k
+    let t = p.t
+    s.mark(a, mut cv, p, "#Themes", rect(x, y0, w, p.z(24.0)))
+    let _ = cv.text(x + p.z(16.0), y0 + p.z(18.0), "Themes", SEMIBOLD, 16.0 * k, t.fg)
+    let l = "Import theme"
+    let bw = cv.width(l, MEDIUM, 12.0 * k) + p.z(35.0)
+    let b = rect(x + w - p.z(16.0) - bw, y0, bw, p.z(24.0))
+    let over_ = s.can(cv, p, b, .Do("theme-file", ""))
+    cv.round(b, 9.0 * k, if over_ { t.hover } else { p.l.well() }, 1.0, 4.0)
+    cv.frame(b, 9.0 * k, k, mix(t.bg, t.fg, 0.11))
+    cv.icon(b.x.to_f32() + 14.0 * k, b.y.to_f32() + 12.0 * k, icon("plus"), 12.0 * k, t.muted, false)
+    let _ = cv.text(b.x + p.z(25.0), b.y + p.z(16.2), l, MEDIUM, 12.0 * k, t.fg)
+    let y = y0 + p.z(36.0)
+    if s.theme_no != "" {
+        let good = under(s.theme_no, "ok:")
+        if good is .Some(l) { cv.fit(x + p.z(16.0), y + p.z(10.0), w, l, REGULAR, 12.0 * k, 0x5cc98a) } else { cv.fit(x + p.z(16.0), y + p.z(10.0), w, s.theme_no, REGULAR, 12.0 * k, t.error) }
+        y += p.z(22.0)
+    }
+    let cw = (w - 2 * p.z(10.0)) / 3
+    let now = a.val("theme").words()
+    for i in 0..s.themes.len() {
+        let id = s.themes[i].id.clone()
+        let label = s.themes[i].label.clone()
+        let th = s.themes[i].t.clone()
+        let c = rect(x + (i % 3).to_i32() * (cw + p.z(10.0)), y + (i / 3).to_i32() * p.z(158.0), cw, p.z(148.0))
+        let on = now == id
+        let hot = s.can(cv, p, c, .Do("theme", id.clone()))
+        if c.y > cv.clip.y + cv.clip.h || c.y + c.h < cv.clip.y { continue }
+        cv.round(c, 16.0 * k, mix(t.bg, t.fg, if hot { 0.06 } else { 0.03 }), 1.0, 4.0)
+        cv.frame(c, 16.0 * k, (if on { 2.0 } else { 1.0 }) * k, if on { t.accent } else { t.line })
+        let q = rect(c.x + p.z(9.0), c.y + p.z(9.0), c.w - p.z(18.0), p.z(100.0))
+        cv.round(q, 10.0 * k, th.bg, 1.0, 4.0)
+        cv.frame(q, 10.0 * k, k, mix(th.bg, th.fg, 0.1))
+        let mid = q.x + q.w / 2
+        let three: [u32; 3] = [th.bg, th.fg, th.accent]
+        for j in 0..3 {
+            let o = rect(mid - p.z(48.0) + j.to_i32() * p.z(30.0), q.y + p.z(22.5), p.z(36.0), p.z(36.0))
+            cv.round(o.inset(-p.l.one()), 19.0 * k, mix(th.bg, th.fg, 0.14), 1.0, 2.0)
+            cv.round(o, 18.0 * k, th.bg, 1.0, 2.0)
+            cv.round(o.inset(p.z(2.0)), 16.0 * k, three[j], 1.0, 2.0)
+        }
+        for j in 0..6 { cv.round(rect(mid - p.z(46.0) + j.to_i32() * p.z(16.0), q.y + p.z(72.5), p.z(12.0), p.z(5.0)), 2.0 * k, th.palette[1 + j], 1.0, 2.0) }
+        cv.fit(c.x + p.z(13.0), c.y + p.z(132.2), c.w - p.z(50.0), label, MEDIUM, 12.0 * k, t.fg)
+        // One of the user's own can go again.
+        let known = false
+        for o in OWN_THEMES { if o.0 == id { known = true } }
+        if !known && c.cut(cv.clip).has(a.mx, a.my) {
+            let d = rect(c.x + c.w - p.z(if on { 58.0 } else { 34.0 }), c.y + p.z(115.0), p.z(26.0), p.z(26.0))
+            let red = s.can(cv, p, d, .Do("theme-del", id.clone()))
+            if red { cv.round(d, 10.0 * k, t.hover, 1.0, 4.0) }
+            cv.icon(d.cx(), d.cy(), icon("trash"), 14.0 * k, if red { t.error } else { t.muted }, false)
+        }
+        if on { cv.icon((c.x + c.w).to_f32() - 21.0 * k, c.y.to_f32() + 128.0 * k, icon("check-circle"), 16.0 * k, t.accent, false) }
+    }
+    y + (s.themes.len().to_i32() + 2) / 3 * p.z(158.0) - p.z(10.0) - y0
+}
+
+// ── The page ──
+pub fn paint_settings(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos) {
+    let s = std.mem.replace(mut a.sets, Sets.new())
+    s.logos = std.mem.replace(mut logos, no_logos())
+    s.hits = []
+    s.hot = []
+    s.rects = []
+    s.again = false
+    let p = Ink { t: a.theme.clone(), k: a.scale, l: Look { t: a.theme.clone(), k: a.scale }, on: if a.hover is .Sheet(n) { n.to_i64() } else { -1 } }
+    s.page(a, mut cv, p)
+    s.aim = .None
+    logos = std.mem.replace(mut s.logos, no_logos())
+    for h in s.hits { add(mut hits, h.r, h.hit.clone()) }
+    a.sets = move s
+}
+fn Sets.page(mut s: Sets, a: App, mut cv: Canvas, p: Ink) {
+    let k = p.k
+    let t = p.t
+    let one = p.l.one()
+    cv.frost(0.5)
+    let rw = lo(a.w - p.z(48.0), p.z(1280.0))
+    let rh = lo(a.h - p.z(80.0), p.z(860.0))
+    let whole = rect((a.w - rw) / 2, p.z(40.0) + (a.h - p.z(80.0) - rh) / 2, rw, rh)
+    add(mut s.hits, rect(0, 0, a.w, a.h), .Outside)
+    add(mut s.hits, whole, .Sheet(0))
+    cv.round(whole, 19.0 * k, t.bg, 1.0, 4.0)
+    let narrow = a.w < p.z(440.0)
+    let nw = p.z(if narrow { 56.0 } else if a.w <= p.z(700.0) { 160.0 } else { 240.0 })
+    let full = cv.clip
+    // The sections.
+    cv.clip = rect(whole.x, whole.y, nw + one, whole.h).cut(full)
+    cv.round(rect(whole.x, whole.y, nw + p.z(40.0), whole.h), 19.0 * k, mix(t.bg, t.fg, 0.055), 1.0, 4.0)
+    cv.fill(rect(whole.x + nw, whole.y, one, whole.h), mix(t.bg, t.fg, 0.085))
+    let r = whole.inset(one)
+    let y = r.y + p.z(10.0)
+    if !narrow {
+        // No frame: it is the top of the list. "/" goes there from anywhere.
+        let b = rect(r.x + p.z(8.0), r.y + p.z(8.0), nw - p.z(17.0), p.z(32.0))
+        let _ = s.can(cv, p, b, .Type("find"))
+        let n = s.sure("find")
+        let on = s.on == "find" && !s.fields[n].1.off
+        cv.icon(b.x.to_f32() + 16.0 * k, b.y.to_f32() + 16.0 * k, icon("magnifying-glass"), 16.0 * k, t.muted, false)
+        s.words(mut cv, p, b.x + p.z(32.0), b.y + p.z(20.8), b.w - p.z(64.0), "find", "Search", on, 14.0)
+        if s.field("find") == "" && !on {
+            let c = rect(b.x + b.w - p.z(28.0), b.y + p.z(6.0), p.z(20.0), p.z(20.0))
+            cv.round(c, 6.0 * k, mix(t.bg, t.fg, 0.12), 1.0, 4.0)
+            let w = cv.width("/", MEDIUM, 12.0 * k)
+            let _ = cv.text(c.x + (c.w - w) / 2, c.y + p.z(14.4), "/", MEDIUM, 12.0 * k, t.muted)
+        } else if s.field("find") != "" { s.small(mut cv, p, rect(b.x + b.w - p.z(29.0), b.y + p.z(5.0), p.z(22.0), p.z(22.0)), "x", false, .Do("nofind", "")) }
+        y = r.y + p.z(48.0)
+    }
+    let list = rect(r.x, y, nw - one, r.y + r.h - y)
+    cv.clip = list.cut(full)
+    let start_ = y
+    y -= s.nav_top
+    if s.field("find").trim() != "" && !narrow {
+        let n = s.found.len()
+        let _ = cv.text(r.x + p.z(8.0), y + p.z(13.0), if n == 0 { "No settings found" } else if n == 1 { "1 result" } else { "${n} results" }, REGULAR, 12.0 * k, t.muted)
+        y += p.z(24.0)
+        for i in 0..n {
+            let b = rect(r.x + p.z(8.0), y, nw - p.z(17.0), p.z(48.0))
+            if b.y > r.y + r.h { break }
+            if s.can(cv, p, b, .Found(i)) { cv.round(b, 10.0 * k, t.hover, 1.0, 4.0) }
+            cv.fit(b.x + p.z(10.0), b.y + p.z(20.0), b.w - p.z(20.0), s.found[i].name, REGULAR, 13.0 * k, t.fg)
+            if s.found[i].goal != "" { let _ = cv.text(b.x + p.z(10.0), b.y + p.z(37.4), CATS[s.found[i].cat].1, REGULAR, 11.0 * k, t.muted) }
+            y += p.z(52.0)
+        }
+    } else {
+        for i in 0..9 {
+            let head = if i == 4 { "Agents" } else if i == 8 { "System" } else { "" }
+            if head != "" {
+                y += p.z(if narrow { 6.0 } else { 12.0 })
+                if !narrow {
+                    let _ = cv.text(r.x + p.z(16.0), y + p.z(12.2), head, MEDIUM, 12.0 * k, t.muted)
+                    y += p.z(20.0)
+                }
+            }
+            let b = rect(r.x + p.z(8.0), y, nw - p.z(17.0), p.z(32.0))
+            let hot = s.can(cv, p, b, .Cat(i))
+            let on = i == s.cat
+            if on || hot { cv.round(b, 10.0 * k, mix(t.bg, t.fg, if on { 0.105 } else { 0.085 }), 1.0, 4.0) }
+            let ink = if on || hot { t.fg } else { t.muted }
+            cv.icon(b.x.to_f32() + 18.0 * k, b.y.to_f32() + 16.0 * k, icon(CATS[i].2), 16.0 * k, ink, false)
+            if !narrow { let _ = cv.text(b.x + p.z(34.0), b.y + p.z(20.8), CATS[i].1, MEDIUM, 14.0 * k, ink) }
+            y += p.z(36.0)
+        }
+    }
+    // What is longer than the window is tall scrolls, under the search.
+    let tall = hi(y + s.nav_top + p.z(10.0) - start_ - list.h, 0)
+    if s.nav_top > tall { s.again = true }
+    s.nav = list
+    s.nav_top = lo(s.nav_top, tall)
+    s.nav_tall = tall
+    cv.clip = full
+    cv.bar(rect(list.x, list.y, list.w, list.h - p.z(if narrow { 0.0 } else { 14.0 })), s.nav_top, tall, k, t.fg)
+    // Its name, and the way out.
+    let c = rect(r.x + nw, r.y, r.w - nw, r.h)
+    let base = c.y + p.z(28.0)
+    let x0 = c.x + p.z(20.0)
+    x0 += cv.text(x0, base, "Settings", MEDIUM, 14.0 * k, t.muted) + p.z(13.0)
+    x0 += cv.text(x0, base, "/", REGULAR, 14.0 * k, t.muted) + p.z(13.0)
+    let _ = cv.text(x0, base, CATS[s.cat].1, MEDIUM, 14.0 * k, t.fg)
+    s.small(mut cv, p, rect(c.x + c.w - p.z(44.0), c.y + p.z(10.0), p.z(28.0), p.z(28.0)), "x", false, .Shut)
+    let bits = std.mem.replace(mut s.bits, [])
+    if !narrow && a.altered(bits[s.cat]).len() > 0 {
+        let l = "Restore defaults"
+        let w = cv.width(l, MEDIUM, 12.0 * k) + p.z(34.0)
+        let b = rect(c.x + c.w - p.z(52.0) - w, c.y + p.z(10.0), w, p.z(28.0))
+        let hot = s.can(cv, p, b, .Do("restore", ""))
+        if hot { cv.round(b, 10.0 * k, t.hover, 1.0, 4.0) }
+        let ink = if hot { t.fg } else { t.muted }
+        cv.icon(b.x.to_f32() + 15.0 * k, b.y.to_f32() + 14.0 * k, icon("arrow-counter-clockwise"), 13.0 * k, ink, false)
+        let _ = cv.text(b.x + p.z(26.0), b.y + p.z(18.2), l, MEDIUM, 12.0 * k, ink)
+    }
+    cv.fill(rect(c.x, c.y + p.z(48.0) - one, c.w, one), t.line)
+    // The section, which can be longer than its place.
+    let v = rect(c.x, c.y + p.z(48.0), c.w, c.h - p.z(48.0))
+    cv.clip = rect(v.x, v.y, v.w, v.h - p.z(1.0)).cut(full)
+    let side = if a.w <= p.z(700.0) { p.z(12.0) } else { held(a.w / 25, p.z(16.0), p.z(64.0)) }
+    let w = lo(v.w - 2 * side - p.z(8.0), p.z(848.0))
+    let x = v.x + (v.w - p.z(8.0) - w) / 2
+    let was = s.top
+    let at = v.y + p.z(26.0) - s.top
+    let n = bits[s.cat].len()
+    for i in 0..n {
+        let b = bits[s.cat][i].clone()
+        if b.kind == "Head" {
+            s.mark(a, mut cv, p, "#${b.name}", rect(x, at, w, p.z(20.0)))
+            let _ = cv.text(x + p.z(16.0), at + p.z(18.0), b.name, SEMIBOLD, 16.0 * k, t.fg)
+            at += p.z(36.0)
+            continue
+        }
+        at += match b.kind {
+            "Schemes" => s.schemes(a, mut cv, p, x, at, w),
+            "Themes" => s.gallery(a, mut cv, p, x, at, w),
+            "Providers" => s.makers_page(a, mut cv, p, x, at, w),
+            "Skills" => s.skills_page(a, mut cv, p, x, at, w),
+            "Mcps" => s.mcp_page(a, mut cv, p, b, x, at, w),
+            _ => s.card(a, mut cv, p, b, x, at, w),
+        }
+        if i + 1 < n { at += p.z(34.0) }
+    }
+    s.bits = move bits
+    s.tall = hi(at + p.z(28.0) + was - v.y - v.h, 0)
+    if s.top > s.tall { s.top = s.tall }
+    if s.top != was { s.again = true }
+    cv.clip = full
+    cv.bar(rect(v.x, v.y, v.w, v.h - p.z(16.0)), s.top, s.tall, k, t.fg)
+    cv.frame(whole, 19.0 * k, k, mix(t.bg, t.fg, 0.14))
+    s.droplist(a, mut cv, p)
+    s.add_paint(a, mut cv, p)
+}
+/// The open list.
+fn Sets.droplist(mut s: Sets, a: App, mut cv: Canvas, p: Ink) {
+    let o = s.pop.clone() ?? return
+    let k = p.k
+    let t = p.t
+    let full = cv.clip
+    let tall = p.z(28.0) * o.list.len().to_i32() + p.z(10.0)
+    let w = o.at.w
+    for l in o.list { w = hi(w, cv.width(l.1, REGULAR, 12.5 * k) + p.z(if choice_mark(o.key, l.0, l.1) != "" { 52.0 } else { 28.0 })) }
+    let below = a.h - p.z(12.0) - o.at.y - o.at.h - p.z(5.0)
+    let above = o.at.y - p.z(12.0) - p.z(5.0)
+    let up = tall > below && above > below
+    let h = hi(lo(lo(tall, p.z(320.0)), if up { above } else { below }), p.z(60.0))
+    let b = rect(o.at.x + o.at.w - w, if up { o.at.y - p.z(5.0) - h } else { o.at.y + o.at.h + p.z(5.0) }, w, h)
+    o.tall = tall - h
+    if o.moved {
+        o.moved = false
+        let y = p.z(28.0) * o.sel.to_i32()
+        o.top = held(o.top, hi(y + p.z(28.0) + p.z(10.0) - h, 0), y)
+    }
+    o.top = held(o.top, 0, hi(o.tall, 0))
+    cv.shadow(b, 12.0 * k, 24.0 * k, p.z(8.0), 0.4)
+    cv.round(b, 12.0 * k, mix(t.bg, t.fg, 0.037), 1.0, 4.0)
+    add(mut s.hits, rect(0, 0, a.w, a.h), .Sheet(2))
+    add(mut s.hits, b, .Sheet(0))
+    cv.clip = b.inset(p.l.one()).cut(full)
+    for i in 0..o.list.len() {
+        let q = rect(b.x + p.z(5.0), b.y + p.z(5.0) + p.z(28.0) * i.to_i32() - o.top, b.w - p.z(10.0), p.z(28.0))
+        let _ = s.can(cv, p, q, .Pick(i))
+        let hot = p.on == (PART + s.hot.len().to_u32() - 1).to_i64()
+        if hot || i == o.sel { cv.round(q, 10.0 * k, mix(t.bg, t.fg, if hot { 0.11 } else { 0.075 }), 1.0, 4.0) }
+        let at = q.x + p.z(8.0)
+        let m = choice_mark(o.key, o.list[i].0, o.list[i].1)
+        if m != "" {
+            let _ = s.logos.put(mut cv, m, at, q.y + p.z(6.0), p.z(16.0), t.fg)
+            at += p.z(24.0)
+        }
+        cv.fit(at, q.y + p.z(18.4), q.x + q.w - p.z(4.0) - at, o.list[i].1, REGULAR, 12.5 * k, t.fg)
+    }
+    cv.clip = full
+    cv.bar(b, o.top, o.tall, k, t.fg)
+    cv.frame(b, 12.0 * k, k, mix(t.bg, t.fg, 0.14))
+    s.pop = .Some(o)
+}
+
+// ── The mouse and the keys ──
+fn Sets.hot_at(s: Sets, n: u32) -> Option<Hot> { if n >= PART && (n - PART).to_u64() < s.hot.len() { .Some(s.hot[(n - PART).to_u64()].clone()) } else { .None } }
+pub fn App.set_click(mut a: App, n: u32) {
+    if n == 2 {
+        a.sets.pop = .None
+        return
+    }
+    // The shortcut for a click has no key of its own.
+    if a.sets.rec == "multiSelect" && (a.ctrl || a.alt) {
+        a.bind("multiSelect", Press { key: .Space, ctrl: a.ctrl, shift: a.shift, alt: a.alt, meta: false }, "Click")
+        return
+    }
+    a.sets.rec = ""
+    let h = a.sets.hot_at(n)
+    if h is .None | .Some(.Type(_)) {} else { for i in 0..a.sets.fields.len() { a.sets.fields[i].1.off = true } }
+    match h {
+        .None => for i in 0..a.sets.fields.len() { a.sets.fields[i].1.off = true },
+        .Some(.Shut) => a.sheet = .None,
+        .Some(.Cat(i)) => a.set_cat(i),
+        .Some(.Found(i)) => a.set_show(i),
+        .Some(.Type(id)) => {
+            a.sets.on = id.clone()
+            let i = a.sets.sure(id)
+            a.sets.fields[i].1.off = false
+            a.sets.aim = .Some(Aim { id: id.clone(), x: a.mx, clicks: a.clicks, more: a.shift && a.clicks == 1 })
+            a.drag = .Sheet(n)
+        }
+        .Some(.Flip(k)) => {
+            if k.starts_with("streamer.") && k != "streamer.enabled" && !a.val("streamer.enabled").truth() { return }
+            a.put(k, .Bool(!a.val(k).truth()))
+        }
+        .Some(.Open(k)) => a.sets.pop = .Some(DropList { key: k.clone(), at: a.sets.rect_of(k), list: a.options(k), sel: a.chosen(k), top: 0, tall: 0, moved: true }),
+        .Some(.Pick(i)) => a.set_pick(i),
+        .Some(.Pull(_)) => {
+            a.drag = .Sheet(n)
+            a.set_drag(n)
+        }
+        .Some(.Do(w, v)) => a.set_do(w, v),
+    }
+}
+pub fn App.set_drag(mut a: App, n: u32) {
+    let h = a.sets.hot_at(n) ?? return
+    if h is .Type(id) {
+        a.sets.aim = .Some(Aim { id: id.clone(), x: a.mx, clicks: 1, more: true })
+        a.all = true
+        return
+    }
+    let .Pull(key) = h else { return }
+    let r = a.sets.rect_of(key)
+    if r.w == 0 { return }
+    let n3: (f64, f64, f64) = match key { "fontSize" => (8.0, 32.0, 1.0), "lineHeight" => (1.0, 2.0, 0.05), "scrollback" => (1000.0, 100000.0, 1000.0), _ => (0.0, 1.0, 0.01) }
+    let knob = (16.0 * a.scale).to_f64()
+    let at = std.f64.clamp(((a.mx - r.x).to_f64() - knob / 2.0) / std.f64.max(r.w.to_f64() - knob, 1.0), 0.0, 1.0)
+    let v = n3.0 + std.f64.round(at * (n3.1 - n3.0) / n3.2) * n3.2
+    if n3.2 < 1.0 { v = std.f64.round(v * 100.0) / 100.0 }
+    if a.val(key).number() != .Some(v) { a.put(key, jn(v)) }
+}
+fn App.set_pick(mut a: App, i: u64) {
+    let o = a.sets.pop.clone() ?? return
+    a.sets.pop = .None
+    if i >= o.list.len() { return }
+    let v = o.list[i].0.clone()
+    if o.key == "fontFamily" {
+        if v == "__custom__" {
+            a.sets.fill("ownFont", a.val("fontFamily").words())
+            a.sets.on = "ownFont"
+            return
+        }
+        a.sets.unfield("ownFont")
+    }
+    a.put(o.key, js(v))
+}
+fn App.set_typed(mut a: App) {
+    let id = a.sets.on.clone()
+    let t = a.sets.field(id)
+    match id {
+        "find" => a.set_search(),
+        "defaultTerminalPath" | "customSearchUrl" | "browserPath" | "thread.branchPrefix" | "thread.titleWords" => a.put(id, js(t.trim())),
+        "acp" | "lcmd" => a.maker_typed(id),
+        "ownFont" => if t.trim() != "" { a.put("fontFamily", js(t.trim())) },
+        _ => if id.starts_with("p:") { a.maker_typed(id) }
+    }
+}
+/// A key was recorded. Another shortcut that had it gets the old one. Without a name: it has none.
+pub fn App.bind(mut a: App, id: str, k: Press, name: str) {
+    a.sets.rec = ""
+    let all = a.set.get("shortcuts").obj()
+    let o = Obj.new()
+    o.set("ctrl", .Bool(k.ctrl))
+    o.set("shift", .Bool(k.shift))
+    o.set("alt", .Bool(k.alt))
+    o.set("meta", .Bool(k.meta))
+    o.set("key", if name == "" { .Null } else { js(name) })
+    let now = ""
+    if name != "" {
+        now = "${if k.ctrl { "Ctrl+" } else { "" }}${if k.alt { "Alt+" } else { "" }}${if k.shift { "Shift+" } else { "" }}${if k.meta { "Meta+" } else { "" }}${if name.len() == 1 { std.text.ascii_upper_str(name) } else { name }}"
+        o.set("label", js(std.text.replace(now, "Arrow", "")))
+    }
+    for c in shortcuts() {
+        if name == "" || c.name == id || !alike(a.keys_of(c), now) { continue }
+        for d in shortcuts() { if d.name == id { all.set(c.name, if all.has(id) { all.get(id) } else { keys_json(d.keys) }) } }
+        break
+    }
+    all.set(id, .Map(o))
+    a.choose("shortcuts", .Map(all))
+}
+fn held_key(l: str, k: str) -> bool { std.text.contains("+${l}+", "+${k}+") }
+fn alike(a: str, b: str) -> bool {
+    if a == "" || b == "" { return false }
+    for k in ["Ctrl", "Alt", "Shift", "Meta"] { if held_key(a, k) != held_key(b, k) { return false } }
+    std.text.ascii_lower_str(last_key(a)) == std.text.ascii_lower_str(last_key(b))
+}
+fn last_key(l: str) -> str {
+    let p = std.text.split(l, "+")
+    p[p.len() - 1].clone()
+}
+/// The usual keys of a shortcut as they are written down.
+fn keys_json(l: str) -> Json {
+    let o = Obj.new()
+    for p in [("ctrl", "Ctrl"), ("shift", "Shift"), ("alt", "Alt"), ("meta", "Meta")] { o.set(p.0, .Bool(l != "" && held_key(l, p.1))) }
+    o.set("key", if l == "" { .Null } else { js(last_key(l)) })
+    o.set("label", js(l))
+    .Map(o)
+}
+fn App.set_do(mut a: App, what: str, v: str) {
+    match what {
+        "nofind" => {
+            a.sets.unfield("find")
+            a.sets.found = []
+            a.sets.on = "find"
+        }
+        "restore" => {
+            let n = a.altered(a.sets.bits[a.sets.cat]).len()
+            let l = "${if n == 1 { "One setting" } else { "${n} settings" }} in ${CATS[a.sets.cat].1} will be as ${if n == 1 { "it" } else { "they" }} came."
+            a.ask(Dialog { title: "Restore defaults?", label: l, ok: "Restore", danger: true, act: .Setup("restore", "") })
+        }
+        "scheme" => a.choose("colorScheme", js(v)),
+        "theme" => {
+            a.sets.theme_no = ""
+            a.choose("theme", js(v))
+        }
+        "theme-del" => a.ask(Dialog { title: "Delete theme?", label: "\x01${v}\x02 and its file will be gone.", ok: "Delete", danger: true, act: .Setup("theme-del", v.clone()) }),
+        "untint" => a.set_tint(v, ""),
+        "tint" => a.ask(Dialog { label: "${match v { "bg" => "Background", "fg" => "Text", _ => "Accent" }} color", ok: "Apply", ready: true, color: .Some(a.tint(v)), act: .Setup("tint", v.clone()) }),
+        "tint.save" => a.ask(Dialog.line("Theme name", "", .Setup("theme-save", ""))),
+        "rec" => a.sets.rec = v.clone(),
+        "unkey" => for c in shortcuts() { if c.name == v {
+            let all = a.set.get("shortcuts").obj()
+            all.set(v, keys_json(c.keys))
+            a.choose("shortcuts", .Map(all))
+        } },
+        "unkeys" => a.choose("shortcuts", .Map(Obj.new())),
+        "unfont" => {
+            let f = a.set.get("customFonts").obj()
+            f.drop(v)
+            if a.val("fontFamily").words() == own_font(v) { a.choose("fontFamily", standard("fontFamily")) }
+            a.choose("customFonts", .Map(f))
+        }
+        "ssh-shut" => a.sets.host_form("", "", "", "22"),
+        "ssh-edit" => for h in a.sets.hosts.clone() { if h.name == v {
+            a.sets.host_form(v, v, h.to(), if h.port == "" { "22" } else { h.port })
+            a.sets.on = "sshName"
+        } },
+        "ssh-del" => a.ask(Dialog { label: "Delete SSH host \"${v}\" from ~/.ssh/config?", ok: "Delete", danger: true, act: .Setup("ssh-del", v.clone()) }),
+        "ssh-own" => {}
+        "speech" | "voices" => a.later("Dictation and read aloud"),
+        "browserGet" => a.later("The browser"),
+        "mcp-shut" => a.sets.mcp_shut(),
+        "mcp-edit" => a.sets.mcp_edit(v),
+        "mcp-said" | "skill-row" => {}
+        "mcp-del" => a.ask(Dialog { label: "Remove the MCP server \"${v}\"? New chats no longer get its tools.", ok: "Remove", danger: true, act: .Setup("mcp-del", v.clone()) }),
+        "skill-kind" => a.sets.skills.kind = if v == "1" { 1 } else if v == "2" { 2 } else { 0 },
+        "skill-file" => a.chores.push((v.clone(), "reveal")),
+        "skill-dir" => for x in a.sets.skills.all.clone() { if x.path != "" {
+            a.chores.push((x.path.clone(), "reveal"))
+            break
+        } },
+        "unpicture" => a.choose(v, js("")),
+        _ => if !a.maker_do(what, v) { a.chores.push((v.clone(), "set:${what}")) },
+    }
+}
+/// A dialog of the page said yes.
+pub fn App.set_sure(mut a: App, what: str, v: str, said: str, color: str) {
+    if what == "new-project" {
+        let n = said.trim()
+        if n == "" { return }
+        if n == "." || n == ".." || n.contains("/") || n.contains("\t") { return a.say("Enter a folder name, not a path.") }
+        return a.chores.push(("${v}\t${n}", "project"))
+    }
+    if what.starts_with("thread-") { return a.thread_sure(what, v, said) }
+    match what {
+        "restore" => for k in a.altered(a.sets.bits[a.sets.cat].clone()) {
+            a.put(k, standard(k))
+            a.sets.unfield(k)
+        },
+        "tint" => a.set_tint(v, color),
+        "theme-save" => if said.trim() != "" { a.chores.push((said.trim().clone(), "set:theme-save")) },
+        _ => if what.starts_with("path:") { if said.trim() != "" { a.chores.push((said.trim().clone(), "set:${what}|${v}")) } } else { a.chores.push((v.clone(), "set:${what}")) },
+    }
+}
+/// "/" goes to the search, unless something is being typed.
+pub fn App.set_text(mut a: App, t: str) {
+    if a.sets.rec != "" || a.sets.pop is .Some(_) { return }
+    if t == "/" && a.sets.on == "acp" { return }
+    let i = a.sets.sure(a.sets.on)
+    let off = a.sets.fields[i].1.off
+    if t == "/" && (off || a.sets.on == "find" && a.sets.fields[i].1.text == "") {
+        a.sets.on = "find"
+        let n = a.sets.sure("find")
+        a.sets.fields[n].1.off = false
+        return
+    }
+    if off { return }
+    a.sets.fields[i].1.put(t)
+    a.set_typed()
+}
+pub fn App.set_wheel(mut a: App, by: i32) {
+    if a.sets.pop is .Some(o) {
+        let x = o.clone()
+        x.top = held(x.top + by, 0, hi(x.tall, 0))
+        a.sets.pop = .Some(x)
+    } else if a.sets.add_wheel(by) {} else if a.sets.nav.has(a.mx, a.my) { a.sets.nav_top = held(a.sets.nav_top + by, 0, a.sets.nav_tall) } else { a.sets.top = held(a.sets.top + by, 0, a.sets.tall) }
+}
+pub fn App.set_tip(a: App, n: u32) -> str {
+    let h = a.sets.hot_at(n) ?? return ""
+    match h {
+        .Shut => "Close",
+        .Do(w, _) => match w {
+            "nofind" => "Clear search",
+            "unkey" => "Reset",
+            "ssh-del" => "Delete",
+            "ssh-edit" => "Edit",
+            "ssh-test" => "Test connection",
+            "theme-del" => "Delete theme",
+            "mcp-test" => "Try it",
+            "mcp-edit" => "Edit",
+            "mcp-del" => "Remove",
+            "mcp-flip" => "On or off",
+            "untint" => "From the theme",
+            _ => "",
+        },
+        _ => "",
+    }
+}
+pub fn App.set_key(mut a: App, k: Press) {
+    if a.sets.rec != "" {
+        let id = a.sets.rec.clone()
+        if k.key is .Escape { a.bind(id, k, "") } else {
+            let n = key_name(k.key)
+            if n == "" { return }
+            if k.ctrl || k.alt || k.meta { a.bind(id, k, if n.len() == 1 && k.shift { std.text.ascii_upper_str(n) } else { n }) } else { a.sets.rec = "" }
+        }
+        return
+    }
+    if a.sets.pop.clone() is .Some(o) {
+        let last = if o.list.len() > 0 { o.list.len() - 1 } else { 0 }
+        let sel = o.sel
+        match k.key {
+            .Escape => {
+                a.sets.pop = .None
+                return
+            }
+            .Enter => {
+                a.set_pick(sel)
+                return
+            }
+            .Down => if sel < last { sel += 1 },
+            .Up => if sel > 0 { sel -= 1 },
+            .Home => sel = 0,
+            .End => sel = last,
+            .PageUp => sel = if sel > 10 { sel - 10 } else { 0 },
+            .PageDown => sel = if sel + 10 < last { sel + 10 } else { last },
+            _ => return,
+        }
+        a.sets.pop = .Some(DropList { key: o.key.clone(), at: o.at, list: o.list.clone(), sel, top: o.top, tall: o.tall, moved: true })
+        return
+    }
+    if a.maker_key(k) { return }
+    let on = a.sets.on.clone()
+    match k.key {
+        .Escape => if on == "find" && a.sets.field("find") != "" {
+            a.sets.unfield("find")
+            a.sets.found = []
+        } else { a.sheet = .None },
+        .Enter => if on == "find" { a.set_show(0) } else if on.starts_with("ssh") { a.chores.push(("", "set:ssh-save")) } else if on.starts_with("mcp") { a.chores.push(("", "set:mcp-save")) },
+        .Tab => {
+            let l: Vec<str> = []
+            for h in a.sets.hot { if h is .Type(id) { if !l.contains(id) { l.push(id.clone()) } } }
+            if l.len() == 0 { return }
+            let i: u64 = 0
+            for n in 0..l.len() { if l[n] == on { i = n } }
+            let to = l[(i + if k.shift { l.len() - 1 } else { 1 }) % l.len()].clone()
+            let n = a.sets.sure(to)
+            a.sets.fields[n].1.off = false
+            a.sets.on = to
+        }
+        .PageDown => a.sets.top = held(a.sets.top + a.z(400.0), 0, a.sets.tall),
+        .PageUp => a.sets.top = held(a.sets.top - a.z(400.0), 0, a.sets.tall),
+        .Down => a.sets.top = held(a.sets.top + a.z(40.0), 0, a.sets.tall),
+        .Up => a.sets.top = held(a.sets.top - a.z(40.0), 0, a.sets.tall),
+        _ => {
+            let i = a.sets.sure(on)
+            if a.sets.fields[i].1.off { return }
+            let was = a.sets.fields[i].1.text.clone()
+            let w = a.sets.fields[i].1.press(k)
+            a.wants(w)
+            if a.sets.fields[i].1.text != was { a.set_typed() }
+        }
+    }
+}
+
+// ── What needs files ──
+/// The theme of these settings: one of the program's, one of the user's own, with colours of the user's.
+pub fn theme_of(home: str, set: Obj) -> Theme needs { std.sys.Fs } {
+    let name = set.str("theme") ?? "graphite"
+    let dark = (set.str("colorScheme") ?? "") != "light"
+    let known = false
+    for o in OWN_THEMES { if o.0 == name { known = true } }
+    let t = Theme.named(name, dark)
+    if !known && !std.text.contains(name, "/") {
+        let v = std.json.decode<std.json.Value>(std.sys.Fs.read_text("${home}/themes/${name}.json") catch { _ => "" }) ?? .Null
+        if v.get_view("bg") is .Some(_) { t = Theme.from_json(v, dark) }
+    }
+    let c = set.get("themeColors").of(if dark { "dark" } else { "light" })
+    t.tinted(hex(c.text("bg")), hex(c.text("fg")), hex(c.text("accent")))
+}
+pub fn App.dress(mut a: App) needs { std.sys.Fs } {
+    let set = a.set.clone()
+    if a.tried.0 != "" {
+        let side = if a.dark() { "dark" } else { "light" }
+        let all = set.get("themeColors").obj()
+        let o = all.get(side).obj()
+        if a.tried.1 == "" { o.drop(a.tried.0) } else { o.set(a.tried.0, js(a.tried.1)) }
+        all.set(side, .Map(o))
+        set.set("themeColors", .Map(all))
+    }
+    a.theme = theme_of(a.home, set)
+    for i in 0..a.screens.len() { a.screens[i].look(a.theme) }
+    if a.sheet is .Settings { a.show_themes() }
+    a.all = true
+}
+fn App.show_themes(mut a: App) needs { std.sys.Fs } {
+    let l: Vec<Shown> = []
+    let o = a.set.clone()
+    o.drop("themeColors")
+    for p in OWN_THEMES { l.push(Shown { id: p.0.clone(), label: p.1.clone(), t: Theme.named(p.0, a.dark()) }) }
+    let files: Vec<str> = []
+    for e in std.sys.Fs.list("${a.home}/themes") catch { _ => [] } { if e.name.ends_with(".json") { files.push(e.name[0..e.name.len() - 5].clone()) } }
+    files.sort()
+    for n in files {
+        let v = Json.parse(std.sys.Fs.read_text("${a.home}/themes/${n}.json") catch { _ => "" })
+        if v.text("bg") == "" { continue }
+        o.set("theme", js(n))
+        l.push(Shown { id: n.clone(), label: if v.text("label") == "" { n.clone() } else { v.text("label") }, t: theme_of(a.home, o) })
+    }
+    a.sets.themes = move l
+}
+/// The colours as they are now, as a theme with a name.
+fn App.save_theme(mut a: App, name: str) needs { std.sys.Fs } {
+    let n = a.free_theme(plain_name(name))
+    std.sys.Fs.make_dir_all("${a.home}/themes") catch { _ => {} }
+    let o = Obj.new()
+    o.set("label", js(n))
+    let t = a.theme.clone()
+    for p in [("bg", t.bg), ("fg", t.fg), ("cursor", t.cursor), ("selection", t.selection)] { o.set(p.0, js(hex_of(p.1))) }
+    let l: Vec<Json> = []
+    for c in t.palette { l.push(js(hex_of(c))) }
+    o.set("palette", .List(l))
+    let u = Obj.new()
+    for p in [("accent", t.accent), ("mutedText", t.muted), ("dimText", t.dim), ("border", t.border), ("sidebarBg", t.sidebar), ("surfaceBg", t.surface), ("hoverBg", t.hover), ("activeBg", t.active)] { u.set(p.0, js(hex_of(p.1))) }
+    o.set("ui", .Map(u))
+    if !write_text("${a.home}/themes/${n}.json", Json.Map(o).write()) {
+        a.say("Could not save the theme")
+        return
+    }
+    a.set_tint("", "")
+    a.choose("theme", js(n))
+    a.toast(.Good, "“${n}” saved", "It is under Themes, and a file in the themes folder that you can give to others", "")
+}
+pub fn App.set_chore(mut a: App, what: str, v: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    a.all = true
+    match what {
+        "open" => {
+            a.shells = local_shells()
+            a.hosts_again()
+            a.show_themes()
+            a.set_look()
+        }
+        "look" => a.set_look(),
+        "theme-del" => if !std.text.contains(v, "/") {
+            std.sys.Fs.remove("${a.home}/themes/${v}.json") catch { _ => {} }
+            if (a.set.str("theme") ?? "") == v { a.choose("theme", js("graphite")) }
+            a.show_themes()
+        },
+        "theme-save" => a.save_theme(v),
+        "ssh-save" => {
+            let (name, host, port) = (a.sets.field("sshName"), a.sets.field("sshHost"), a.sets.field("sshPort"))
+            let e = ssh_save(name, host, port, a.sets.host)
+            a.sets.host_no = e.clone()
+            if e == "" { a.sets.host_form("", "", "", "22") }
+            a.hosts_again()
+        }
+        "ssh-del" => {
+            a.sets.host_no = ssh_remove(v)
+            if a.sets.host_no == "" && a.sets.host == v { a.sets.host_form("", "", "", "22") }
+            a.hosts_again()
+        }
+        "ssh-test" => a.ssh_try(v),
+        "theme-file" | "importFont" | "folder" | "picture" => a.choose_file(what, v),
+        "unback" => a.set_back(v, .Null),
+        "skill" | "skill-look" => a.skill_chore(what, v),
+        _ => if what.starts_with("prov") || what == "add" { a.maker_chore(what, v) } else if what.starts_with("mcp-") { a.mcp_chore(what, v) } else if under(what, "path:") is .Some(w) { 
+            let p = std.text.split_once(w, "|") ?? return
+            a.took(p.before, p.after, [v.clone()])
+        }
+    }
+}
+
+/// What the section in sight shows of the disk.
+fn App.set_look(mut a: App) needs { std.sys.Fs, std.sys.Env, std.sys.Process } { match CATS[a.sets.cat].0 {
+    "mcp" => a.mcp_look(),
+    "skills" => a.skills_look(),
+    "providers" => a.maker_chore("prov-open", ""),
+    _ => {}
+} }
+fn is_colour(v: Json) -> bool {
+    let t = v.words()
+    (t.len() == 7 || t.len() == 9) && hex(t) is .Some(_)
+}
+fn plain_name(t: str) -> str {
+    let base = ""
+    for c in std.text.chars(t) { if c < 32 || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' { base.push("-") } else { base.push_scalar(c) } }
+    base
+}
+fn App.free_theme(a: App, base: str) -> str needs { std.sys.Fs } {
+    let n = base.clone()
+    let i: u32 = 1
+    while a.themes.get_view(n) is .Some(_) || (std.sys.Fs.exists("${a.home}/themes/${n}.json") ?? false) {
+        i += 1
+        n = "${base} (${i})"
+    }
+    n
+}
+/// A theme of someone else's: looked at closely, then kept beside the user's own. Its name after "ok:", or what is wrong.
+fn App.import_theme(mut a: App, path: str) -> str needs { std.sys.Fs } {
+    let v = Json.parse(std.sys.Fs.read_text(path) catch { _ => "" })
+    if !(v is .Map(_)) { return "This file isn't a theme: it has to be JSON" }
+    let all = v.of("palette").items()
+    let good = all.len() == 16
+    for c in all { if !is_colour(c) { good = false } }
+    if !good || !is_colour(v.of("bg")) || !is_colour(v.of("fg")) { return "Use a theme JSON with bg, fg, and 16 palette colors in hex format (#RRGGBB)." }
+    for k in ["cursor", "selection"] { if !v.of(k).is_null() && !is_colour(v.of(k)) { return "Invalid ${k} color. Use hex format (#RRGGBB)." } }
+    let u = Obj.new()
+    for k in ["accent", "border", "multiSelect", "tabActiveBg", "tabHoverBg", "dimText", "mutedText", "sidebarBg", "surfaceBg", "hoverBg", "activeBg"] {
+        let c = v.of("ui").of(k)
+        if c.is_null() { continue }
+        if !is_colour(c) { return "Invalid ${k} color. Use hex format (#RRGGBB)." }
+        u.set(k, c)
+    }
+    let base = v.text("name").trim().clone()
+    if base == "" { base = v.text("label").trim().clone() }
+    if base == "" {
+        base = last_of(path)
+        if base.ends_with(".json") { base = base[0..base.len() - 5].clone() }
+    }
+    let n = a.free_theme(plain_name(base))
+    let o = Obj.new()
+    o.set("label", js(n))
+    o.set("bg", v.of("bg"))
+    o.set("fg", v.of("fg"))
+    o.set("cursor", if v.of("cursor").is_null() { v.of("fg") } else { v.of("cursor") })
+    o.set("selection", if v.of("selection").is_null() { v.of("bg") } else { v.of("selection") })
+    o.set("palette", v.of("palette"))
+    o.set("swatches", .List([v.of("bg"), v.of("fg"), if u.has("accent") { u.get("accent") } else { all[4].clone() }]))
+    o.set("ui", .Map(u))
+    o.set("_custom", .Bool(true))
+    std.sys.Fs.make_dir_all("${a.home}/themes") catch { _ => {} }
+    if !write_text("${a.home}/themes/${n}.json", Json.Map(o).write()) { return "Could not save the theme" }
+    a.choose("theme", js(n))
+    "ok:${n}"
+}
+/// What was chosen in the desktop's dialog.
+pub fn App.took(mut a: App, what: str, about: str, l: Vec<str>) needs { std.sys.Fs } {
+    if about == "project:" { return a.chores.push((l[0].clone(), "chat-in")) }
+    if about.starts_with("chat:") {
+        let id = about[5..about.len()].clone()
+        if what == "folder" { a.cwd_came(id, l[0]) } else { a.files_came(id, l) }
+        return
+    }
+    match what {
+        "picture" => a.picture_came(about, l[0]),
+        "folder" => {
+            a.choose("defaultTerminalPath", js(l[0]))
+            a.sets.fill("defaultTerminalPath", l[0])
+        }
+        "theme-file" => {
+            a.sets.theme_no = a.import_theme(l[0])
+            a.show_themes()
+        }
+        _ => for f in l { a.import_font(f) },
+    }
+}

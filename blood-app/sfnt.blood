@@ -1,0 +1,494 @@
+//! Font files: which shape a letter has, how wide it is, its outline, and which pairs stand closer together.
+namespace terminalvibe
+
+/// Where the tables of one font are. Offsets count from the start of `bytes`.
+pub struct Sfnt {
+    pub bytes: Vec<u8>,
+    pub upem: u32,
+    pub ascent: i32,
+    pub descent: i32,
+    pub gap: i32,
+    pub glyphs: u32,
+    priv cmap: u64,
+    priv format: u32,
+    priv glyf: u64,
+    priv loca: u64,
+    priv long_loca: bool,
+    priv hmtx: u64,
+    priv metrics: u32,
+    priv kerns: Vec<Pairs>,
+    priv ligas: Vec<u64>,
+    pub cbdt: u64,
+    pub cblc: u64,
+    /// Outlines of the other kind.
+    pub cff: Option<Cff>,
+}
+@derive(Copy)
+priv struct Pairs { at: u64, format: u32 }
+
+@inline
+pub fn u16_at(b: Vec<u8>, i: u64) -> u32 {
+    if i + 1 >= b.len() { return 0 }
+    b[i].to_u32() << 8 | b[i + 1].to_u32()
+}
+@inline
+pub fn i16_at(b: Vec<u8>, i: u64) -> i32 {
+    let v = u16_at(b, i).to_i32()
+    if v >= 32768 { v - 65536 } else { v }
+}
+@inline
+pub fn u32_at(b: Vec<u8>, i: u64) -> u32 { u16_at(b, i) << 16 | u16_at(b, i + 2) }
+
+pub fn Sfnt.empty() -> Sfnt {
+    Sfnt { bytes: [], upem: 1000, ascent: 0, descent: 0, gap: 0, glyphs: 0, cmap: 0, format: 0, glyf: 0, loca: 0, long_loca: false, hmtx: 0, metrics: 0, kerns: [], ligas: [], cbdt: 0, cblc: 0, cff: .None }
+}
+/// `.None`: not a font this can read. A collection's first font is taken.
+pub fn Sfnt.open(move bytes: Vec<u8>) -> Option<Sfnt> { Sfnt.open_at(bytes, 0) }
+pub fn Sfnt.open_at(move bytes: Vec<u8>, index: u64) -> Option<Sfnt> {
+    let start: u64 = 0
+    if u32_at(bytes, 0) == 0x74746366 { start = u32_at(bytes, 12 + 4 * index).to_u64() }
+    let n = u16_at(bytes, start + 4).to_u64()
+    let f = Sfnt.empty()
+    let cmap: u64 = 0
+    let gpos: u64 = 0
+    let gsub: u64 = 0
+    let head: u64 = 0
+    let os2: u64 = 0
+    for i in 0..n {
+        let r = start + 12 + i * 16
+        let tag = u32_at(bytes, r)
+        let at = u32_at(bytes, r + 8).to_u64()
+        if tag == 0x68656164 { head = at }
+        if tag == 0x6d617870 { f.glyphs = u16_at(bytes, at + 4) }
+        if tag == 0x68686561 {
+            f.ascent = i16_at(bytes, at + 4)
+            f.descent = i16_at(bytes, at + 6)
+            f.gap = i16_at(bytes, at + 8)
+            f.metrics = u16_at(bytes, at + 34)
+        }
+        if tag == 0x686d7478 { f.hmtx = at }
+        if tag == 0x6c6f6361 { f.loca = at }
+        if tag == 0x676c7966 { f.glyf = at }
+        if tag == 0x636d6170 { cmap = at }
+        if tag == 0x47504f53 { gpos = at }
+        if tag == 0x47535542 { gsub = at }
+        if tag == 0x4f532f32 { os2 = at }
+        if tag == 0x43464620 { f.cff = open_cff(bytes, at) }
+        if tag == 0x43424454 { f.cbdt = at }
+        if tag == 0x43424c43 { f.cblc = at }
+    }
+    if head == 0 || cmap == 0 || f.hmtx == 0 || f.metrics == 0 { return .None }
+    // Its own measures for lines, where it says that they count.
+    if os2 != 0 && u16_at(bytes, os2 + 62) & 128 != 0 && i16_at(bytes, os2 + 68) != 0 {
+        f.ascent = i16_at(bytes, os2 + 68)
+        f.descent = i16_at(bytes, os2 + 70)
+        f.gap = i16_at(bytes, os2 + 72)
+    }
+    f.upem = u16_at(bytes, head + 18)
+    f.long_loca = u16_at(bytes, head + 50) == 1
+    if f.upem == 0 { return .None }
+    let best: u32 = 0
+    for i in 0..u16_at(bytes, cmap + 2).to_u64() {
+        let at = cmap + u32_at(bytes, cmap + 8 + i * 8).to_u64()
+        let format = u16_at(bytes, at)
+        let platform = u16_at(bytes, cmap + 4 + i * 8)
+        let rank: u32 = if format == 12 { 3 } else if format == 4 && (platform != 1) { 2 } else { 0 }
+        if rank > best {
+            best = rank
+            f.cmap = at
+            f.format = format
+        }
+    }
+    if best == 0 { return .None }
+    if gpos > 0 { find_kerns(bytes, gpos, mut f.kerns) }
+    if gsub > 0 { find_ligas(bytes, gsub, mut f.ligas) }
+    f.bytes = bytes
+    .Some(f)
+}
+/// The numbers of the lookups a feature uses, for the default script.
+priv fn lookups(b: Vec<u8>, table: u64, want: u32, mut out: Vec<u64>) {
+    let scripts = table + u16_at(b, table + 4).to_u64()
+    let features = table + u16_at(b, table + 6).to_u64()
+    let list = table + u16_at(b, table + 8).to_u64()
+    let script: u64 = 0
+    for i in 0..u16_at(b, scripts).to_u64() {
+        let tag = u32_at(b, scripts + 2 + i * 6)
+        let at = scripts + u16_at(b, scripts + 6 + i * 6).to_u64()
+        if tag == 0x6c61746e || (tag == 0x44464c54 && script == 0) { script = at }
+    }
+    if script == 0 { return }
+    let lang = script + u16_at(b, script).to_u64()
+    for i in 0..u16_at(b, lang + 4).to_u64() {
+        let r = features + 2 + u16_at(b, lang + 6 + i * 2).to_u64() * 6
+        if u32_at(b, r) != want { continue }
+        let f = features + u16_at(b, r + 4).to_u64()
+        for j in 0..u16_at(b, f + 2).to_u64() {
+            let at = list + u16_at(b, list + 2 + u16_at(b, f + 4 + j * 2).to_u64() * 2).to_u64()
+            out.push(at)
+        }
+    }
+}
+priv fn find_kerns(b: Vec<u8>, gpos: u64, mut out: Vec<Pairs>) {
+    let l: Vec<u64> = []
+    lookups(b, gpos, 0x6b65726e, mut l)
+    for at in l {
+        let kind = u16_at(b, at)
+        for i in 0..u16_at(b, at + 4).to_u64() {
+            let sub = at + u16_at(b, at + 6 + i * 2).to_u64()
+            let k = kind
+            if k == 9 {
+                k = u16_at(b, sub + 2)
+                sub += u32_at(b, sub + 4).to_u64()
+            }
+            // Only what moves the first of the two along.
+            if k == 2 && u16_at(b, sub + 4) == 4 && u16_at(b, sub + 6) == 0 { out.push(Pairs { at: sub, format: u16_at(b, sub) }) }
+        }
+    }
+}
+priv fn find_ligas(b: Vec<u8>, gsub: u64, mut out: Vec<u64>) {
+    let l: Vec<u64> = []
+    lookups(b, gsub, 0x6c696761, mut l)
+    for at in l {
+        let kind = u16_at(b, at)
+        for i in 0..u16_at(b, at + 4).to_u64() {
+            let sub = at + u16_at(b, at + 6 + i * 2).to_u64()
+            let k = kind
+            if k == 7 {
+                k = u16_at(b, sub + 2)
+                sub += u32_at(b, sub + 4).to_u64()
+            }
+            if k == 4 { out.push(sub) }
+        }
+    }
+}
+/// Where a glyph is in a coverage table.
+priv fn covered(b: Vec<u8>, at: u64, g: u32) -> Option<u64> {
+    let n = u16_at(b, at + 2).to_u64()
+    let lo: u64 = 0
+    let hi = n
+    if u16_at(b, at) == 1 {
+        while lo < hi {
+            let m = (lo + hi) / 2
+            let v = u16_at(b, at + 4 + m * 2)
+            if v == g { return .Some(m) }
+            if v < g { lo = m + 1 } else { hi = m }
+        }
+        return .None
+    }
+    while lo < hi {
+        let m = (lo + hi) / 2
+        let r = at + 4 + m * 6
+        if g < u16_at(b, r) { hi = m }
+        else if g > u16_at(b, r + 2) { lo = m + 1 }
+        else { return .Some((u16_at(b, r + 4) + g - u16_at(b, r)).to_u64()) }
+    }
+    .None
+}
+priv fn class_of(b: Vec<u8>, at: u64, g: u32) -> u32 {
+    if u16_at(b, at) == 1 {
+        let first = u16_at(b, at + 2)
+        if g < first || g - first >= u16_at(b, at + 4) { return 0 }
+        return u16_at(b, at + 6 + (g - first).to_u64() * 2)
+    }
+    let lo: u64 = 0
+    let hi = u16_at(b, at + 2).to_u64()
+    while lo < hi {
+        let m = (lo + hi) / 2
+        let r = at + 4 + m * 6
+        if g < u16_at(b, r) { hi = m }
+        else if g > u16_at(b, r + 2) { lo = m + 1 }
+        else { return u16_at(b, r + 4) }
+    }
+    0
+}
+/// How much closer (below zero) or further apart two letters stand, in font units.
+pub fn Sfnt.kern(f: Sfnt, left: u32, right: u32) -> i32 {
+    for p in f.kerns {
+        let at = p.at
+        let .Some(c) = covered(f.bytes, at + u16_at(f.bytes, at + 2).to_u64(), left) else { continue }
+        if p.format == 1 {
+            let set = at + u16_at(f.bytes, at + 10 + c * 2).to_u64()
+            let lo: u64 = 0
+            let hi = u16_at(f.bytes, set).to_u64()
+            while lo < hi {
+                let m = (lo + hi) / 2
+                let v = u16_at(f.bytes, set + 2 + m * 4)
+                if v == right { return i16_at(f.bytes, set + 4 + m * 4) }
+                if v < right { lo = m + 1 } else { hi = m }
+            }
+        } else {
+            let a = class_of(f.bytes, at + u16_at(f.bytes, at + 8).to_u64(), left)
+            let b = class_of(f.bytes, at + u16_at(f.bytes, at + 10).to_u64(), right)
+            let n = u16_at(f.bytes, at + 14)
+            return i16_at(f.bytes, at + 16 + (a * n + b).to_u64() * 2)
+        }
+    }
+    0
+}
+/// Letters that are drawn as one: puts that one in their place.
+pub fn Sfnt.join(f: Sfnt, move g: Vec<u32>) -> Vec<u32> {
+    if f.ligas.is_empty() || g.len() < 2 { return g }
+    let out: Vec<u32> = Vec.with_capacity(g.len())
+    let i: u64 = 0
+    while i < g.len() {
+        let took: u64 = 0
+        for at in f.ligas {
+            let .Some(c) = covered(f.bytes, at + u16_at(f.bytes, at + 2).to_u64(), g[i]) else { continue }
+            let set = at + u16_at(f.bytes, at + 6 + c * 2).to_u64()
+            for l in 0..u16_at(f.bytes, set).to_u64() {
+                let one = set + u16_at(f.bytes, set + 2 + l * 2).to_u64()
+                let n = u16_at(f.bytes, one + 2).to_u64()
+                if n < 2 || i + n > g.len() { continue }
+                let same = true
+                for j in 1..n { if g[i + j] != u16_at(f.bytes, one + 2 + j * 2) { same = false } }
+                if same {
+                    out.push(u16_at(f.bytes, one))
+                    took = n
+                    break
+                }
+            }
+            if took > 0 { break }
+        }
+        if took == 0 {
+            out.push(g[i])
+            took = 1
+        }
+        i += took
+    }
+    out
+}
+/// 0: the font has no such letter.
+pub fn Sfnt.glyph_id(f: Sfnt, c: u32) -> u32 {
+    let at = f.cmap
+    if f.format == 12 {
+        let lo: u64 = 0
+        let hi = u32_at(f.bytes, at + 12).to_u64()
+        while lo < hi {
+            let m = (lo + hi) / 2
+            let r = at + 16 + m * 12
+            if c < u32_at(f.bytes, r) { hi = m }
+            else if c > u32_at(f.bytes, r + 4) { lo = m + 1 }
+            else { return u32_at(f.bytes, r + 8) + c - u32_at(f.bytes, r) }
+        }
+        return 0
+    }
+    if c > 0xffff { return 0 }
+    let n = u16_at(f.bytes, at + 6).to_u64() / 2
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if u16_at(f.bytes, at + 14 + m * 2) < c { lo = m + 1 } else { hi = m }
+    }
+    if lo >= n { return 0 }
+    let start = u16_at(f.bytes, at + 16 + n * 2 + lo * 2)
+    if c < start { return 0 }
+    let delta = u16_at(f.bytes, at + 16 + n * 4 + lo * 2)
+    let ranged = at + 16 + n * 6 + lo * 2
+    let off = u16_at(f.bytes, ranged)
+    if off == 0 { return (c + delta) & 0xffff }
+    let g = u16_at(f.bytes, ranged + off.to_u64() + (c - start).to_u64() * 2)
+    if g == 0 { 0 } else { (g + delta) & 0xffff }
+}
+/// In font units.
+pub fn Sfnt.advance(f: Sfnt, g: u32) -> u32 {
+    let i = if g < f.metrics { g } else { f.metrics - 1 }
+    u16_at(f.bytes, f.hmtx + i.to_u64() * 4)
+}
+
+@derive(Copy)
+pub struct P { x: i32, y: i32, on: bool }
+
+/// Shapes as lines and curves. `k` 0: start at `a`; 1: line to `a`; 2: curve by `a` to `b`; 3: curve by `a` and `b` to `c`.
+@derive(Copy)
+pub struct Step { pub k: u8, pub a: u64 }
+pub struct Shape { pub x: Vec<f32>, pub y: Vec<f32>, pub steps: Vec<u8> }
+
+priv fn scaled(v: i32, scale: i64) -> i32 {
+    let p = v.to_i64() * scale
+    ((p + 0x8000 - (if p < 0 { 1 } else { 0 })) >> 16).to_i32()
+}
+priv fn points(f: Sfnt, g: u32, scale: i64, deep: u32, mut out: Vec<P>, mut ends: Vec<u64>) {
+    if f.glyf == 0 || g >= f.glyphs || deep > 6 { return }
+    let i = g.to_u64()
+    let from: u64 = if f.long_loca { u32_at(f.bytes, f.loca + i * 4).to_u64() } else { u16_at(f.bytes, f.loca + i * 2).to_u64() * 2 }
+    let to: u64 = if f.long_loca { u32_at(f.bytes, f.loca + i * 4 + 4).to_u64() } else { u16_at(f.bytes, f.loca + i * 2 + 2).to_u64() * 2 }
+    if to <= from { return }
+    let at = f.glyf + from
+    let n = i16_at(f.bytes, at)
+    let p = at + 10
+    if n >= 0 {
+        let base = out.len()
+        let count: u64 = 0
+        for _ in 0..n.to_u64() {
+            count = u16_at(f.bytes, p).to_u64() + 1
+            ends.push(base + count)
+            p += 2
+        }
+        p += 2 + u16_at(f.bytes, p).to_u64()
+        let flags: Vec<u8> = Vec.with_capacity(count)
+        while flags.len() < count {
+            if p >= f.bytes.len() { return }
+            let fl = f.bytes[p]
+            p += 1
+            flags.push(fl)
+            if fl & 8 != 0 {
+                if p >= f.bytes.len() { return }
+                let again = f.bytes[p]
+                p += 1
+                for _ in 0..again { if flags.len() < count { flags.push(fl) } }
+            }
+        }
+        let xs: Vec<i32> = Vec.with_capacity(count)
+        let v: i32 = 0
+        for fl in flags {
+            if fl & 2 != 0 {
+                let d = (u16_at(f.bytes, p) >> 8).to_i32()
+                v += if fl & 16 != 0 { d } else { -d }
+                p += 1
+            } else if fl & 16 == 0 {
+                v += i16_at(f.bytes, p)
+                p += 2
+            }
+            xs.push(v)
+        }
+        v = 0
+        for j in 0..count {
+            let fl = flags[j]
+            if fl & 4 != 0 {
+                let d = if p < f.bytes.len() { f.bytes[p].to_i32() } else { 0 }
+                v += if fl & 32 != 0 { d } else { -d }
+                p += 1
+            } else if fl & 32 == 0 {
+                v += i16_at(f.bytes, p)
+                p += 2
+            }
+            out.push(P { x: scaled(xs[j], scale), y: scaled(v, scale), on: fl & 1 != 0 })
+        }
+        return
+    }
+    loop {
+        let fl = u16_at(f.bytes, p)
+        let part = u16_at(f.bytes, p + 2)
+        p += 4
+        let dx: i32 = 0
+        let dy: i32 = 0
+        if fl & 1 != 0 {
+            dx = i16_at(f.bytes, p)
+            dy = i16_at(f.bytes, p + 2)
+            p += 4
+        } else {
+            let w = u16_at(f.bytes, p).to_i32()
+            dx = w / 256
+            dy = w % 256
+            if dx > 127 { dx -= 256 }
+            if dy > 127 { dy -= 256 }
+            p += 2
+        }
+        let a: i64 = 16384
+        let b: i64 = 0
+        let c: i64 = 0
+        let d: i64 = 16384
+        if fl & 8 != 0 {
+            a = i16_at(f.bytes, p).to_i64()
+            d = a
+            p += 2
+        } else if fl & 64 != 0 {
+            a = i16_at(f.bytes, p).to_i64()
+            d = i16_at(f.bytes, p + 2).to_i64()
+            p += 4
+        } else if fl & 128 != 0 {
+            a = i16_at(f.bytes, p).to_i64()
+            b = i16_at(f.bytes, p + 2).to_i64()
+            c = i16_at(f.bytes, p + 4).to_i64()
+            d = i16_at(f.bytes, p + 6).to_i64()
+            p += 8
+        }
+        let first = out.len()
+        points(f, part, scale, deep + 1, mut out, mut ends)
+        let turned = a != 16384 || b != 0 || c != 0 || d != 16384
+        let ox: i32 = 0
+        let oy: i32 = 0
+        if fl & 2 != 0 {
+            ox = scaled(dx, scale)
+            oy = scaled(dy, scale)
+        }
+        for j in first..out.len() {
+            let q = out[j]
+            if turned {
+                let x = q.x.to_i64()
+                let y = q.y.to_i64()
+                q.x = ((x * a + y * c + 8192) >> 14).to_i32()
+                q.y = ((x * b + y * d + 8192) >> 14).to_i32()
+            }
+            q.x += ox
+            q.y += oy
+            out[j] = q
+        }
+        if fl & 32 == 0 { break }
+    }
+}
+fn Shape.put(mut s: Shape, x: i32, y: i32) {
+    s.x.push(x.to_f32() / 64.0)
+    s.y.push(y.to_f32() / 64.0)
+}
+/// The outline of a glyph at a size in pixels, up is more. Counted in 64ths of a pixel, as FreeType does.
+pub fn Sfnt.outline(f: Sfnt, g: u32, size: f32) -> Shape {
+    if f.cff is .Some(c) { return c.outline(f.bytes, g, size / f.upem.to_f32()) }
+    let upem = f.upem.to_i64()
+    let scale = (((size * 64.0).to_i64() << 16) + upem / 2) / upem
+    let p: Vec<P> = []
+    let ends: Vec<u64> = []
+    points(f, g, scale, 0, mut p, mut ends)
+    let s = Shape { x: [], y: [], steps: [] }
+    let from: u64 = 0
+    for end in ends {
+        let to = if end < p.len() { end } else { p.len() }
+        if to > from + 1 {
+            let n = to - from
+            let start = p[from]
+            let i: u64 = 1
+            let left = n - 1
+            if !start.on {
+                let last = p[to - 1]
+                if last.on {
+                    start = last
+                    i = 0
+                } else {
+                    start = P { x: (start.x + last.x) / 2, y: (start.y + last.y) / 2, on: true }
+                    i = 0
+                    left = n
+                }
+            }
+            s.put(start.x, start.y)
+            s.steps.push(0)
+            let by: Option<P> = .None
+            while left > 0 {
+                let q = p[from + i]
+                i += 1
+                left -= 1
+                if by is .Some(c) {
+                    s.put(c.x, c.y)
+                    if q.on {
+                        s.put(q.x, q.y)
+                        by = .None
+                    } else {
+                        s.put((c.x + q.x) / 2, (c.y + q.y) / 2)
+                        by = .Some(q)
+                    }
+                    s.steps.push(2)
+                } else if q.on {
+                    s.put(q.x, q.y)
+                    s.steps.push(1)
+                } else { by = .Some(q) }
+            }
+            if by is .Some(c) {
+                s.put(c.x, c.y)
+                s.put(start.x, start.y)
+                s.steps.push(2)
+            }
+        }
+        from = to
+    }
+    s
+}

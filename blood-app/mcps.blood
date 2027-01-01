@@ -1,0 +1,528 @@
+//! MCP servers of the user's own, set once and given to every agent. Their keys stay in one file that only the user can
+//! read: agents get the name of a server and start it through us, so no key is in an argument.
+namespace terminalvibe
+
+pub struct Mcps { pub own: Vec<Json>, pub found: Vec<Json>, pub edit: str, pub no: str }
+pub fn Mcps.new() -> Mcps { Mcps { own: [], found: [], edit: "", no: "" } }
+fn ours(home: str) -> Vec<Json> needs { std.sys.Fs } {
+    let out: Vec<Json> = []
+    let t = std.sys.Fs.read_text("${home}/mcp-servers.json") catch { _ => return out }
+    for s in Json.parse(t).of("servers").items() { if mcp_name(s.text("name")) { out.push(s.clone()) } }
+    out
+}
+fn put_ours(home: str, l: Vec<Json>) -> str needs { std.sys.Fs } {
+    let o = Obj.new()
+    o.set("servers", .List(l.clone()))
+    let to = "${home}/mcp-servers.json"
+    if !private_text("${to}.tmp", Json.Map(o).write()) { return "Could not write mcp-servers.json" }
+    std.sys.Fs.rename("${to}.tmp", to) catch { _ => return "Could not write mcp-servers.json" }
+    ""
+}
+fn mcp_name(n: str) -> bool {
+    if n == "" || n.len() > 64 || n == "terminalvibe" { return false }
+    for c in std.text.chars(n) { let u: u32 = c; if !wordy(u, "-_") || u > 127 { return false } }
+    true
+}
+fn why_name(n: str) -> str { if n == "" { "Give it a name" } else if n == "terminalvibe" { "This name is taken by TerminalVibe's own tools" } else { "A name has only letters, digits, - and _" } }
+/// Put these in, each in the place of the one with its name or, for a single one, of the one that was edited.
+fn put_in(home: str, new: Vec<Json>, was: str) -> str needs { std.sys.Fs } {
+    let l = ours(home)
+    if new.len() == 1 && new[0].text("name") != was { for s in l { if s.text("name") == new[0].text("name") { return "There is already a server named ${s.text("name")}" } } }
+    for n0 in new {
+        let n = n0.clone()
+        let old: Option<u64> = .None
+        for i in 0..l.len() { if was != "" && l[i].text("name") == was { old = .Some(i) } }
+        if old is .None { for i in 0..l.len() { if l[i].text("name") == n.text("name") { old = .Some(i) } } }
+        if old is .Some(i) {
+            n.set("enabled", .Bool(is_on(l[i])))
+            l[i] = n
+        } else {
+            n.set("enabled", .Bool(true))
+            l.push(n)
+        }
+    }
+    put_ours(home, l)
+}
+fn is_on(s: Json) -> bool { if s.of("enabled") is .Bool(b) { b } else { true } }
+
+// ── What is typed or pasted ──
+pub fn cut_args(t: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    let quote: u32 = 0
+    for c in std.text.chars(t) {
+        let u: u32 = c
+        if quote != 0 { if u == quote { quote = 0 } else { cur.push_scalar(c) } } else if u == 34 || u == 39 { quote = u } else if u == 32 || u == 9 {
+            if cur != "" { out.push(cur.clone()) }
+            cur = ""
+        } else { cur.push_scalar(c) }
+    }
+    if cur != "" { out.push(cur) }
+    out
+}
+fn pairs_in(v: Json) -> Obj {
+    let o = Obj.new()
+    let m = v.obj()
+    for i in 0..m.keys.len() { match m.values[i] {
+        .Str(s) => o.set(m.keys[i], js(s)),
+        .Num(s) => o.set(m.keys[i], js(s)),
+        .Bool(b) => o.set(m.keys[i], js(if b { "true" } else { "false" })),
+        _ => {}
+    } }
+    o
+}
+fn either(v: Json, a: str, b: str) -> Json { if v.of(a) is .Map(_) { v.of(a) } else { v.of(b) } }
+/// From the way agents' own files write it.
+fn as_written(name: str, v: Json) -> Option<Json> {
+    if !mcp_name(name) { return .None }
+    let o = Obj.new()
+    o.set("name", js(name))
+    for k in ["url", "serverUrl", "httpUrl"] { if v.of(k) is .Str(u) {
+        o.set("url", js(u))
+        let h = pairs_in(either(v, "headers", "http_headers"))
+        if h.keys.len() > 0 { o.set("headers", .Map(h)) }
+        if v.text("type") == "sse" { o.set("sse", .Bool(true)) }
+        return .Some(.Map(o))
+    } }
+    let words: Vec<Json> = []
+    match v.of("command") {
+        .Str(c) => {
+            words.push(js(c))
+            for x in v.of("args").items() { if x is .Str(_) { words.push(x.clone()) } }
+        }
+        .List(l) => for x in l { if x is .Str(_) { words.push(x.clone()) } },
+        _ => {}
+    }
+    if words.len() == 0 || words[0].words().trim() == "" { return .None }
+    o.set("command", words.remove(0) catch { _ => return .None })
+    o.set("args", .List(words))
+    let e = pairs_in(either(v, "env", "environment"))
+    if e.keys.len() > 0 { o.set("env", .Map(e)) }
+    .Some(.Map(o))
+}
+/// A name, a command or an address, and its variables or headers. A piece of JSON from a server's page may stand in the
+/// place of the command.
+fn mcp_typed(name0: str, what0: str, vars: str) -> Result<Vec<Json>, str> {
+    let name = name0.trim().clone()
+    let what = what0.trim().clone()
+    if what.starts_with("{") || what.starts_with("\"") {
+        let v = Json.parse(what)
+        if v is .Map(_) {} else { v = Json.parse("{${what}}") }
+        if v is .Map(_) {} else { return .Err("This JSON can't be read") }
+        for k in ["mcpServers", "servers", "mcp"] { if v.of(k) is .Map(_) {
+            v = v.of(k)
+            break
+        } }
+        if as_written("x", v) is .Some(_) { return if as_written(name, v) is .Some(s) { .Ok([s]) } else { .Err(why_name(name)) } }
+        let m = v.obj()
+        let l: Vec<Json> = []
+        for i in 0..m.keys.len() {
+            let n = ""
+            for c in std.text.chars(m.keys[i]) { let u: u32 = c; if u < 128 && wordy(u, "-") { n.push_scalar(c) } else { n.push("_") } }
+            if as_written(n, m.values[i]) is .Some(s) { l.push(s) }
+        }
+        return if l.len() == 0 { .Err("There is no server in this JSON") } else { .Ok(l) }
+    }
+    if !mcp_name(name) { return .Err(why_name(name)) }
+    if what == "" { return .Err("Give the command that starts it, or its address") }
+    let o = Obj.new()
+    o.set("name", js(name))
+    let m = Obj.new()
+    if what.starts_with("http://") || what.starts_with("https://") {
+        let rest = what[if what.starts_with("https") { 8 } else { 7 }..what.len()].clone()
+        if rest == "" || rest.starts_with("/") || rest.starts_with(":") || std.text.contains(rest, " ") { return .Err("This address can't be read") }
+        o.set("url", js(what))
+        for l in std.text.split(vars, ";") { if l.trim() != "" {
+            let at = std.text.find(l, ":") ?? return .Err("Write headers as Name: value, with ; between them")
+            m.set(l[0..at].trim(), js(l[at + 1..l.len()].trim()))
+        } }
+        if m.keys.len() > 0 { o.set("headers", .Map(m)) }
+    } else {
+        let l = cut_args(what)
+        o.set("command", js(if l.len() > 0 { l[0] } else { "" }))
+        let args: Vec<Json> = []
+        for i in 1..l.len() { args.push(js(l[i])) }
+        o.set("args", .List(args))
+        for x in cut_args(vars) {
+            let at = std.text.find(x, "=") ?? return .Err("Write variables as NAME=value, with spaces between them")
+            m.set(x[0..at].trim(), js(x[at + 1..x.len()].clone()))
+        }
+        if m.keys.len() > 0 { o.set("env", .Map(m)) }
+    }
+    .Ok([.Map(o)])
+}
+fn in_quotes(t: str) -> str {
+    if t != "" && !std.text.contains(t, " ") && !std.text.contains(t, "\t") && !std.text.contains(t, "'") && !std.text.contains(t, "\"") { return t.clone() }
+    let q = if std.text.contains(t, "\"") { "'" } else { "\"" }
+    "${q}${t}${q}"
+}
+/// Its command or address, and its variables or headers, as they are typed.
+fn as_typed(s: Json) -> (str, str) {
+    let out = ""
+    let web = s.of("url") is .Str(_)
+    let m = s.of(if web { "headers" } else { "env" }).obj()
+    for i in 0..m.keys.len() {
+        if i > 0 { out.push(if web { "; " } else { " " }) }
+        out.push(if web { "${m.keys[i]}: ${m.values[i].words()}" } else { in_quotes("${m.keys[i]}=${m.values[i].words()}") })
+    }
+    if web { return (s.text("url"), out) }
+    let c = in_quotes(s.text("command"))
+    for x in s.of("args").items() { c.push(" ${in_quotes(x.words())}") }
+    (c, out)
+}
+
+// ── Those the agents have themselves ──
+/// The servers in Codex' settings: as much TOML as they need.
+fn in_codex(t: str) -> Obj {
+    let out = Obj.new()
+    let name = ""
+    let sub = ""
+    let held_ = ""
+    for l0 in std.text.split(t, "\n") {
+        let l = l0.trim().clone()
+        if l == "" || l.starts_with("#") { continue }
+        if held_ == "" && l.starts_with("[") && !l.starts_with("[[") {
+            name = ""
+            sub = ""
+            let end = std.text.find(l, "]") ?? continue
+            let h = l[1..end].trim().clone()
+            if !h.starts_with("mcp_servers.") { continue }
+            let r = h[12..h.len()].clone()
+            let parts = std.text.split(r, if r.starts_with("\"") { "\"" } else { "." })
+            if r.starts_with("\"") && parts.len() > 2 {
+                name = parts[1].clone()
+                if parts[2].starts_with(".") { sub = parts[2][1..parts[2].len()].clone() }
+            } else {
+                name = parts[0].clone()
+                if parts.len() > 1 { sub = parts[1].clone() }
+            }
+            continue
+        }
+        if name == "" { continue }
+        held_.push(l)
+        let eq = std.text.find(held_, "=") ?? {
+            held_ = ""
+            continue
+        }
+        let v = held_[eq + 1..held_.len()].trim().clone()
+        if v.starts_with("[") && !v.ends_with("]") { continue }
+        let key = std.text.replace(held_[0..eq].trim(), "\"", "")
+        held_ = ""
+        let s = out.get(name).obj()
+        if sub == "" { s.set(key, of_toml(v)) } else {
+            let o = s.get(sub).obj()
+            o.set(key, of_toml(v))
+            s.set(sub, .Map(o))
+        }
+        out.set(name, .Map(s))
+    }
+    out
+}
+fn of_toml(v: str) -> Json {
+    if v.starts_with("'") && v.ends_with("'") && v.len() > 1 { return js(v[1..v.len() - 1].clone()) }
+    if v.starts_with("{") && v.ends_with("}") {
+        let o = Obj.new()
+        for p in std.text.split(v[1..v.len() - 1].clone(), ",") {
+            let at = std.text.find(p, "=") ?? continue
+            o.set(std.text.replace(std.text.replace(p[0..at].trim(), "\"", ""), "'", ""), of_toml(p[at + 1..p.len()].trim()))
+        }
+        return .Map(o)
+    }
+    let t = v.clone()
+    if t.starts_with("[") && t.ends_with("]") {
+        t = t[0..t.len() - 1].trim().clone()
+        if t.ends_with(",") { t = t[0..t.len() - 1].clone() }
+        t.push("]")
+    }
+    let j = Json.parse(t)
+    if j is .Null { Json.parse(std.text.replace(t, "'", "\"")) } else { j }
+}
+fn theirs(have: Vec<Json>) -> Vec<Json> needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let out: Vec<Json> = []
+    let claude = if std.sys.Env.var_non_empty("CLAUDE_CONFIG_DIR") is .Some(d) { "${d}/.claude.json" } else { "${home}/.claude.json" }
+    let codex = if std.sys.Env.var_non_empty("CODEX_HOME") is .Some(d) { "${d}/config.toml" } else { "${home}/.codex/config.toml" }
+    let a = Json.parse(std.sys.Fs.read_text(claude) catch { _ => "" }).of("mcpServers").obj()
+    let b = in_codex(std.sys.Fs.read_text(codex) catch { _ => "" })
+    for m in [("Claude Code", a), ("Codex", b)] { for i in 0..m.1.keys.len() {
+        let s = as_written(m.1.keys[i], m.1.values[i]) ?? continue
+        let known = false
+        for h in have { if h.text("name") == m.1.keys[i] { known = true } }
+        for h in out { if h.text("name") == m.1.keys[i] { known = true } }
+        if known { continue }
+        s.set("from", js(m.0))
+        out.push(s)
+    } }
+    out
+}
+
+// ── Starting one ──
+/// What an agent starts: the server of this name, in our place.
+pub fn run_mcp(name: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.ProcSys, std.sys.Stdio } {
+    let home = std.sys.Env.var("HOME") ?? "/"
+    for s in ours(std.sys.Env.var_non_empty("TERMINALVIBE_DIR") ?? "${home}/.terminalvibe") { if s.text("name") == name && s.of("command") is .Str(c0) {
+        let c = if c0.starts_with("~/") { "${home}/${c0[2..c0.len()]}" } else { c0.clone() }
+        let path = ""
+        if std.text.contains(c, "/") { path = c.clone() } else { for d in std.text.split(std.sys.Env.var("PATH") ?? "/usr/bin:/bin", ":") { if path == "" && d != "" && (std.sys.Fs.exists("${d}/${c}") ?? false) { path = "${d}/${c}" } } }
+        if path == "" || !(std.sys.Fs.exists(path) ?? false) {
+            std.sys.Stdio.eprintln("${c} was not found on this computer")
+            return 127
+        }
+        let argv: Vec<str> = [c.clone()]
+        for x in s.of("args").items() { argv.push(x.words()) }
+        let m = s.of("env").obj()
+        let all: Vec<(str, str)> = []
+        for x in std.sys.Env.vars() { if !m.has(x.0) { all.push(x.clone()) } }
+        for i in 0..m.keys.len() { all.push((m.keys[i].clone(), m.values[i].words())) }
+        let env = std.sys.EnvMap.from(all) catch { _ => std.sys.Env.snapshot() }
+        std.sys.exec_replace(path, argv, env) catch { e => std.sys.Stdio.eprintln("${c} can't be started") }
+        return 126
+    } }
+    std.sys.Stdio.eprintln("There is no MCP server named ${name} in TerminalVibe's settings")
+    1
+}
+const HELLO_MCP: str = "a='{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"terminalvibe\",\"version\":\"0.1.0\"}}}'; b='{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}'; c='{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}'; trap '' PIPE; d=$$(mktemp -d) || exit; whole() { [ -s \"$$1\" ] && [ -z \"$$(tail -c1 \"$$1\")\" ]; }; "
+const TRY_LOCAL: str = "mkfifo \"$$d/i\"; : >\"$$d/o\"; setsid \"$$1\" mcp-run \"$$2\" <\"$$d/i\" >\"$$d/o\" 2>\"$$d/e\" & p=$$!; exec 3>\"$$d/i\"; s=ok; n=0; hear() { while ! { whole \"$$d/o\" && grep -q \"\\\"id\\\" *: *$$1 *[,}]\" \"$$d/o\"; }; do kill -0 $$p 2>/dev/null || { sleep 0.1; grep -q \"\\\"id\\\" *: *$$1 *[,}]\" \"$$d/o\" && return 0; s=ended; return 1; }; n=$$((n+1)); [ $$n -gt 600 ] && { s=late; return 1; }; sleep 0.1; done; }; printf '%s\\n' \"$$a\" >&3; hear 1 && { printf '%s\\n%s\\n' \"$$b\" \"$$c\" >&3; hear 2; }; exec 3>&-; echo $$s; head -c 2000000 \"$$d/o\"; printf '\\n\\001'; tail -c 4000 \"$$d/e\"; sleep 0.3; kill -- -$$p 2>/dev/null; sleep 0.2; kill -9 -- -$$p 2>/dev/null; rm -rf \"$$d\""
+/// The address and the headers are in a file that only the user can read.
+const TRY_WEB: str = "command -v curl >/dev/null || { echo 'curl is not installed'; rm -rf \"$$d\" \"$$1\"; exit; }; s=; for m in \"$$a\" \"$$b\" \"$$c\"; do : >\"$$d/b\"; : >\"$$d/h\"; curl -sS -N -m 20 -K \"$$1\" -D \"$$d/h\" -o \"$$d/b\" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -H 'MCP-Protocol-Version: 2025-06-18' $${s:+-H} $${s:+\"Mcp-Session-Id: $$s\"} --data-raw \"$$m\" 2>\"$$d/e\" & p=$$!; while kill -0 $$p 2>/dev/null; do grep -q '^data:.*\"id\" *: *[12] *[,}]' \"$$d/b\" && whole \"$$d/b\" && kill $$p; sleep 0.05; done; wait $$p; r=$$?; t=$$(tr -d '\\r' <\"$$d/h\" | sed -n 's/^[Mm][Cc][Pp]-[Ss]ession-[Ii]d: *//p' | tail -1); [ -n \"$$t\" ] && s=$$t; echo \"$$r $$(sed -n 's/^HTTP[^ ]* \\([0-9]*\\).*/\\1/p' \"$$d/h\" | tail -1)\"; head -c 2000000 \"$$d/b\"; echo; head -c 300 \"$$d/e\"; printf '\\001'; [ -s \"$$d/h\" ] || break; done; rm -rf \"$$d\" \"$$1\""
+fn App.mcp_says(mut a: App, name: str, move v: Json) {
+    let key = "mcp:${name}"
+    a.sets.tests.retain({ x => x.0 != key })
+    a.sets.tests.push((key, v))
+    a.all = true
+}
+fn App.mcp_try(mut a: App, name: str) needs { std.sys.Process, std.sys.Fs } {
+    let o = Obj.new()
+    o.set("testing", .Bool(true))
+    a.mcp_says(name, .Map(o))
+    for s in a.sets.mcp.own.clone() { if s.text("name") == name {
+        if s.of("url") is .Str(u) {
+            let t = "url = ${js(u).write()}\n"
+            let h = s.of("headers").obj()
+            for i in 0..h.keys.len() { t.push("header = ${js(std.text.replace(std.text.replace("${h.keys[i]}: ${h.values[i].words()}", "\n", " "), "\r", " ")).write()}\n") }
+            let f = "${a.home}/mcp-try-${a.now}"
+            if private_text(f, t) { a.errand("mcp-web", name, "${HELLO_MCP}${TRY_WEB}", [f]) }
+        } else { a.errand("mcp-test", name, "${HELLO_MCP}${TRY_LOCAL}", [std.sys.Fs.read_link("/proc/self/exe") catch { _ => "terminalvibe" }, name.clone()]) }
+    } }
+}
+fn answer(t: str, id: f64) -> Json {
+    for l0 in std.text.split(t, "\n") {
+        let l = l0.trim().clone()
+        if l.starts_with("data:") { l = l[5..l.len()].trim().clone() }
+        if !l.starts_with("{") { continue }
+        let v = Json.parse(l)
+        if v.num("id", -1.0) == id && v.text("method") == "" { return v }
+    }
+    .Null
+}
+/// What it said, as `ok` and `tools`, or a message.
+fn told_by(first: Json, second: Json, no: str) -> Json {
+    let o = Obj.new()
+    let message = no.clone()
+    let l: Vec<Json> = []
+    if first is .Map(_) {
+        message = first.of("error").text("message")
+        let caps = first.of("result").of("capabilities")
+        if message == "" && caps is .Null { message = "This is not an MCP server" }
+        if message == "" && !(caps.of("tools") is .Null) {
+            if second is .Map(_) {
+                message = second.of("error").text("message")
+                l = second.of("result").of("tools").items()
+            } else { message = no.clone() }
+        }
+    }
+    o.set("ok", .Bool(message == ""))
+    o.set("tools", .List(l))
+    let short = ""
+    let n: u64 = 0
+    for c in std.text.chars(std.text.split(message, "\n")[0]) { if n < 200 { short.push_scalar(c) }; n += 1 }
+    o.set("message", js(short))
+    .Map(o)
+}
+pub fn App.mcp_tried(mut a: App, what: str, name: str, t: str) {
+    let p = std.text.split(t, "\x01")
+    if what == "mcp-test" {
+        let s = std.text.split(p[0], "\n")[0].clone()
+        let no = if s == "late" { "No answer within a minute" } else { "It ended at once" }
+        if s == "ended" && p.len() > 1 { for l in std.text.split(p[1], "\n") { if l.trim() != "" { no = if l.trim().ends_with(" was not found on this computer") { l.trim().clone() } else { "It ended: ${l.trim()}" } } } }
+        a.mcp_says(name, told_by(answer(p[0], 1.0), answer(p[0], 2.0), no))
+        return
+    }
+    let seen: Vec<Json> = []
+    for i in 0..p.len() {
+        if p[i].trim() == "" { continue }
+        let l = std.text.split(p[i], "\n")
+        let head = std.text.split(l[0], " ")
+        let code = if head.len() > 1 { head[1].clone() } else { "" }
+        let no = ""
+        if code == "" {
+            let last = l[0].clone()
+            for x in l { if x.trim() != "" { last = x.trim().clone() } }
+            if last.starts_with("curl: (") { last = last[(std.text.find(last, ")") ?? 0) + 1..last.len()].trim().clone() }
+            no = if head[0] == "7" { "Nothing answers at this address" } else if head[0] == "28" { "No answer in 20s" } else { last }
+        } else if code == "401" || code == "403" { no = "It asks for a sign-in: add its key as a header" } else if code == "404" || code == "405" { no = "No MCP server answers at this address (${code})" } else if !code.starts_with("2") { no = "It answered with an error (${code})" }
+        if no != "" {
+            a.mcp_says(name, told_by(.Null, .Null, no))
+            return
+        }
+        seen.push(answer(p[i], if i == 0 { 1.0 } else { 2.0 }))
+    }
+    a.mcp_says(name, if seen.len() == 0 || seen[0] is .Null { told_by(.Null, .Null, "This is not an MCP server") } else { told_by(seen[0], if seen.len() > 2 { seen[2].clone() } else { .Null }, "It gave no answer") })
+}
+
+// ── On the page ──
+pub fn App.mcp_look(mut a: App) needs { std.sys.Fs, std.sys.Env } {
+    a.sets.mcp.own = ours(a.home)
+    a.sets.mcp.found = theirs(a.sets.mcp.own)
+}
+fn Sets.mcp_form(mut s: Sets, was: str, name: str, what: str, vars: str) {
+    s.mcp.edit = was.clone()
+    s.mcp.no = ""
+    for f in [("mcpName", name.clone()), ("mcpWhat", what.clone()), ("mcpVars", vars.clone())] { s.fill(f.0, f.1) }
+}
+pub fn App.mcp_chore(mut a: App, what: str, v: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match what {
+        "mcp-flip" => {
+            let l = ours(a.home)
+            for i in 0..l.len() { if l[i].text("name") == v {
+                let s = l[i].clone()
+                s.set("enabled", .Bool(!is_on(s)))
+                l[i] = s
+            } }
+            a.sets.mcp.no = put_ours(a.home, l)
+        }
+        "mcp-test" => a.mcp_try(v),
+        "mcp-del" => {
+            if a.sets.mcp.edit == v { a.sets.mcp_form("", "", "", "") }
+            let l = ours(a.home)
+            l.retain({ s => s.text("name") != v })
+            a.sets.mcp.no = put_ours(a.home, l)
+        }
+        "mcp-take" => for s0 in a.sets.mcp.found.clone() { if s0.text("name") == v {
+            let o = s0.obj()
+            o.drop("from")
+            a.sets.mcp.no = put_in(a.home, [.Map(o)], "")
+            if a.sets.mcp.no == "" {
+                a.mcp_look()
+                a.mcp_try(v)
+            }
+        } },
+        "mcp-save" => match mcp_typed(a.sets.field("mcpName"), a.sets.field("mcpWhat"), a.sets.field("mcpVars")) {
+            .Err(e) => a.sets.mcp.no = e,
+            .Ok(l) => {
+                let e = put_in(a.home, l, a.sets.mcp.edit)
+                a.sets.mcp.no = e.clone()
+                a.mcp_look()
+                if e == "" {
+                    a.sets.mcp_form("", "", "", "")
+                    for s in l { a.mcp_try(s.text("name")) }
+                }
+            }
+        },
+        _ => {}
+    }
+    a.mcp_look()
+}
+pub fn Sets.mcp_edit(mut s: Sets, v: str) {
+    for x in s.mcp.own.clone() { if x.text("name") == v {
+        let (what, vars) = as_typed(x)
+        s.mcp_form(v, v, what, vars)
+        s.on = "mcpWhat"
+    } }
+}
+pub fn Sets.mcp_shut(mut s: Sets) { s.mcp_form("", "", "", "") }
+pub fn Sets.mcps(mut s: Sets, mut cv: Canvas, p: Ink, x: i32, y: i32, w: i32) -> i32 {
+    let k = p.k
+    let t = p.t
+    let at = y
+    let one = p.l.one()
+    for v in s.mcp.own.clone() {
+        let name = v.text("name")
+        let r = rect(x, at, w, p.z(57.0))
+        let on = is_on(v)
+        let web = v.of("url") is .Str(_)
+        if s.mcp.edit == name { cv.shade(r, t.accent, 0.08) }
+        cv.fill(rect(r.x, r.y + r.h - one, r.w, one), t.line)
+        cv.icon(x.to_f32() + 24.0 * k, at.to_f32() + 28.0 * k, icon(if web { "globe" } else { "terminal-window" }), 16.0 * k, t.muted, false)
+        let right = x + w - p.z(16.0)
+        let sw = rect(right - p.z(30.0), at + p.z(19.0), p.z(30.0), p.z(18.0))
+        let _ = s.can(cv, p, sw, .Do("mcp-flip", name.clone()))
+        p.l.switch(mut cv, sw.x, sw.y, if on { 1.0 } else { 0.0 }, 0.0, p.l.well())
+        right -= p.z(48.0)
+        for b in [("mcp-del", "trash"), ("mcp-edit", "pencil-simple"), ("mcp-test", "arrows-clockwise")] {
+            s.small(mut cv, p, rect(right - p.z(28.0), at + p.z(14.0), p.z(28.0), p.z(28.0)), b.1, b.0 == "mcp-del", .Do(b.0.clone(), name.clone()))
+            right -= p.z(34.0)
+        }
+        for v in s.tests { if v.0 == "mcp:${name}" {
+            let n = v.1.of("tools").items().len()
+            let busy = v.1.yes("testing")
+            let good = v.1.yes("ok")
+            let l = if busy { "Starting it…" } else if good { "${n} tool${if n == 1 { "" } else { "s" }}" } else { v.1.text("message") }
+            let c = if busy { t.muted } else if good { 0x4fc6a0 } else { t.error }
+            let lw = lo(cv.width(l, REGULAR, 11.5 * k), p.z(250.0))
+            let lx = right - lw - p.z(4.0)
+            cv.fit(lx, at + p.z(32.2), lw + 1, l, REGULAR, 11.5 * k, c)
+            cv.icon(lx.to_f32() - 12.0 * k, at.to_f32() + 28.0 * k, icon(if busy { "circle-notch" } else if good { "check-circle" } else { "warning-circle" }), 13.0 * k, c, false)
+            let _ = s.can(cv, p, rect(lx, at + p.z(16.0), lw, p.z(24.0)), .Do("mcp-said", name.clone()))
+            right = lx - p.z(24.0)
+            break
+        } }
+        let (more, _) = as_typed(v)
+        let n = v.of(if web { "headers" } else { "env" }).obj().keys.len()
+        if n > 0 { more.push("  ·  ${n} ${if web { "header" } else { "variable" }}${if n == 1 { "" } else { "s" }}") }
+        cv.fit(x + p.z(42.0), at + p.z(24.4), right - x - p.z(50.0), name, MEDIUM, 12.5 * k, if on { t.fg } else { t.muted })
+        cv.fit(x + p.z(42.0), at + p.z(42.6), right - x - p.z(50.0), more, REGULAR, 11.5 * k, t.dim)
+        at += r.h
+    }
+    let edit = s.mcp.edit != ""
+    let l = x + p.z(16.0)
+    let r = x + w - p.z(16.0)
+    at += p.z(14.0)
+    let n = lo(p.z(170.0), (r - l) / 3)
+    s.input(mut cv, p, rect(l, at, n, p.z(34.0)), "mcpName", "Name, e.g. github", false)
+    s.input_mono(mut cv, p, rect(l + n + p.z(8.0), at, r - l - n - p.z(8.0), p.z(34.0)), "mcpWhat", "npx -y @some/server, https://example.com/mcp, or JSON", false)
+    at += p.z(42.0)
+    let web = s.field("mcpWhat").trim().starts_with("http")
+    let right = s.button(mut cv, p, r, at + p.z(3.0), if edit { "Save" } else { "Add server" }, "", .Do("mcp-save", "")) - p.z(8.0)
+    if edit { right = s.button(mut cv, p, right, at, "Cancel", "", .Do("mcp-shut", "")) - p.z(8.0) }
+    s.input_mono(mut cv, p, rect(l, at, right - l, p.z(34.0)), "mcpVars", if web { "Headers, e.g. Authorization: Bearer …" } else { "Variables, e.g. API_KEY=…" }, s.on != "mcpVars")
+    at += p.z(34.0)
+    if s.mcp.no != "" {
+        cv.fit(l, at + p.z(18.0), r - l, s.mcp.no, REGULAR, 12.0 * k, t.error)
+        at += p.z(20.0)
+    }
+    cv.fit(l, at + p.z(20.4), r - l, "JSON from a server's page can be pasted whole into the second field. Chats get changes when their agent starts again.", REGULAR, 11.5 * k, t.dim)
+    at + p.z(36.0) - y
+}
+pub fn Sets.mcps_found(mut s: Sets, mut cv: Canvas, p: Ink, x: i32, y: i32, w: i32) -> i32 {
+    let k = p.k
+    let t = p.t
+    let at = y
+    let l = s.mcp.found.clone()
+    for i in 0..l.len() {
+        if i + 1 < l.len() { cv.fill(rect(x, at + p.z(56.0), w, p.l.one()), t.line) }
+        cv.icon(x.to_f32() + 24.0 * k, at.to_f32() + 28.0 * k, icon(if l[i].of("url") is .Str(_) { "globe" } else { "terminal-window" }), 16.0 * k, t.muted, false)
+        let right = s.button(mut cv, p, x + w - p.z(16.0), at + p.z(11.0), "Give to all", "", .Do("mcp-take", l[i].text("name")))
+        cv.fit(x + p.z(42.0), at + p.z(24.4), right - x - p.z(50.0), l[i].text("name"), MEDIUM, 12.5 * k, t.fg)
+        let (what, _) = as_typed(l[i])
+        cv.fit(x + p.z(42.0), at + p.z(42.6), right - x - p.z(50.0), "${l[i].text("from")} only  ·  ${what}", REGULAR, 11.5 * k, t.dim)
+        at += p.z(57.0)
+    }
+    at - y
+}
+test "a server is typed, pasted and shown again" {
+    let .Ok(l) = mcp_typed("gh", "npx -y \"@x/y z\"", "TOKEN=a 'B=c d'") else { assert false; return }
+    assert l[0].text("command") == "npx" && l[0].of("args").items().len() == 2 && l[0].of("env").text("B") == "c d"
+    let (what, vars) = as_typed(l[0])
+    assert what == "npx -y \"@x/y z\"" && vars == "TOKEN=a \"B=c d\""
+    let .Ok(w) = mcp_typed("w", "https://x.test/mcp", "A: b; C: d") else { assert false; return }
+    assert w[0].of("headers").text("C") == "d"
+    let .Ok(j) = mcp_typed("", "{\"mcpServers\":{\"a b\":{\"command\":\"x\"},\"c\":{\"url\":\"https://c\"}}}", "") else { assert false; return }
+    assert j.len() == 2 && j[0].text("name") == "a_b" && j[1].text("url") == "https://c"
+    for b in [("", "x", ""), ("terminalvibe", "x", ""), ("a b", "x", ""), ("a", "", ""), ("a", "https://", ""), ("a", "x", "nope"), ("a", "{\"k\":1}", "")] { assert mcp_typed(b.0, b.1, b.2) is .Err(_) }
+}
+test "codex' servers" {
+    let m = in_codex("model = \"x\"\n[mcp_servers.a]\ncommand = \"npx\"\nargs = [\n  \"-y\",\n  'b',\n]\n\n[mcp_servers.a.env]\nK = \"v\"\n[other]\ncommand = \"no\"\n[mcp_servers.\"b.c\"]\nurl = \"https://b\"\nhttp_headers = { \"X\" = \"1\" }\n")
+    assert m.keys.len() == 2 && m.get("a").of("args").items().len() == 2 && m.get("a").of("env").text("K") == "v"
+    assert m.get("b.c").of("http_headers").text("X") == "1"
+}

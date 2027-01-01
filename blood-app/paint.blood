@@ -1,0 +1,550 @@
+//! Drawing into the window's pixels.
+namespace terminalvibe
+
+@derive(Copy, Eq, Show, Default)
+pub struct Rect { pub x: i32, pub y: i32, pub w: i32, pub h: i32 }
+
+@inline
+pub fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect { Rect { x, y, w, h } }
+@inline
+pub fn lo(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+@inline
+pub fn hi(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+@inline
+pub fn held(v: i32, a: i32, b: i32) -> i32 { hi(a, lo(v, b)) }
+pub fn round_i(v: f32) -> i32 { std.f32.round(v).to_i32_sat() }
+pub fn floor_i(v: f32) -> i32 { std.f32.floor(v).to_i32_sat() }
+pub fn ceil_i(v: f32) -> i32 { std.f32.ceil(v).to_i32_sat() }
+
+@inline
+pub fn Rect.has(r: Rect, x: i32, y: i32) -> bool { x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h }
+pub fn Rect.cut(r: Rect, o: Rect) -> Rect {
+    let x = hi(r.x, o.x)
+    let y = hi(r.y, o.y)
+    let w = lo(r.x + r.w, o.x + o.w) - x
+    let h = lo(r.y + r.h, o.y + o.h) - y
+    if w > 0 && h > 0 { Rect { x, y, w, h } } else { Rect { x, y, w: 0, h: 0 } }
+}
+pub fn Rect.inset(r: Rect, n: i32) -> Rect { Rect { x: r.x + n, y: r.y + n, w: r.w - 2 * n, h: r.h - 2 * n } }
+pub fn Rect.right(r: Rect) -> i32 { r.x + r.w }
+pub fn Rect.bottom(r: Rect) -> i32 { r.y + r.h }
+pub fn Rect.cx(r: Rect) -> f32 { r.x.to_f32() + r.w.to_f32() / 2.0 }
+pub fn Rect.cy(r: Rect) -> f32 { r.y.to_f32() + r.h.to_f32() / 2.0 }
+
+/// Something longer than its place `r`: `tall` more of it than shows, `top` of that above. And the handle of its bar.
+@derive(Copy, Eq)
+pub struct Area { pub r: Rect, pub thumb: Rect, pub top: i32, pub tall: i32 }
+/// Where the line that is typed in was painted. `x`: where its text would begin with nothing out of sight.
+@derive(Copy)
+pub struct Spot { pub r: Rect, pub x: i32, pub skip: i32, pub size: f32, pub step: f32, pub off: bool }
+@derive(Copy)
+pub struct Copied { pub x: f32, pub y: f32, pub c: u32, pub until: u64 }
+
+pub struct Canvas {
+    pub px: Vec<u32>,
+    pub w: i32,
+    pub h: i32,
+    pub clip: Rect,
+    pub fonts: Fonts,
+    pub pics: Pics,
+    /// Where one can type.
+    pub typed: Vec<Rect>,
+    /// The field that is typed in.
+    pub spot: Option<Spot>,
+    /// The caret is between two blinks.
+    pub dark: bool,
+    /// Where the caret is.
+    pub beam: Option<Rect>,
+    /// What scrolls here, and which bar is held or under the mouse.
+    pub areas: Vec<Area>,
+    pub held: Option<(i32, i32)>,
+    /// Copy buttons as they were painted, and the one that shows a check for a moment.
+    pub copies: Vec<(f32, f32)>,
+    pub copied: Option<Copied>,
+    /// The time of this frame, in milliseconds.
+    pub now: u64,
+}
+
+pub fn Canvas.new(w: i32, h: i32) -> Canvas {
+    Canvas { px: Vec.filled((w * h).to_u64(), 0), w, h, clip: rect(0, 0, w, h), fonts: Fonts.new(), pics: Pics.new(), typed: [], spot: .None, dark: false, beam: .None, areas: [], held: .None, copies: [], copied: .None, now: 0 }
+}
+/// Ready for the next frame, `w` by `h`.
+pub fn Canvas.begin(mut cv: Canvas, w: i32, h: i32, now: u64) {
+    if cv.w != w || cv.h != h {
+        cv.w = w
+        cv.h = h
+        cv.px = Vec.filled((w * h).to_u64(), 0)
+    }
+    cv.clip = rect(0, 0, w, h)
+    cv.typed.clear()
+    cv.spot = .None
+    cv.beam = .None
+    cv.areas.clear()
+    cv.copies.clear()
+    cv.now = now
+    if cv.copied is .Some(c) { if c.until <= now { cv.copied = .None } }
+}
+
+@inline
+@overflow(wrap)
+fn blend(d: u32, c: u32, alpha: u32) -> u32 {
+    let a = alpha + (alpha >> 7)
+    let i = 256 - a
+    let rb = (((c & 0xff00ff) * a + (d & 0xff00ff) * i) >> 8) & 0xff00ff
+    let g = (((c & 0xff00) * a + (d & 0xff00) * i) >> 8) & 0xff00
+    rb | g
+}
+/// A rounded corner: how far a point is inside. `power` 4: a superellipse; 2: round.
+@derive(Copy)
+struct Edge { x0: f32, y0: f32, x1: f32, y1: f32, rad: f32, power: f32 }
+fn corner(r: Rect, rad: f32, power: f32) -> Edge {
+    Edge { x0: r.x.to_f32(), y0: r.y.to_f32(), x1: (r.x + r.w).to_f32(), y1: (r.y + r.h).to_f32(), rad, power }
+}
+@inline
+pub fn fmin(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline
+pub fn fmax(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline
+fn Edge.at(e: Edge, x: f32, y: f32) -> f32 {
+    let rad = e.rad
+    let dx = fmax(e.x0 + rad - x, x - e.x1 + rad)
+    let dy = fmax(e.y0 + rad - y, y - e.y1 + rad)
+    if dx <= 0.0 || dy <= 0.0 || rad <= 0.0 { return fmin(fmin(x - e.x0, e.x1 - x), fmin(y - e.y0, e.y1 - y)) }
+    let a = dx * dx
+    let b = dy * dy
+    if e.power == 4.0 { rad - std.f32.sqrt(std.f32.sqrt(a * a + b * b)) } else { rad - std.f32.sqrt(a + b) }
+}
+
+/// Where drawing is allowed.
+pub fn Canvas.whole(cv: Canvas) -> Rect { rect(0, 0, cv.w, cv.h) }
+pub fn Canvas.room(cv: Canvas) -> Rect { cv.clip.cut(cv.whole()) }
+
+pub fn Canvas.fill(mut cv: Canvas, r: Rect, c: u32) {
+    let q = r.cut(cv.room())
+    if q.w <= 0 { return }
+    for y in q.y..q.y + q.h {
+        let s = (y * cv.w + q.x).to_u64()
+        let l = cv.px.slice_mut(s, s + q.w.to_u64())
+        for p in mut l { p = c }
+    }
+}
+pub fn Canvas.shade(mut cv: Canvas, r: Rect, c: u32, alpha: f32) {
+    let q = r.cut(cv.room())
+    if q.w <= 0 { return }
+    let a = (alpha * 255.0).to_u32_sat()
+    if a == 0 { return }
+    for y in q.y..q.y + q.h {
+        let s = (y * cv.w + q.x).to_u64()
+        let l = cv.px.slice_mut(s, s + q.w.to_u64())
+        for p in mut l { p = blend(p, c, a) }
+    }
+}
+@inline
+fn Canvas.dot(mut cv: Canvas, x: i32, y: i32, c: u32, a: f32) {
+    if a <= 0.0 || !cv.clip.has(x, y) || x < 0 || y < 0 || x >= cv.w || y >= cv.h { return }
+    let i = (y * cv.w + x).to_u64()
+    cv.px[i] = blend(cv.px[i], c, (fmin(a, 1.0) * 255.0).to_u32_sat())
+}
+/// A shape drawn where `dist` says how much of each pixel's middle it takes (as a distance to its edge, inside > 0).
+@inline
+fn Canvas.shape(mut cv: Canvas, all: Rect, c: u32, alpha: f32, dist: (f32, f32) -> f32) {
+    let r = all.cut(cv.room())
+    for y in r.y..r.y + r.h {
+        let row = (y * cv.w).to_u64()
+        let fy = y.to_f32() + 0.5
+        for x in r.x..r.x + r.w {
+            let d = dist(x.to_f32() + 0.5, fy) + 0.5
+            if d > 0.0 {
+                let i = row + x.to_u64()
+                cv.px[i] = blend(cv.px[i], c, (fmin(fmin(d, 1.0) * alpha, 1.0) * 255.0).to_u32_sat())
+            }
+        }
+    }
+}
+fn Canvas.solid(mut cv: Canvas, r: Rect, c: u32, alpha: f32, e: Edge) { cv.shape(r, c, alpha, { x, y => e.at(x, y) }) }
+fn Canvas.lined(mut cv: Canvas, r: Rect, c: u32, alpha: f32, e: Edge, t: f32) {
+    cv.shape(r, c, alpha, { x, y =>
+        let d = e.at(x, y)
+        fmin(d, t - d)
+    })
+}
+/// Rounded corners, superellipses when `power` is 4, round when it is 2.
+pub fn Canvas.round(mut cv: Canvas, r: Rect, rad: f32, c: u32, alpha: f32, power: f32) {
+    let k = ceil_i(rad)
+    if r.h > 2 * k && r.w > 2 * k && alpha >= 1.0 {
+        let e = corner(r, rad, power)
+        cv.fill(rect(r.x, r.y + k, r.w, r.h - 2 * k), c)
+        for y in [r.y, r.y + r.h - k] {
+            cv.fill(rect(r.x + k, y, r.w - 2 * k, k), c)
+            for x in [r.x, r.x + r.w - k] { cv.solid(rect(x, y, k, k), c, alpha, e) }
+        }
+        return
+    }
+    let m = fmin(fmin(rad, r.w.to_f32() / 2.0), r.h.to_f32() / 2.0)
+    cv.solid(r, c, alpha, corner(r, m, power))
+}
+/// Straight parts, then the corners.
+fn Canvas.hoop(mut cv: Canvas, r: Rect, rad: f32, t: f32, c: u32, alpha: f32, power: f32) {
+    let e = corner(r, rad, power)
+    let k = ceil_i(fmax(rad, t)) + 1
+    let n = ceil_i(t) + 1
+    if r.w <= 2 * k || r.h <= 2 * k {
+        cv.lined(r, c, alpha, e, t)
+        return
+    }
+    for y in [r.y, r.y + r.h - k] { for x in [r.x, r.x + r.w - k] { cv.lined(rect(x, y, k, k), c, alpha, e, t) } }
+    for y in [r.y, r.y + r.h - n] { cv.lined(rect(r.x + k, y, r.w - 2 * k, n), c, alpha, e, t) }
+    for x in [r.x, r.x + r.w - n] { cv.lined(rect(x, r.y + k, n, r.h - 2 * k), c, alpha, e, t) }
+}
+/// A frame one can see through.
+pub fn Canvas.edge(mut cv: Canvas, r: Rect, rad: f32, t: f32, c: u32, alpha: f32) {
+    cv.hoop(r, rad, t, c, alpha, if rad * 2.0 >= r.w.to_f32() - 2.0 { 2.0 } else { 4.0 })
+}
+pub fn Canvas.frame(mut cv: Canvas, r: Rect, rad: f32, t: f32, c: u32) { cv.hoop(r, rad, t, c, 1.0, 4.0) }
+/// A round line just inside a square.
+pub fn Canvas.ring(mut cv: Canvas, r: Rect, t: f32, c: u32) { cv.lined(r, c, 1.0, corner(r, r.w.to_f32() / 2.0, 2.0), t) }
+
+/// A dashed line just inside an edge.
+pub fn Canvas.dashes(mut cv: Canvas, r: Rect, t: i32, c: u32) {
+    let on = 3 * t
+    let i: i32 = 0
+    while i < hi(r.w, r.h) {
+        if i < r.w {
+            let w = lo(on, r.w - i)
+            cv.fill(rect(r.x + i, r.y, w, t), c)
+            cv.fill(rect(r.x + i, r.y + r.h - t, w, t), c)
+        }
+        if i < r.h {
+            let h = lo(on, r.h - i)
+            cv.fill(rect(r.x, r.y + i, t, h), c)
+            cv.fill(rect(r.x + r.w - t, r.y + i, t, h), c)
+        }
+        i += 2 * on
+    }
+}
+priv fn turned(dx: f32, dy: f32, bend: f32) -> f32 { std.f32.atan2(fmax(dx, 0.0), fmax(dy, 0.0)) * bend }
+/// A frame of short lines, three times as long as it is wide, that go around the corners too.
+pub fn Canvas.dashed(mut cv: Canvas, r: Rect, rad: f32, t: f32, c: u32) {
+    let e = corner(r, rad, 4.0)
+    let w = r.w.to_f32()
+    let h = r.h.to_f32()
+    let bend = fmin(fmin(rad, w / 2.0), h / 2.0) * 0.55
+    let arc = bend * std.f32.HALF_PI
+    let a = w - 2.0 * bend
+    let b = h - 2.0 * bend
+    let whole = 2.0 * (a + b) + 4.0 * arc
+    let long = whole / fmax(std.f32.round(whole / (6.0 * t)), 1.0)
+    let n = ceil_i(t) + 1
+    let k = ceil_i(fmax(rad, t)) + 1
+    for q in [rect(r.x, r.y, r.w, k), rect(r.x, r.y + r.h - k, r.w, k), rect(r.x, r.y + k, n, r.h - 2 * k), rect(r.x + r.w - n, r.y + k, n, r.h - 2 * k)] {
+        cv.shape(q, c, 1.0, { px, py =>
+            let d = e.at(px, py)
+            let x = px - r.x.to_f32()
+            let y = py - r.y.to_f32()
+            let left = x < bend
+            let right = x > w - bend
+            let up = y < bend
+            let down = y > h - bend
+            let along = if right && up { a + turned(x - w + bend, bend - y, bend) }
+                else if right && down { a + arc + b + turned(y - h + bend, x - w + bend, bend) }
+                else if left && down { 2.0 * a + 2.0 * arc + b + turned(bend - x, y - h + bend, bend) }
+                else if left && up { 2.0 * a + 3.0 * arc + 2.0 * b + turned(bend - y, bend - x, bend) }
+                else if up { x - bend }
+                else if right { a + arc + y - bend }
+                else if down { a + 2.0 * arc + b + w - bend - x }
+                else { 2.0 * a + 3.0 * arc + b + h - bend - y }
+            let s = std.f32.rem_euclid(along, long)
+            fmin(fmin(d, t - d), fmin(s, long / 2.0 - s))
+        })
+    }
+}
+/// Part of a round line: `thick` half its thickness, from `turn` on for `span` of the way around.
+pub fn Canvas.arc(mut cv: Canvas, cx: f32, cy: f32, rad: f32, thick: f32, turn: f32, span: f32, c: u32) {
+    let n = ceil_i(rad + thick + 1.0)
+    let half = fmax(thick, 0.5)
+    cv.shape(rect(cx.to_i32() - n, cy.to_i32() - n, 2 * n + 1, 2 * n + 1), c, 1.0, { px, py =>
+        let x = px - cx
+        let y = py - cy
+        let d = std.f32.hypot(x, y)
+        let a = std.f32.rem_euclid(std.f32.atan2(y, x) / std.f32.TAU - turn, 1.0)
+        let off = if a <= span { 0.0 } else { fmin(a - span, 1.0 - a) * std.f32.TAU * d }
+        half - std.f32.hypot(d - rad, off)
+    })
+}
+/// A disc whose colour goes around: `f` gets how far around, 0 to 1, from the top.
+pub fn Canvas.wheel(mut cv: Canvas, cx: f32, cy: f32, rad: f32, f: f32 -> u32) {
+    let r = rect(floor_i(cx - rad), floor_i(cy - rad), ceil_i(2.0 * rad) + 1, ceil_i(2.0 * rad) + 1)
+    let q = r.cut(cv.room())
+    for y in q.y..q.y + q.h {
+        for x in q.x..q.x + q.w {
+            let dx = x.to_f32() + 0.5 - cx
+            let dy = y.to_f32() + 0.5 - cy
+            let d = rad - std.f32.sqrt(dx * dx + dy * dy) + 0.5
+            if d > 0.0 { cv.dot(x, y, f(std.f32.rem_euclid(std.f32.atan2(dx, -dy) / std.f32.TAU, 1.0)), d) }
+        }
+    }
+}
+/// Every pixel of a place by itself; `f` counts from its corner.
+pub fn Canvas.each(mut cv: Canvas, r: Rect, f: (i32, i32) -> u32) {
+    let q = r.cut(cv.room())
+    for y in q.y..q.y + q.h { for x in q.x..q.x + q.w { cv.px[(y * cv.w + x).to_u64()] = f(x - r.x, y - r.y) } }
+}
+pub fn Canvas.shadow(mut cv: Canvas, r: Rect, rad: f32, blur: f32, dy: i32, alpha: f32) {
+    let b = ceil_i(blur)
+    let s = rect(r.x, r.y + dy, r.w, r.h)
+    let e = corner(s, rad, 4.0)
+    let o = s.inset(-b)
+    let k = 2 * b + ceil_i(rad) + 1
+    // What is under the sheet itself is painted over: only a border of it is worked out.
+    let n = lo(lo(b + std.i32.abs(dy) + ceil_i(rad) + 1, 2 * b), o.h / 2)
+    let parts: Vec<Rect> = []
+    if o.w <= 2 * n || o.h <= 2 * n { parts.push(o) }
+    else {
+        parts.push(rect(o.x, o.y, o.w, n))
+        parts.push(rect(o.x, o.y + o.h - n, o.w, n))
+        parts.push(rect(o.x, o.y + n, n, o.h - 2 * n))
+        parts.push(rect(o.x + o.w - n, o.y + n, n, o.h - 2 * n))
+    }
+    for q in parts {
+        cv.shape(q, 0, 1.0, { x, y =>
+            let t = std.f32.clamp((e.at(x, y) + blur) / (2.0 * blur), 0.0, 1.0)
+            t * t * (3.0 - 2.0 * t) * alpha - 0.5
+        })
+    }
+}
+/// Everything painted so far goes darker: what is behind a dialog.
+pub fn Canvas.frost(mut cv: Canvas, dark: f32) {
+    let was = cv.clip
+    cv.clip = cv.whole()
+    cv.shade(cv.whole(), 0, dark)
+    cv.clip = was
+}
+/// A list that scrolls fades out at the edges that have more beyond them: `deep` pixels, less near the ends. `most`: how far it goes.
+pub fn Canvas.fades(mut cv: Canvas, r: Rect, top: i32, most: i32, deep: i32, c: u32) {
+    if most <= 0 { return }
+    let p = std.f32.clamp(top.to_f32() / most.to_f32(), 0.0, 1.0)
+    for up in [true, false] {
+        let part = if up { p / 0.05 } else { (1.0 - p) / 0.05 }
+        let n = round_i(deep.to_f32() * fmin(part, 1.0))
+        for i in 0..n {
+            let q = (i.to_f32() + 0.5) / n.to_f32()
+            let see = if q < 0.5 { q * 0.5 } else { 0.25 + (q - 0.5) * 1.5 }
+            cv.shade(rect(r.x, if up { r.y + i } else { r.y + r.h - 1 - i }, r.w, 1), c, 1.0 - see)
+        }
+    }
+}
+/// The bar beside whatever is longer than its place: six points wide, brighter under the mouse. `tall`: how much of it does not show.
+pub fn Canvas.bar(mut cv: Canvas, r: Rect, top: i32, tall: i32, k: f32, ink: u32) {
+    if tall <= 0 || r.h <= 0 { return }
+    let h = r.h.to_f32()
+    let len = fmin(fmax(h * h / (r.h + tall).to_f32(), 24.0 * k), h)
+    let wide = round_i(6.0 * k)
+    let thumb = rect(r.x + r.w - wide - fmax(std.f32.round(k), 1.0).to_i32(), r.y + round_i((h - len) * held(top, 0, tall).to_f32() / tall.to_f32()), wide, len.to_i32())
+    let hot = if cv.held is .Some(p) { p.0 == r.x && p.1 == r.y } else { false }
+    cv.round(thumb, 3.0 * k, ink, if hot { 0.25 } else { 0.12 }, 2.0)
+    cv.areas.push(Area { r, thumb, top, tall })
+}
+pub fn Canvas.stroke(mut cv: Canvas, ax: f32, ay: f32, bx: f32, by: f32, w: f32, c: u32) {
+    let r = rect(floor_i(fmin(ax, bx) - w), floor_i(fmin(ay, by) - w), ceil_i(std.f32.abs(ax - bx) + 2.0 * w) + 1, ceil_i(std.f32.abs(ay - by) + 2.0 * w) + 1)
+    cv.shape(r, c, 1.0, { x, y => w / 2.0 - away(x, y, ax, ay, bx, by) })
+}
+/// A small filled shape, by looking at 16 points of each pixel.
+pub fn Canvas.poly(mut cv: Canvas, p: [(f32, f32)], c: u32) {
+    if p.len() < 3 { return }
+    let x0 = p[0].0
+    let x1 = x0
+    let y0 = p[0].1
+    let y1 = y0
+    for q in p {
+        x0 = fmin(x0, q.0)
+        x1 = fmax(x1, q.0)
+        y0 = fmin(y0, q.1)
+        y1 = fmax(y1, q.1)
+    }
+    for y in floor_i(y0)..ceil_i(y1) {
+        for x in floor_i(x0)..ceil_i(x1) {
+            let n: i32 = 0
+            for i in 0..16 {
+                let px = x.to_f32() + (i % 4).to_f32() / 4.0 + 0.125
+                let py = y.to_f32() + (i / 4).to_f32() / 4.0 + 0.125
+                let in_it = false
+                for j in 0..p.len() {
+                    let a = p[j]
+                    let b = p[(j + 1) % p.len()]
+                    if (a.1 > py) != (b.1 > py) && px < (b.0 - a.0) * (py - a.1) / (b.1 - a.1) + a.0 { in_it = !in_it }
+                }
+                if in_it { n += 1 }
+            }
+            cv.dot(x, y, c, n.to_f32() / 16.0)
+        }
+    }
+}
+fn Canvas.blit(mut cv: Canvas, g: u32, x: i32, base: i32, c: u32, mirror: bool, clip: Rect) {
+    if g == NO_GLYPH { return }
+    let p = cv.fonts.picture(g)
+    let at = rect(x + p.left, base - p.top, p.w, p.h)
+    let r = at.cut(clip)
+    for y in r.y..r.y + r.h {
+        let src = (y - at.y) * p.w
+        let dst = y * cv.w
+        for x in r.x..r.x + r.w {
+            let i = (src + (if mirror { p.w - 1 - (x - at.x) } else { x - at.x })).to_u64()
+            let d = (dst + x).to_u64()
+            if p.color {
+                let n = i * 4
+                cv.px[d] = blend(cv.px[d], p.data[n].to_u32() << 16 | p.data[n + 1].to_u32() << 8 | p.data[n + 2].to_u32(), p.data[n + 3].to_u32())
+            } else {
+                let a = p.data[i]
+                if a != 0 { cv.px[d] = blend(cv.px[d], c, a.to_u32()) }
+            }
+        }
+    }
+}
+/// How wide the text is, in pixels.
+pub fn Canvas.text(mut cv: Canvas, x: i32, base: i32, t: str, weight: u32, size: f32, c: u32) -> i32 {
+    if cv.fonts.veil && has_veil(t) { return cv.veiled(x, base, t, weight, size, c) }
+    let l = cv.fonts.line(t, weight, size)
+    let room = cv.room()
+    let n = cv.fonts.line_get(l).glyphs.len()
+    for i in 0..n {
+        let p = cv.fonts.line_get(l).glyphs[i]
+        cv.blit(p.glyph, x + p.dx, base, c, false, room)
+    }
+    ceil_i(cv.fonts.line_get(l).w)
+}
+pub fn has_veil(t: str) -> bool {
+    for c in std.text.chars(t) { if is_veiled(c) { return true } }
+    false
+}
+fn Canvas.veiled(mut cv: Canvas, x: i32, base: i32, t: str, weight: u32, size: f32, c: u32) -> i32 {
+    let at = x
+    let run = ""
+    let hid = false
+    for u in std.text.chars(t) {
+        if is_veiled(u) != hid && !run.is_empty() {
+            at += cv.veil_run(at, base, run, hid, weight, size, c)
+            run = ""
+        }
+        hid = is_veiled(u)
+        run.push_scalar(u)
+    }
+    at += cv.veil_run(at, base, run, hid, weight, size, c)
+    at - x
+}
+fn Canvas.veil_run(mut cv: Canvas, x: i32, base: i32, run: str, hid: bool, weight: u32, size: f32, c: u32) -> i32 {
+    if !hid {
+        cv.fonts.veil = false
+        let w = cv.text(x, base, run, weight, size, c)
+        cv.fonts.veil = true
+        return w
+    }
+    let w = cv.width(run, weight, size)
+    cv.hush(rect(x, base - round_i(size * 0.9), w, round_i(size * 1.2)), size, c, true, true, x)
+    w
+}
+/// What nobody is to read: a round bar of fine grain in the text's place. The grain knows nothing of the letters, so
+/// nothing can be guessed from it. `a`, `b`: which of its ends are round. `from`: where the grain starts.
+@overflow(wrap)
+pub fn Canvas.hush(mut cv: Canvas, r: Rect, size: f32, c: u32, a: bool, b: bool, from: i32) {
+    let q = r.cut(cv.room())
+    if q.w <= 0 || q.h <= 0 { return }
+    let n = fmax(std.f32.round(size * 0.11), 1.0).to_i32()
+    let rad = fmin(size * 0.34, r.h.to_f32() / 2.0)
+    let x0 = if a { r.x } else { r.x - 40 }
+    let wide = rect(x0, r.y, r.x + r.w + (if b { 0 } else { 40 }) - x0, r.h)
+    let e = corner(wide, rad, 2.0)
+    for y in q.y..q.y + q.h {
+        let v = ((y - r.y) / n).to_u32()
+        for x in q.x..q.x + q.w {
+            let k = std.f32.clamp(e.at(x.to_f32() + 0.5, y.to_f32() + 0.5) + 0.5, 0.0, 1.0)
+            if k <= 0.0 { continue }
+            let u = std.i32.cast_unsigned((x - from) / n)
+            let g = (u * 0x9e37_79b1) ^ (v * 0x85eb_ca77)
+            g = g ^ (g >> 15)
+            g = g * 0x2c1b_3c6d
+            g = g ^ (g >> 13)
+            g = g % 100
+            let s = if g < 48 { 0.13 } else { 0.13 + (g - 48).to_f32() / 52.0 * 0.5 }
+            let i = (y * cv.w + x).to_u64()
+            cv.px[i] = blend(cv.px[i], c, (s * k * 255.0).to_u32())
+        }
+    }
+}
+/// Letters that are all equally wide, up to `w`.
+pub fn Canvas.mono(mut cv: Canvas, x: i32, base: i32, w: i32, t: str, sz: f32, c: u32) {
+    let step = 0.6 * sz
+    let clip = rect(x, base - (sz * 1.5).to_i32(), w, (sz * 2.2).to_i32()).cut(cv.clip)
+    let at: f32 = 0.0
+    for u in std.text.chars(t) {
+        if at > w.to_f32() { break }
+        cv.letter(x + round_i(at), base, u, false, false, sz, c, clip)
+        at += step
+    }
+}
+pub fn Canvas.letter(mut cv: Canvas, x: i32, base: i32, u: u32, bold: bool, italic: bool, size: f32, c: u32, clip: Rect) {
+    if is_veiled(u) {
+        let was = cv.clip
+        cv.clip = clip.cut(was)
+        cv.hush(rect(x, base - round_i(size * 0.9), ceil_i(size * 0.6), round_i(size * 1.2)), size, c, u < VEIL_LAST, u >= VEIL_LAST && u < VEIL, 0)
+        cv.clip = was
+        return
+    }
+    let g = cv.fonts.terminal(u, bold, italic, size)
+    cv.blit(g, x, base, c, false, clip.cut(cv.room()))
+}
+pub fn Canvas.width(mut cv: Canvas, t: str, weight: u32, size: f32) -> i32 { cv.fonts.width(t, weight, size) }
+/// Text that has to fit: cut with an ellipsis.
+pub fn Canvas.fit(mut cv: Canvas, x: i32, base: i32, w: i32, t: str, weight: u32, size: f32, c: u32) {
+    if cv.fonts.cut(t, w, weight, size) is .Some(s) { let _ = cv.text(x, base, s, weight, size, c) }
+    else { let _ = cv.text(x, base, t, weight, size, c) }
+}
+/// An icon with its middle at a point.
+pub fn Canvas.icon(mut cv: Canvas, cx: f32, cy: f32, code_: u32, size: f32, c_: u32, mirror: bool) {
+    let code = code_
+    let c = c_
+    if code == 0xe09e || code == 0xe0f6 {
+        cv.copies.push((cx, cy))
+        if cv.copied is .Some(d) {
+            if std.f32.abs(d.x - cx) < 1.0 && std.f32.abs(d.y - cy) < 1.0 {
+                code = 0xe06c
+                c = d.c
+            }
+        }
+    }
+    // To stop: a filled square, not the font's ring.
+    if code == STOP {
+        let n = fmax(std.f32.round(size * 0.62), 2.0)
+        cv.round(rect(round_i(cx - n / 2.0), round_i(cy - n / 2.0), n.to_i32(), n.to_i32()), size / 7.0, c, 1.0, 2.0)
+        return
+    }
+    // The icon font fills its square: 24 units, up from the baseline.
+    let x4 = round_i((cx - size / 2.0) * 4.0)
+    let y4 = round_i((cy + size / 2.0) * 4.0)
+    let y = (y4 + 3) >> 2
+    let x = x4 >> 2
+    let sub = (x4 & 3).to_u32() | (y * 4 - y4).to_u32() << 2
+    let g = cv.fonts.icon(code, size, sub)
+    if g == NO_GLYPH { return }
+    if mirror {
+        let p = cv.fonts.picture(g)
+        x = round_i(2.0 * cx) - x - 2 * p.left - p.w
+    }
+    let room = cv.room()
+    cv.blit(g, x, y, c, mirror, room)
+}
+/// Something was copied by a click there. True: its button shows it. `near`: how far from the icon a button reaches.
+pub fn Canvas.mark_copied(mut cv: Canvas, x: f32, y: f32, near: f32, c: u32, now: u64) -> bool {
+    for i in 0..cv.copies.len() {
+        let p = cv.copies[cv.copies.len() - 1 - i]
+        if std.f32.abs(p.0 - x) <= near && std.f32.abs(p.1 - y) <= near {
+            cv.copied = .Some(Copied { x: p.0, y: p.1, c, until: now + 1400 })
+            return true
+        }
+    }
+    false
+}
+/// The caret.
+pub fn Canvas.caret(mut cv: Canvas, r: Rect, c: u32) {
+    if !cv.dark { cv.fill(r, c) }
+    if r.w > 0 && r.h > 0 { cv.beam = .Some(r) }
+}

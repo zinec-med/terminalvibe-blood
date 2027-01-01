@@ -1,0 +1,155 @@
+//! "A command finished", for a tab nobody looks at: a sound, and a message of the desktop that leads to the tab.
+namespace terminalvibe
+
+/// What runs in a terminal. `since`: when an agent's answer began.
+pub struct Busy { pub tab: str, pub name: str, pub since: u64 }
+enum Sound { Done, Ask }
+
+fn little(mut o: Vec<u8>, v: u64, bytes: u32) { for i in 0..bytes { o.push((v >> (8 * i) & 255).to_u8()) } }
+/// The sounds are kept as the change from sample to sample, which packs far better: left, then right less left; high bytes, then low ones.
+fn wav(b: Vec<u8>) -> Vec<u8> {
+    let n = b.len() / 4
+    let out: Vec<u8> = Vec.with_capacity(44 + 4 * n)
+    out.push_str("RIFF")
+    little(mut out, 36 + 4 * n, 4)
+    out.push_str("WAVEfmt ")
+    little(mut out, 16, 4)
+    little(mut out, 1, 2)
+    little(mut out, 2, 2)
+    little(mut out, 44100, 4)
+    little(mut out, 176400, 4)
+    little(mut out, 4, 2)
+    little(mut out, 16, 2)
+    out.push_str("data")
+    little(mut out, 4 * n, 4)
+    // One before, and two before, of both lines.
+    let p: [i32; 2] = [0, 0]
+    let q: [i32; 2] = [0, 0]
+    for i in 0..n {
+        for k in 0..2 {
+            let v = b[2 * n * k + i].to_i32() << 8 | b[2 * n * k + n + i].to_i32()
+            v = ((v >> 1) ^ -(v & 1)) + 2 * p[k] - q[k]
+            v = (v & 0xffff ^ 0x8000) - 0x8000
+            q[k] = p[k]
+            p[k] = v
+        }
+        little(mut out, (p[0] & 0xffff).to_u64(), 2)
+        little(mut out, (p[0] + p[1] & 0xffff).to_u64(), 2)
+    }
+    out
+}
+fn App.play(a: App, s: Sound) needs { std.sys.Fs, std.sys.Process } {
+    let path = "${a.home}/sounds/${if s is .Done { "end-response" } else { "question" }}.wav"
+    if !(std.sys.Fs.exists(path) ?? false) {
+        std.sys.Fs.make_dir_all("${a.home}/sounds") catch { _ => return }
+        let b = wav(if s is .Done { unpack(ASSET_SOUND_DONE, ASSET_SOUND_DONE_LEN) } else { unpack(ASSET_SOUND_ASK, ASSET_SOUND_ASK_LEN) })
+        std.sys.Fs.write_atomic(path, b) catch { _ => return }
+    }
+    let script = "for p in pw-play paplay 'aplay -q'; do $$p \"$$0\" </dev/null >/dev/null 2>&1 && exit; done &"
+    let _ = std.sys.Process.run(std.sys.Command { program: "/bin/sh", args: ["-c", script, path], cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 3_000_000_000 }) catch { _ => return }
+}
+fn length(s: u64) -> str { if s == 0 { "" } else if s < 60 { " in ${s}s" } else if s < 3600 { " in ${s / 60}m ${s % 60}s" } else { " in ${s / 3600}h ${s % 3600 / 60}m" } }
+
+/// The desktop's message. A click on it leads to the tab. Where there is none, it is said in the window.
+fn App.notify(mut a: App, tab: str, title: str, body: str) needs { std.sys.Process } {
+    let safe = std.text.replace(std.text.replace(std.text.replace(body, "&", "&amp;"), "<", "&lt;"), ">", "&gt;")
+    // An older notify-send knows no actions; without a server both fail.
+    a.errand("notice", "${tab}\n${title}\n${body}", "say() { notify-send --app-name=TerminalVibe --icon=utilities-terminal --hint=boolean:suppress-sound:true \"$$@\" </dev/null; }; say --action=default=Open -- \"$$1\" \"$$2\" || say -- \"$$1\" \"$$2\" || echo none", [title.clone(), safe])
+}
+pub fn App.notice_back(mut a: App, about: str, t: str) {
+    let l = std.text.split_once(about, "\n") ?? return
+    let m = std.text.split_once(l.after, "\n") ?? return
+    let tab = l.before.clone()
+    match t.trim() {
+        "default" => {
+            a.sheet = .None
+            a.dialog = .None
+            a.go_to(tab)
+            a.chores.push(("", "raise"))
+            a.all = true
+        }
+        "none" => a.toast(.Plain, m.before, m.after, tab),
+        _ => {}
+    }
+}
+/// The user sees it anyway, or wants no message now.
+fn App.unwanted(a: App, tab: str) -> bool {
+    match a.set.str("notifyWhen") ?? "tab" { "always" => false, "app" => a.focused, _ => a.seen(tab) }
+}
+fn codex(n: str) -> bool {
+    if n.len() < 5 || std.text.lower(n[0..5]) != "codex" { return false }
+    if n.len() == 5 { return true }
+    let c = n.byte(5)
+    !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_')
+}
+/// Looked at once a second: what ran a second ago and no longer does. Codex stays in front between its turns, so its answer is over when it says nothing more.
+pub fn App.finishes(mut a: App, shells: Vec<Shell>) needs { std.sys.Fs, std.sys.Process } {
+    if !(a.set.at("notifyOnCommandFinish") is .None) && !a.set.yes("notifyOnCommandFinish") { return }
+    let over: Vec<(str, str, bool, u64)> = []
+    for s in shells {
+        let i = a.screen(s.id) ?? continue
+        if !a.screens[i].used { continue }
+        let name = in_front(s.pid)
+        let at: Option<u64> = .None
+        for j in 0..a.busy.len() { if a.busy[j].tab == s.id { at = .Some(j) } }
+        if name == "" {
+            if at is .Some(j) {
+                let b = a.busy.remove(j) catch { _ => continue }
+                over.push((s.id.clone(), b.name.clone(), false, 0))
+            }
+            continue
+        }
+        let j = at ?? {
+            a.busy.push(Busy { tab: s.id.clone(), name: "", since: 0 })
+            a.busy.len() - 1
+        }
+        a.busy[j].name = name.clone()
+        if !codex(name) { continue }
+        let said = a.screens[i].at
+        if a.now < said + 2500 {
+            if a.busy[j].since == 0 { a.busy[j].since = a.now }
+            continue
+        }
+        let since = a.busy[j].since
+        if since == 0 { continue }
+        a.busy[j].since = 0
+        // From the last key on, so that typing never counts.
+        let from = if a.screens[i].in_at > since { a.screens[i].in_at } else { since }
+        if said >= from + 1500 { over.push((s.id.clone(), name, true, a.now - since)) }
+    }
+    for o in over { a.finished(o.0, o.1, o.2, o.3) }
+}
+fn App.finished(mut a: App, tab: str, name: str, agent: bool, took: u64) needs { std.sys.Fs, std.sys.Process } {
+    let w = a.model.of_tab(tab) ?? return
+    let i = a.screen(tab) ?? return
+    if !a.seen(tab) && !a.alerts.contains(tab) {
+        a.alerts.push(tab.clone())
+        a.all = true
+    }
+    if a.unwanted(tab) { return }
+    if a.set.at("notificationSound") is .None || a.set.yes("notificationSound") { a.play(.Done) }
+    let who = if agent { "Codex" } else if name == "" { "Command" } else { name.clone() }
+    // The shell may have said how it went.
+    let code = if agent { 0 } else { a.screens[i].ran_code }
+    let what = if code != 0 { "failed with code ${code}" } else { "finished" }
+    let t = if agent { took } else { a.screens[i].ran_for }
+    let title = a.label_of(tab)
+    let body = "${who} ${what}${length(t / 1000)} · ${a.model.ws[w].label()}"
+    a.notify(tab, title, body)
+}
+
+test "the sounds" {
+    let w = wav(unpack(ASSET_SOUND_DONE, ASSET_SOUND_DONE_LEN))
+    assert w.len() == 317564
+    let most: i32 = 0
+    let i: u64 = 44
+    while i + 1 < w.len() {
+        let v = w[i].to_i32() | w[i + 1].to_i32() << 8
+        v = (v ^ 0x8000) - 0x8000
+        if v < 0 { v = -v }
+        if v > most { most = v }
+        i += 2
+    }
+    assert most == 23197
+    assert length(0) == "" && length(5) == " in 5s" && length(65) == " in 1m 5s" && length(3725) == " in 1h 2m"
+}

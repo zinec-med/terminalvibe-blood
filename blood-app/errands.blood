@@ -1,0 +1,70 @@
+//! Work that takes time and is done by other programs: it runs beside the app, and what it said is read when it is there.
+namespace terminalvibe
+
+pub struct Errand { pub what: str, pub about: str, pub path: str }
+/// `script` gets `args` as $1, $2 and so on; all it says comes to `errand_done`.
+pub fn App.errand(mut a: App, what: str, about: str, script: str, args: Vec<str>) needs { std.sys.Process } {
+    let path = "${a.home}/job-${what}-${a.now}-${a.errands.len()}"
+    // (\"$$0\" is where it goes: written beside it and then moved, so that it is whole when it is seen.)
+    let l: Vec<str> = ["-c", "( umask 077; mkdir -p \"$$(dirname \"$$0\")\"; ( ${script}\n) >\"$$0.part\" 2>/dev/null; mv \"$$0.part\" \"$$0\" ) >/dev/null 2>&1 &", path.clone()]
+    for x in args { l.push(x.clone()) }
+    let _ = std.sys.Process.run(std.sys.Command { program: "/bin/sh", args: l, cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 3_000_000_000 }) catch { _ => return }
+    a.errands.push(Errand { what: what.clone(), about: about.clone(), path })
+}
+pub fn App.errands_look(mut a: App) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if a.errands.len() == 0 { return }
+    let i: u64 = 0
+    while i < a.errands.len() {
+        let p = a.errands[i].path.clone()
+        if !(std.sys.Fs.exists(p) ?? false) {
+            i += 1
+            continue
+        }
+        let t = std.sys.Fs.read_text(p) catch { _ => "" }
+        std.sys.Fs.remove(p) catch { _ => {} }
+        let e = a.errands.remove(i) catch { _ => return }
+        a.errand_done(e.what, e.about, t)
+    }
+}
+fn App.errand_done(mut a: App, what: str, about: str, t: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    a.all = true
+    match what {
+        "notice" => a.notice_back(about, t),
+        "hints" => a.hints_came(about, t),
+        "branches" => a.branches_came(about, t),
+        "switch" => a.switched(about, t),
+        "project" => if t.starts_with("/") { a.chores.push((t.trim().clone(), "chat-in")) } else { a.toast(.Bad, "Could not make the project", t.trim(), "") },
+        "prov" | "prov-login" | "prov-usage" | "acp" | "acp-ready" => a.maker_told(what, about, t),
+        "as-chat" => a.became_chat(about, t),
+        "title" => a.titled(about, t),
+        "sums" => a.sums_came(about, t),
+        "usage" => a.usage_came(about, t),
+        "mcp-test" | "mcp-web" => a.mcp_tried(what, about, t),
+        "ssh-test" => a.ssh_tried(about, t),
+        "folder" | "attach" | "theme-file" | "importFont" | "picture" => {
+            let l: Vec<str> = []
+            for x in std.text.split(t, "\n") { if x.trim() != "" { l.push(x.clone()) } }
+            if l.len() == 0 { return }
+            if l[0] == "no dialog" {
+                // The desktop has no such dialog: its path is asked for here.
+                let (label, hold) = match what { "theme-file" => ("Theme file", "/home/me/theme.json"), "importFont" => ("Font file", "/home/me/font.ttf"), "folder" => ("Folder", "/home/me/projects"), _ => ("Picture file", "/home/me/picture.png") }
+                let d = Dialog.line(label, "", .Setup("path:${what}", about.clone()))
+                d.hold = hold.clone()
+                d.need = true
+                d.hint = "Install zenity or kdialog to choose it in a window"
+                let was = a.dialog.clone()
+                a.ask(move d)
+                a.beneath = was
+                return
+            }
+            a.took(what, about, l)
+        }
+        _ => {}
+    }
+}
+/// The desktop's own dialog for a file or a folder: of zenity, or of kdialog.
+pub fn App.choose_file(mut a: App, what: str, about: str) needs { std.sys.Process } {
+    let title = match what { "theme-file" => "Choose a theme", "importFont" => "Choose a font", "picture" => "Choose a picture", "attach" => "Attach a file", _ => "Choose the default folder" }
+    let kinds = match what { "theme-file" => "*.json *.JSON", "importFont" => "*.ttf *.TTF *.otf *.OTF *.woff *.WOFF *.woff2 *.WOFF2", "picture" => "*.png *.PNG *.jpg *.JPG *.jpeg *.JPEG *.gif *.GIF *.webp *.WEBP *.bmp *.BMP", "attach" => "*", _ => "" }
+    a.errand(what, about, "z() { command -v zenity >/dev/null || return 9; if [ -z \"$$2\" ]; then zenity --file-selection --directory --title \"$$1\"; else zenity --file-selection --title \"$$1\" --file-filter=\"$$2\" --file-filter='All files | *'; fi; }; k() { command -v kdialog >/dev/null || return 9; if [ -z \"$$2\" ]; then kdialog --title \"$$1\" --getexistingdirectory .; else kdialog --title \"$$1\" --getopenfilename . \"$$2\"; fi; }; case \"$$XDG_CURRENT_DESKTOP\" in *KDE*) f=k; g=z;; *) f=z; g=k;; esac; o=$$($$f \"$$1\" \"$$2\"); s=$$?; if [ $$s -gt 1 ]; then o=$$($$g \"$$1\" \"$$2\"); s=$$?; fi; if [ $$s -gt 1 ]; then echo 'no dialog'; else printf '%s\\n' \"$$o\"; fi", [title, kinds])
+}

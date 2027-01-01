@@ -1,0 +1,274 @@
+//! A text of several lines to type in: what a chat's message is written with.
+namespace terminalvibe
+
+/// A line as it shows: from where to where of the text.
+@derive(Copy)
+pub struct Strip { pub a: u64, pub b: u64 }
+pub struct Quill { pub text: str, pub cur: u64, pub from: u64, pub top: i32, pub rows: Vec<Strip>, old: Vec<Undo>, new: Vec<Undo>, kind: u32, last: u64, goal: f32, size: f32, wide: f32, pub seen: u64 }
+/// What a key asks of the one that holds it.
+pub enum Asks { Nothing, Changed, Moved, Copy(str), Paste, Not }
+pub const UNSEEN: u64 = 0xffffffffffff
+pub fn Quill.new() -> Quill { Quill { text: "", cur: 0, from: 0, top: 0, rows: [Strip { a: 0, b: 0 }], old: [], new: [], kind: 0, last: 0, goal: -1.0, size: 14.0, wide: 1000.0, seen: UNSEEN } }
+pub fn Quill.span(q: Quill) -> (u64, u64) { if q.from < q.cur { (q.from, q.cur) } else { (q.cur, q.from) } }
+/// To undo to. Letters typed in a row go together.
+fn Quill.note(mut q: Quill, kind: u32, now: u64) {
+    let same = kind > 0 && kind == q.kind && now < q.last + 900
+    q.kind = kind
+    q.last = now
+    q.new.clear()
+    if !same {
+        q.old.push(Undo { text: q.text.clone(), cur: q.cur })
+        if q.old.len() > 100 { let _ = q.old.remove(0) catch { _ => Undo { text: "", cur: 0 } } }
+    }
+}
+pub fn Quill.set(mut q: Quill, t: str) {
+    q.note(0, 0)
+    q.text = t.clone()
+    q.cur = t.len()
+    q.from = q.cur
+    q.goal = -1.0
+}
+/// Other letters in place of some.
+pub fn Quill.swap(mut q: Quill, a: u64, b: u64, t: str, kind: u32, now: u64) {
+    q.note(kind, now)
+    q.text = "${q.text[0..a]}${t}${q.text[b..q.text.len()]}"
+    q.cur = a + t.len()
+    q.from = q.cur
+    q.goal = -1.0
+}
+pub fn Quill.put(mut q: Quill, t0: str, now: u64) {
+    let t = std.text.replace(std.text.replace(t0, "\r\n", "\n"), "\r", "\n")
+    let (a, b) = q.span()
+    let kind: u32 = if a == b && t != "\n" && letters_in(t) == 1 { 1 } else { 0 }
+    q.swap(a, b, t, kind, now)
+}
+fn Quill.go(mut q: Quill, to: u64, keep: bool) {
+    q.cur = to
+    if !keep { q.from = to }
+    q.kind = 0
+}
+fn part_of_word(c: u32) -> bool { c == '_' || kind_of(c) == 1 }
+fn Quill.word_from(q: Quill, i0: u64, back: bool) -> u64 {
+    let i = i0
+    if back {
+        while i > 0 && !part_of_word(letter_to(q.text, i)) { i = before(q.text, i) }
+        while i > 0 && part_of_word(letter_to(q.text, i)) { i = before(q.text, i) }
+    } else {
+        while i < q.text.len() && !part_of_word(letter_from(q.text, i)) { i = after(q.text, i) }
+        while i < q.text.len() && part_of_word(letter_from(q.text, i)) { i = after(q.text, i) }
+    }
+    i
+}
+fn Quill.turned(mut q: Quill, again: bool) -> Asks {
+    if (if again { q.new.len() } else { q.old.len() }) == 0 { return .Nothing }
+    let none = Undo { text: "", cur: 0 }
+    let was = Undo { text: q.text.clone(), cur: q.cur }
+    let to = if again { q.new.pop() ?? none } else { q.old.pop() ?? none }
+    if again { q.old.push(was) } else { q.new.push(was) }
+    q.text = to.text.clone()
+    q.cur = to.cur
+    q.from = to.cur
+    q.kind = 0
+    .Changed
+}
+fn Quill.row_end(q: Quill, row: u64) -> u64 {
+    let r = q.rows[row]
+    if r.b > r.a && q.text.byte(r.b - 1) == 10 { r.b - 1 } else if row + 1 < q.rows.len() { before(q.text, r.b) } else { r.b }
+}
+pub fn Quill.press(mut q: Quill, f: Fonts, k: Press, now: u64) -> Asks {
+    let (a, b) = q.span()
+    let ctrl = k.ctrl && !k.alt
+    if !(k.key is .Up | .Down) { q.goal = -1.0 }
+    if k.key is .Up | .Down | .Home | .End { q.lay(f, q.wide, q.size) }
+    match k.key {
+        .Backspace => {
+            let from = if a < b { a } else if ctrl { q.word_from(q.cur, true) } else { before(q.text, q.cur) }
+            if from < b { q.swap(from, b, "", if ctrl { 0 } else { 2 }, now) }
+            return .Changed
+        }
+        .Delete => {
+            let to = if a < b { b } else if ctrl { q.word_from(q.cur, false) } else { after(q.text, q.cur) }
+            if a < to { q.swap(a, to, "", if ctrl { 0 } else { 3 }, now) }
+            return .Changed
+        }
+        .Left => q.go(if a < b && !k.shift { a } else if ctrl { q.word_from(q.cur, true) } else { before(q.text, q.cur) }, k.shift),
+        .Right => q.go(if a < b && !k.shift { b } else if ctrl { q.word_from(q.cur, false) } else { after(q.text, q.cur) }, k.shift),
+        .Up | .Down => {
+            let up = k.key is .Up
+            let (row, x0) = q.spot(f, q.cur)
+            let x = if q.goal >= 0.0 { q.goal } else { x0 }
+            if up && row == 0 {
+                if q.cur == 0 { return .Not }
+                q.go(0, k.shift)
+            } else if !up && row + 1 >= q.rows.len() {
+                if q.cur == q.text.len() { return .Not }
+                q.go(q.text.len(), k.shift)
+            } else { q.go(q.on_row(f, if up { row - 1 } else { row + 1 }, x), k.shift) }
+            q.goal = x
+        }
+        .Home | .End => {
+            let home = k.key is .Home
+            let (row, _) = q.spot(f, q.cur)
+            q.go(if ctrl { if home { 0 } else { q.text.len() } } else if home { q.rows[row].a } else { q.row_end(row) }, k.shift)
+        }
+        .Enter => {
+            q.put("\n", now)
+            return .Changed
+        }
+        .Insert => return if ctrl { if a < b { .Copy(q.text[a..b].clone()) } else { .Nothing } } else if k.shift { Asks.Paste } else { Asks.Not },
+        .Space => {
+            if ctrl || k.alt || k.meta { return .Not }
+            q.put(" ", now)
+            return .Changed
+        }
+        .Char { ch } => {
+            if !ctrl { return .Not }
+            let c = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+            if c == 'a' {
+                q.from = 0
+                q.cur = q.text.len()
+                return .Moved
+            }
+            if c == 'c' { return if a < b { .Copy(q.text[a..b].clone()) } else { .Nothing } }
+            if c == 'x' {
+                if a == b { return .Nothing }
+                let t = q.text[a..b].clone()
+                q.swap(a, b, "", 0, now)
+                return .Copy(t)
+            }
+            if c == 'v' { return .Paste }
+            if c == 'z' { return q.turned(k.shift) }
+            if c == 'y' { return q.turned(true) }
+            return .Not
+        }
+        _ => return .Not,
+    }
+    .Moved
+}
+/// Words that mean something: a path after "@", a skill after "$", a command at the start.
+pub fn marked_word(t: str, a: u64, b: u64) -> bool {
+    let w = t[a..b].trim_end().clone()
+    if w.len() < 2 { return false }
+    if w.starts_with("http://") || w.starts_with("https://") { return true }
+    let c = w.byte(0)
+    let rest = w[1..w.len()].clone()
+    if c == '@' { return rest.contains("/") || rest.contains(".") }
+    if c == '$' && w.len() > 2 || c == '/' && t[0..a].trim() == "" {
+        let d = rest.byte(0) | 32
+        if d < 'a' || d > 'z' { return false }
+        for x in std.text.chars(rest) { let u: u32 = x; if !part_of_word(u) && u != ':' && u != '.' && u != '-' { return false } }
+        return true
+    }
+    false
+}
+/// Onto lines of a width, in letters of a size.
+pub fn Quill.lay(mut q: Quill, f: Fonts, w: f32, size: f32) {
+    q.size = size
+    q.wide = w
+    q.rows.clear()
+    let from: u64 = 0
+    let x: f32 = 0.0
+    let i: u64 = 0
+    let n = q.text.len()
+    while i < n {
+        // A word and the space or the new line after it.
+        let e = i
+        while e < n && q.text.byte(e) != 32 && q.text.byte(e) != 10 { e += 1 }
+        let to = if e < n { e + 1 } else { e }
+        let bare = f.measure(q.text[i..e], REGULAR, size)
+        if x > 0.0 && e > i && x + bare > w {
+            q.rows.push(Strip { a: from, b: i })
+            from = i
+            x = 0.0
+        }
+        if bare > w {
+            let j = i
+            while j < e {
+                let m = after(q.text, j)
+                let c = f.measure(q.text[j..m], REGULAR, size)
+                if x + c > w && j > from {
+                    q.rows.push(Strip { a: from, b: j })
+                    from = j
+                    x = 0.0
+                }
+                x += c
+                j = m
+            }
+        } else { x += bare }
+        if e < n { if q.text.byte(e) == 10 {
+            q.rows.push(Strip { a: from, b: to })
+            from = to
+            x = 0.0
+        } else { x += f.measure(" ", REGULAR, size) } }
+        i = to
+    }
+    q.rows.push(Strip { a: from, b: n })
+}
+/// The line a place is on, and how far in it.
+pub fn Quill.spot(q: Quill, f: Fonts, i: u64) -> (u64, f32) {
+    let row = q.rows.len() - 1
+    while row > 0 && q.rows[row].a > i { row -= 1 }
+    let a = q.rows[row].a
+    let e = if i < a { a } else if i > q.text.len() { q.text.len() } else { i }
+    (row, f.measure(q.text[a..e], REGULAR, q.size))
+}
+fn Quill.on_row(q: Quill, f: Fonts, row: u64, x: f32) -> u64 {
+    let i = q.rows[row].a
+    let end = q.row_end(row)
+    let px: f32 = 0.0
+    while i < end {
+        let n = after(q.text, i)
+        let c = f.measure(q.text[i..n], REGULAR, q.size)
+        if x < px + c / 2.0 { return i }
+        px += c
+        i = n
+    }
+    end
+}
+pub fn Quill.place(q: Quill, f: Fonts, x: f32, y: f32, lh: f32) -> u64 {
+    if y < 0.0 { return 0 }
+    let r = (y / lh).to_u64()
+    if r >= q.rows.len() { return q.text.len() }
+    q.on_row(f, r, x)
+}
+/// The mouse goes down at a place (1 letters, 2 a word, 3 a line), or goes on with the button down.
+pub fn Quill.take(mut q: Quill, i: u64, clicks: u32, more: bool) {
+    q.kind = 0
+    q.goal = -1.0
+    if more { q.cur = i } else if clicks == 1 {
+        q.cur = i
+        q.from = i
+    } else if clicks == 2 {
+        let (a, b) = word(q.text, i)
+        q.from = a
+        q.cur = b
+    } else {
+        let a = i
+        while a > 0 && q.text.byte(a - 1) != 10 { a -= 1 }
+        let b = i
+        while b < q.text.len() && q.text.byte(b) != 10 { b += 1 }
+        q.from = a
+        q.cur = b
+    }
+}
+
+test "lines are typed" {
+    let f = Fonts.new()
+    let q = Quill.new()
+    q.put("one two", 10)
+    q.put("\n", 20)
+    q.put("three", 30)
+    q.lay(f, 1000.0, 14.0)
+    assert q.rows.len() == 2
+    assert q.rows[1].a == 8
+    let _ = q.press(f, Press { key: .Up, ctrl: false, shift: false, alt: false, meta: false }, 40)
+    assert q.cur < 8
+    let _ = q.press(f, Press { key: .Home, ctrl: false, shift: false, alt: false, meta: false }, 40)
+    assert q.cur == 0
+    let _ = q.press(f, Press { key: .Right, ctrl: true, shift: true, alt: false, meta: false }, 40)
+    assert q.span() == (0, 3)
+    q.lay(f, 40.0, 14.0)
+    assert q.rows.len() == 3
+    assert marked_word("/help me", 0, 6)
+    assert !marked_word("say /help", 4, 9)
+}

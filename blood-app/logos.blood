@@ -1,0 +1,271 @@
+//! Logos of known programs: outlines, and the agents' pictures (48 px).
+namespace terminalvibe
+
+pub struct Sign { pub name: str, pub n: i32, pub logo: Option<Logo> }
+pub struct Logos { pub paths: Json, pub pictures: Vec<u8>, pub made: Vec<Sign> }
+const AGENTS: [(str, str); 11] = [("agy", "Antigravity CLI"), ("aider", "Aider"), ("amp", "Amp"), ("claude", "Claude Code"), ("codex", "Codex"), ("copilot", "Copilot CLI"), ("cursor-agent", "Cursor Agent"), ("gemini", "Gemini CLI"), ("opencode", "OpenCode"), ("qwen", "Qwen Code"), ("zcode", "ZCode")]
+
+pub fn Logos.new() -> Logos { Logos { paths: Json.parse(unpack_text(ASSET_LOGOS, ASSET_LOGOS_LEN)), pictures: unpack(ASSET_AGENTS, ASSET_AGENTS_LEN), made: [] } }
+/// The name of an agent from its command; "" for another program.
+pub fn agent_name(cmd: str) -> str {
+    for p in AGENTS {
+        let (c, n) = p
+        if c == cmd { return n.clone() }
+    }
+    ""
+}
+fn base_name(n: str) -> str {
+    let e = n.len()
+    while e > 0 && (n.byte(e - 1) >= '0' && n.byte(e - 1) <= '9' || n.byte(e - 1) == '.') { e -= 1 }
+    let t = n[0..e].clone()
+    std.text.ascii_lower_str(t)
+}
+fn Logos.make(l: Logos, name: str, n: i32) -> Option<Logo> {
+    // "=name": its shape alone, in one colour.
+    if name.starts_with("=") {
+        let m = l.make(name[1..name.len()].clone(), n) ?? return .None
+        if m.shape { return .Some(m) }
+        let s: Vec<u8> = []
+        for p in 0..m.px.len() / 4 { s.push(m.px[p * 4 + 3]) }
+        return .Some(Logo { shape: true, px: s, n })
+    }
+    // "~name": without its colours, half seen through.
+    if name.starts_with("~") {
+        let m = l.make(name[1..name.len()].clone(), n) ?? return .None
+        if m.shape { return .Some(m) }
+        for p in 0..m.px.len() / 4 {
+            let g = ((m.px[p * 4].to_u32() * 2126 + m.px[p * 4 + 1].to_u32() * 7152 + m.px[p * 4 + 2].to_u32() * 722) / 10000).to_u8()
+            m.px[p * 4] = g
+            m.px[p * 4 + 1] = g
+            m.px[p * 4 + 2] = g
+            m.px[p * 4 + 3] = m.px[p * 4 + 3] / 2
+        }
+        return .Some(m)
+    }
+    if name.starts_with("@") { return outline(l.paths.of("marks").text(name[1..name.len()]), n) }
+    let k = base_name(name)
+    for i in 0..AGENTS.len() {
+        let (c, _) = AGENTS[i]
+        if c != k { continue }
+        let at = i * 48 * 48 * 4
+        let px = shrink(l.pictures[at..at + 48 * 48 * 4].to_vec(), 48, 48, n, n)
+        if k == "codex" || k == "opencode" || k == "cursor-agent" || k == "copilot" || k == "zcode" {
+            let s: Vec<u8> = []
+            for p in 0..px.len() / 4 { s.push(px[p * 4 + 3]) }
+            return .Some(Logo { shape: true, px: s, n })
+        }
+        return .Some(Logo { shape: false, px, n })
+    }
+    let p = l.paths.of("alias").text(k)
+    if p != "" { return outline(l.paths.of("paths").text(p), n) }
+    listed_logo(name, n)
+}
+/// Of an agent in the ACP Registry: a picture of one colour. They are unpacked when one is wanted, and not kept.
+fn listed_logo(name: str, n: i32) -> Option<Logo> {
+    let t = Json.parse(unpack_text(ASSET_LISTED, ASSET_LISTED_LEN)).text(name)
+    if t == "" || n <= 0 { return .None }
+    let b = std.bytes.of_str(std.text.replace(t, "currentColor", "#000000"))
+    let size = (n * 4).to_u64()
+    let s = svg.render(b, size, size) catch { _ => return .None }
+    let px: Vec<u8> = s.pixels.clone()
+    if px.len() != s.width * s.height * 4 { return .None }
+    let small_ = shrink(px, s.width.to_i32(), s.height.to_i32(), n, n)
+    let out: Vec<u8> = []
+    for i in 0..small_.len() / 4 { out.push(small_[i * 4 + 3]) }
+    .Some(Logo { shape: true, px: out, n })
+}
+/// The colour a program is known by, as "#rrggbb"; "" when it has none.
+pub fn Logos.brand(l: Logos, name: str) -> str {
+    let k = base_name(name)
+    let p = l.paths.of("alias").text(k)
+    l.paths.of("colors").text(if p == "" { k } else { p })
+}
+/// Draws it, `n` pixels wide. False: there is none of that name.
+pub fn Logos.put(mut l: Logos, mut cv: Canvas, name: str, x: i32, y: i32, n: i32, c: u32) -> bool {
+    for m in l.made { if m.n == n && m.name == name {
+        if m.logo is .Some(g) {
+            cv.logo(x, y, n, g, c)
+            return true
+        }
+        return false
+    } }
+    l.made.push(Sign { name: name.clone(), n, logo: l.make(name, n) })
+    l.put(mut cv, name, x, y, n, c)
+}
+
+/// An outline as SVG writes it, in a square of 24, drawn `n` pixels wide.
+struct Pen { s: Shape, k: f32, x: f32, y: f32, sx: f32, sy: f32, cx: f32, cy: f32, last: u8 }
+fn Pen.at(mut p: Pen, x: f32, y: f32) {
+    p.s.x.push(x * p.k)
+    p.s.y.push((24.0 - y) * p.k)
+}
+fn Pen.line(mut p: Pen, x: f32, y: f32) {
+    p.s.steps.push(1)
+    p.at(x, y)
+    p.x = x
+    p.y = y
+}
+fn Pen.curve(mut p: Pen, ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32) {
+    p.s.steps.push(3)
+    p.at(ax, ay)
+    p.at(bx, by)
+    p.at(x, y)
+    p.cx = bx
+    p.cy = by
+    p.x = x
+    p.y = y
+}
+/// A part of an ellipse, as curves of at most a quarter of it each.
+fn Pen.arc(mut p: Pen, rx0: f32, ry0: f32, turn: f32, large: bool, sweep: bool, x: f32, y: f32) {
+    let rx = std.f32.abs(rx0)
+    let ry = std.f32.abs(ry0)
+    if rx == 0.0 || ry == 0.0 || (x == p.x && y == p.y) {
+        p.line(x, y)
+        return
+    }
+    let pi: f32 = 3.14159265
+    let co = std.f32.cos(turn * pi / 180.0)
+    let si = std.f32.sin(turn * pi / 180.0)
+    let hx = (p.x - x) / 2.0
+    let hy = (p.y - y) / 2.0
+    let ux = co * hx + si * hy
+    let uy = co * hy - si * hx
+    let over = ux * ux / (rx * rx) + uy * uy / (ry * ry)
+    if over > 1.0 {
+        rx *= std.f32.sqrt(over)
+        ry *= std.f32.sqrt(over)
+    }
+    let den = rx * rx * uy * uy + ry * ry * ux * ux
+    let f = std.f32.sqrt(std.f32.max((rx * rx * ry * ry - den) / den, 0.0)) * if large == sweep { -1.0 } else { 1.0 }
+    let vx = f * rx * uy / ry
+    let vy = -f * ry * ux / rx
+    let cx = co * vx - si * vy + (p.x + x) / 2.0
+    let cy = si * vx + co * vy + (p.y + y) / 2.0
+    let from = std.f32.atan2((uy - vy) / ry, (ux - vx) / rx)
+    let to = std.f32.atan2((-uy - vy) / ry, (-ux - vx) / rx)
+    let d = to - from
+    if sweep && d < 0.0 { d += 2.0 * pi }
+    if !sweep && d > 0.0 { d -= 2.0 * pi }
+    let n = std.f32.ceil(std.f32.abs(d) / (pi / 2.0) - 0.001)
+    let step = d / std.f32.max(n, 1.0)
+    let q = 4.0 / 3.0 * std.f32.tan(step / 4.0)
+    for i in 0..std.f32.max(n, 1.0).to_i32() {
+        let u = from + step * i.to_f32()
+        let v = u + step
+        let (cu, su, cw, sw) = (std.f32.cos(u), std.f32.sin(u), std.f32.cos(v), std.f32.sin(v))
+        let (ax, ay) = (rx * (cu - q * su), ry * (su + q * cu))
+        let (bx, by) = (rx * (cw + q * sw), ry * (sw - q * cw))
+        let (ex, ey) = (rx * cw, ry * sw)
+        p.curve(co * ax - si * ay + cx, si * ax + co * ay + cy, co * bx - si * by + cx, si * bx + co * by + cy, co * ex - si * ey + cx, si * ex + co * ey + cy)
+    }
+    p.x = x
+    p.y = y
+}
+/// The next number of an outline. `flag`: a single 0 or 1, which may stand right before another number.
+fn next_num(d: str, mut i: u64, flag: bool) -> Option<f32> {
+    while i < d.len() && (d.byte(i) <= ' ' || d.byte(i) == ',') { i += 1 }
+    if i >= d.len() { return .None }
+    let b = i
+    let c = d.byte(i)
+    if flag {
+        i += 1
+        return .Some(if c == '1' { 1.0 } else { 0.0 })
+    }
+    if c == '-' || c == '+' { i += 1 }
+    let dot = false
+    let digits = false
+    while i < d.len() {
+        let x = d.byte(i)
+        if x == '.' && !dot { dot = true } else if x >= '0' && x <= '9' { digits = true } else if (x == 'e' || x == 'E') && digits {
+            i += 1
+            if i < d.len() && (d.byte(i) == '-' || d.byte(i) == '+') { i += 1 }
+            continue
+        } else { break }
+        i += 1
+    }
+    if !digits {
+        i = b
+        return .None
+    }
+    let t = d[b..i].clone()
+    let plain = if t.starts_with("-.") { "-0${t[1..t.len()]}" } else if t.starts_with(".") { "0${t}" } else if t.starts_with("+") { t[1..t.len()].clone() } else { t.clone() }
+    let v = Json.Num(plain).number() ?? 0.0
+    .Some(v.to_f32())
+}
+fn outline(d: str, n: i32) -> Option<Logo> {
+    if d == "" { return .None }
+    let p = Pen { s: Shape { x: [], y: [], steps: [] }, k: n.to_f32() / 24.0, x: 0.0, y: 0.0, sx: 0.0, sy: 0.0, cx: 0.0, cy: 0.0, last: 0 }
+    let i: u64 = 0
+    let cmd: u8 = 0
+    let v: [f32; 7] = [0.0f32; 7]
+    while i < d.len() {
+        let c = d.byte(i)
+        if c <= ' ' || c == ',' {
+            i += 1
+            continue
+        }
+        if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' {
+            cmd = c
+            i += 1
+            if c == 'z' || c == 'Z' {
+                p.line(p.sx, p.sy)
+                p.last = 'z'
+                continue
+            }
+        }
+        let low: u8 = if cmd >= 'A' && cmd <= 'Z' { cmd + 32 } else { cmd }
+        let rel = low == cmd
+        let need: u64 = if low == 'm' || low == 'l' || low == 't' { 2 } else if low == 'h' || low == 'v' { 1 } else if low == 'c' { 6 } else if low == 's' || low == 'q' { 4 } else if low == 'a' { 7 } else { return .None }
+        for j in 0..need { v[j] = next_num(d, mut i, low == 'a' && (j == 3 || j == 4)) ?? return .None }
+        let ox: f32 = if rel { p.x } else { 0.0 }
+        let oy: f32 = if rel { p.y } else { 0.0 }
+        if low == 'm' {
+            p.s.steps.push(0)
+            p.x = v[0] + ox
+            p.y = v[1] + oy
+            p.sx = p.x
+            p.sy = p.y
+            p.at(p.sx, p.sy)
+            cmd = if rel { 'l' } else { 'L' }
+        } else if low == 'l' { p.line(v[0] + ox, v[1] + oy) } else if low == 'h' { p.line(v[0] + ox, p.y) } else if low == 'v' { p.line(p.x, v[0] + oy) } else if low == 'c' { p.curve(v[0] + ox, v[1] + oy, v[2] + ox, v[3] + oy, v[4] + ox, v[5] + oy) } else if low == 's' {
+            let soft = p.last == 'c' || p.last == 's'
+            p.curve(if soft { 2.0 * p.x - p.cx } else { p.x }, if soft { 2.0 * p.y - p.cy } else { p.y }, v[0] + ox, v[1] + oy, v[2] + ox, v[3] + oy)
+        } else if low == 'q' || low == 't' {
+            let soft = p.last == 'q' || p.last == 't'
+            let ax = if low == 'q' { v[0] + ox } else if soft { 2.0 * p.x - p.cx } else { p.x }
+            let ay = if low == 'q' { v[1] + oy } else if soft { 2.0 * p.y - p.cy } else { p.y }
+            let ex = if low == 'q' { v[2] } else { v[0] } + ox
+            let ey = if low == 'q' { v[3] } else { v[1] } + oy
+            p.s.steps.push(2)
+            p.at(ax, ay)
+            p.at(ex, ey)
+            p.cx = ax
+            p.cy = ay
+            p.x = ex
+            p.y = ey
+        } else { p.arc(v[0], v[1], v[2], v[3] != 0.0, v[4] != 0.0, v[5] + ox, v[6] + oy) }
+        p.last = low
+    }
+    let g = p.s.grey(0.0, 0.0) ?? return .None
+    let px: Vec<u8> = Vec.filled((n * n).to_u64(), 0)
+    for y in 0..g.h { for x in 0..g.w {
+        let tx = x + g.left
+        let ty = y + n - g.top
+        if tx >= 0 && ty >= 0 && tx < n && ty < n { px[(ty * n + tx).to_u64()] = g.data[(y * g.w + x).to_u64()] }
+    } }
+    .Some(Logo { shape: true, px, n })
+}
+test "every outline draws something within its square" {
+    let l = Logos.new()
+    for k in ["marks", "alias"] {
+        let o = l.paths.of(k).obj()
+        assert o.keys.len() > 10
+        for n in o.keys {
+            let g = l.make(if k == "marks" { "@${n}" } else { n.clone() }, 48)
+            let sum: u64 = 0
+            if g is .Some(x) { if x.shape { for p in x.px { sum += p.to_u64() } } else { for p in 0..x.px.len() / 4 { sum += x.px[p * 4 + 3].to_u64() } } }
+            assert sum > 48 * 48 * 255 / 20
+            assert sum < 48 * 48 * 255 / 20 * 19
+        }
+    }
+}

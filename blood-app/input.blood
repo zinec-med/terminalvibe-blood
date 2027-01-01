@@ -1,0 +1,549 @@
+//! Clicks, pulls, the wheel and keys.
+namespace terminalvibe
+
+pub fn App.at(a: App, x: i32, y: i32) -> Hit {
+    let i = a.hits.len()
+    while i > 0 {
+        i -= 1
+        if a.hits[i].r.has(x, y) { return a.hits[i].hit.clone() }
+    }
+    .None
+}
+/// Which of the window's edges the mouse is at: 1 left, 2 right, 4 top, 8 bottom.
+pub fn App.rim(a: App, x: i32, y: i32) -> i32 {
+    if a.maximized { return 0 }
+    let n = a.z(5.0)
+    if x < n { 1 } else if x >= a.w - n { 2 } else { 0 } | if y < n { 4 } else if y >= a.h - n { 8 } else { 0 }
+}
+/// The cell under the mouse in a tab's terminal, and its half.
+fn App.cell_at(a: App, tab: str) -> Option<Cell> {
+    let p = a.pane(tab) ?? return .None
+    let s = a.screen(tab) ?? return .None
+    let ty = a.ty_of(tab)
+    let x = a.mx - a.panes[p].area.x - a.z(8.0)
+    let y = a.my - a.panes[p].area.y - a.z(4.0)
+    let col = if x < 0 { 0 } else { x / ty.w }
+    .Some(a.screens[s].point(if y < 0 { 0 } else { y / ty.h }, col, x - col * ty.w > ty.w / 2))
+}
+fn App.tell_mouse(mut a: App, tab: str, button: vt.MouseButton, action: vt.MouseAction) -> bool {
+    let i = a.screen(tab) ?? return false
+    if !a.screens[i].hears_mouse() || a.shift { return false }
+    let c = a.cell_at(tab) ?? return false
+    let row = c.row - a.screens[i].top()
+    let b = a.screens[i].vt.encode_mouse(vt.MouseEvent { button, action, row, col: c.col, mods: vt.KeyMods { shift: a.shift, alt: a.alt, ctrl: a.ctrl } })
+    a.send(tab, b.view_of())
+    true
+}
+fn App.press(mut a: App, button: Button, clicks: u32) needs { std.sys.Random, FrameSys } {
+    let h = a.at(a.mx, a.my)
+    let left = button is .Left
+    a.untip()
+    a.keyed = false
+    a.clicks = clicks
+    a.press_x = a.mx
+    a.press_y = a.my
+    if h is .Toast(id, n) {
+        if left { a.toast_click(id, n) }
+        return
+    }
+    if a.turning is .Some(_) {
+        if h is .Turn(n) { a.turn_at(n, true) } else { let _ = a.turned(false) }
+        return
+    }
+    if a.menu is .Some(_) {
+        if h is .Item(n) { a.menu_click(n) } else if !(h is .Inside) {
+            a.menu = .None
+            a.all = true
+        }
+        return
+    }
+    if a.dialog is .Some(_) {
+        if left { a.ask_press(h) }
+        return
+    }
+    if !(a.sheet is .None) && !(h is .Title | .Min | .Max | .Close) {
+        if h is .Sheet(p) { if left { a.sheet_click(p) } else if a.sheet is .Tasks { a.tasks_menu(p) } else if a.sheet is .Profiles && p >= 100 { a.who_menu((if p >= 1000 { p - 1000 } else { p - 100 }).to_u64()) } } else if h is .Outside {
+            a.sheet = .None
+            a.all = true
+        }
+        return
+    }
+    if a.find.clone() is .Some(f) {
+        let off = if h is .Inside { false } else if h is .FindPrev | .FindNext | .FindClose { f.field.off } else { true }
+        if off != f.field.off {
+            f.field.off = off
+            a.find = .Some(f)
+            a.all = true
+        }
+        if left && h is .Inside { return a.poke_here() }
+    }
+    let rim = a.rim(a.mx, a.my)
+    if left && rim != 0 {
+        FrameSys.hold()
+        a.drag = .Frame(rim)
+        FrameSys.pull(rim)
+        return
+    }
+    match h {
+        .Title => if left {
+            if clicks == 2 { FrameSys.maximize() } else {
+                FrameSys.hold()
+                a.drag = .Window
+            }
+        },
+        .Term(t) => {
+            if a.pane(t) is .Some(p) { if a.panes[p].float { a.to_front(t) } }
+            a.focus(t)
+            if left {
+                if a.address_here() is .Some(_) {
+                    a.reveal(t)
+                    return
+                }
+                if a.tell_mouse(t, .Left, .Press) { return }
+                let c = a.cell_at(t) ?? return
+                if a.screen(t) is .Some(i) {
+                    if a.shift { if a.screens[i].mark is .Some(m) { a.screens[i].mark = .Some(Mark { clicks: m.clicks, a: m.a, b: c }) } } else {
+                        let n = (clicks - 1) % 3 + 1
+                        a.screens[i].mark = .Some(Mark { clicks: n, a: c, b: c })
+                    }
+                }
+                a.drag = .Select(t.clone())
+                a.all = true
+            } else if button is .Middle { if !a.tell_mouse(t, .Middle, .Press) { a.from_mark = true } } else if !a.tell_mouse(t, .Right, .Press) { a.open_menu(h) }
+        }
+        .Chat(t, on) => a.chat_press(t, on, button),
+        .Shelf(on) => a.shelf_press(on, button),
+        .Thumb(t) => if left { if a.pane(t) is .Some(p) { if a.screen(t) is .Some(i) { if a.thumb(a.panes[p].area, a.screens[i]) is .Some(r) { a.drag = .Thumb(t.clone(), a.my - r.y) } } } },
+        .Sash(i) => if left { a.drag = .Sash(i) },
+        .Edge => if left { a.drag = .Edge(a.mx - a.z(a.side_w)) },
+        .Tab(t) => if left { if clicks == 2 { a.act(.Rename(t.clone()), false) } else {
+            a.focus(t)
+            a.drag = .Tab(t.clone(), false)
+        } } else if button is .Middle { a.close_tab(t) } else { a.open_menu(h) },
+        .Lane(b, l) => if left { a.drag = .Lane(b.clone(), l.clone(), false) } else if button is .Right { a.open_menu(h) },
+        .Grip(t, d) => if left { a.grip(t, d) } else if button is .Right { a.open_menu(h) },
+        .Ws(w) => if left {
+            if clicks == 2 { a.act(.RenameWs(w.clone()), false) } else {
+                a.go(w)
+                a.drag = .Side(false, w.clone(), false)
+            }
+        } else if button is .Right { a.open_menu(h) },
+        .Folder(f) => if left { a.drag = .Side(true, f.clone(), false) } else if button is .Right { a.open_menu(h) },
+        _ => if left { a.click(h) } else if button is .Right { if h is .None | .Inside && a.on_side() { a.side_menu() } else { a.open_menu(h) } },
+    }
+}
+pub fn App.close_tab(mut a: App, t: str) needs { std.sys.Random } { a.act(.CloseTab(t.clone()), false) }
+fn App.on_side(a: App) -> bool { a.my >= a.z(TITLE) && a.mx >= 0 && a.mx < if a.peek { a.z(a.side_w) } else if a.side { a.z(a.side_w) } else { a.side_px() } }
+fn App.peeks(mut a: App) {
+    if !(a.drag is .None) || a.menu is .Some(_) || a.dialog is .Some(_) { return }
+    let on = !a.side && (a.set.str("sidebarMode") ?? "") == "hover" && a.my >= a.z(TITLE) && a.mx >= 0 && a.mx < a.z(if a.peek { a.side_w } else { STRIP })
+    if on != a.peek {
+        a.peeps(on)
+    }
+}
+fn App.click(mut a: App, h: Hit) needs { std.sys.Random, FrameSys } {
+    match h {
+        .Toggle => a.toggle_side(),
+        .Users => a.open_profiles(),
+        .Tasks => a.open_tasks(),
+        .Threads => a.toggle_shelf(),
+        .Settings => a.open_settings("", ""),
+        .Globe(_) => a.later("The browser"),
+        .Flip(t) => a.flip(t),
+        .Beside(_, n) => a.later(if n == 0 { "The terminal under a chat" } else { "The panel beside a chat" }),
+        .Min => FrameSys.minimize(),
+        .Max => FrameSys.maximize(),
+        .Close => a.act(.Quit, false),
+        .AddWs => a.act(.AskWs, false),
+        .AddFolder => a.act(.AddFolder, false),
+        .FolderMore(_) | .More(_) => a.open_menu(h),
+        .FindPrev => a.seek(true),
+        .FindNext => a.seek(false),
+        .FindClose => {
+            a.find = .None
+            a.all = true
+        }
+        .FolderAdd(f) => a.add_ws(f, ""),
+        .Pins => {
+            a.state.set("pinnedCollapsed", .Bool(!a.state.yes("pinnedCollapsed")))
+            a.all = true
+            a.touch()
+        }
+        .TabClose(t) => a.close_tab(t),
+        .Dock(t) => a.dock_tab(t),
+        .LockShut(t) => {
+            a.unnoted.push(t.clone())
+            a.all = true
+        }
+        .Plus(g) => a.add_tab(g),
+        .Right(g) => a.split(g, true),
+        .Down(g) => a.split(g, false),
+        .Full(g) => a.full(g),
+        .Slide(g, by) => {
+            for i in 0..a.slid.len() { if a.slid[i].group == g { a.slid[i].by += by } }
+            a.all = true
+        }
+        _ => {}
+    }
+}
+/// The mouse went into a field; held, it marks there.
+pub fn App.poke_here(mut a: App) {
+    a.poke = .Some(Poke { x: a.mx, clicks: a.clicks, more: a.shift && a.clicks == 1 })
+    if a.clicks == 1 { a.drag = .Word }
+    a.all = true
+}
+fn App.pull(mut a: App) needs { FrameSys } {
+    match a.drag.clone() {
+        .None => {}
+        .Ask(p) => a.ask_drag(p),
+        .Sheet(p) => a.set_drag(p),
+        .Chat(t, n) => a.chat_pull(t, n),
+        .Rack => a.shelf_drag(),
+        .Word => {
+            a.poke = .Some(Poke { x: a.mx, clicks: 1, more: true })
+            a.all = true
+        }
+        .Tab(t, on) => a.carry_tab(t, on),
+        .Lane(b, l, on) => a.carry_lane(b, l, on),
+        .Side(f, id, on) => a.carry_side(f, id, on),
+        .Grip(t, d, x, y, b) => a.pull_grip(t, d, x, y, b),
+        .Window => FrameSys.pull(0),
+        .Frame(e) => FrameSys.pull(e),
+        .Edge(grab) => {
+            a.side_w = std.num.max(160.0f32, std.num.min(480.0f32, (a.mx - grab).to_f32() / a.scale))
+            a.layout()
+            a.touch()
+        }
+        .Sash(i) => a.pull_sash(i),
+        .Select(t) => if a.cell_at(t) is .Some(c) { if a.screen(t) is .Some(i) {
+            if a.pane(t) is .Some(p) {
+                if a.my < a.panes[p].area.y { a.screens[i].scroll(1) } else if a.my >= a.panes[p].area.bottom() { a.screens[i].scroll(-1) }
+            }
+            if a.screens[i].mark is .Some(m) { a.screens[i].mark = .Some(Mark { clicks: m.clicks, a: m.a, b: c }) }
+            a.all = true
+        } },
+        .Thumb(t, grab) => if a.pane(t) is .Some(p) { if a.screen(t) is .Some(i) {
+            let r = a.thumb(a.panes[p].area, a.screens[i]) ?? return
+            let len = hi(a.panes[p].area.h - a.z(8.0) - r.h, 1).to_f32()
+            let h = a.screens[i].vt.scrollback_len().to_f32()
+            let to = held(round_i(h - (a.my - grab - a.panes[p].area.y - a.z(4.0)).to_f32() / len * h), 0, h.to_i32())
+            a.screens[i].scroll(to - a.screens[i].vt.viewport_offset().to_i32())
+            a.all = true
+        } },
+    }
+}
+/// Two neighbours share their room anew; neither gets less than 200 points.
+fn App.pull_sash(mut a: App, i: u64) {
+    if i >= a.sashes.len() { return }
+    let s = a.sashes[i].rect
+    let by = if a.sashes[i].row { a.mx - s.x } else { a.my - s.y }.to_f64() - a.z(SASH).to_f64() / 2.0
+    a.pull_by(i, by)
+}
+pub fn App.pull_by(mut a: App, i: u64, by: f64) {
+    let id = a.sashes[i].id.clone()
+    let n = a.sashes[i].i
+    let len = a.sashes[i].len
+    let least = a.z(200.0).to_f64()
+    let w = a.model.now() ?? return
+    let _ = a.model.ws[w].change(id, { mut g =>
+        let sum: f64 = 0.0
+        for x in g.sizes { sum += x }
+        let p = g.sizes[n] / sum * len
+        let q = g.sizes[n + 1] / sum * len
+        if p + q >= 2.0 * least {
+            let to = std.num.max(least, std.num.min(p + by, p + q - least))
+            g.sizes[n] = to / len * sum
+            g.sizes[n + 1] = (p + q - to) / len * sum
+        }
+    })
+    a.layout()
+    a.touch()
+}
+fn App.roll(mut a: App, dy: f32) {
+    a.untip()
+    if a.menu is .Some(_) {
+        a.glide(2, dy.to_f64())
+        return
+    }
+    if a.dialog is .Some(_) {
+        a.glide(3, dy.to_f64())
+        return
+    }
+    if !(a.sheet is .None) {
+        a.glide(0, dy.to_f64())
+        return
+    }
+    match a.at(a.mx, a.my) {
+        .Term(t) | .Thumb(t) => {
+            let i = a.screen(t) ?? return
+            let told = a.screens[i].hears_mouse() && !a.shift
+            if a.ctrl { return a.zoom(t, if dy < 0.0 { 1 } else { -1 }) }
+            let ty = a.ty_of(t)
+            let line = if told || a.screens[i].alternate() { ty.h.to_f32() } else { ty.size * std.num.max(1.0f32, std.num.min(a.set.num("lineHeight", 1.2).to_f32(), 3.0f32)) }
+            a.wheel += dy * a.scale / std.num.max(1.0f32, line)
+            let n = a.wheel.to_i32()
+            if n == 0 { return }
+            a.wheel -= n.to_f32()
+            if a.screens[i].hears_mouse() && !a.shift {
+                for _ in 0..1 { let _ = a.tell_mouse(t, if n < 0 { .WheelUp } else { .WheelDown }, .Press) }
+                return
+            }
+            if a.screens[i].alternate() {
+                let k = key_bytes(Press { key: if n < 0 { .Up } else { .Down }, ctrl: false, shift: false, alt: false, meta: false }, a.screens[i].vt.modes().app_cursor)
+                for _ in 0..abs_i(n) { a.send(t, k) }
+                return
+            }
+            a.screens[i].scroll(-n)
+            a.all = true
+        }
+        .Chat(t, on) => a.chat_roll(t, on, dy),
+        .Shelf(_) => a.glide(5, dy.to_f64()),
+        .Bar(g) | .Plus(g) => a.slide(g, dy),
+        .Tab(t) | .TabClose(t) => if a.model.now() is .Some(w) { a.slide(a.model.ws[w].holder(t), dy) },
+        _ => if (a.side || a.peek) && a.mx < a.z(a.side_w) && a.my > a.z(TITLE) {
+            a.glide(1, dy.to_f64())
+        },
+    }
+}
+fn App.slide(mut a: App, g: str, dy: f32) {
+    for i in 0..a.slid.len() { if a.slid[i].group == g { a.slid[i].by += round_i(dy * a.scale) } }
+    a.all = true
+}
+fn App.shortcut(mut a: App, name: str) -> bool needs { std.sys.Random } {
+    let g = ""
+    if a.model.now() is .Some(i) { if a.model.ws[i].focused() is .Some(f) { g = f.id.clone() } }
+    if name.starts_with("switchWs") {
+        let l = a.model.shown()
+        let n = (name.byte(name.len() - 1) - 49).to_u64()
+        if n < l.len() { a.go(a.model.ws[l[n]].id.clone()) }
+        return true
+    }
+    match name {
+        "newTerminal" => a.add_tab(""),
+        "closeTerminal" => a.close_tab(a.active()),
+        "splitH" => a.split(g, true),
+        "splitV" => a.split(g, false),
+        "nextTab" => a.next_tab(1),
+        "prevTab" => a.next_tab(-1),
+        "nextWorkspace" => a.next_ws(1),
+        "prevWorkspace" => a.next_ws(-1),
+        "focusLeft" => a.look_to(-1, 0),
+        "focusRight" => a.look_to(1, 0),
+        "focusUp" => a.look_to(0, -1),
+        "focusDown" => a.look_to(0, 1),
+        "maximizeTab" => a.full(g),
+        "newWorkspace" => a.act(.AskWs, false),
+        "search" => a.act(.Find(a.active()), false),
+        "quitApp" => a.act(.Quit, false),
+        "toggleSidebar" => a.toggle_side(),
+        "paste" => a.from_clip = true,
+        "copy" => a.act(.Copy(a.active()), false),
+        "tabSearch" => a.palette(.Tabs),
+        "commandPalette" => a.palette(.Commands),
+        "snippets" => a.palette(.Snippets),
+        "profiles" => a.open_profiles(),
+        "streamerMode" => {
+            let v = a.set.get("streamer")
+            if !(v is .Map(_)) { v = .Map(Obj.new()) }
+            let on = !v.yes("enabled")
+            v.set("enabled", .Bool(on))
+            a.choose("streamer", v)
+            a.say(if on { "Streamer mode on" } else { "Streamer mode off" })
+        }
+        "browserTab" => a.later("The browser"),
+        "taskManager" => a.open_tasks(),
+        "threads" => a.toggle_shelf(),
+        "pullRequests" | "issues" => a.later("GitHub"),
+        "usageLimits" => a.open_usage(),
+        "newChat" | "openWork" | "reviewWork" | "pickModel" | "effortUp" | "effortDown" | "nextAccess" | "chatDetail" => a.chat_shortcut(name),
+        "copyMode" => a.read_mode(),
+        "shortcutList" => a.open_settings("shortcuts", ""),
+        "dictation" => a.later("Dictation"),
+        _ => return a.pane_key(name),
+    }
+    true
+}
+fn App.typed(mut a: App, b: [u8]) {
+    if b.len() == 0 { return }
+    let t = a.active()
+    if a.screen(t) is .Some(i) {
+        let _ = a.screens[i].to_bottom()
+        a.screens[i].mark = .None
+    }
+    if a.picked.len() > 1 && a.picked.contains(t) { for p in a.picked.clone() { a.send(p, b) } } else { a.send(t, b) }
+    a.caret()
+}
+fn App.key_down(mut a: App, k: Press) needs { std.sys.Random, FrameSys } {
+    a.untip()
+    if a.turning is .Some(_) { return a.turn_key(k) }
+    if a.menu is .Some(_) {
+        a.menu_key(k)
+        return
+    }
+    if a.dialog is .Some(_) {
+        a.ask_key(k)
+        return
+    }
+    if !(a.sheet is .None) {
+        a.sheet_key(k)
+        return
+    }
+    if a.number_key(k) { return }
+    if a.picked.len() > 1 && k.key is .Escape {
+        a.picked = []
+        a.say("Typing in one terminal again")
+        return
+    }
+    let s = a.shortcut_of(k)
+    if s != "" { if a.shortcut(s) { return } }
+    if k.ctrl && !k.alt && !k.meta { if k.key is .Char { ch } { if ch == ',' { return a.open_settings("", "") } } }
+    if k.ctrl && !k.alt && k.key is .Tab { return if a.by_use() { a.used(if k.shift { -1 } else { 1 }) } else { a.next_tab(if k.shift { -1 } else { 1 }) } }
+    if a.finding() {
+        a.find_key(k)
+        return
+    }
+    if a.reading_key(k) { return }
+    if a.shelf.typing > 0 { return a.shelf_key(k) }
+    if a.chat_here() is .Some(i) { return a.chat_key(i, k) }
+    let app = if a.screen(a.active()) is .Some(i) { a.screens[i].vt.modes().app_cursor } else { false }
+    a.typed(key_bytes(k, app))
+}
+/// The caret comes and goes: only where there is one, and not for long after the last key.
+pub fn App.blinks(a: App, spot: bool) -> bool {
+    if !a.focused || a.now > a.typed_at + 300000 { return false }
+    if spot { return true }
+    if a.dialog is .Some(_) || !(a.sheet is .None) { return false }
+    if a.shelf.typing > 0 || a.chat_here() is .Some(_) { return true }
+    let i = a.screen(a.active()) ?? return false
+    a.screens[i].reads is .Some(_) || a.screens[i].vt.cursor().blink && a.screens[i].vt.cursor().visible
+}
+pub fn App.blink(mut a: App) {
+    a.blink_on = !a.blink_on
+    a.blink_at = a.now + 600
+    a.all = true
+}
+fn App.leaves(mut a: App) {
+    a.mx = -1
+    a.my = -1
+    a.peeks()
+    if !(a.hover is .None) {
+        a.untip()
+        a.hover = .None
+        a.all = true
+    }
+}
+/// The window has the keyboard, or lost it.
+fn App.focus_window(mut a: App, on: bool) {
+    a.focused = on
+    a.keyboard = on
+    a.all = true
+    if !on { let _ = a.turned(false) }
+    let t = a.active()
+    let i = a.screen(t) ?? return
+    if a.screens[i].vt.modes().focus_events { for b in std.bytes.of_str(if on { "\x1b[I" } else { "\x1b[O" }) { a.screens[i].out.push(b) } }
+}
+pub fn App.take(mut a: App, e: Happened) needs { std.sys.Random, FrameSys } {
+    if !(e.what is .Move | .Leave | .Up) { a.motion.soft = false }
+    a.shift = e.shift
+    a.ctrl = e.ctrl
+    a.alt = e.alt
+    match e.what {
+        .Close => if a.dialog is .None { a.ask_quit() },
+        .Size(w, h) => a.resize(w, h, a.scale),
+        .Down(button, clicks) => {
+            a.point(e)
+            a.press(button, clicks)
+        }
+        .Move => {
+            a.point(e)
+            a.pull()
+            if a.sheet is .Usage { if a.hover is .Sheet(5) { a.usage_roams() } }
+        }
+        .Up => {
+            // (After the system moved the window, where the mouse is now is not known.)
+            if !(a.drag is .Window | .Frame(_)) {
+                a.mx = e.x
+                a.my = e.y
+                a.pull()
+            }
+            let was = a.drag.clone()
+            a.let_go()
+            if was is .Chat(t, n) { a.chat_release(t, n) }
+            if was is .Select(t) { if a.screen(t) is .Some(i) { if a.screens[i].span() is .None { a.screens[i].mark = .None } else { a.to_mark = a.copied_from(i) } } }
+            if a.at(a.mx, a.my) is .Term(t) { if was is .None { let _ = a.tell_mouse(t, .Left, .Release) } }
+            a.drag = .None
+        }
+        .Leave => a.leaves(),
+        .Wheel(_, dy) => if dy != 0.0 { a.roll(dy) },
+        .Text(text) => {
+            a.typed_at = a.now
+            let v: Vec<u8> = []
+            v.push_str(text)
+            a.untip()
+            if a.dialog is .Some(_) { a.ask_text(text) } else if a.menu is .Some(_) { a.menu_text(text) } else if !(a.sheet is .None) { a.sheet_text(text) } else if a.finding() { a.find_text(text) } else if a.shelf.typing > 0 { a.shelf_text(text) } else if a.chat_here() is .Some(i) { a.chat_text(i, text) } else if !a.reading_text(text) { a.typed(v) }
+        }
+        .Key(key) => {
+            a.typed_at = a.now
+            a.key_down(Press { key, ctrl: e.ctrl, shift: e.shift, alt: e.alt, meta: e.meta })
+        }
+        .Mods => if !e.ctrl { let _ = a.turned(true) },
+        .Blur => a.focus_window(false),
+        .Focus => a.focus_window(true),
+        .Files(l) => {
+            a.point(e)
+            a.dropped(l)
+        }
+        .Over(_) => {}
+    }
+}
+/// Files let go over the window: their paths are typed in the terminal there.
+fn App.dropped(mut a: App, l: Vec<str>) {
+    if a.dialog is .Some(_) || !(a.sheet is .None) { return }
+    let t = if a.at(a.mx, a.my) is .Term(t) { t } else { a.active() }
+    let w = a.model.of_tab(t) ?? return
+    let x = a.model.ws[w].tab(t) ?? return
+    let i = a.screen(t) ?? return
+    if x.raw.yes("locked") || l.len() == 0 { return }
+    let all = ""
+    for p in l { all.push("${quoted(p)} ") }
+    let b = a.screens[i].vt.encode_paste(all)
+    a.send(t, b.view_of())
+    a.focus(t)
+    a.say(if l.len() == 1 { "File added to draft" } else { "${l.len()} files added to draft" })
+}
+fn App.point(mut a: App, e: Happened) {
+    a.mx = e.x
+    a.my = e.y
+    a.peeks()
+    a.hovers()
+}
+/// What the mouse is on may have changed: it moved, or something else is there now.
+pub fn App.hovers(mut a: App) {
+    let h = if a.drag is .None { a.at(a.mx, a.my) } else { a.hover.clone() }
+    if h != a.hover {
+        // Over a terminal or the title nothing looks different.
+        let plain = a.hover is .None | .Title | .Term(_) | .Bar(_) && h is .None | .Title | .Term(_) | .Bar(_)
+        a.hover = h.clone()
+        if h is .Sheet(p) { a.sheet_hover(p) }
+        if h is .Turn(n) { a.turn_at(n, false) }
+        if h is .Item(n) { if a.menu.clone() is .Some(m) {
+            m.over(n)
+            a.menu = .Some(move m)
+        } }
+        a.tip_soon()
+        if !plain {
+            a.motion.soft = !a.all || a.motion.soft
+            a.all = true
+        }
+    }
+}
+pub fn App.resize(mut a: App, w: i32, h: i32, k: f32) {
+    if w > 0 && h > 0 && (w != a.w || h != a.h || k != a.scale) {
+        a.fresh_type = a.fresh_type || k != a.scale
+        a.w = w
+        a.h = h
+        a.scale = k
+        a.layout()
+    }
+    a.all = true
+}

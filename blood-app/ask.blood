@@ -1,0 +1,635 @@
+//! The dialog in the middle: a question, a warning, or a line to type, with an icon and a colour to choose where that belongs.
+namespace terminalvibe
+
+pub enum Pop { None, Icons, Color }
+/// A program that runs, as a chip.
+pub struct Proc { pub name: str, pub tip: str }
+/// `title`: a warning, with the text under it; names in it stand between \x01 and \x02. `ready`: Enter means yes.
+pub struct Dialog {
+    pub title: str = "", pub label: str = "", pub ready: bool = false, pub field: Option<Field> = Option<Field>.None, pub ok: str = "OK", pub danger: bool = false, pub act: Act = Act.Nothing,
+    pub mark: u32 = 0, pub hold: str = "", pub hint: str = "", pub icon: Option<Json> = Option<Json>.None, pub color: Option<str> = Option<str>.None, pub pop: Pop = Pop.None, pub procs: Vec<Proc> = [], pub tail: str = "",
+    /// The name under which it isn't asked any more, and whether that is ticked.
+    pub again: str = "", pub ticked: bool = false,
+    /// Its icon is a picture from a file. It has to say something before it can be answered.
+    pub face: bool = false, pub need: bool = false,
+    /// What a popover looks for or says, and the icons it found.
+    pub find: Field = Field.new("", false), pub top: i32 = 0, pub tall: i32 = 0, pub list: Vec<Icon> = [], pub stale: bool = false, pub to_now: bool = false,
+    pub hue: f32 = 0.0, pub sat: f32 = 0.0, pub val: f32 = 0.0, pub alpha: f32 = 1.0,
+}
+const SWATCHES: [str; 8] = ["", "#f38ba8", "#fab387", "#f9e2af", "#a6e3a1", "#89b4fa", "#cba6f7", "#f5c2e7"]
+const WHEEL: [u32; 9] = [0xf38ba8, 0xfab387, 0xf9e2af, 0xa6e3a1, 0x89dceb, 0x89b4fa, 0xcba6f7, 0xf5c2e7, 0xf38ba8]
+const ICON: u32 = 1
+const CLEAR: u32 = 2
+const SWATCH: u32 = 10
+const OWN: u32 = 18
+const GROUND: u32 = 20
+const FIND: u32 = 21
+const HEX: u32 = 22
+const SHADE: u32 = 23
+const HUE: u32 = 24
+const ALPHA: u32 = 25
+const DONE: u32 = 26
+const AGAIN: u32 = 27
+const SAID: u32 = 28
+const PROC: u32 = 30
+const CELL: u32 = 100
+const MOST: u64 = 6
+
+/// Hue in turns, the rest 0 to 1.
+fn share(h: f32, s: f32, v: f32, n: f32) -> u32 {
+    let k = n + h * 6.0
+    k -= std.f32.floor(k / 6.0) * 6.0
+    std.f32.round((v - v * s * std.f32.clamp(std.f32.min(k, 4.0 - k), 0.0, 1.0)) * 255.0).to_u32_sat()
+}
+fn hue_rgb(h: f32, s: f32, v: f32) -> u32 { share(h, s, v, 5.0) << 16 | share(h, s, v, 3.0) << 8 | share(h, s, v, 1.0) }
+fn hsv(c: u32) -> (f32, f32, f32) {
+    let r = (c >> 16 & 255).to_f32() / 255.0
+    let g = (c >> 8 & 255).to_f32() / 255.0
+    let b = (c & 255).to_f32() / 255.0
+    let hi_ = std.f32.max(r, std.f32.max(g, b))
+    let d = hi_ - std.f32.min(r, std.f32.min(g, b))
+    let h: f32 = if d == 0.0 { 0.0 } else if hi_ == r { (g - b) / d + if g < b { 6.0 } else { 0.0 } } else if hi_ == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 }
+    (h / 6.0, if hi_ == 0.0 { 0.0 } else { d / hi_ }, hi_)
+}
+fn code_of(h: f32, s: f32, v: f32, a: f32) -> str {
+    let c = hex_of(hue_rgb(h, s, v))
+    if a >= 0.998 { c } else { "${c}${hex_of(std.f32.round(a * 255.0).to_u32_sat())[5..7]}" }
+}
+fn alpha_of(s: str) -> f32 {
+    if s.len() != 9 { return 1.0 }
+    let a = hex_digit(s.byte(7)) ?? 15
+    let b = hex_digit(s.byte(8)) ?? 15
+    (a * 16 + b).to_f32() / 255.0
+}
+
+/// The colours to choose from: others for the ground and the words of the app.
+fn swatches(d: Dialog, dark: bool) -> [str; 8] {
+    if d.act is .Setup(w, k) { if w == "tint" {
+        if k == "bg" { return if dark { ["", "#000000", "#11111b", "#1a1b26", "#1c1917", "#0f1a17", "#1f1420", "#232730"] } else { ["", "#ffffff", "#faf7f2", "#f1f5f9", "#f3f7f0", "#fdf2f4", "#f3f0fa", "#e9ecef"] } }
+        if k == "fg" { return if dark { ["", "#ffffff", "#e6e1d6", "#cdd6f4", "#c9d1d9", "#d4e4d4", "#f0d9e4", "#b8c0cc"] } else { ["", "#000000", "#1f2328", "#3b322a", "#24344d", "#22382c", "#4a2435", "#4b5563"] } }
+    } }
+    SWATCHES
+}
+fn Dialog.tints(d: Dialog) -> str { if d.act is .Setup(w, k) { if w == "tint" { return k.clone() } }
+    "" }
+/// A colour of the app that is being chosen is seen at once.
+fn App.try_tint(mut a: App) {
+    let now: (str, str) = ("", "")
+    let d = a.dialog.clone() ?? Dialog {}
+    if d.tints() != "" { now = (d.tints(), (d.color ?? "").clone()) }
+    if now != a.tried {
+        a.tried = now
+        a.chores.push(("", "theme"))
+    }
+}
+pub fn Dialog.line(label: str, text: str, move act: Act) -> Dialog { Dialog { ready: true, label: label.clone(), field: .Some(Field.new(text, true)), act: move act } }
+pub fn Dialog.with_face(move d: Dialog, v: Json) -> Dialog {
+    let x = move d
+    x.icon = .Some(v.clone())
+    x.face = true
+    x.need = true
+    x
+}
+pub fn Dialog.can(d: Dialog) -> bool {
+    if !d.need { return true }
+    if d.field is .Some(f) { f.text.trim() != "" } else { true }
+}
+fn Dialog.mixed(mut d: Dialog) {
+    let c = code_of(d.hue, d.sat, d.val, d.alpha)
+    d.find = Field.new(c, false)
+    d.color = .Some(c)
+}
+fn Dialog.typed(mut d: Dialog) {
+    if d.pop is .Icons {
+        d.stale = true
+        d.top = 0
+    }
+    if d.pop is .Color {
+        let t = d.find.text.trim().clone()
+        if t.len() == 7 || t.len() == 9 { if hex(t) is .Some(c) {
+            let (h, s, v) = hsv(c)
+            d.hue = h
+            d.sat = s
+            d.val = v
+            d.alpha = alpha_of(t)
+            d.color = .Some(std.text.ascii_lower_str(t))
+        } }
+    }
+}
+pub fn App.ask(mut a: App, move d: Dialog) {
+    a.menu = .None
+    a.dialog = .Some(move d)
+    a.untip()
+    a.all = true
+}
+pub fn App.ask_text(mut a: App, t: str) {
+    let d = a.dialog.clone() ?? return
+    if d.pop is .None { if d.field is .Some(f) {
+        let x = f.clone()
+        x.put(t)
+        d.field = .Some(x)
+    } } else {
+        d.find.put(t)
+        d.typed()
+    }
+    a.dialog = .Some(move d)
+    a.all = true
+}
+fn App.wants(mut a: App, w: Want) { match w {
+    .Copy(t) => a.to_clip = .Some(t.clone()),
+    .Paste => a.from_clip = true,
+    _ => {}
+} }
+pub fn App.ask_key(mut a: App, k: Press) needs { std.sys.Random } {
+    let d = a.dialog.clone() ?? return
+    a.all = true
+    a.keyed = true
+    if !(d.pop is .None) {
+        if k.key is .Escape || k.key is .Enter && d.pop is .Color { d.pop = .None } else if k.key is .Enter {
+            if d.list.len() > 0 { a.ask_click(CELL) }
+            return
+        } else {
+            a.wants(d.find.press(k))
+            d.typed()
+        }
+        a.dialog = .Some(move d)
+        return
+    }
+    match k.key {
+        .Escape => a.unask(),
+        .Enter => if d.ready { if d.can() { a.answer() } } else { a.unask() },
+        _ => {
+            if d.field is .Some(f) {
+                let x = f.clone()
+                a.wants(x.press(k))
+                d.field = .Some(x)
+            } else if k.key is .Tab | .Left | .Right { d.ready = !d.ready }
+            a.dialog = .Some(move d)
+        }
+    }
+}
+pub fn App.ask_press(mut a: App, h: Hit) needs { std.sys.Random } {
+    a.all = true
+    let d = a.dialog.clone() ?? return
+    match h {
+        .Ask(p) => a.ask_click(p),
+        _ => if !(d.pop is .None) {
+            // Beside it: closes that alone.
+            d.pop = .None
+            a.dialog = .Some(move d)
+        } else if h is .Ok { if d.can() { a.answer() } } else if h is .Cancel | .Outside { a.unask() },
+    }
+}
+/// Puts it away; the one it was asked from comes back.
+pub fn App.unask(mut a: App) { a.dialog = std.mem.replace(mut a.beneath, .None) }
+fn App.ask_click(mut a: App, p: u32) {
+    let d = a.dialog.clone() ?? return
+    if p == SAID || p == FIND || p == HEX {
+        if p != SAID || d.pop is .None { a.poke_here() }
+        return
+    }
+    if p == ICON {
+        if d.face {
+            a.chores.push(("icon", "set:picture"))
+            return
+        }
+        if d.pop is .None {
+            d.pop = .Icons
+            d.find = Field.new("", false)
+            d.stale = true
+            d.to_now = true
+        } else { d.pop = .None }
+    } else if p == CLEAR { d.icon = .Some(js("")) } else if p == OWN {
+        let now = d.color ?? ""
+        if hex(now) is .None { now = "#89b4fa" }
+        let (h, s, v) = hsv(hex(now) ?? 0)
+        d.hue = h
+        d.sat = s
+        d.val = v
+        d.alpha = alpha_of(now)
+        d.find = Field.new(now, true)
+        d.pop = .Color
+    } else if p >= SWATCH && p < OWN {
+        d.color = .Some(swatches(d, a.dark())[(p - SWATCH).to_u64()].clone())
+        d.pop = .None
+    } else if p == DONE { d.pop = .None } else if p == AGAIN { d.ticked = !d.ticked } else if p >= CELL && (p - CELL).to_u64() < d.list.len() {
+        let i = d.list[(p - CELL).to_u64()].clone()
+        let o = Obj.new()
+        o.set("lucide", js(i.name))
+        o.set("cp", jn(i.code.to_f64()))
+        d.icon = .Some(.Map(o))
+        d.pop = .None
+    }
+    a.dialog = .Some(move d)
+    if p >= SHADE && p <= ALPHA {
+        a.drag = .Ask(p)
+        a.ask_drag(p)
+    }
+}
+/// The pointer goes over the colours with the button down.
+pub fn App.ask_drag(mut a: App, p: u32) {
+    let d = a.dialog.clone() ?? return
+    let r = rect(0, 0, 0, 0)
+    for h in a.hits { if h.hit is .Ask(q) { if q == p { r = h.r } } }
+    if r.w == 0 { return }
+    // The bars are taller to the mouse than to the eye.
+    let pad = if p == SHADE { 0 } else { a.z(8.0) }
+    let fx = std.f32.clamp((a.mx - r.x - pad).to_f32() / hi(r.w - 2 * pad, 1).to_f32(), 0.0, 1.0)
+    let fy = std.f32.clamp((a.my - r.y).to_f32() / hi(r.h, 1).to_f32(), 0.0, 1.0)
+    if p == SHADE {
+        d.sat = fx
+        d.val = 1.0 - fy
+    } else if p == HUE { d.hue = std.f32.min(fx, 0.9999) } else { d.alpha = fx }
+    d.mixed()
+    a.dialog = .Some(move d)
+    a.all = true
+}
+pub fn App.ask_wheel(mut a: App, by: i32) {
+    let d = a.dialog.clone() ?? return
+    if !(d.pop is .Icons) { return }
+    d.top = held(d.top - by, 0, d.tall)
+    a.dialog = .Some(move d)
+    a.all = true
+}
+pub fn App.ask_tip(a: App, p: u32) -> str {
+    let d = a.dialog.clone() ?? return ""
+    if p >= CELL { return if (p - CELL).to_u64() < d.list.len() { d.list[(p - CELL).to_u64()].name.clone() } else { "" } }
+    if p >= PROC {
+        let i = (p - PROC).to_u64()
+        return if i < d.procs.len() { d.procs[i].tip.clone() } else { "" }
+    }
+    if p == ICON { return "Choose an icon" }
+    if p == CLEAR { return "Remove icon" }
+    if p == OWN { return "Custom color…" }
+    if p >= SWATCH && p < OWN { ["None", "Red", "Orange", "Yellow", "Green", "Blue", "Purple", "Pink"][(p - SWATCH).to_u64()].clone() } else { "" }
+}
+pub struct Word { pub t: str, pub strong: bool }
+/// Words onto lines, with which of them stand out.
+pub fn wrap(mut cv: Canvas, t: str, w: i32, sz: f32) -> Vec<Vec<Word>> {
+    let out: Vec<Vec<Word>> = [[]]
+    let x: i32 = 0
+    let strong = false
+    let i: u64 = 0
+    while i < t.len() {
+        let e = i
+        while e < t.len() && t.byte(e) != ' ' { e += 1 }
+        if e < t.len() { e += 1 }
+        let parts: Vec<Word> = []
+        let b = i
+        for j in i..e { if t.byte(j) == 1 || t.byte(j) == 2 {
+            if j > b { parts.push(Word { t: t[b..j].clone(), strong }) }
+            strong = t.byte(j) == 1
+            b = j + 1
+        } }
+        if e > b { parts.push(Word { t: t[b..e].clone(), strong }) }
+        i = e
+        let n: i32 = 0
+        for p in parts { n += cv.width(p.t, if p.strong { MEDIUM } else { REGULAR }, sz) }
+        if n > w {
+            // A word longer than a line, such as a path, is cut where the line ends.
+            for p in parts {
+                let at: u64 = 0
+                while at < p.t.len() {
+                    let to = after(p.t, at)
+                    let c = p.t[at..to].clone()
+                    at = to
+                    let cw = cv.width(c, if p.strong { MEDIUM } else { REGULAR }, sz)
+                    if x > 0 && x + cw > w {
+                        out.push([])
+                        x = 0
+                    }
+                    x += cw
+                    let last = out.len() - 1
+                    let m = out[last].len()
+                    if m > 0 && out[last][m - 1].strong == p.strong { out[last][m - 1].t.push(c) } else { out[last].push(Word { t: c, strong: p.strong }) }
+                }
+            }
+            continue
+        }
+        if x > 0 && x + n > w {
+            out.push([])
+            x = 0
+        }
+        x += n
+        for p in parts { out[out.len() - 1].push(p.clone()) }
+    }
+    out
+}
+struct Chip { r: Rect, name: str }
+fn rows(mut cv: Canvas, x0: i32, y0: i32, l: Vec<Vec<Word>>, k: f32, strong: u32, plain: u32) -> i32 {
+    let y = y0
+    for line in l {
+        let x = x0
+        for w in line { x += cv.text(x, y + round_i(13.9 * k), w.t, if w.strong { MEDIUM } else { REGULAR }, 13.0 * k, if w.strong { strong } else { plain }) }
+        y += round_i(20.0 * k)
+    }
+    y
+}
+pub fn paint_ask(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos) {
+    let d = a.dialog.clone() ?? return
+    let t = a.theme.clone()
+    let k = a.scale
+    let w = a.w
+    let h = a.h
+    let one = hi(a.z(1.0), 1)
+    let edge = mix(t.bg, t.fg, 0.14)
+    cv.shade(rect(0, 0, w, h), 0, 0.5)
+    add(mut hits, rect(0, 0, w, h), .Outside)
+    let titled = d.title != ""
+    let typed = d.field is .Some(_)
+    let side: f32 = if titled { 18.0 } else { 16.0 }
+    let dw = hi(lo(a.z(if titled { 420.0 } else { 440.0 }), w - a.z(16.0)), a.z(120.0))
+    let room = dw - a.z(2.0 * side)
+    let lines: Vec<Vec<Word>> = []
+    if !typed { for l in std.text.split(d.label, "\n") { for x in wrap(mut cv, l, room, 13.0 * k) { lines.push(x.clone()) } } }
+    let most = hi((h - a.z(260.0)) / a.z(20.0), 2).to_u64()
+    if lines.len() > most {
+        lines.truncate(most)
+        lines[most - 1].push(Word { t: "…", strong: false })
+    }
+    let tail: Vec<Vec<Word>> = if d.tail == "" { [] } else { wrap(mut cv, d.tail, room, 13.0 * k) }
+    let chips: Vec<Chip> = []
+    let cx0: i32 = 0
+    let cy0: i32 = 0
+    for i in 0..d.procs.len() {
+        if i > MOST { break }
+        let name = if i == MOST { "+${d.procs.len() - MOST}" } else { d.procs[i].name.clone() }
+        let n = lo(a.z(if i == MOST { 16.0 } else { 33.0 }) + cv.width(name, REGULAR, 12.0 * k), room)
+        if cx0 > 0 && cx0 + n > room {
+            cx0 = 0
+            cy0 += a.z(30.0)
+        }
+        chips.push(Chip { r: rect(cx0, cy0, n, a.z(24.0)), name })
+        cx0 += n + a.z(6.0)
+    }
+    let block = if chips.len() > 0 { cy0 + a.z(24.0) + a.z(16.0) } else { 0 }
+    let count = lines.len().to_f32()
+    let top = if titled { block + a.z(20.0 * tail.len().to_f32()) } else { 0 } + a.z(if titled { 60.0 + 20.0 * count } else if typed { 52.0 } else { 32.0 + 20.0 * count }) + one
+    let body = top + if d.color is .Some(_) { a.z(73.0) } else { 0 }
+    let r = rect((w - dw) / 2, (h - body - a.z(45.0) + 1) / 2, dw, body + a.z(45.0))
+    add(mut hits, r, .Inside)
+    cv.round(r, 19.0 * k, t.surface, 1.0, 4.0)
+    let was = cv.clip
+    cv.clip = rect(r.x, r.y, r.w, body).cut(was)
+    cv.round(r, 19.0 * k, t.bg, 1.0, 4.0)
+    cv.clip = was
+    cv.fill(rect(r.x, r.y + body, r.w, one), t.line)
+    if body > top { cv.fill(rect(r.x, r.y + top, r.w, one), t.line) }
+    cv.frame(r, 19.0 * k, k, edge)
+    let x = r.x + a.z(side) + if typed { one } else { 0 }
+    let under = rect(0, 0, 0, 0)
+    if d.field.clone() is .Some(f) {
+        if d.icon is .Some(v) {
+            let b = rect(x, r.y + a.z(12.0), a.z(30.0), a.z(30.0))
+            under = b
+            cv.round(b, 16.0 * k, t.hover, 1.0, 4.0)
+            if a.hover is .Ask(q) { if q == ICON || q == CLEAR { cv.frame(b, 16.0 * k, k, t.muted) } }
+            let cx = b.x.to_f32() + 15.0 * k
+            let cy = b.y.to_f32() + 15.0 * k
+            add(mut hits, b, .Ask(ICON))
+            let g = glyph_of(v)
+            if g != 0 || has_picture(v) {
+                if g != 0 { cv.icon(cx, cy, g, 18.0 * k, t.fg, false) } else if !cv.shown(b, v, 11.0 * k, 4.0) { cv.icon(cx, cy, icon("image"), 16.0 * k, t.dim, false) }
+                let c = rect(b.right() - a.z(9.0), b.y - a.z(6.0), a.z(15.0), a.z(15.0))
+                cv.round(c, 7.5 * k, t.bg, 1.0, 2.0)
+                cv.ring(c, k, t.border)
+                cv.icon(c.x.to_f32() + 7.5 * k, c.y.to_f32() + 7.5 * k, CLOSE, 9.0 * k, if a.hover == Hit.Ask(CLEAR) { t.fg } else { t.muted }, false)
+                add(mut hits, c, .Ask(CLEAR))
+            } else { cv.icon(cx, cy, icon(if d.face { "image" } else { "shapes" }), 16.0 * k, t.dim, false) }
+            x += a.z(42.0)
+        }
+        let mw = if d.mark != 0 { a.z(18.0) } else { 0 }
+        let lw = cv.width(d.label, MEDIUM, 12.0 * k) + a.z(16.0) + mw
+        cv.round(rect(x, r.y + a.z(15.0), lw, a.z(24.0)), 10.0 * k, t.hover, 1.0, 4.0)
+        if d.mark != 0 { cv.icon(x.to_f32() + 14.0 * k, r.y.to_f32() + 27.0 * k, d.mark, 13.0 * k, t.muted, false) }
+        let _ = cv.text(x + a.z(8.0) + mw, r.y + a.z(31.2), d.label, MEDIUM, 12.0 * k, t.muted)
+        x += lw + a.z(12.0)
+        if f.text == "" && d.hold != "" { let _ = cv.text(x, r.y + a.z(31.4), d.hold, REGULAR, 14.0 * k, t.dim) }
+        if d.pop is .None {
+            f.poke(mut a.poke, mut cv, x, 14.0 * k)
+            d.field = .Some(f.clone())
+        }
+        add(mut hits, rect(x, r.y + one, r.right() - x - a.z(8.0), a.z(50.0)), .Ask(SAID))
+        f.paint(mut cv, x, r.y + a.z(31.4), r.right() - x - a.z(16.0), 14.0 * k, t, k)
+    }
+    let own = rect(0, 0, 0, 0)
+    if d.color is .Some(c) {
+        let y = r.y + top
+        let _ = cv.text(r.x + one + a.z(16.0), y + a.z(24.4), if d.tints() != "" { "Without one: the theme's own" } else { "Tab color" }, MEDIUM, 12.0 * k, t.muted)
+        let set: u32 = 8
+        let ready = swatches(d, a.dark())
+        for i in 0..8 { if ready[i] == c { set = i.to_u32() } }
+        for i in 0u32..9 {
+            let b = rect(r.x + one + a.z(16.0 + 32.0 * i.to_f32()), y + a.z(37.0), a.z(24.0), a.z(24.0))
+            let on = set == i
+            if on && i != 0 {
+                cv.round(b.inset(-a.z(4.0)), 16.0 * k, t.accent, 1.0, 2.0)
+                cv.round(b.inset(-a.z(2.0)), 14.0 * k, t.bg, 1.0, 2.0)
+            }
+            let cx = b.x.to_f32() + 12.0 * k
+            let cy = b.y.to_f32() + 12.0 * k
+            if i == 8 && !on {
+                cv.wheel(cx, cy, 12.0 * k, around)
+                let _ = cv.text(b.x + a.z(9.0), b.y + a.z(17.0), "+", REGULAR, 11.0 * k, mix(0xc8c8c8, t.muted, 0.5))
+                let _ = cv.text(b.x + a.z(9.0), b.y + a.z(16.0), "+", REGULAR, 11.0 * k, t.muted)
+            } else { cv.round(b, 12.0 * k, hex(if i == 8 { c } else { ready[i.to_u64()] }) ?? t.bg, 1.0, 2.0) }
+            if (i != 8 || on) && (d.tints() == "bg" || d.tints() == "fg") { cv.ring(b, k, mix(t.bg, t.fg, 0.25)) }
+            if i == 0 {
+                cv.ring(b, k, t.border)
+                cv.icon(cx, cy, CLOSE, 11.0 * k, t.muted, false)
+            }
+            if a.hover == Hit.Ask(SWATCH + i) && (!on || i == 0) { cv.ring(b, k, t.muted) }
+            if i == 8 { own = b }
+            add(mut hits, b, .Ask(SWATCH + i))
+        }
+    }
+    let y = r.y + one + a.z(16.0)
+    if titled {
+        y += a.z(2.0)
+        cv.icon(x.to_f32() + 8.0 * k, y.to_f32() + 10.0 * k, WARN, 16.0 * k, t.error, false)
+        let _ = cv.text(x + a.z(24.0), y + a.z(15.0), d.title, SEMIBOLD, 14.0 * k, t.fg)
+        y += a.z(26.0)
+    }
+    let plain = if titled { t.muted } else { t.fg }
+    y = rows(mut cv, x, y, lines, k, t.fg, plain)
+    let from = y + a.z(8.0)
+    y += block
+    for i in 0..chips.len() {
+        let c = chips[i].r
+        let b = rect(x + c.x, from + c.y, c.w, c.h)
+        cv.round(b, 10.0 * k, t.hover, 1.0, 4.0)
+        cv.frame(b, 10.0 * k, k, t.line)
+        let px = b.x + a.z(8.0)
+        if i < MOST {
+            if !logos.put(mut cv, d.procs[i].name, px, b.y + a.z(6.0), a.z(12.0), t.muted) { cv.icon(px.to_f32() + 6.0 * k, b.y.to_f32() + 12.0 * k, icon("terminal-window"), 12.0 * k, t.muted, false) }
+            px += a.z(17.0)
+        }
+        cv.fit(px, b.y + a.z(16.2), b.right() - a.z(8.0) - px + one, chips[i].name, REGULAR, 12.0 * k, if i < MOST { t.fg } else { t.muted })
+        add(mut hits, b, .Ask(PROC + i.to_u32()))
+    }
+    let _ = rows(mut cv, x, y, tail, k, t.fg, plain)
+    let right = r.right() - a.z(12.0)
+    let by = r.y + body + one + a.z(10.0)
+    for n in 0..2 {
+        let ok = n == 0
+        let hit = if ok { Hit.Ok } else { Hit.Cancel }
+        let l = if ok { d.ok.clone() } else { "Cancel" }
+        let hot = a.hover == hit
+        let bw = cv.width(l, MEDIUM, 13.0 * k) + a.z(22.0)
+        let b = rect(right - bw, by, bw, a.z(24.0))
+        let fill = if hot { t.hover } else { t.surface }
+        let line = t.border
+        let c = t.fg
+        if ok && !d.danger {
+            fill = if hot { mix(t.accent, 0xffffff, 0.15) } else { t.accent }
+            line = fill
+            c = ON_ACCENT
+        } else if ok {
+            fill = mix(t.surface, t.error, if hot { 0.16 } else { 0.08 })
+            line = mix(t.surface, t.error, if hot { 0.65 } else { 0.4 })
+            c = t.error
+        }
+        if ok && !d.can() {
+            fill = mix(t.surface, fill, 0.45)
+            line = mix(t.surface, line, 0.45)
+            c = mix(t.surface, c, 0.45)
+        }
+        if a.keyed && !typed && ok == d.ready {
+            cv.round(b.inset(-a.z(4.0)), 14.0 * k, mix(t.surface, if d.danger && ok { t.error } else { t.accent }, 0.6), 1.0, 4.0)
+            cv.round(b.inset(-a.z(2.0)), 12.0 * k, t.surface, 1.0, 4.0)
+        }
+        cv.round(b, 10.0 * k, fill, 1.0, 4.0)
+        cv.frame(b, 10.0 * k, k, line)
+        let _ = cv.text(b.x + a.z(11.0), b.y + a.z(16.4), l, MEDIUM, 13.0 * k, c)
+        add(mut hits, b, hit)
+        right -= bw + a.z(8.0)
+    }
+    if d.again != "" {
+        let l = "Don't ask again"
+        let b = rect(r.x + a.z(16.0), by + a.z(5.0), a.z(14.0), a.z(14.0))
+        let hot = a.hover == Hit.Ask(AGAIN)
+        Look { t: t.clone(), k }.check(mut cv, b, if d.ticked { 1.0 } else { 0.0 }, false, hover(hot))
+        let _ = cv.text(b.x + a.z(22.0), by + a.z(16.2), l, REGULAR, 12.0 * k, if hot { t.fg } else { t.dim })
+        add(mut hits, rect(b.x - a.z(4.0), by, a.z(30.0) + cv.width(l, REGULAR, 12.0 * k), a.z(24.0)), .Ask(AGAIN))
+    }
+    if d.hint != "" { cv.fit(r.x + a.z(16.0), by + a.z(16.6), right - r.x - a.z(24.0), d.hint, REGULAR, 12.0 * k, t.dim) }
+    if d.pop is .Icons { icons_pop(mut a, mut cv, mut hits, mut d, under) }
+    if d.pop is .Color { color_pop(mut a, mut cv, mut hits, mut d, own) }
+    a.dialog = .Some(move d)
+}
+fn around(f: f32) -> u32 {
+    let i = (f * 8.0).to_u64()
+    if i >= 8 { WHEEL[0] } else { mix(WHEEL[i], WHEEL[i + 1], f * 8.0 - i.to_f32()) }
+}
+fn icons_pop(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut d: Dialog, under: Rect) {
+    let t = a.theme
+    let k = a.scale
+    let one = hi(a.z(1.0), 1)
+    let now = if d.icon is .Some(v) { v.text("lucide") } else { "" }
+    if d.stale {
+        let q = std.text.replace(std.text.ascii_lower_str(d.find.text.trim()), " ", "-")
+        d.list.clear()
+        for i in cv.fonts.icon_names() { if q == "" || std.text.contains(i.name, q) { d.list.push(i.clone()) } }
+        d.stale = false
+        if d.to_now { for i in 0..d.list.len() { if d.list[i].name == now { d.top = a.z(hi(i.to_i32() / 8 * 38 - 105, 0).to_f32()) } } }
+        d.to_now = false
+    }
+    let pw = a.z(316.0)
+    let ph = if d.list.len() == 0 { a.z(86.0) } else { a.z(294.0) }
+    let y = under.bottom() + a.z(6.0)
+    if y + ph > a.h - a.z(8.0) { y = hi(under.y - a.z(6.0) - ph, lo(a.z(8.0), a.h - ph)) }
+    let p = rect(hi(lo(under.x, a.w - pw - a.z(8.0)), a.z(8.0)), y, pw, ph)
+    add(mut hits, p, .Ask(GROUND))
+    cv.shadow(p, 10.0 * k, 24.0 * k, a.z(8.0), 0.33)
+    cv.round(p, 10.0 * k, t.bg, 1.0, 4.0)
+    cv.frame(p, 10.0 * k, k, t.border)
+    let s = rect(p.x + one + a.z(4.0), p.y + one + a.z(4.0), pw - 2 * (one + a.z(4.0)), a.z(32.0))
+    cv.frame(s.inset(-a.z(3.0)), 13.0 * k, 3.0 * k, mix(t.bg, t.accent, 0.22))
+    cv.round(s, 10.0 * k, t.sidebar, 1.0, 4.0)
+    cv.frame(s, 10.0 * k, k, t.accent)
+    cv.icon(s.x.to_f32() + 17.0 * k, s.y.to_f32() + 16.0 * k, SEARCH, 14.0 * k, t.muted, false)
+    if d.find.text == "" { let _ = cv.text(s.x + a.z(33.0), s.y + a.z(20.6), "Search icons", REGULAR, 13.0 * k, t.dim) }
+    d.find.poke(mut a.poke, mut cv, s.x + a.z(33.0), 13.0 * k)
+    d.find.paint(mut cv, s.x + a.z(33.0), s.y + a.z(20.6), s.w - a.z(43.0), 13.0 * k, t, k)
+    add(mut hits, s, .Ask(FIND))
+    let g = rect(s.x, s.bottom() + a.z(4.0), s.w, a.z(248.0))
+    if d.list.len() == 0 {
+        let l = "No icons match"
+        let lw = cv.width(l, REGULAR, 12.0 * k)
+        let _ = cv.text(p.x + (pw - lw) / 2, g.y + a.z(26.0), l, REGULAR, 12.0 * k, t.dim)
+        return
+    }
+    d.tall = hi((d.list.len().to_i32() + 7) / 8 * a.z(38.0) - a.z(2.0) - g.h, 0)
+    d.top = held(d.top, 0, d.tall)
+    let was = cv.clip
+    cv.clip = g.cut(was)
+    let step = (g.w - a.z(6.0) + a.z(2.0)).to_f32() / 8.0
+    let cell = (g.w - a.z(6.0) + a.z(2.0)) / 8 - a.z(2.0)
+    for n in (d.top / a.z(38.0)).to_u64() * 8..d.list.len() {
+        let b = rect(g.x + round_i(step * (n % 8).to_f32()), g.y + (n / 8).to_i32() * a.z(38.0) - d.top, cell, a.z(36.0))
+        if b.y > g.bottom() { break }
+        let on = a.hover == Hit.Ask(CELL + n.to_u32()) || now == d.list[n].name
+        if on { cv.round(b, 10.0 * k, t.hover, 1.0, 4.0) }
+        cv.icon(b.x.to_f32() + b.w.to_f32() / 2.0, b.y.to_f32() + 18.0 * k, d.list[n].code, 16.0 * k, if on { t.fg } else { t.muted }, false)
+        add(mut hits, b.cut(cv.clip), .Ask(CELL + n.to_u32()))
+    }
+    cv.clip = was
+    cv.bar(g, d.top, d.tall, k, t.fg)
+}
+fn color_pop(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut d: Dialog, own: Rect) {
+    let t = a.theme
+    let k = a.scale
+    let one = hi(a.z(1.0), 1)
+    let pw = a.z(200.0)
+    let ph = a.z(220.0)
+    let y = own.bottom() + a.z(9.0)
+    if y + ph > a.h - a.z(8.0) { y = hi(own.y - a.z(9.0) - ph, 0) }
+    let p = rect(hi(lo(own.x - a.z(85.0), a.w - pw - a.z(8.0)), a.z(8.0)), y, pw, ph)
+    add(mut hits, p, .Ask(GROUND))
+    cv.shadow(p, 0.0, 20.0 * k, a.z(5.0), 0.4)
+    cv.fill(p, t.border)
+    cv.fill(p.inset(one), t.sidebar)
+    let g = rect(p.x + one, p.y + one, pw - 2 * one, a.z(100.0))
+    let full = hue_rgb(d.hue, 1.0, 1.0)
+    cv.each(g, { x, y => mix(0, mix(0xffffff, full, x.to_f32() / hi(g.w - 1, 1).to_f32()), 1.0 - y.to_f32() / hi(g.h - 1, 1).to_f32()) })
+    add(mut hits, g, .Ask(SHADE))
+    let c = hue_rgb(d.hue, d.sat, d.val)
+    let was = cv.clip
+    cv.clip = rect(p.x, g.y - a.z(6.0), p.w, g.h + a.z(12.0)).cut(was)
+    let m = rect(g.x + (g.w.to_f32() * d.sat).to_i32() - a.z(6.0), g.y + (g.h.to_f32() * (1.0 - d.val)).to_i32() - a.z(6.0), a.z(12.0), a.z(12.0))
+    cv.fill(m, 0xffffff)
+    cv.fill(m.inset(one), c)
+    cv.clip = was
+    let b1 = rect(p.x + a.z(21.0), p.y + a.z(121.0), pw - a.z(42.0), a.z(8.0))
+    let b2 = rect(p.x + a.z(21.0), p.y + a.z(139.0), pw - a.z(42.0), a.z(8.0))
+    cv.each(b1, { x, _ => hue_rgb(x.to_f32() / b1.w.to_f32(), 1.0, 1.0) })
+    let q = hi(a.z(4.0), 1)
+    let ground = t.sidebar
+    cv.each(b2, { x, y => mix(if (x / q + y / q) % 2 == 0 { 0x888888 } else { ground }, c, x.to_f32() / b2.w.to_f32()) })
+    for i in 0..2 {
+        let b = if i == 0 { b1 } else { b2 }
+        let m = rect(b.x + (b.w.to_f32() * if i == 0 { d.hue } else { d.alpha }).to_i32() - a.z(8.0), b.y - a.z(4.0), a.z(16.0), a.z(16.0))
+        cv.fill(m, 0xffffff)
+        cv.fill(m.inset(2 * one), if i == 0 { full } else { c })
+        add(mut hits, rect(b.x - a.z(8.0), b.y - a.z(4.0), b.w + a.z(16.0), a.z(16.0)), .Ask(if i == 0 { HUE } else { ALPHA }))
+    }
+    let o = rect(p.x + a.z(21.0), p.y + a.z(167.0), a.z(32.0), a.z(32.0))
+    cv.fill(o, if a.hover == Hit.Ask(DONE) { t.hover } else { t.border })
+    cv.icon(o.x.to_f32() + 16.0 * k, o.y.to_f32() + 16.0 * k, CHECK, 14.0 * k, t.fg, false)
+    add(mut hits, o, .Ask(DONE))
+    let b = rect(p.x + a.z(61.0), o.y, a.z(118.0), a.z(32.0))
+    cv.fill(b, t.accent)
+    cv.fill(b.inset(one), t.surface)
+    let tw = cv.width(d.find.text, REGULAR, 13.0 * k)
+    d.find.poke(mut a.poke, mut cv, b.x + hi((b.w - tw) / 2, a.z(6.0)), 13.0 * k)
+    d.find.paint(mut cv, b.x + hi((b.w - tw) / 2, a.z(6.0)), b.y + a.z(20.6), b.w - a.z(12.0), 13.0 * k, t, k)
+    add(mut hits, b, .Ask(HEX))
+}
+test "colours there and back" {
+    for c in [0u32, 0xffffff, 0x89b4fa, 0xff0000, 0x00ff01, 0x123456, 0xf38ba8, 0x808080] {
+        let (h, s, v) = hsv(c)
+        assert hue_rgb(h, s, v) == c
+    }
+    assert code_of(0.0, 1.0, 1.0, 1.0) == "#ff0000"
+    assert code_of(0.0, 1.0, 1.0, 0.5) == "#ff000080"
+}

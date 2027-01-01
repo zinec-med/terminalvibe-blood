@@ -1,0 +1,122 @@
+//! What a key means to a program in a terminal, as xterm says it.
+namespace terminalvibe
+
+fn escaped(alt: bool, b: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    if alt { v.push(27) }
+    for x in b { v.push(x) }
+    v
+}
+fn said(s: str) -> Vec<u8> {
+    let v: Vec<u8> = []
+    v.push_str(s)
+    v
+}
+/// The bytes of a key; none when it says nothing.
+pub fn key_bytes(k: Press, app_cursor: bool) -> Vec<u8> {
+    let n: u32 = 1 + if k.shift { 1 } else { 0 } + if k.alt { 2 } else { 0 } + if k.ctrl { 4 } else { 0 }
+    match k.key {
+        .Enter => escaped(k.alt, [13u8]),
+        .Backspace => escaped(k.alt, [if k.ctrl { 8u8 } else { 127u8 }]),
+        .Escape => escaped(k.alt, [27u8]),
+        .Tab => if k.shift { said("\x1b[Z") } else { escaped(k.alt, [9u8]) },
+        .Space => escaped(k.alt, [if k.ctrl { 0u8 } else { 32u8 }]),
+        .Up => cursor_key("A", n, app_cursor),
+        .Down => cursor_key("B", n, app_cursor),
+        .Right => cursor_key("C", n, app_cursor),
+        .Left => cursor_key("D", n, app_cursor),
+        .Home => cursor_key("H", n, app_cursor),
+        .End => cursor_key("F", n, app_cursor),
+        .Insert => tilde(2, n),
+        .Delete => tilde(3, n),
+        .PageUp => tilde(5, n),
+        .PageDown => tilde(6, n),
+        .F { n: f } => {
+            let i = f.to_u32()
+            if i >= 1 && i <= 4 {
+                let c = ["P", "Q", "R", "S"][(i - 1).to_u64()]
+                if n > 1 { said("\x1b[1;${n}${c}") } else { said("\x1bO${c}") }
+            } else if i >= 5 && i <= 12 {
+                let t: [u32; 8] = [15, 17, 18, 19, 20, 21, 23, 24]
+                tilde(t[(i - 5).to_u64()], n)
+            } else { [] }
+        }
+        .Char { ch } => {
+            if k.meta { return [] }
+            if !k.ctrl {
+                let s = ""
+                s.push_scalar(ch)
+                let out: Vec<u8> = []
+                if k.alt { out.push(27) }
+                out.push_str(s)
+                return out
+            }
+            let c = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+            let b: i32 = if c >= 97 && c <= 122 { (c & 31).to_i32() } else if c == '@' || c == '2' || c == ' ' { 0 } else if c == '[' || c == '3' { 27 } else if c == '\\' || c == '4' { 28 } else if c == ']' || c == '5' { 29 } else if c == '^' || c == '6' { 30 } else if c == '_' || c == '-' || c == '/' || c == '7' { 31 } else if c == '?' || c == '8' { 127 } else { -1 }
+            if b < 0 { [] } else { escaped(k.alt, [b.to_u8()]) }
+        }
+    }
+}
+fn cursor_key(c: str, n: u32, app: bool) -> Vec<u8> { if n > 1 { said("\x1b[1;${n}${c}") } else if app { said("\x1bO${c}") } else { said("\x1b[${c}") } }
+fn tilde(k: u32, n: u32) -> Vec<u8> { if n > 1 { said("\x1b[${k};${n}~") } else { said("\x1b[${k}~") } }
+
+/// A shortcut of the app: what it is called, its keys, and what it does.
+pub struct Chord { pub name: str, pub keys: str, pub label: str }
+pub fn shortcuts() -> Vec<Chord> {
+    let out: Vec<Chord> = []
+    for l in std.text.split(SHORTCUTS, "\n") {
+        let p = std.text.split(l, "|")
+        if p.len() == 3 { out.push(Chord { name: p[0].clone(), keys: p[1].clone(), label: p[2].clone() }) }
+    }
+    out
+}
+const SHORTCUTS: str = "newTerminal|Ctrl+Shift+T|New terminal\ncloseTerminal|Ctrl+Shift+W|Close terminal\nsplitH|Ctrl+Shift+D|Split horizontal\nsplitV|Ctrl+Shift+E|Split vertical\nsearch|Ctrl+Shift+F|Search\ntabSearch|Ctrl+Shift+O|Search tabs\ncommandPalette|Ctrl+Shift+K|Command palette\nsnippets|Ctrl+Shift+Y|Snippets\nbrowserTab|Ctrl+Shift+B|New browser tab\ncopy|Ctrl+Shift+C|Copy selection\npaste|Ctrl+Shift+V|Paste\nnextTab|Ctrl+PageDown|Next tab\nprevTab|Ctrl+PageUp|Previous tab\nfocusLeft|Alt+H|Focus left pane\nfocusDown|Alt+J|Focus down pane\nfocusUp|Alt+K|Focus up pane\nfocusRight|Alt+L|Focus right pane\nmoveTabRight|Ctrl+Shift+PageDown|Move tab right\nmoveTabLeft|Ctrl+Shift+PageUp|Move tab left\nnextWorkspace|Ctrl+Alt+PageDown|Next workspace\nprevWorkspace|Ctrl+Alt+PageUp|Previous workspace\nmultiSelect|Ctrl+Alt+Click|Select several terminals\nmaximizeTab|Ctrl+Shift+M|Maximize / restore tab\nprofiles|Ctrl+Shift+P|Profiles\ntoggleSidebar|Ctrl+Shift+S|Toggle sidebar\nquitApp|Ctrl+Shift+Q|Quit application (press twice to quit)\ntaskManager|Ctrl+Shift+X|Task manager\nthreads|Ctrl+Shift+H|Threads sidebar\npullRequests|Ctrl+Shift+G|Pull requests\nissues|Ctrl+Shift+L|Issues\nusageLimits|Ctrl+Shift+U|Usage limits\nstreamerMode||Toggle streamer mode\ndictation|Ctrl+Alt+M|Toggle dictation (mic)\naskBrowser|Ctrl+Space|Ask the browser (in a browser tab)\nswitchWs1|Alt+1|Switch to workspace 1\nswitchWs2|Alt+2|Switch to workspace 2\nswitchWs3|Alt+3|Switch to workspace 3\nswitchWs4|Alt+4|Switch to workspace 4\nswitchWs5|Alt+5|Switch to workspace 5\nswitchWs6|Alt+6|Switch to workspace 6\nswitchWs7|Alt+7|Switch to workspace 7\nswitchWs8|Alt+8|Switch to workspace 8\nswitchWs9|Alt+9|Switch to workspace 9\nreopenTab|Ctrl+Alt+R|Reopen closed tab\ntypeAll|Ctrl+Alt+B|Type in all terminals at once\npaneNumbers|Ctrl+Alt+P|Show pane numbers\nnextLayout|Ctrl+Alt+O|Next pane layout\nspreadPanes|Ctrl+Alt+S|Even out panes\nprevPrompt|Ctrl+Shift+ArrowUp|Previous command, or your message\nnextPrompt|Ctrl+Shift+ArrowDown|Next command, or your message\ncopyOutput||Copy last command's output\ncopyMode|Ctrl+Alt+C|Copy mode (keyboard)\npasteHistory|Ctrl+Alt+V|Paste history\nrestartTerminal||Restart terminal\nsaveOutput||Save terminal output\nlogOutput||Write terminal output to a file\nwatchTalk||Alert on new output\nwatchHush||Alert when quiet\nnextAlert|Ctrl+Alt+A|Next alert\nnewChat|Ctrl+Alt+N|New chat\nopenWork|Ctrl+Alt+G|Uncommitted changes\nreviewWork||Review the uncommitted changes\npickModel|Ctrl+Alt+I|Choose the chat's model\neffortUp|Ctrl+Alt+K|More reasoning (chat)\neffortDown|Ctrl+Alt+J|Less reasoning (chat)\nnextAccess|Ctrl+Alt+Y|Next access mode (chat)\nchatDetail|Ctrl+Alt+U|Show more or less of the work (chat)\nshortcutList|Ctrl+Alt+H|All shortcuts\nlastPane|Ctrl+Alt+Z|Last pane\nlastTab||Last tab\ngrowLeft|Alt+Shift+H|Resize pane left\ngrowDown|Alt+Shift+J|Resize pane down\ngrowUp|Alt+Shift+K|Resize pane up\ngrowRight|Alt+Shift+L|Resize pane right\nswapNext||Swap with the next pane\nswapPrev||Swap with the previous pane\nrotatePanes||Rotate panes\nlayoutColumns||Layout: even columns\nlayoutRows||Layout: even rows\nlayoutMainLeft||Layout: this pane left, the others beside it\nlayoutMainTop||Layout: this pane on top, the others below\nlayoutTiled||Layout: tiles"
+/// The name of a key, as shortcuts are written.
+pub fn key_name(k: KeyIn) -> str {
+    match k {
+        .PageUp => "PageUp", .PageDown => "PageDown", .Left => "ArrowLeft", .Right => "ArrowRight", .Up => "ArrowUp", .Down => "ArrowDown", .Home => "Home", .End => "End", .Tab => "Tab", .Enter => "Enter", .Space => "Space", .Insert => "Insert", .Delete => "Delete", .Escape => "Escape", .Backspace => "Backspace",
+        .F { n } => "F${n}",
+        .Char { ch } => {
+            let s = ""
+            s.push_scalar(ch)
+            std.text.ascii_lower_str(s)
+        }
+    }
+}
+/// The keys of a shortcut as the user has them: what was chosen, or the usual ones.
+pub fn App.keys_of(a: App, c: Chord) -> str {
+    if a.set.at("shortcuts") is .Some(s) { if s is .Map(o) { if o.at(c.name) is .Some(v) {
+        let own = v.of("key")
+        if own.is_null() { return "" }
+        let out = ""
+        for p in [("ctrl", "Ctrl+"), ("alt", "Alt+"), ("shift", "Shift+"), ("meta", "Meta+")] {
+            let (k, l) = p
+            if v.yes(k) { out.push(l) }
+        }
+        let n = own.words()
+        out.push(if n.len() == 1 { std.text.ascii_upper_str(n) } else { n })
+        return out
+    } } }
+    c.keys.clone()
+}
+fn held_in(l: str, k: str) -> bool { std.text.contains("+${l}", "+${k}+") }
+pub fn App.shortcut_of(a: App, k: Press) -> str {
+    if !k.ctrl && !k.alt && !k.meta { return "" }
+    let name = key_name(k.key)
+    for c in shortcuts() {
+        let l = a.keys_of(c)
+        if l == "" || held_in(l, "Ctrl") != k.ctrl || held_in(l, "Shift") != k.shift || held_in(l, "Alt") != k.alt || held_in(l, "Meta") != k.meta { continue }
+        let p = std.text.split(l, "+")
+        let last = p[p.len() - 1].clone()
+        if std.text.ascii_lower_str(last) == std.text.ascii_lower_str(name) { return c.name.clone() }
+    }
+    ""
+}
+/// A hint with the keys of a shortcut behind it.
+pub fn App.with_key(a: App, t: str, name: str) -> str {
+    for c in shortcuts() { if c.name == name {
+        let l = a.keys_of(c)
+        return if l == "" { t.clone() } else { "${t} (${std.text.replace(l, "Arrow", "")})" }
+    } }
+    t.clone()
+}

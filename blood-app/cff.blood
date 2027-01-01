@@ -1,0 +1,289 @@
+//! Outlines of OpenType fonts (CFF): small programs that draw with lines and cubic curves.
+namespace terminalvibe
+
+/// Where its parts are. `subrs`: the own routines of each of its dictionaries, 0 for none.
+pub struct Cff { pub chars: u64, pub shared: u64, pub subrs: Vec<u64>, pub select: u64 }
+
+fn num_at(b: Vec<u8>, at: u64, n: u32) -> u64 {
+    let v: u64 = 0
+    for i in 0..n.to_u64() { if at + i < b.len() { v = v << 8 | b[at + i].to_u64() } }
+    v
+}
+fn index_len(b: Vec<u8>, at: u64) -> u64 { if at == 0 { 0 } else { u16_at(b, at).to_u64() } }
+/// Where one of a list begins and ends.
+fn index_item(b: Vec<u8>, at: u64, i: u64) -> (u64, u64) {
+    let n = index_len(b, at)
+    if i >= n { return (0, 0) }
+    let s = num_at(b, at + 2, 1)
+    let data = at + 2 + (n + 1) * s
+    (data + num_at(b, at + 3 + i * s, s.to_u32()), data + num_at(b, at + 3 + (i + 1) * s, s.to_u32()))
+}
+fn index_end(b: Vec<u8>, at: u64) -> u64 {
+    let n = index_len(b, at)
+    if n == 0 { return at + 2 }
+    index_item(b, at, n - 1).1
+}
+/// The numbers that stand before a word of a dictionary.
+fn dict(b: Vec<u8>, from: u64, to: u64, want: u32) -> Vec<i64> {
+    let l: Vec<i64> = []
+    let i = from
+    while i < to && i < b.len() {
+        let c = b[i].to_u32()
+        i += 1
+        if c <= 21 {
+            let word = c
+            if c == 12 {
+                word = 1200 + num_at(b, i, 1).to_u32()
+                i += 1
+            }
+            if word == want { return l }
+            l.clear()
+        } else if c == 28 {
+            l.push(i16_at(b, i).to_i64())
+            i += 2
+        } else if c == 29 {
+            l.push((num_at(b, i, 4).to_i64() ^ 0x80000000) - 0x80000000)
+            i += 4
+        } else if c == 30 {
+            while i < to && i < b.len() && b[i] & 15 != 15 && b[i] >> 4 != 15 { i += 1 }
+            i += 1
+            l.push(0)
+        } else if c >= 32 && c <= 246 { l.push(c.to_i64() - 139) } else if c >= 247 && c <= 250 {
+            l.push((c.to_i64() - 247) * 256 + num_at(b, i, 1).to_i64() + 108)
+            i += 1
+        } else if c >= 251 && c <= 254 {
+            l.push(-(c.to_i64() - 251) * 256 - num_at(b, i, 1).to_i64() - 108)
+            i += 1
+        }
+    }
+    []
+}
+fn own_subrs(b: Vec<u8>, cff: u64, from: u64, to: u64) -> u64 {
+    let p = dict(b, from, to, 18)
+    if p.len() < 2 { return 0 }
+    let at = cff + p[1].to_u64()
+    let s = dict(b, at, at + p[0].to_u64(), 19)
+    if s.len() == 0 { 0 } else { at + s[0].to_u64() }
+}
+pub fn open_cff(b: Vec<u8>, at: u64) -> Option<Cff> {
+    let names = at + num_at(b, at + 2, 1)
+    let tops = index_end(b, names)
+    let strings = index_end(b, tops)
+    let shared = index_end(b, strings)
+    let top = index_item(b, tops, 0)
+    let chars = dict(b, top.0, top.1, 17)
+    if chars.len() == 0 { return .None }
+    let c = Cff { chars: at + chars[0].to_u64(), shared, subrs: [], select: 0 }
+    let many = dict(b, top.0, top.1, 1236)
+    if many.len() > 0 {
+        let l = at + many[0].to_u64()
+        for i in 0..index_len(b, l) {
+            let d = index_item(b, l, i)
+            c.subrs.push(own_subrs(b, at, d.0, d.1))
+        }
+        let s = dict(b, top.0, top.1, 1237)
+        if s.len() > 0 { c.select = at + s[0].to_u64() }
+    } else { c.subrs.push(own_subrs(b, at, top.0, top.1)) }
+    .Some(c)
+}
+/// Which dictionary a shape belongs to.
+fn Cff.part(c: Cff, b: Vec<u8>, g: u64) -> u64 {
+    if c.select == 0 { return 0 }
+    if num_at(b, c.select, 1) == 0 { return num_at(b, c.select + 1 + g, 1) }
+    let n = num_at(b, c.select + 1, 2)
+    for i in 0..n {
+        let r = c.select + 3 + i * 3
+        if g >= num_at(b, r, 2) && g < num_at(b, r + 3, 2) { return num_at(b, r + 2, 1) }
+    }
+    0
+}
+struct Draw { s: Shape, x: f32, y: f32, l: Vec<f32>, hints: u64, wide: bool, open: bool, k: f32, steps: u32 }
+fn Draw.put(mut d: Draw) {
+    d.s.x.push(std.f32.round(d.x * d.k * 64.0) / 64.0)
+    d.s.y.push(std.f32.round(d.y * d.k * 64.0) / 64.0)
+}
+fn Draw.go(mut d: Draw, dx: f32, dy: f32) {
+    d.x += dx
+    d.y += dy
+    d.put()
+    d.s.steps.push(0)
+}
+fn Draw.line(mut d: Draw, dx: f32, dy: f32) {
+    d.x += dx
+    d.y += dy
+    d.put()
+    d.s.steps.push(1)
+}
+fn Draw.curve(mut d: Draw, a: f32, b: f32, c: f32, e: f32, f: f32, g: f32) {
+    d.x += a
+    d.y += b
+    d.put()
+    d.x += c
+    d.y += e
+    d.put()
+    d.x += f
+    d.y += g
+    d.put()
+    d.s.steps.push(3)
+}
+fn bias(n: u64) -> i32 { if n < 1240 { 107 } else if n < 33900 { 1131 } else { 32768 } }
+/// The first number of the first word is the width, when there is one too many.
+fn Draw.start(mut d: Draw, n: u64) {
+    if d.wide { return }
+    d.wide = true
+    if d.l.len() > n { let _ = d.l.remove(0) catch { _ => 0.0f32 } }
+}
+fn Draw.stems(mut d: Draw) {
+    if !d.wide {
+        d.wide = true
+        if d.l.len() % 2 == 1 { let _ = d.l.remove(0) catch { _ => 0.0f32 } }
+    }
+    d.hints += d.l.len() / 2
+    d.l.clear()
+}
+/// Runs a program. False: the shape is over.
+fn Draw.run(mut d: Draw, c: Cff, b: Vec<u8>, own: u64, from: u64, to: u64, deep: u32) -> bool {
+    if deep > 10 { return false }
+    let i = from
+    while i < to && i < b.len() {
+        d.steps += 1
+        if d.steps > 200000 { return false }
+        let w = b[i].to_u32()
+        i += 1
+        if w == 28 {
+            d.l.push(i16_at(b, i).to_f32())
+            i += 2
+            continue
+        }
+        if w >= 32 {
+            if w <= 246 { d.l.push((w.to_i32() - 139).to_f32()) } else if w <= 250 {
+                d.l.push(((w.to_i32() - 247) * 256 + num_at(b, i, 1).to_i32() + 108).to_f32())
+                i += 1
+            } else if w <= 254 {
+                d.l.push((-(w.to_i32() - 251) * 256 - num_at(b, i, 1).to_i32() - 108).to_f32())
+                i += 1
+            } else {
+                d.l.push(((num_at(b, i, 4).to_i64() ^ 0x80000000) - 0x80000000).to_f32() / 65536.0)
+                i += 4
+            }
+            continue
+        }
+        let n = d.l.len()
+        match w {
+            1 | 3 | 18 | 23 => d.stems(),
+            19 | 20 => {
+                d.stems()
+                i += (d.hints + 7) / 8
+            }
+            21 => {
+                d.start(2)
+                if d.l.len() >= 2 { d.go(d.l[0], d.l[1]) }
+                d.l.clear()
+            }
+            22 => {
+                d.start(1)
+                if d.l.len() >= 1 { d.go(d.l[0], 0.0) }
+                d.l.clear()
+            }
+            4 => {
+                d.start(1)
+                if d.l.len() >= 1 { d.go(0.0, d.l[0]) }
+                d.l.clear()
+            }
+            5 => {
+                for j in 0..n / 2 { d.line(d.l[2 * j], d.l[2 * j + 1]) }
+                d.l.clear()
+            }
+            6 | 7 => {
+                for j in 0..n { if (j % 2 == 0) == (w == 6) { d.line(d.l[j], 0.0) } else { d.line(0.0, d.l[j]) } }
+                d.l.clear()
+            }
+            8 | 24 => {
+                let j: u64 = 0
+                while j + 6 <= n {
+                    d.curve(d.l[j], d.l[j + 1], d.l[j + 2], d.l[j + 3], d.l[j + 4], d.l[j + 5])
+                    j += 6
+                }
+                if w == 24 && j + 2 <= n { d.line(d.l[j], d.l[j + 1]) }
+                d.l.clear()
+            }
+            25 => {
+                let j: u64 = 0
+                while j + 8 <= n {
+                    d.line(d.l[j], d.l[j + 1])
+                    j += 2
+                }
+                if j + 6 <= n { d.curve(d.l[j], d.l[j + 1], d.l[j + 2], d.l[j + 3], d.l[j + 4], d.l[j + 5]) }
+                d.l.clear()
+            }
+            26 | 27 => {
+                let j = n % 4 % 2
+                let more: f32 = if j == 1 { d.l[0] } else { 0.0 }
+                while j + 4 <= n {
+                    if w == 26 { d.curve(more, d.l[j], d.l[j + 1], d.l[j + 2], 0.0, d.l[j + 3]) } else { d.curve(d.l[j], more, d.l[j + 1], d.l[j + 2], d.l[j + 3], 0.0) }
+                    more = 0.0
+                    j += 4
+                }
+                d.l.clear()
+            }
+            30 | 31 => {
+                let flat = w == 31
+                let j: u64 = 0
+                while j + 4 <= n {
+                    let last: f32 = if n - j == 5 { d.l[j + 4] } else { 0.0 }
+                    if flat { d.curve(d.l[j], 0.0, d.l[j + 1], d.l[j + 2], last, d.l[j + 3]) } else { d.curve(0.0, d.l[j], d.l[j + 1], d.l[j + 2], d.l[j + 3], last) }
+                    flat = !flat
+                    j += 4
+                }
+                d.l.clear()
+            }
+            10 | 29 => {
+                let list = if w == 10 { own } else { c.shared }
+                if n == 0 { return false }
+                let k = d.l[n - 1].to_i32() + bias(index_len(b, list))
+                let _ = d.l.pop() catch { _ => 0.0f32 }
+                if k < 0 { return false }
+                let p = index_item(b, list, k.to_u64())
+                if !d.run(c, b, own, p.0, p.1, deep + 1) { return false }
+            }
+            11 => return true,
+            14 => return false,
+            12 => {
+                let o = num_at(b, i, 1)
+                i += 1
+                match o {
+                    35 => if n >= 12 {
+                        d.curve(d.l[0], d.l[1], d.l[2], d.l[3], d.l[4], d.l[5])
+                        d.curve(d.l[6], d.l[7], d.l[8], d.l[9], d.l[10], d.l[11])
+                    },
+                    34 => if n >= 7 {
+                        d.curve(d.l[0], 0.0, d.l[1], d.l[2], d.l[3], 0.0)
+                        d.curve(d.l[4], 0.0, d.l[5], -d.l[2], d.l[6], 0.0)
+                    },
+                    36 => if n >= 9 {
+                        d.curve(d.l[0], d.l[1], d.l[2], d.l[3], d.l[4], 0.0)
+                        d.curve(d.l[5], 0.0, d.l[6], d.l[7], d.l[8], -(d.l[1] + d.l[3] + d.l[7]))
+                    },
+                    37 => if n >= 11 {
+                        let dx = d.l[0] + d.l[2] + d.l[4] + d.l[6] + d.l[8]
+                        let dy = d.l[1] + d.l[3] + d.l[5] + d.l[7] + d.l[9]
+                        d.curve(d.l[0], d.l[1], d.l[2], d.l[3], d.l[4], d.l[5])
+                        if std.f32.abs(dx) > std.f32.abs(dy) { d.curve(d.l[6], d.l[7], d.l[8], d.l[9], d.l[10], -dy) } else { d.curve(d.l[6], d.l[7], d.l[8], d.l[9], -dx, d.l[10]) }
+                    },
+                    _ => {}
+                }
+                d.l.clear()
+            }
+            _ => d.l.clear(),
+        }
+    }
+    true
+}
+pub fn Cff.outline(c: Cff, b: Vec<u8>, g: u32, k: f32) -> Shape {
+    let d = Draw { s: Shape { x: [], y: [], steps: [] }, x: 0.0, y: 0.0, l: [], hints: 0, wide: false, open: false, k, steps: 0 }
+    let p = index_item(b, c.chars, g.to_u64())
+    let n = c.part(b, g.to_u64())
+    let own = if n < c.subrs.len() { c.subrs[n] } else { 0 }
+    let _ = d.run(c, b, own, p.0, p.1, 0)
+    d.s
+}

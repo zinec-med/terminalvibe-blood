@@ -1,0 +1,329 @@
+//! Shapes into small grey pictures: how much of each pixel a shape covers, counted exactly.
+namespace terminalvibe
+
+pub struct Grey { pub left: i32, pub top: i32, pub w: i32, pub h: i32, pub data: Vec<u8> }
+
+priv struct Raster { w: i32, h: i32, area: Vec<i32>, cover: Vec<i32>, px: i32, py: i32 }
+priv struct Arc { x: [i32; 129], y: [i32; 129] }
+
+@inline
+fn Raster.add(mut r: Raster, x: i32, y: i32, cover: i32, area: i32) {
+    if y < 0 || y >= r.h || x >= r.w { return }
+    let i = (y * (r.w + 1) + (if x < 0 { 0 } else { x + 1 })).to_u64()
+    r.cover[i] += cover
+    r.area[i] += area
+}
+@inline
+priv fn udiv(a: i32, b: i32) -> i32 { ((a.to_i64() * b.to_i64()) >> 24).to_i32() }
+
+fn Raster.line(mut r: Raster, tx: i32, ty: i32) {
+    let ex1 = r.px >> 8
+    let ey1 = r.py >> 8
+    let ex2 = tx >> 8
+    let ey2 = ty >> 8
+    let fx1 = r.px & 255
+    let fy1 = r.py & 255
+    let dx = tx - r.px
+    let dy = ty - r.py
+    r.px = tx
+    r.py = ty
+    if dy == 0 || (ey1 >= r.h && ey2 >= r.h) || (ey1 < 0 && ey2 < 0) { return }
+    if ex1 != ex2 || ey1 != ey2 {
+        if dx == 0 {
+            while ey1 != ey2 {
+                let fy2: i32 = if dy > 0 { 256 } else { 0 }
+                r.add(ex1, ey1, fy2 - fy1, (fy2 - fy1) * fx1 * 2)
+                fy1 = 256 - fy2
+                ey1 += if dy > 0 { 1 } else { -1 }
+            }
+        } else {
+            let prod = dx * fy1 - dy * fx1
+            let dx_r: i32 = if ex1 != ex2 { 0x00ffffff / dx } else { 0 }
+            let dy_r: i32 = if ey1 != ey2 { 0x00ffffff / dy } else { 0 }
+            loop {
+                let x = ex1
+                let y = ey1
+                let fx2: i32 = 0
+                let fy2: i32 = 0
+                let sx = fx1
+                let sy = fy1
+                if prod <= 0 && prod - dx * 256 > 0 {
+                    fy2 = udiv(-prod, -dx_r)
+                    prod -= dy * 256
+                    fx1 = 256
+                    fy1 = fy2
+                    ex1 -= 1
+                } else if prod - dx * 256 <= 0 && prod - dx * 256 + dy * 256 > 0 {
+                    prod -= dx * 256
+                    fx2 = udiv(-prod, dy_r)
+                    fy2 = 256
+                    fx1 = fx2
+                    fy1 = 0
+                    ey1 += 1
+                } else if prod - dx * 256 + dy * 256 <= 0 && prod + dy * 256 >= 0 {
+                    prod += dy * 256
+                    fx2 = 256
+                    fy2 = udiv(prod, dx_r)
+                    fx1 = 0
+                    fy1 = fy2
+                    ex1 += 1
+                } else {
+                    fx2 = udiv(prod, -dy_r)
+                    prod += dx * 256
+                    fx1 = fx2
+                    fy1 = 256
+                    ey1 -= 1
+                }
+                r.add(x, y, fy2 - sy, (fy2 - sy) * (sx + fx2))
+                if ex1 == ex2 && ey1 == ey2 { break }
+            }
+        }
+    }
+    let fx2 = tx & 255
+    let fy2 = ty & 255
+    r.add(ex1, ey1, fy2 - fy1, (fy2 - fy1) * (fx1 + fx2))
+}
+priv fn split2(mut v: [i32; 129], i: u64) {
+    v[i + 4] = v[i + 2]
+    let a = v[i] + v[i + 1]
+    let b = v[i + 1] + v[i + 2]
+    v[i + 3] = b >> 1
+    v[i + 2] = (a + b) >> 2
+    v[i + 1] = a >> 1
+}
+priv fn split3(mut v: [i32; 129], i: u64) {
+    v[i + 6] = v[i + 3]
+    let a = v[i] + v[i + 1]
+    let b = v[i + 1] + v[i + 2]
+    let c = v[i + 2] + v[i + 3]
+    v[i + 5] = c >> 1
+    c += b
+    v[i + 4] = c >> 2
+    v[i + 1] = a >> 1
+    a += b
+    v[i + 2] = a >> 2
+    v[i + 3] = (a + c) >> 3
+}
+priv fn abs(v: i32) -> i32 { if v < 0 { -v } else { v } }
+fn Raster.quad(mut r: Raster, mut arc: Arc, cx: i32, cy: i32, tx: i32, ty: i32) {
+    arc.x[0] = tx
+    arc.y[0] = ty
+    arc.x[1] = cx
+    arc.y[1] = cy
+    arc.x[2] = r.px
+    arc.y[2] = r.py
+    let dx = abs(r.px + tx - 2 * cx)
+    let dy = abs(r.py + ty - 2 * cy)
+    if dx < dy { dx = dy }
+    let draw: u32 = 1
+    while dx > 64 {
+        dx = dx >> 2
+        draw = draw << 1
+    }
+    if draw > 16384 { draw = 16384 }
+    let a: u64 = 0
+    loop {
+        let split = draw & (~draw + 1)
+        loop {
+            split = split >> 1
+            if split == 0 { break }
+            split2(mut arc.x, a)
+            split2(mut arc.y, a)
+            a += 2
+        }
+        r.line(arc.x[a], arc.y[a])
+        draw -= 1
+        if draw == 0 { break }
+        a -= 2
+    }
+}
+priv fn bent(v: [i32; 129], a: u64) -> bool {
+    abs(2 * v[a] - 3 * v[a + 1] + v[a + 3]) > 128 || abs(v[a] - 3 * v[a + 2] + 2 * v[a + 3]) > 128
+}
+fn Raster.cubic(mut r: Raster, mut arc: Arc, x1: i32, y1: i32, x2: i32, y2: i32, tx: i32, ty: i32) {
+    arc.x[0] = tx
+    arc.y[0] = ty
+    arc.x[1] = x2
+    arc.y[1] = y2
+    arc.x[2] = x1
+    arc.y[2] = y1
+    arc.x[3] = r.px
+    arc.y[3] = r.py
+    let a: u64 = 0
+    loop {
+        if bent(arc.x, a) || bent(arc.y, a) {
+            if a + 7 <= 129 {
+                split3(mut arc.x, a)
+                split3(mut arc.y, a)
+                a += 3
+                continue
+            }
+            r.line(tx, ty)
+            return
+        }
+        r.line(arc.x[a], arc.y[a])
+        if a == 0 { return }
+        a -= 3
+    }
+}
+
+/// `dx`, `dy`: moved by that much, up is more. `.None`: nothing to see.
+pub fn Shape.grey(s: Shape, dx: f32, dy: f32) -> Option<Grey> {
+    if s.x.is_empty() { return .None }
+    let x0 = s.x[0]
+    let x1 = x0
+    let y0 = s.y[0]
+    let y1 = y0
+    for v in s.x {
+        x0 = std.f32.min(x0, v)
+        x1 = std.f32.max(x1, v)
+    }
+    for v in s.y {
+        y0 = std.f32.min(y0, v)
+        y1 = std.f32.max(y1, v)
+    }
+    x0 = std.f32.floor(x0 + dx)
+    y0 = std.f32.floor(y0 + dy)
+    let w = (std.f32.ceil(x1 + dx) - x0).to_i32_sat()
+    let h = (std.f32.ceil(y1 + dy) - y0).to_i32_sat()
+    if w <= 0 || h <= 0 || w > 4096 || h > 4096 { return .None }
+    let n = ((w + 1) * h).to_u64()
+    let r = Raster { w, h, area: Vec.filled(n, 0), cover: Vec.filled(n, 0), px: 0, py: 0 }
+    let arc = Arc { x: [0; 129], y: [0; 129] }
+    let mx = dx - x0
+    let my = dy - y0
+    let i: u64 = 0
+    let sx: i32 = 0
+    let sy: i32 = 0
+    for k in s.steps {
+        let ax = ((s.x[i] + mx) * 256.0).to_i32()
+        let ay = ((s.y[i] + my) * 256.0).to_i32()
+        if k == 0 {
+            r.line(sx, sy)
+            r.px = ax
+            r.py = ay
+            sx = ax
+            sy = ay
+            i += 1
+        } else if k == 1 {
+            r.line(ax, ay)
+            i += 1
+        } else {
+            let bx = ((s.x[i + 1] + mx) * 256.0).to_i32()
+            let by = ((s.y[i + 1] + my) * 256.0).to_i32()
+            if k == 2 {
+                r.quad(mut arc, ax, ay, bx, by)
+                i += 2
+            } else {
+                r.cubic(mut arc, ax, ay, bx, by, ((s.x[i + 2] + mx) * 256.0).to_i32(), ((s.y[i + 2] + my) * 256.0).to_i32())
+                i += 3
+            }
+        }
+    }
+    r.line(sx, sy)
+    let data: Vec<u8> = Vec.filled((w * h).to_u64(), 0)
+    for y in 0..h {
+        let row = (y * (w + 1)).to_u64()
+        let out = ((h - 1 - y) * w).to_u64()
+        let cover = r.cover[row] * 512
+        for x in 0..w.to_u64() {
+            cover += r.cover[row + x + 1] * 512
+            let c = (cover - r.area[row + x + 1]) >> 9
+            if c < 0 { c = -c - 1 }
+            if c > 255 { c = 255 }
+            data[out + x] = c.to_u8()
+        }
+    }
+    .Some(Grey { left: x0.to_i32_sat(), top: y0.to_i32_sat() + h, w, h, data })
+}
+
+/// Slanted, as a font without a slanted cut is.
+pub fn Shape.slant(mut s: Shape) { for i in 0..s.x.len() { s.x[i] = s.x[i] + 0.25 * s.y[i] } }
+
+/// Bolder by `by` pixels, along the corners: as FreeType does it.
+pub fn Shape.embolden(mut s: Shape, by: f32) {
+    let starts: Vec<u64> = []
+    let i: u64 = 0
+    for k in s.steps {
+        if k == 0 { starts.push(i) }
+        i += if k < 2 { 1 } else { k.to_u64() }
+    }
+    starts.push(i)
+    let area: f32 = 0.0
+    for c in 0..starts.len() - 1 {
+        let a = starts[c]
+        let b = starts[c + 1]
+        let prev = b - 1
+        for j in a..b {
+            area += (s.y[j] - s.y[prev]) * (s.x[j] + s.x[prev])
+            prev = j
+        }
+    }
+    let flip: f32 = if area > 0.0 { 1.0 } else { -1.0 }
+    for c in 0..starts.len() - 1 { fatter(mut s, starts[c], starts[c + 1] - starts[c], by, flip) }
+}
+priv fn fatter(mut s: Shape, from: u64, n: u64, by: f32, flip: f32) {
+    if n == 0 { return }
+    let last = n - 1
+    let i = last
+    let j: u64 = 0
+    let none: u64 = std.u64.MAX
+    let k = none
+    let ix: f32 = 0.0
+    let iy: f32 = 0.0
+    let in_len: f32 = 0.0
+    let kx: f32 = 0.0
+    let ky: f32 = 0.0
+    let k_len: f32 = 0.0
+    while j != i && i != k {
+        let ox = kx
+        let oy = ky
+        let out_len = k_len
+        if j != k {
+            ox = s.x[from + j] - s.x[from + i]
+            oy = s.y[from + j] - s.y[from + i]
+            out_len = std.f32.sqrt(ox * ox + oy * oy)
+            if out_len == 0.0 {
+                j = if j < last { j + 1 } else { 0 }
+                continue
+            }
+            let u = 1.0 / out_len
+            ox *= u
+            oy *= u
+        }
+        if in_len != 0.0 {
+            if k == none {
+                k = i
+                kx = ix
+                ky = iy
+                k_len = in_len
+            }
+            let d = ix * ox + iy * oy
+            let sx: f32 = 0.0
+            let sy: f32 = 0.0
+            if d > -0.9396 {
+                d += 1.0
+                sx = (iy + oy) * flip
+                sy = -(ix + ox) * flip
+                let q = (ox * iy - oy * ix) * flip
+                let l = std.f32.min(in_len, out_len)
+                if by * q <= l * d {
+                    sx = sx * by / d
+                    sy = sy * by / d
+                } else {
+                    sx = sx * l / q
+                    sy = sy * l / q
+                }
+            }
+            while i != j {
+                s.x[from + i] = s.x[from + i] + by + sx
+                s.y[from + i] = s.y[from + i] + by + sy
+                i = if i < last { i + 1 } else { 0 }
+            }
+        } else { i = j }
+        ix = ox
+        iy = oy
+        in_len = out_len
+        j = if j < last { j + 1 } else { 0 }
+    }
+}

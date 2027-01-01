@@ -1,0 +1,103 @@
+//! A chat's agent in its terminal: a chat turns to the agent's own program and back, and a terminal an agent runs in becomes a chat.
+namespace terminalvibe
+
+pub fn App.agent_lives(a: App, id: str) -> bool {
+    if !a.is_chat(id) { return a.program(id) == "claude" }
+    let i = a.chat_at(id) ?? return false
+    a.chats[i].work() is .Some(_)
+}
+pub fn App.chat_asks(a: App, id: str) -> bool {
+    let i = a.chat_at(id) ?? return false
+    if a.chats[i].live is .Some(k0) { k0.ask is .Some(_) } else { false }
+}
+/// What the switch in a tab bar does for a tab: 1 to the terminal, 2 to the chat, 0 there is none.
+pub fn App.flips(a: App, id: str) -> i32 { if a.is_chat(id) { 1 } else if a.cli.contains(id) || a.program(id) == "claude" { 2 } else { 0 } }
+pub fn App.flip(mut a: App, id: str) needs { std.sys.Random, FrameSys } {
+    a.all = true
+    if a.cli.contains(id) {
+        a.cli.retain({ t => t != id })
+        if a.chat_at(id) is .Some(i) { a.chats[i].stale = true }
+        return a.focus(id)
+    }
+    if !a.is_chat(id) {
+        let s = a.screen(id) ?? return
+        return a.chores.push(("${id}\t${a.screens[s].cwd}", "as-chat"))
+    }
+    let i = a.chat_at(id) ?? return
+    if a.chats[i].work() is .Some(_) { return a.say("Claude Code is working, switch once it finishes") }
+    a.cli.push(id.clone())
+    // It runs there already.
+    if a.screen(id) is .Some(_) { return a.focus(id) }
+    let p = a.pick_of(id)
+    let v = a.chat_of(id)
+    let l = v.of("segments").items()
+    let sid = if l.len() > 0 { l[l.len() - 1].text("sessionId") } else { "" }
+    let w = "claude"
+    if p.model != "default" { w.push(" --model ${quoted(p.model)}") }
+    if p.effort != "default" { w.push(" --effort ${quoted(p.effort)}") }
+    w.push(" --permission-mode ${if p.access == "default" { "manual" } else { p.access.clone() }}")
+    let o = Obj.new()
+    if p.fast { o.set("fastMode", .Bool(true)) }
+    if p.ultra { o.set("ultracode", .Bool(true)) }
+    if p.access == "bypassPermissions" { o.set("skipDangerousModePermissionPrompt", .Bool(true)) }
+    if o.keys.len() > 0 { w.push(" --settings ${quoted(Json.Map(o).write())}") }
+    if sid != "" { w.push(" --resume ${sid}") } else {
+        let n = uuid()
+        w.push(" --session-id ${n}")
+        let s = Obj.new()
+        s.set("harness", js("claude"))
+        s.set("sessionId", js(n))
+        s.set("since", .Num("${a.wall}"))
+        if a.chat_cwd(id) != "" { s.set("cwd", js(a.chat_cwd(id))) }
+        a.chat_set(id, { mut c => c.set("segments", .List([.Map(s.clone())])) })
+    }
+    a.type_in.push((id.clone(), "${w}\r"))
+    a.focus(id)
+}
+/// The conversation that was found for a terminal: the last one written in its folder.
+pub fn App.became_chat(mut a: App, id: str, t: str) {
+    let l = std.text.split(t.trim(), "\n")
+    if l.len() < 2 || l[0] == "" { return a.say("No conversation was found for this terminal yet") }
+    let (sid, cwd) = (l[0].clone(), l[1].clone())
+    let s = Obj.new()
+    s.set("harness", js("claude"))
+    s.set("sessionId", js(sid))
+    s.set("cwd", js(cwd))
+    s.set("since", .Num("0"))
+    let c = Obj.new()
+    c.set("createdAt", .Num("${a.wall}"))
+    c.set("cwd", js(cwd))
+    c.set("segments", .List([.Map(s)]))
+    a.change_tab(id, { mut x => {
+        x.raw.set("threadHistory", .Bool(true))
+        x.raw.set("chat", .Map(c.clone()))
+    } })
+    a.all = true
+}
+
+/// A title for a chat from its first message, by the small model of its agent.
+pub fn App.auto_title(mut a: App, id: str, text: str) needs { std.sys.Process, std.sys.Fs } {
+    let s = a.val("thread.titles").words()
+    if s == "off" || text.trim() == "" { return }
+    let m = "haiku"
+    if s.starts_with("claude|") && s.len() > 7 && !s.ends_with("|default") { m = s[7..s.len()].clone() }
+    if m.starts_with("-") { return }
+    let how = first_letters(a.val("thread.titleWords").words().trim(), 400)
+    let wish = if how == "" { "" } else { " The user wants titles like this, which counts more than the rules above (80 characters at most): ${how}" }
+    let p = "Write a 3-6 word title for a coding chat that starts with the message below. Reply with the title only: no quotes, no trailing period.${wish}\n\nMessage:\n${first_letters(text, 2000)}"
+    let bin = maker_config(a.home).of("claude").text("path")
+    a.errand("title", id, START, [a.home.clone(), a.env_file("claude", "title-${id}"), "/dev/null", "/tmp", if bin == "" { "claude" } else { bin }, "-p", "--output-format", "text", "--model", m, "--effort", "low", "--tools", "", "--no-session-persistence", "--setting-sources", "", p])
+}
+pub fn App.titled(mut a: App, id: str, t: str) {
+    let l = ""
+    for s in std.text.split(t, "\n") { if s.trim() != "" { l = s.trim().clone() } }
+    while l.len() > 0 && "\"'`*# ".contains(l[0..1]) { l = l[1..l.len()].clone() }
+    while l.len() > 0 && "\"'`*. ".contains(l[l.len() - 1..l.len()]) { l = l[0..l.len() - 1].clone() }
+    if l == "" || letters_in(l) > 80 || !a.chat_of(id).yes("untitled") { return }
+    a.chat_set(id, { mut o => {
+        o.set("title", js(l))
+        o.drop("untitled")
+    } })
+    a.change_tab(id, { mut x => x.raw.set("label", js(first_letters(l, 28))) })
+    a.all = true
+}

@@ -1,0 +1,359 @@
+//! Streamer mode: what others are not to see. Emails and the names in home folders are smudged on the screen and leave the
+//! program as a token; pasted back here, a token is what it stood for.
+namespace terminalvibe
+
+/// `known`: the names seen in home folders, in small letters. `tokens`: those given out and what they stand for, the oldest first.
+pub struct Veil { pub on: bool, pub emails: bool, pub users: bool, pub known: Vec<str>, pub tokens: Vec<(str, str)> }
+pub fn Veil.new() -> Veil { Veil { on: false, emails: false, users: false, known: [], tokens: [] } }
+/// From, to, and whether it is a name.
+@derive(Copy)
+pub struct Hidden { pub a: u64, pub e: u64, pub user: bool, pub shown: bool }
+/// A place on a line that is the user's own: an address they had shown, or where they began to type.
+pub struct Own { pub row: u64, pub col: u64, pub what: Vec<u32> }
+
+fn spell(t: str) -> Vec<u32> {
+    let l: Vec<u32> = []
+    for c in std.text.chars(t) {
+        let u: u32 = c
+        l.push(u)
+    }
+    l
+}
+fn text_of_letters(l: Vec<u32>, a: u64, e: u64) -> str {
+    let t = ""
+    for i in a..e { t.push_scalar(l[i]) }
+    t
+}
+fn small(c: u32) -> u32 { if c >= 65 && c <= 90 { c + 32 } else { c } }
+fn letter(c: u32) -> bool { small(c) >= 97 && small(c) <= 122 }
+fn digit(c: u32) -> bool { c >= 48 && c <= 57 }
+pub fn blank(c: u32) -> bool { c == 32 || c >= 9 && c <= 13 || c == 0xa0 || c == 0x3000 || c >= 0x2000 && c <= 0x200a }
+fn namely(c: u32) -> bool { letter(c) || digit(c) || c == '_' || c == '.' || c == '-' }
+fn slash(c: u32) -> bool { c == '/' || c == '\\' }
+fn begins(l: Vec<u32>, at: u64, w: str) -> bool {
+    if at + w.len() > l.len() { return false }
+    for i in 0..w.len() { if small(l[at + i]) != w.byte(i).to_u32() { return false } }
+    true
+}
+fn same_at(l: Vec<u32>, at: u64, w: Vec<u32>) -> bool {
+    if at + w.len() > l.len() { return false }
+    for i in 0..w.len() { if l[at + i] != w[i] { return false } }
+    true
+}
+/// All of it is smudged.
+pub fn whole(t: str) -> str {
+    let l = spell(t)
+    let out = ""
+    for i in 0..l.len() {
+        let c = if l[i] < 0x1000 { l[i] } else { 120 }
+        out.push_scalar(c + if l.len() < 2 || i > 0 && i + 1 < l.len() { VEIL } else if i == 0 { VEIL_FIRST } else { VEIL_LAST })
+    }
+    out
+}
+/// Where the names in home folders are.
+fn homes(l: Vec<u32>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < l.len() {
+        if !slash(l[i]) {
+            i += 1
+            continue
+        }
+        i += 1
+        let n: u64 = if begins(l, i, "home") { 4 } else if begins(l, i, "users") { 5 } else { 0 }
+        if n == 0 || i + n >= l.len() || !slash(l[i + n]) { continue }
+        let a = i + n
+        while a < l.len() && slash(l[a]) { a += 1 }
+        let e = a
+        while e < l.len() && !(blank(l[e]) || slash(l[e]) || l[e] == '"' || l[e] == '\'' || l[e] == '<' || l[e] == '>' || l[e] == 27) { e += 1 }
+        if e > a { out.push((a, e)) }
+        i = if e > i + 1 { e } else { i + 1 }
+    }
+    out
+}
+/// Remember the names in it. True: there was a new one.
+pub fn Veil.learn(mut v: Veil, l: Vec<u32>) -> bool {
+    let fresh = false
+    for h in homes(l) {
+        let e = h.1
+        while e > h.0 && (l[e - 1] == '.' || l[e - 1] == ',' || l[e - 1] == ';' || l[e - 1] == ':') { e -= 1 }
+        let n = std.text.lower(text_of_letters(l, h.0, e))
+        if e - h.0 < 2 || std.text.contains(n, "*") || n == "public" || n == "shared" || n == "default" || n == "defaultuser0" || n.starts_with("[user-") { continue }
+        if !v.known.contains(n) {
+            v.known.push(n)
+            fresh = true
+        }
+    }
+    fresh
+}
+/// What of a line is private.
+pub fn Veil.marks(v: Veil, l: Vec<u32>) -> Vec<Hidden> {
+    let out: Vec<Hidden> = []
+    if v.emails {
+        let from: u64 = 0
+        for i in 0..l.len() {
+            if l[i] != '@' || i < from { continue }
+            let a = i
+            while a > from && (namely(l[a - 1]) || l[a - 1] == '+') { a -= 1 }
+            let e = i + 1
+            while e < l.len() && (letter(l[e]) || digit(l[e]) || l[e] == '-' || l[e] == '.' && l[e - 1] != '.' && l[e - 1] != '@') { e += 1 }
+            // To the last dot with two letters after it.
+            let end: u64 = 0
+            let d = e
+            while d > i + 2 && end == 0 {
+                d -= 1
+                if l[d] != '.' { continue }
+                let n: u64 = 0
+                while d + 1 + n < e && letter(l[d + 1 + n]) { n += 1 }
+                if n >= 2 { end = d + 1 + n }
+            }
+            if a < i && end != 0 {
+                out.push(Hidden { a, e: end, user: false, shown: false })
+                from = end
+            }
+        }
+    }
+    if v.users { for k in v.known {
+        let n = spell(k)
+        let i: u64 = 0
+        while i + n.len() <= l.len() {
+            let e = i + n.len()
+            let hit = (i == 0 || !namely(l[i - 1])) && (e == l.len() || !namely(l[e]))
+            if hit { for j in 0..n.len() { if small(l[i + j]) != n[j] { hit = false } } }
+            if hit { for m in out { if m.a < e && i < m.e { hit = false } } }
+            if hit {
+                out.push(Hidden { a: i, e, user: true, shown: false })
+                i = e
+            } else { i += 1 }
+        }
+    } }
+    out.sort_by_key({ m => m.a })
+    out
+}
+fn twelve(b: str) -> str { std.text.replace(b, "-", "")[0..12].clone() }
+fn Veil.token(mut v: Veil, user: bool, what: str) -> str needs { std.sys.Random } {
+    let t = ""
+    if user { t = "[user-${twelve(uuid())}]" } else {
+        let d = "0123456789abcdef"
+        let h = std.crypto.sha256(std.bytes.of_str(what).view_of())
+        t = "[email-"
+        for i in 0..6 {
+            t.push_byte(d.byte((h[i] >> 4).to_u64()))
+            t.push_byte(d.byte((h[i] & 15).to_u64()))
+        }
+        t.push("]")
+    }
+    v.tokens.retain({ x => x.0 != t })
+    v.tokens.push((t.clone(), what.clone()))
+    if v.tokens.len() > 500 { let _ = v.tokens.remove(0) catch { _ => ("", "") } }
+    t
+}
+/// Text on its way to the clipboard. `terminal`: names and addresses anywhere in it count.
+pub fn Veil.clean(mut v: Veil, t: str, terminal: bool) -> str needs { std.sys.Random } {
+    if !v.on { return t.clone() }
+    let l: Vec<u32> = []
+    for c in spell(t) { l.push(plain_letter(c)) }
+    let cuts: Vec<Hidden> = []
+    if v.users { for h in homes(l) { if !begins(l, h.0, "[user-") { cuts.push(Hidden { a: h.0, e: h.1, user: true, shown: false }) } } }
+    if terminal { for m in v.marks(l) {
+        let free = true
+        for c in cuts { if c.a < m.e && m.a < c.e { free = false } }
+        if free { cuts.push(m) }
+    } }
+    if cuts.len() == 0 { return text_of_letters(l, 0, l.len()) }
+    cuts.sort_by_key({ m => m.a })
+    let out = ""
+    let at: u64 = 0
+    for c in cuts {
+        out.push(text_of_letters(l, at, c.a))
+        out.push(v.token(c.user, text_of_letters(l, c.a, c.e)))
+        at = c.e
+    }
+    out.push(text_of_letters(l, at, l.len()))
+    out
+}
+/// Text that comes back in.
+pub fn Veil.unveil(v: Veil, t: str) -> str {
+    let out = t.clone()
+    if !std.text.contains(t, "[user-") && !std.text.contains(t, "[email-") { return out }
+    for k in v.tokens { out = std.text.replace(out, k.0, k.1) }
+    out
+}
+/// The name of a terminal's tab.
+pub fn Veil.label(v: Veil, t: Tab) -> str {
+    let n = t.label()
+    if !v.users || !t.plain() { return n }
+    let l = spell(n)
+    let m = v.marks(l)
+    if m.len() == 1 && m[0].user && m[0].a == 0 && m[0].e == l.len() { return whole(n) }
+    let out = ""
+    for i in 0..l.len() {
+        let hid = false
+        for x in m { if x.user && x.a <= i && i < x.e { hid = true } }
+        if hid { out.push("*") } else { out.push_scalar(l[i]) }
+    }
+    out
+}
+
+// ── On a terminal's screen ──
+/// A line's letters, and the cells they are in.
+fn Screen.spelled(s: Screen, row: u64) -> (Vec<u32>, Vec<u64>) {
+    let l: Vec<u32> = []
+    let at: Vec<u64> = []
+    for c in 0..s.cols() {
+        let u = s.letter(row, c)
+        if u == 0 { continue }
+        l.push(u)
+        at.push(c)
+    }
+    (l, at)
+}
+/// What is private on a line, by cells.
+pub fn Screen.private(s: Screen, v: Veil, row: u64) -> Vec<Hidden> {
+    let out: Vec<Hidden> = []
+    let (l, at) = s.spelled(row)
+    for m in v.marks(l) {
+        let x = at[m.a]
+        let end = if m.e < at.len() { at[m.e] } else { s.cols() }
+        let shown = false
+        if m.user {
+            // What the user types is theirs: a name in it stays as it is.
+            let own = false
+            for t in s.typed { if t.row == row && x >= t.col && same_at(l, 0, t.what) { own = true } }
+            if own { continue }
+        } else { for h in s.shown { if h.row == row && h.col == x && h.what.len() == m.e - m.a && same_at(l, m.a, h.what) { shown = true } } }
+        out.push(Hidden { a: x, e: end, user: m.user, shown })
+    }
+    out
+}
+fn Screen.holds(s: Screen, o: Own) -> bool {
+    if o.row >= s.vt.total_rows() { return false }
+    let (l, at) = s.spelled(o.row)
+    for i in 0..at.len() { if at[i] == o.col { return same_at(l, i, o.what) } }
+    false
+}
+/// What was shown and is written again on another line stays shown.
+fn Screen.follow_shown(mut s: Screen, v: Veil, row: u64) {
+    if s.shown.len() == 0 { return }
+    let (l, at) = s.spelled(row)
+    for m in v.marks(l) {
+        if m.user { continue }
+        let there = false
+        for h in s.shown { if h.row == row && h.col == at[m.a] && same_at(l, m.a, h.what) { there = true } }
+        if there { continue }
+        for i in 0..s.shown.len() { if s.shown[i].what.len() == m.e - m.a && same_at(l, m.a, s.shown[i].what) && !s.holds(s.shown[i]) {
+            s.shown[i].row = row
+            s.shown[i].col = at[m.a]
+            break
+        } }
+    }
+}
+/// Keys go to the program: from the cursor on, the line is the user's.
+pub fn Screen.typing(mut s: Screen, v: Veil, keys: [u8]) {
+    if !v.users { return }
+    let row = s.caret_row()
+    let col = s.vt.cursor().col
+    if !s.going || s.typed.len() == 0 || s.typed[s.typed.len() - 1].row != row {
+        let (l, at) = s.spelled(row)
+        let before: Vec<u32> = []
+        for i in 0..l.len() { if at[i] < col { before.push(l[i]) } }
+        if col > 0 { s.typed.push(Own { row, col, what: before }) }
+        if s.typed.len() > 64 { drop_first(mut s.typed) }
+    }
+    s.going = true
+    for k in keys { if k == 13 || k == 10 { s.going = false } }
+}
+/// The address under the mouse, when addresses are hidden: whether it is shown now.
+pub fn App.address_here(a: App) -> Option<bool> {
+    if !a.veil.emails { return .None }
+    if a.at(a.mx, a.my) is .Term(t) {
+        let c = a.cell_at(t) ?? return .None
+        let i = a.screen(t) ?? return .None
+        for m in a.screens[i].private(a.veil, c.row) { if !m.user && c.col >= m.a && c.col < m.e { return .Some(m.shown) } }
+    }
+    .None
+}
+/// A click on it shows it, and hides it again.
+pub fn App.reveal(mut a: App, tab: str) {
+    let c = a.cell_at(tab) ?? return
+    let i = a.screen(tab) ?? return
+    for m in a.screens[i].private(a.veil, c.row) {
+        if m.user || c.col < m.a || c.col >= m.e { continue }
+        if m.shown { a.screens[i].shown.retain({ s => !(s.row == c.row && s.col == m.a) }) } else {
+            let what: Vec<u32> = []
+            for x in m.a..m.e { if a.screens[i].letter(c.row, x) != 0 { what.push(a.screens[i].letter(c.row, x)) } }
+            a.screens[i].shown.push(Own { row: c.row, col: m.a, what })
+            if a.screens[i].shown.len() > 64 { drop_first(mut a.screens[i].shown) }
+        }
+    }
+    a.untip()
+    a.all = true
+}
+fn drop_first(mut l: Vec<Own>) { let _ = l.remove(0) catch { _ => return } }
+/// The marked text as it may leave: a piece of something private is all hidden.
+pub fn App.copied_from(mut a: App, i: u64) -> Option<str> needs { std.sys.Random } {
+    let t = a.screens[i].marked() ?? return .None
+    if !a.veil.emails && !a.veil.users { return .Some(t) }
+    if a.screens[i].span() is .Some(m) {
+        for row in [m.r0, m.r1] { for h in a.screens[i].private(a.veil, row) {
+            let from = if row == m.r0 { m.c0 } else { 0 }
+            let to = if row == m.r1 { m.c1 + 1 } else { a.screens[i].cols() }
+            if h.a < to && from < h.e && (h.a < from || h.e > to) { return .Some(a.veil.token(h.user, t)) }
+        } }
+    }
+    .Some(a.veil.clean(t, true))
+}
+fn off_now(v: Json) -> bool { if v is .Bool(b) { !b } else { false } }
+/// Before the window is painted: what is asked for, and the names that are on the screen now.
+pub fn App.veil_look(mut a: App) {
+    let s = a.set.get("streamerSettings")
+    let old = !(s is .Map(_)) && a.set.get("threadSettings").text("usernames") == "blur"
+    let on = s.yes("enabled") || old
+    a.veil.on = on
+    a.veil.emails = on && !off_now(if old { a.set.get("hideEmails") } else { s.of("emails") })
+    a.veil.users = on && !off_now(s.of("usernames"))
+    if !on { return }
+    if a.veil.users {
+        for w in a.model.ws { for t in w.tabs() {
+            let _ = a.veil.learn(spell(t.raw.str("cwd") ?? ""))
+            let _ = a.veil.learn(spell(t.label()))
+        } }
+    }
+    for p in a.panes.clone() {
+        let i = a.screen(p.tab) ?? continue
+        for r in a.screens[i].top()..a.screens[i].top() + a.screens[i].rows() {
+            if a.veil.users { let _ = a.veil.learn(a.screens[i].spelled(r).0) }
+            if a.veil.emails { a.screens[i].follow_shown(a.veil, r) }
+        }
+    }
+}
+test "hides and brings back" {
+    provide { std.sys.Host } {
+        let v = Veil { on: true, emails: true, users: true, known: [], tokens: [] }
+        let _ = v.learn(spell("cd /home/Med/x C:\\Users\\Ann-Lee\\ /home/public/a"))
+        let line = spell("a.b+c@mail.example.com, x@y z@q.c med@box MED-1 /home/med/ ann-lee")
+        let l = v.marks(line)
+        assert l.len() == 4
+        assert text_of_letters(line, l[0].a, l[0].e) == "a.b+c@mail.example.com"
+        assert text_of_letters(line, l[1].a, l[1].e) == "med" && text_of_letters(line, l[3].a, l[3].e) == "ann-lee"
+        let t = "ls /home/med/a.txt and me@example.com"
+        let k = v.clean(t, true)
+        assert k.starts_with("ls /home/[user-") && std.text.contains(k, "/a.txt and [email-") && !std.text.contains(k, "med")
+        assert v.unveil(k) == t
+    }
+}
+/// A path as it is shown.
+pub fn Veil.path(v: Veil, t: str) -> str {
+    if !v.users { return t.clone() }
+    let l = spell(t)
+    let out = ""
+    let at: u64 = 0
+    for m in v.marks(l) {
+        if m.a < at { continue }
+        out.push(text_of_letters(l, at, m.a))
+        out.push(whole(text_of_letters(l, m.a, m.e)))
+        at = m.e
+    }
+    out.push(text_of_letters(l, at, l.len()))
+    out
+}

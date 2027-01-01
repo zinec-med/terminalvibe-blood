@@ -1,0 +1,805 @@
+//! The task manager: what runs in the terminals, by workspace, with its processor time, memory and ports.
+namespace terminalvibe
+
+const T_DONE: u32 = 1
+const T_FIND: u32 = 2
+const T_KIND: u32 = 10
+const T_VIEW: u32 = 20
+const T_SORT: u32 = 30
+const T_GROUP: u32 = 1000
+/// A row has four parts: itself, open its port, go to its tab, end it.
+const T_ROW: u32 = 10_000
+const PAST: u64 = 40
+const KNOWN: str = "claude codex gemini agy opencode cursor-agent copilot amp qwen aider zcode goose crush"
+
+/// Where a process belongs: the group's id and name, its tab's name, and whether there is a tab to go to.
+struct Home { ws: str, label: str, tab: str, real: bool }
+struct Seen { task: Task, at: Home }
+struct Group { id: str, label: str, real: bool, rows: Vec<Seen> }
+pub struct Tasks {
+    pub loaded: bool, pub list: Vec<Task>, cpu: f64, used: u64, total: u64, pub find: Field, kind: u32, graph: bool, by_cpu: bool, sel: str, folded: Vec<str>, pub note: str, pub next: u64, top: i32, tall: i32, follow: bool, still: u64,
+    past: Vec<Vec<(str, f64)>>, sys: Vec<(f64, f64, f64)>, colours: Vec<(str, u32)>, rows: Vec<str>, groups: Vec<str>, aim: Option<Poke>, hits: Vec<Spot2>,
+}
+pub fn Tasks.new() -> Tasks { Tasks { loaded: false, list: [], cpu: 0.0, used: 0, total: 0, find: Field.new("", false), kind: 0, graph: false, by_cpu: false, sel: "", folded: [], note: "", next: 0, top: 0, tall: 0, follow: false, still: 0, past: [], sys: [], colours: [], rows: [], groups: [], aim: .None, hits: [] } }
+pub fn App.open_tasks(mut a: App) {
+    a.menu = .None
+    a.dialog = .None
+    a.untip()
+    a.tasks = Tasks.new()
+    a.sheet = .Tasks
+    a.all = true
+}
+fn App.home_of(a: App, term: str) -> Home {
+    for w in a.model.ws {
+        let label = w.raw.str("label") ?? "Workspace"
+        if w.tab(term) is .Some(t) { return Home { ws: w.id.clone(), label: label.clone(), tab: t.label(), real: true } }
+        if w.id == term { return Home { ws: w.id.clone(), label: label.clone(), tab: "Chat", real: true } }
+    }
+    if term == "app" { Home { ws: "tm:app", label: "TerminalVibe", tab: "App", real: false } } else { Home { ws: "tm:background", label: "Background", tab: "Terminal closed", real: false } }
+}
+fn tenths(c: f64) -> str {
+    let n = std.f64.round_ties_even(c * 10.0).to_u64()
+    "${n / 10}.${n % 10}"
+}
+fn whole_of(c: f64) -> str { "${std.f64.round_ties_even(c).to_u64()}" }
+fn memory_of(b: u64) -> str {
+    let m = b.to_f64() / 1048576.0
+    if m >= 1024.0 { "${tenths(m / 1024.0)} GB" } else { "${whole_of(m)} MB" }
+}
+fn percent_of(c: f64) -> str { if c < 0.1 { "0%" } else if c < 10.0 { "${tenths(c)}%" } else { "${whole_of(c)}%" } }
+/// Colours far from each other, one after the other.
+fn hue_at(i: u64) -> u32 {
+    let turns = i.to_f64() * 137.508
+    let h = turns - std.f64.floor(turns / 360.0) * 360.0
+    let l = 0.6 - (i / 24).to_f64() * 0.08
+    let s = 0.65 * std.num.min(l, 1.0 - l)
+    let part3: [f64; 3] = [0.0, 8.0, 4.0]
+    let out: u32 = 0
+    for n in part3 {
+        let q = n + h / 30.0
+        let k = q - std.f64.floor(q / 12.0) * 12.0
+        let v = std.num.max(-1.0f64, std.num.min(std.num.min(k - 3.0, 9.0 - k), 1.0f64))
+        out = out << 8 | std.f64.round(255.0 * (l - s * v)).to_u32()
+    }
+    out
+}
+fn near(a: u32, b: u32) -> bool {
+    let sum = 0.0f64
+    for s in [16u32, 8, 0] {
+        let d = (a >> s & 255).to_f64() - (b >> s & 255).to_f64()
+        sum += d * d
+    }
+    std.f64.sqrt(sum) < 80.0
+}
+fn vivid(c: u32) -> bool {
+    let low: u32 = 255
+    let high: u32 = 0
+    for s in [16u32, 8, 0] {
+        let v = c >> s & 255
+        if v < low { low = v }
+        if v > high { high = v }
+    }
+    high > 90 && high - low > 50
+}
+fn Tasks.colour(mut s: Tasks, key: str, brand: str) -> u32 {
+    for c in s.colours { if c.0 == key { return c.1 } }
+    let out: u32 = 0x8888ff
+    let got = false
+    if brand != "" { if hex(brand) is .Some(c) { if vivid(c) && s.apart(c) {
+        out = c
+        got = true
+    } } }
+    for i in 0..96 { if !got && s.apart(hue_at(i)) {
+        out = hue_at(i)
+        got = true
+    } }
+    s.colours.push((key.clone(), out))
+    out
+}
+fn Tasks.apart(s: Tasks, c: u32) -> bool {
+    for u in s.colours { if near(u.1, c) { return false } }
+    true
+}
+struct Box4 { x: f64, y: f64, w: f64, h: f64 }
+fn worst(a: Vec<f64>, from: u64, to: u64, side: f64) -> f64 {
+    let s = 0.0f64
+    for i in from..to { s += a[i] }
+    let out = 0.0f64
+    for i in from..to { out = std.num.max(out, std.num.max(side * side * a[i] / (s * s), s * s / (side * side * a[i]))) }
+    out
+}
+/// Boxes as big as their values, close to square (a squarified treemap), in rows along the short side.
+fn squares(l: Vec<f64>, x_: f64, y_: f64, w_: f64, h_: f64) -> Vec<Box4> {
+    let x = x_
+    let y = y_
+    let w = w_
+    let h = h_
+    let all = 0.0f64
+    for v in l { all += v }
+    let out: Vec<Box4> = []
+    if all <= 0.0 || w <= 0.0 || h <= 0.0 {
+        for _ in l { out.push(Box4 { x, y, w: 0.0, h: 0.0 }) }
+        return out
+    }
+    let a: Vec<f64> = []
+    for v in l { a.push(v * w * h / all) }
+    let from: u64 = 0
+    while from < a.len() {
+        let side = std.num.min(w, h)
+        let to = from + 1
+        while to < a.len() && worst(a, from, to + 1, side) <= worst(a, from, to, side) { to += 1 }
+        let s = 0.0f64
+        for i in from..to { s += a[i] }
+        if w >= h {
+            let rw = s / h
+            let yy = y
+            for i in from..to {
+                out.push(Box4 { x, y: yy, w: rw, h: a[i] / rw })
+                yy += a[i] / rw
+            }
+            x += rw
+            w = std.num.max(w - rw, 0.000001f64)
+        } else {
+            let rh = s / w
+            let xx = x
+            for i in from..to {
+                out.push(Box4 { x: xx, y, w: a[i] / rh, h: rh })
+                xx += a[i] / rh
+            }
+            y += rh
+            h = std.num.max(h - rh, 0.000001f64)
+        }
+        from = to
+    }
+    out
+}
+
+// ── Pieces ──
+fn Tasks.hit(mut s: Tasks, cv: Canvas, r: Rect, part: u32) { add(mut s.hits, r.cut(cv.clip), .Sheet(part)) }
+fn text_end(mut cv: Canvas, p: Ink, right: i32, base: i32, l: str, weight: u32, size: f32, c: u32) { let _ = cv.text(right - cv.width(l, weight, size * p.k), base, l, weight, size * p.k, c) }
+fn Tasks.knob(mut s: Tasks, mut cv: Canvas, p: Ink, b: Rect, glyph: u32, part: u32, bad: bool) {
+    let hot = p.on == part.to_i64()
+    if hot { cv.round(b, 10.0 * p.k, if bad { mix(p.t.hover, p.t.error, 0.14) } else { p.t.hover }, 1.0, 4.0) }
+    cv.icon(b.cx(), b.cy(), glyph, 15.0 * p.k, if hot && bad { p.t.error } else if hot { p.t.fg } else { p.t.muted }, false)
+    s.hit(cv, b, part)
+}
+/// A choice of a few, one of them on: words, or icons. Returns how wide it is.
+fn Tasks.choice(mut s: Tasks, mut cv: Canvas, p: Ink, x0: i32, y: i32, l: [(str, u32, u32, bool)]) -> i32 {
+    let k = p.k
+    let all = p.z(2.0) * (l.len().to_i32() - 1) + 2 * p.z(3.0)
+    for i in l { all += if i.1 != 0 { p.z(30.0) } else { cv.width(i.0, MEDIUM, 12.5 * k) + p.z(20.0) } }
+    cv.frame(rect(x0, y, all, p.z(32.0)), 16.0 * k, k, p.t.border)
+    let x = x0 + p.z(3.0)
+    for i in l {
+        let (label, glyph, part, on) = i.clone()
+        let w = if glyph != 0 { p.z(30.0) } else { cv.width(label, MEDIUM, 12.5 * k) + p.z(20.0) }
+        let b = rect(x, y + p.z(3.0), w, p.z(26.0))
+        if on { cv.round(b, 11.0 * k, p.t.hover, 1.0, 4.0) }
+        let c = if on || p.on == part.to_i64() { p.t.fg } else { p.t.muted }
+        if glyph != 0 { cv.icon(b.cx(), b.y.to_f32() + 13.0 * k, glyph, 15.0 * k, c, false) } else { let _ = cv.text(b.x + p.z(10.0), b.y + p.z(17.4), label, MEDIUM, 12.5 * k, c) }
+        s.hit(cv, b, part)
+        x += w + p.z(2.0)
+    }
+    all
+}
+fn prog_logo(mut logos: Logos, mut cv: Canvas, p: Ink, x: i32, y: i32, name: str) {
+    let n = p.z(16.0)
+    if !logos.put(mut cv, name, x, y, n, p.t.muted) { cv.icon((x + n / 2).to_f32(), (y + n / 2).to_f32(), TERMINAL, 16.0 * p.k, p.t.muted, false) }
+}
+fn spark(mut cv: Canvas, p: Ink, r: Rect, v: Vec<f64>, most: f64, c: u32, idle: bool) {
+    let one = p.l.one()
+    let h = r.h.to_f64()
+    let x = r.x
+    while x < r.x + r.w {
+        cv.shade(rect(x, r.y + r.h / 2, lo(p.z(2.0), r.x + r.w - x), one), p.t.fg, 0.1)
+        x += p.z(5.0)
+    }
+    cv.fill(rect(r.x, r.y + r.h - one, r.w, one), p.t.line)
+    if idle {
+        x = r.x
+        while x < r.x + r.w {
+            cv.fill(rect(x, r.y + r.h - 2 * one, lo(p.z(3.0), r.x + r.w - x), one), c)
+            x += p.z(6.0)
+        }
+        return
+    }
+    if v.len() == 0 { return }
+    let pts: Vec<(f64, f64)> = []
+    for i in 0..v.len() {
+        let y = r.y.to_f64() + h - 1.5 * p.k.to_f64() - std.num.max(0.0f64, std.num.min(v[i], most)) / most * (h - 5.0 * p.k.to_f64())
+        if v.len() == 1 {
+            pts.push(((r.w - p.z(6.0)).to_f64(), y))
+            pts.push((r.w.to_f64(), y))
+        } else { pts.push(((PAST - v.len() + i).to_f64() / (PAST - 1).to_f64() * r.w.to_f64(), y)) }
+    }
+    for i in 0..pts.len() - 1 {
+        let (ax, ay) = pts[i]
+        let (bx, by) = pts[i + 1]
+        for px in ax.to_i32()..bx.to_i32() {
+            let f = (px.to_f64() - ax) / (bx - ax)
+            let top = std.f64.round(ay + (by - ay) * f).to_i32()
+            cv.shade(rect(r.x + px, top, 1, r.y + r.h - top), c, 0.16)
+        }
+        cv.stroke(r.x.to_f32() + ax.to_f32(), ay.to_f32(), r.x.to_f32() + bx.to_f32(), by.to_f32(), 1.5 * p.k, c)
+    }
+}
+
+// ── The page ──
+/// What the filter leaves, with where it belongs.
+fn Tasks.shown(s: Tasks, a: App) -> Vec<Seen> {
+    let q = std.text.ascii_lower_str(s.find.text.trim())
+    let out: Vec<Seen> = []
+    for t in s.list {
+        let at = a.home_of(t.term)
+        if s.kind == 1 && t.ports.len() == 0 { continue }
+        if s.kind == 2 && !one_of(std.text.ascii_lower_str(t.name), KNOWN) { continue }
+        if q != "" {
+            let all = "${t.name} ${t.command} ${t.pid} "
+            for i in 0..t.ports.len() {
+                if i > 0 { all.push(" ") }
+                all.push("${t.ports[i].port}")
+            }
+            all.push(" ${at.tab}")
+            if !std.text.ascii_lower_str(all).contains(q) { continue }
+        }
+        out.push(Seen { task: t.clone(), at })
+    }
+    out
+}
+fn Tasks.task(s: Tasks, key: str) -> Option<Task> {
+    for t in s.list { if t.key == key { return .Some(t.clone()) } }
+    .None
+}
+fn kids_said(n: u64) -> str { if n == 0 { "" } else if n == 1 { " · 1 child" } else { " · ${n} children" } }
+/// The three small charts: the whole computer's processor and memory, and what runs here.
+fn Tasks.ribbon(s: Tasks, a: App, mut cv: Canvas, p: Ink, r: Rect) {
+    let t = p.t
+    let k = p.k
+    let one = p.l.one()
+    cv.fill(r, mix(t.bg, t.fg, 0.03))
+    cv.fill(rect(r.x, r.y + r.h - one, r.w, one), t.line)
+    let cpu = 0.0f64
+    let mem: u64 = 0
+    let ports: u64 = 0
+    for x in s.list {
+        cpu += x.cpu
+        mem += x.mem
+        ports += x.ports.len()
+    }
+    let n = s.list.len()
+    let pct = if s.total > 0 { "${whole_of(s.used.to_f64() / s.total.to_f64() * 100.0)}% · " } else { "" }
+    let x = r.x.to_f32()
+    for i in 0..3 {
+        let label = ["CPU", "Memory", "Processes"][i].clone()
+        let value = if i == 2 { "${n}" } else if !s.loaded { "–" } else if i == 0 { percent_of(s.cpu) } else { memory_of(s.used) }
+        let sub = if i == 0 { "TerminalVibe ${if s.loaded { percent_of(cpu) } else { "–" }}" } else if i == 1 { "${pct}TerminalVibe ${if s.loaded { memory_of(mem) } else { "–" }}" } else { "${ports} port${if ports == 1 { "" } else { "s" }} · ${if n > 0 { "active" } else { "idle" }}" }
+        let c = t.palette[[4u64, 2, 6][i]]
+        let wide = if i == 2 { r.w.to_f32() * 0.85 / 2.85 } else { r.w.to_f32() / 2.85 }
+        let cx = x.to_i32()
+        let cw = wide.to_i32()
+        if i > 0 { cv.fill(rect(cx, r.y, one, r.h - one), t.line) }
+        let left = cx + p.z(if i == 0 { 20.0 } else { 16.0 })
+        let right = cx + cw - p.z(if i == 2 { 20.0 } else { 16.0 })
+        let tight = a.w < p.z(760.0)
+        let sw = if a.w < p.z(600.0) { 0 } else { p.z(if tight { if i == 2 { 48.0 } else { 64.0 } } else if i == 2 { 72.0 } else { 108.0 }) }
+        let lw = cv.text(left, r.y + p.z(25.0), label, MEDIUM, 11.5 * k, t.muted)
+        let _ = cv.text(left + lw + p.z(6.0), r.y + p.z(25.0), value, SEMIBOLD, 14.0 * k, t.fg)
+        cv.fit(left, r.y + p.z(47.0), right - left - sw - p.z(12.0), sub, REGULAR, 11.0 * k, t.dim)
+        if sw > 0 {
+            let vals: Vec<f64> = []
+            let high = 25.0f64
+            let none = true
+            for v in s.sys {
+                let y = if i == 0 { v.0 } else if i == 1 { v.1 } else { v.2 }
+                vals.push(y)
+                high = std.num.max(high, y)
+                if y > 0.0 { none = false }
+            }
+            spark(mut cv, p, rect(right - sw, r.y + p.z(13.5), sw, p.z(36.0)), vals, if i == 1 { 100.0 } else { std.num.min(high * 1.15, 100.0f64) }, c, i == 2 && n == 0 && none)
+        }
+        x += wide
+    }
+}
+fn Tasks.rows_by(s: Tasks, l: Vec<Seen>) -> Vec<Seen> {
+    let out = l.clone()
+    if s.by_cpu { out.sort_by_key({ x => 1_000_000_000 - (x.task.cpu * 1_000_000.0).to_u64() }) } else { out.sort_by_key({ x => (1u64 << 62) - x.task.mem }) }
+    out
+}
+fn Tasks.table(mut s: Tasks, a: App, mut cv: Canvas, p: Ink, mut logos: Logos, r0: Rect, shown: Vec<Seen>) {
+    let t = p.t
+    let k = p.k
+    let one = p.l.one()
+    let narrow = a.w < p.z(760.0)
+    let gap = p.z(if narrow { 8.0 } else { 12.0 })
+    let wc = p.z(if narrow { 52.0 } else { 64.0 })
+    let wm = p.z(if narrow { 72.0 } else { 168.0 })
+    let wp = if narrow { 0 } else { p.z(88.0) }
+    let right = r0.x + r0.w - p.z(16.0)
+    let port_x = right - p.z(92.0) - gap - wp
+    let mem_r = port_x - gap
+    let cpu_r = mem_r - wm - gap
+    // The names of the columns.
+    let base = r0.y + p.z(20.0)
+    let _ = cv.text(r0.x + p.z(64.0), base, "Name", REGULAR, 11.5 * k, t.dim)
+    for i in 0u32..2 {
+        let at = if i == 0 { mem_r } else { cpu_r }
+        let w = if i == 0 { wm } else { wc }
+        let on = s.by_cpu == (i == 1) || p.on == (T_SORT + i).to_i64()
+        text_end(mut cv, p, at, base, if i == 0 { "Memory" } else { "CPU" }, REGULAR, 11.5, if on { t.fg } else { t.dim })
+        s.hit(cv, rect(at - w, r0.y, w, p.z(32.0)), T_SORT + i)
+    }
+    if !narrow { let _ = cv.text(port_x, base, "Port", REGULAR, 11.5 * k, t.dim) }
+    cv.fill(rect(r0.x, r0.y + p.z(32.0) - one, r0.w, one), t.line)
+    let r = rect(r0.x, r0.y + p.z(32.0), r0.w, r0.h - p.z(32.0))
+    let groups: Vec<Group> = []
+    let most: u64 = 1
+    for x in shown {
+        if x.task.mem > most { most = x.task.mem }
+        let known = false
+        for i in 0..groups.len() { if groups[i].id == x.at.ws {
+            groups[i].rows.push(x.clone())
+            known = true
+        } }
+        if !known { groups.push(Group { id: x.at.ws.clone(), label: x.at.label.clone(), real: x.at.real, rows: [x.clone()] }) }
+    }
+    let was = cv.clip
+    cv.clip = r.cut(was)
+    let y = r.y + p.z(4.0) - s.top
+    for g in groups {
+        let closed = s.folded.contains(g.id) && s.find.text.trim() == ""
+        y += p.z(4.0)
+        let part = T_GROUP + s.groups.len().to_u32()
+        s.groups.push(g.id.clone())
+        let b = rect(r.x + p.z(8.0), y, r.w - p.z(16.0), p.z(32.0))
+        if p.on == part.to_i64() { cv.round(b, 10.0 * k, t.hover, 1.0, 4.0) }
+        cv.icon(b.x.to_f32() + 17.0 * k, b.y.to_f32() + 16.0 * k, icon(if closed { "caret-right" } else { "caret-down" }), 14.0 * k, t.muted, false)
+        let x = b.x + p.z(32.0)
+        if !g.real {
+            cv.icon(x.to_f32() + 7.0 * k, b.y.to_f32() + 16.0 * k, icon(if g.id == "tm:app" { "terminal-window" } else { "clock" }), 14.0 * k, t.muted, false)
+            x += p.z(22.0)
+        }
+        cv.fit(x, b.y + p.z(20.6), cpu_r - x, g.label, MEDIUM, 13.0 * k, t.fg)
+        let sum: u64 = 0
+        for q in g.rows { sum += q.task.mem }
+        text_end(mut cv, p, mem_r, b.y + p.z(20.0), memory_of(sum), REGULAR, 12.0, t.muted)
+        s.hit(cv, b, part)
+        y += p.z(32.0)
+        if closed { continue }
+        for q in s.rows_by(g.rows) { y += s.line(a, mut cv, p, mut logos, r, y, q, [cpu_r, mem_r, port_x, wm, wc, wp, gap], most) }
+    }
+    cv.clip = was
+    s.tall = hi(y + s.top + p.z(8.0) - r.y - r.h, 0)
+    s.top = held(s.top, 0, s.tall)
+    cv.bar(r, s.top, s.tall, k, t.fg)
+}
+fn Tasks.line(mut s: Tasks, a: App, mut cv: Canvas, p: Ink, mut logos: Logos, r: Rect, y: i32, q: Seen, at: [i32; 7], most: u64) -> i32 {
+    let t = p.t
+    let k = p.k
+    let cpu_r = at[0]
+    let mem_r = at[1]
+    let port_x = at[2]
+    let wm = at[3]
+    let wc = at[4]
+    let wp = at[5]
+    let gap = at[6]
+    let task = q.task
+    let part = T_ROW + 4 * s.rows.len().to_u32()
+    s.rows.push(task.key.clone())
+    if s.sel == "" { s.sel = task.key.clone() }
+    let on = s.sel == task.key
+    let b = rect(r.x + p.z(28.0), y, r.w - p.z(36.0), p.z(40.0))
+    if on && s.follow {
+        s.follow = false
+        let d = if b.y < r.y { b.y - r.y - p.z(40.0) } else if b.y + b.h > r.y + r.h { b.y + b.h - r.y - r.h + p.z(8.0) } else { 0 }
+        if d != 0 {
+            s.top += d
+            s.next = 1
+        }
+    }
+    if b.y + b.h < r.y || b.y > r.y + r.h { return b.h }
+    if on { cv.round(b, 10.0 * k, t.hover, 1.0, 4.0) }
+    s.hit(cv, b, part)
+    prog_logo(mut logos, mut cv, p, b.x + p.z(12.0), b.y + p.z(12.0), task.name)
+    let x = b.x + p.z(44.0)
+    let mid = b.y + p.z(24.6)
+    let room = cpu_r - wc - gap - b.x - p.z(44.0)
+    let nw = lo(cv.width(task.name, MEDIUM, 13.0 * k), room * 6 / 10)
+    cv.fit(x, mid, nw + 1, task.name, MEDIUM, 13.0 * k, t.fg)
+    cv.fit(x + nw + p.z(8.0), mid, room - nw - p.z(8.0), "${q.at.tab}${kids_said(task.kids)}", REGULAR, 12.0 * k, t.muted)
+    text_end(mut cv, p, cpu_r, mid, percent_of(task.cpu), REGULAR, 13.0, t.fg)
+    let l = memory_of(task.mem)
+    text_end(mut cv, p, mem_r, mid, l, REGULAR, 13.0, t.fg)
+    if wp > 0 {
+        let m = rect(mem_r - wm, b.y + p.z(18.0), wm - cv.width(l, REGULAR, 13.0 * k) - p.z(10.0), p.z(4.0))
+        cv.round(m, 2.0 * k, if on { mix(t.hover, t.fg, 0.08) } else { t.hover }, 1.0, 2.0)
+        cv.round(rect(m.x, m.y, hi((m.w.to_f64() * task.mem.to_f64() / most.to_f64()).to_i32(), p.z(2.0)), m.h), 2.0 * k, mix(t.bg, t.accent, 0.7), 1.0, 2.0)
+        if task.ports.len() > 0 { cv.mono(port_x, mid, wp, if task.ports.len() > 1 { ":${task.ports[0].port} +${task.ports.len() - 1}" } else { ":${task.ports[0].port}" }, 12.0 * k, t.muted) }
+    }
+    if on {
+        let e = b.x + b.w - p.z(8.0)
+        for n in [3u32, 2, 1] { if (n == 3 && !task.own) || (n == 2 && q.at.real) || (n == 1 && task.ports.len() > 0) {
+            e -= p.z(28.0)
+            s.knob(mut cv, p, rect(e, b.y + p.z(6.0), p.z(28.0), p.z(28.0)), if n == 3 { icon("stop-circle") } else if n == 2 { TERMINAL } else { icon("arrow-square-out") }, part + n, n == 3)
+            e -= p.z(2.0)
+        } }
+    }
+    b.h
+}
+fn usage_then(h: Vec<(str, f64)>, key: str) -> f64 {
+    for x in h { if x.0 == key { return x.1 } }
+    0.0
+}
+/// The memory map, the processor's last minute, and what is what.
+fn Tasks.chart(mut s: Tasks, a: App, mut cv: Canvas, p: Ink, mut logos: Logos, r: Rect, shown: Vec<Seen>) {
+    let t = p.t
+    let k = p.k
+    let one = p.l.one()
+    let l = shown.clone()
+    l.sort_by_key({ x => (1u64 << 62) - x.task.mem })
+    let side = if a.w < p.z(760.0) { 0 } else { p.z(280.0) }
+    let m = rect(r.x + p.z(20.0), r.y + p.z(12.0), r.w - side - p.z(40.0), r.h - p.z(24.0))
+    let _ = cv.text(m.x, m.y + p.z(18.6), "Memory map", MEDIUM, 13.0 * k, t.fg)
+    text_end(mut cv, p, m.x + m.w, m.y + p.z(18.0), "Area = memory", REGULAR, 11.5, t.dim)
+    let free = hi(m.h - 2 * p.z(32.0) - p.z(12.0) - p.z(20.0), 0)
+    let map = rect(m.x - p.z(2.0), m.y + p.z(32.0), m.w + p.z(4.0), hi(free * 3 / 5, lo(p.z(140.0), free)))
+    let colours: Vec<u32> = []
+    let vals: Vec<f64> = []
+    let known = false
+    s.rows = []
+    for x in l {
+        colours.push(s.colour(x.task.key, logos.brand(x.task.name)))
+        vals.push(if x.task.mem > 1 { x.task.mem.to_f64() } else { 1.0 })
+        s.rows.push(x.task.key.clone())
+        if x.task.key == s.sel { known = true }
+    }
+    if !known { s.sel = l[0].task.key.clone() }
+    let boxes = squares(vals, map.x.to_f64(), map.y.to_f64(), map.w.to_f64(), map.h.to_f64())
+    for i in 0..l.len() {
+        let task = l[i].task.clone()
+        let c = colours[i]
+        let on = s.sel == task.key
+        let v = boxes[i]
+        let bx = std.f64.round(v.x).to_i32()
+        let by = std.f64.round(v.y).to_i32()
+        let b = rect(bx, by, std.f64.round(v.x + v.w).to_i32() - bx, std.f64.round(v.y + v.h).to_i32() - by)
+        let q = b.inset(p.z(2.0))
+        if q.w < 2 || q.h < 2 { continue }
+        let rad = std.num.min(14.0 * k, lo(q.w, q.h).to_f32() / 2.0)
+        cv.round(q, rad, mix(t.bg, c, if on { 0.4 } else { 0.28 }), 1.0, 4.0)
+        cv.frame(q, rad, if on { 2.0 * k } else { k }, if on { c } else { mix(t.bg, c, 0.68) })
+        add(mut s.hits, b, .Sheet(T_ROW + 4 * i.to_u32()))
+        let tiny = b.w < p.z(72.0) || b.h < p.z(44.0)
+        let px = p.z(if tiny { 8.0 } else { 14.0 })
+        let py = p.z(if tiny { 6.0 } else { 12.0 })
+        let was = cv.clip
+        cv.clip = q.cut(was)
+        cv.fit(b.x + px, b.y + py + p.z(14.6), b.w - 2 * px, task.name, SEMIBOLD, 13.0 * k, t.fg)
+        if !tiny { cv.fit(b.x + px, b.y + py + p.z(36.0), b.w - 2 * px, "${memory_of(task.mem)} · ${l[i].at.tab}", REGULAR, 12.0 * k, mix(mix(t.bg, c, 0.28), t.fg, 0.7)) }
+        cv.clip = was
+    }
+    let y = map.y + map.h + p.z(12.0)
+    let sum = 0.0f64
+    for x in s.list { sum += x.cpu }
+    let _ = cv.text(m.x, y + p.z(18.6), "CPU", MEDIUM, 13.0 * k, t.fg)
+    text_end(mut cv, p, m.x + m.w, y + p.z(18.0), percent_of(sum), REGULAR, 11.5, t.dim)
+    let c = rect(m.x, y + p.z(32.0), m.w, hi(m.y + m.h - p.z(20.0) - y - p.z(32.0), 0))
+    // One over the other, in the map's order from the top.
+    let grid: Vec<Vec<f64>> = []
+    let peak = 5.0f64
+    for h in s.past {
+        let row: Vec<f64> = []
+        let one_sum = 0.0f64
+        for x in l {
+            let v = usage_then(h, x.task.key)
+            row.push(v)
+            one_sum += v
+        }
+        peak = std.num.max(peak, one_sum)
+        grid.push(move row)
+    }
+    peak = peak * 1.1
+    let n = grid.len()
+    if n > 0 { for px in 0..c.w {
+        let at = px.to_f64() / hi(c.w - 1, 1).to_f64() * (PAST - 1).to_f64() - (PAST - n).to_f64()
+        if at < 0.0 && !(n == 1 && px == c.w - 1) { continue }
+        let pos = std.num.max(at, 0.0f64)
+        let i = lower(pos.to_u64(), n - 1)
+        let f = pos - std.f64.floor(pos)
+        let next = lower(i + 1, n - 1)
+        let low = 0.0f64
+        for q in 0..l.len() {
+            let j = l.len() - 1 - q
+            let high = low + grid[i][j] + (grid[next][j] - grid[i][j]) * f
+            let y0 = c.y + c.h - std.f64.round(high / peak * c.h.to_f64()).to_i32()
+            let y1 = c.y + c.h - std.f64.round(low / peak * c.h.to_f64()).to_i32()
+            cv.shade(rect(c.x + px, y0, 1, y1 - y0), colours[j], 0.55)
+            cv.shade(rect(c.x + px, y0 - one, 1, one), colours[j], 1.0)
+            low = high
+        }
+    } }
+    cv.fill(rect(c.x, c.y + c.h, c.w, one), t.line)
+    let _ = cv.text(c.x, c.y + c.h + p.z(15.0), "60 s", REGULAR, 10.5 * k, t.dim)
+    text_end(mut cv, p, c.x + c.w, c.y + c.h + p.z(15.0), "now", REGULAR, 10.5, t.dim)
+    if side == 0 { return }
+    let e = rect(r.x + r.w - side, r.y, side, r.h)
+    cv.fill(rect(e.x, e.y, one, e.h), t.line)
+    let was = cv.clip
+    cv.clip = e.cut(was)
+    let yy = e.y + p.z(12.0) - s.top
+    for i in 0..l.len() {
+        let task = l[i].task.clone()
+        let b = rect(e.x + p.z(8.0) + one, yy, e.w - p.z(16.0) - one, p.z(32.0))
+        yy += p.z(34.0)
+        let on = s.sel == task.key
+        if on && s.follow {
+            s.follow = false
+            let d = if b.y < e.y { b.y - e.y - p.z(12.0) } else if b.y + b.h > e.y + e.h { b.y + b.h - e.y - e.h + p.z(12.0) } else { 0 }
+            if d != 0 {
+                s.top += d
+                s.next = 1
+            }
+        }
+        if b.y + b.h < e.y || b.y > e.y + e.h { continue }
+        if on { cv.round(b, 10.0 * k, t.hover, 1.0, 4.0) }
+        cv.round(rect(b.x + p.z(10.0), b.y + p.z(11.0), p.z(10.0), p.z(10.0)), 5.0 * k, colours[i], 1.0, 4.0)
+        prog_logo(mut logos, mut cv, p, b.x + p.z(30.0), b.y + p.z(8.0), task.name)
+        let end = b.x + b.w - p.z(10.0)
+        text_end(mut cv, p, end, b.y + p.z(20.6), memory_of(task.mem), REGULAR, 13.0, t.fg)
+        let u = percent_of(task.cpu)
+        let cw = cv.width(u, REGULAR, 12.0 * k)
+        let _ = cv.text(end - p.z(74.0) - cw, b.y + p.z(20.6), u, REGULAR, 12.0 * k, t.muted)
+        cv.fit(b.x + p.z(56.0), b.y + p.z(20.6), end - p.z(84.0) - cw - b.x - p.z(56.0), task.name, MEDIUM, 13.0 * k, t.fg)
+        s.hit(cv, b, T_ROW + 4 * i.to_u32())
+    }
+    cv.clip = was
+    s.tall = hi(yy + s.top + p.z(10.0) - e.y - e.h, 0)
+    s.top = held(s.top, 0, s.tall)
+    cv.bar(e, s.top, s.tall, k, t.fg)
+}
+pub fn paint_tasks(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos) {
+    let s = std.mem.replace(mut a.tasks, Tasks.new())
+    s.hits = []
+    s.aim = a.poke
+    s.rows = []
+    s.groups = []
+    let p = Ink { t: a.theme.clone(), k: a.scale, l: Look { t: a.theme.clone(), k: a.scale }, on: if a.hover is .Sheet(n) { n.to_i64() } else { -1 } }
+    s.page(a, mut cv, p, mut logos)
+    s.aim = .None
+    a.poke = .None
+    for h in s.hits { add(mut hits, h.r, h.hit.clone()) }
+    a.tasks = move s
+}
+fn Tasks.page(mut s: Tasks, a: App, mut cv: Canvas, p: Ink, mut logos: Logos) {
+    let k = p.k
+    let t = p.t
+    let one = p.l.one()
+    cv.frost(0.5)
+    let pad = p.z(32.0)
+    let room = a.h - 2 * pad
+    let w = hi(lo(p.z(1280.0), a.w - 2 * pad), 1)
+    let h = hi(lo(p.z(840.0), room), 1)
+    let outer = rect((a.w - w) / 2, pad + (room - h) / 2, w, h)
+    add(mut s.hits, rect(0, 0, a.w, a.h), .Outside)
+    add(mut s.hits, outer, .Sheet(0))
+    cv.round(outer, 19.0 * k, t.bg, 1.0, 4.0)
+    let was = cv.clip
+    cv.clip = outer.cut(was)
+    let r = outer.inset(one)
+    let x = r.x + p.z(20.0) + cv.text(r.x + p.z(20.0), r.y + p.z(33.4), "Processes", SEMIBOLD, 15.0 * k, t.fg) + p.z(12.0)
+    let right = r.x + r.w - p.z(12.0)
+    let fixed = p.z(10.0) + p.z(68.0) + 2 * p.z(12.0) + p.z(40.0)
+    for l in ["All", "Servers", "Agents"] { fixed += cv.width(l, MEDIUM, 12.5 * k) + p.z(20.0) }
+    let fw = hi(lo(p.z(280.0), right - x - fixed), p.z(120.0))
+    let f = rect(x, r.y + p.z(12.0), fw, p.z(32.0))
+    entry(mut cv, f, t, k, 16.0, !s.find.off, if p.on == T_FIND.to_i64() { 1.0 } else { 0.0 }, false)
+    cv.icon(f.x.to_f32() + 17.0 * k, f.cy(), SEARCH, 14.0 * k, t.dim, false)
+    let fx = f.x + p.z(32.0)
+    let base = f.y + f.h / 2 + p.z(3.9)
+    s.find.poke(mut s.aim, mut cv, fx, 13.0 * k)
+    if s.find.text == "" {
+        let c = cv.clip
+        cv.clip = rect(fx, f.y, f.w - p.z(42.0), f.h).cut(c)
+        let _ = cv.text(fx, base, "Filter by name, port or PID", REGULAR, 13.0 * k, t.dim)
+        cv.clip = c
+    }
+    s.find.paint(mut cv, fx, base, f.w - p.z(42.0), 13.0 * k, t, k)
+    s.hit(cv, f, T_FIND)
+    x += fw + p.z(12.0)
+    x += s.choice(mut cv, p, x, r.y + p.z(12.0), [("All", 0, T_KIND, s.kind == 0), ("Servers", 0, T_KIND + 1, s.kind == 1), ("Agents", 0, T_KIND + 2, s.kind == 2)]) + p.z(12.0)
+    x += s.choice(mut cv, p, x, r.y + p.z(12.0), [("List", icon("list"), T_VIEW, !s.graph), ("Memory map", icon("layout-dashboard"), T_VIEW + 1, s.graph)])
+    s.knob(mut cv, p, rect(right - p.z(28.0), r.y + p.z(14.0), p.z(28.0), p.z(28.0)), CLOSE, T_DONE, false)
+    if right - x > p.z(120.0) { text_end(mut cv, p, right - p.z(40.0), r.y + p.z(32.4), "60s live", REGULAR, 12.0, t.muted) }
+    let top = r.y + p.z(56.0)
+    cv.fill(rect(r.x, top - one, r.w, one), t.line)
+    let foot = rect(r.x, r.y + r.h - p.z(44.0), r.w, p.z(44.0))
+    let shown = s.shown(a)
+    let graph = s.graph && shown.len() > 0
+    let body = rect(r.x, top, r.w, foot.y - top)
+    if !graph {
+        s.ribbon(a, mut cv, p, rect(body.x, body.y, body.w, p.z(64.0)))
+        body = rect(body.x, body.y + p.z(64.0), body.w, body.h - p.z(64.0))
+    }
+    let known = false
+    for x2 in shown { if x2.task.key == s.sel { known = true } }
+    if !known { s.sel = "" }
+    if graph { s.chart(a, mut cv, p, mut logos, body, shown) } else {
+        s.table(a, mut cv, p, mut logos, body, shown)
+        if shown.len() == 0 {
+            let l = if !s.loaded { "Loading processes…" } else if s.find.text.trim() != "" || s.kind != 0 { "No processes match." } else { "Nothing is running in your terminals." }
+            let _ = cv.text(r.x + (r.w - cv.width(l, REGULAR, 12.0 * k)) / 2, body.y + p.z(94.0), l, REGULAR, 12.0 * k, t.dim)
+        }
+    }
+    // The foot, whose corners are the page's.
+    let c = cv.clip
+    cv.clip = rect(foot.x, foot.y, foot.w, foot.h + one).cut(c)
+    cv.round(outer, 19.0 * k, mix(t.bg, t.fg, 0.06), 1.0, 4.0)
+    cv.clip = c
+    cv.fill(rect(foot.x, foot.y, foot.w, one), t.line)
+    let dw = cv.width("Close", MEDIUM, 13.0 * k) + p.z(22.0)
+    let d = rect(right - dw, foot.y + p.z(10.0), dw, p.z(24.0))
+    if p.on == T_DONE.to_i64() { cv.round(d, 16.0 * k, t.hover, 1.0, 4.0) }
+    cv.frame(d, 16.0 * k, k, t.border)
+    let _ = cv.text(d.x + p.z(11.0), d.y + p.z(16.6), "Close", MEDIUM, 13.0 * k, t.fg)
+    add(mut s.hits, d, .Sheet(T_DONE))
+    let fx2 = foot.x + p.z(20.0)
+    if a.w >= p.z(760.0) { for q in [("↑↓", "Move"), ("↵", "Open"), ("⇧↵", "Go to tab"), ("Del", "End")] {
+        let kw = cv.width(q.0, REGULAR, 10.5 * k) + p.z(10.0)
+        cv.round(rect(fx2, foot.y + p.z(13.0), kw, p.z(18.0)), 6.0 * k, t.hover, 1.0, 4.0)
+        let _ = cv.text(fx2 + p.z(5.0), foot.y + p.z(25.8), q.0, REGULAR, 10.5 * k, t.muted)
+        fx2 += kw + p.z(6.0)
+        fx2 += cv.text(fx2, foot.y + p.z(26.4), q.1, REGULAR, 12.0 * k, t.muted) + p.z(16.0)
+    } }
+    if s.note != "" { cv.fit(fx2, foot.y + p.z(26.4), right - dw - p.z(12.0) - fx2, s.note, REGULAR, 12.0 * k, t.error) }
+    cv.clip = was
+    cv.frame(outer, 19.0 * k, k, mix(t.bg, t.fg, 0.14))
+}
+
+// ── What it does ──
+pub fn App.tasks_told(mut a: App, v: Load) {
+    let s = std.mem.replace(mut a.tasks, Tasks.new())
+    s.loaded = true
+    s.cpu = v.cpu
+    s.used = v.used
+    s.total = v.total
+    let h: Vec<(str, f64)> = []
+    let sum = 0.0f64
+    for t in v.tasks {
+        h.push((t.key.clone(), t.cpu))
+        sum += t.cpu
+    }
+    s.past.push(h.clone())
+    s.sys.push((v.cpu, if v.total > 0 { v.used.to_f64() / v.total.to_f64() * 100.0 } else { 0.0 }, sum))
+    while s.past.len() > PAST { let _ = s.past.remove(0) catch { _ => break } }
+    while s.sys.len() > PAST { let _ = s.sys.remove(0) catch { _ => break } }
+    let keep: Vec<(str, u32)> = []
+    for c in s.colours { for x in h { if x.0 == c.0 { keep.push(c.clone()) } } }
+    s.colours = keep
+    s.list = v.tasks.clone()
+    s.next = a.now + 1500
+    a.tasks = move s
+    a.all = true
+}
+fn App.task_go(mut a: App, t: Task) {
+    let h = a.home_of(t.term)
+    if !h.real { return }
+    a.sheet = .None
+    a.go(h.ws)
+    if t.term != h.ws { a.focus(t.term) }
+}
+fn App.task_open(mut a: App, t: Task) {
+    if t.ports.len() == 0 { return a.task_go(t) }
+    // Pages have no place in this window yet: the desktop's browser shows it.
+    a.chores.push((t.ports[0].url.clone(), "outside"))
+}
+fn App.task_end(mut a: App, t: Task) {
+    if t.own { return }
+    let kids = if t.kids == 0 { "" } else if t.kids == 1 { " and 1 child process" } else { " and ${t.kids} child processes" }
+    a.ask(Dialog { ready: true, label: "End ${t.name} (PID ${t.pid})${kids}?", ok: "End process", danger: true, act: .Sheet("end", t.key.clone()) })
+}
+fn App.task_part(a: App, part: u32) -> Option<Task> {
+    if part < T_ROW { return .None }
+    let n = ((part - T_ROW) / 4).to_u64()
+    if n >= a.tasks.rows.len() { return .None }
+    a.tasks.task(a.tasks.rows[n])
+}
+pub fn App.tasks_click(mut a: App, part: u32) {
+    a.tasks.find.off = part != T_FIND
+    if part == T_DONE { a.sheet = .None } else if part == T_FIND { a.poke_here() } else if part >= T_KIND && part < T_KIND + 3 {
+        a.tasks.kind = part - T_KIND
+        a.tasks.top = 0
+    } else if part == T_VIEW || part == T_VIEW + 1 {
+        a.tasks.graph = part != T_VIEW
+        a.tasks.sel = ""
+        a.tasks.top = 0
+    } else if part == T_SORT || part == T_SORT + 1 { a.tasks.by_cpu = part != T_SORT } else if part >= T_GROUP && part < T_ROW {
+        let n = (part - T_GROUP).to_u64()
+        if n < a.tasks.groups.len() {
+            let g = a.tasks.groups[n].clone()
+            if a.tasks.folded.contains(g) { a.tasks.folded.retain({ x => x != g }) } else { a.tasks.folded.push(g) }
+        }
+    } else if a.task_part(part) is .Some(t) { match (part - T_ROW) % 4 { 3 => a.task_end(t), 2 => a.task_go(t), _ => a.task_open(t) } }
+    a.all = true
+}
+pub fn App.tasks_menu(mut a: App, part: u32) {
+    a.tasks.find.off = true
+    a.all = true
+    let t = a.task_part(part) ?? return
+    a.tasks.sel = t.key.clone()
+    let l: Vec<Item> = []
+    if t.ports.len() > 0 { l.push(item(icon("arrow-square-out"), "Open in browser tab", .Sheet("open", t.key.clone()))) }
+    if a.home_of(t.term).real { l.push(item(TERMINAL, "Go to tab", .Sheet("tab", t.key.clone()))) }
+    if t.ports.len() > 0 { l.push(item(COPY, "Copy URL", .Sheet("url", t.key.clone()))) }
+    l.push(item(COPY, "Copy command", .Sheet("command", t.key.clone())))
+    l.push(item(COPY, "Copy PID", .Sheet("pid", t.key.clone())))
+    if !t.own { l.push(item(icon("stop-circle"), "End process", .Sheet("ask", t.key.clone())).bad()) }
+    a.open_items(l)
+}
+pub fn App.tasks_hover(mut a: App, part: u32) {
+    if a.tasks.still != 0 && a.now < a.tasks.still + 800 { return }
+    if a.task_part(part) is .Some(t) { if a.tasks.sel != t.key {
+        a.tasks.sel = t.key.clone()
+        a.all = true
+    } }
+}
+pub fn App.tasks_wheel(mut a: App, by: i32) { a.tasks.top = held(a.tasks.top + by, 0, a.tasks.tall) }
+pub fn App.tasks_text(mut a: App, t: str) {
+    if a.tasks.find.off { return }
+    a.tasks.find.put(t)
+    a.tasks.top = 0
+}
+pub fn App.tasks_key(mut a: App, k: Press) {
+    let n = a.tasks.rows.len()
+    let at: Option<u64> = .None
+    for i in 0..n { if a.tasks.rows[i] == a.tasks.sel { at = .Some(i) } }
+    let task = a.tasks.task(a.tasks.sel)
+    match k.key {
+        .Escape => a.sheet = .None,
+        .Down | .Up => if n > 0 {
+            let i = if at is .Some(i) { if k.key is .Down { (i + 1) % n } else { (i + n - 1) % n } } else { 0 }
+            a.tasks.sel = a.tasks.rows[i].clone()
+            a.tasks.follow = true
+            a.tasks.still = a.now
+        },
+        .Enter => if task is .Some(t) { if k.shift { a.task_go(t) } else { a.task_open(t) } },
+        .Delete => if a.tasks.find.cur == a.tasks.find.text.len() && !a.tasks.find.all { if task is .Some(t) { a.task_end(t) } } else { a.tasks_type(k) },
+        _ => a.tasks_type(k),
+    }
+}
+fn App.tasks_type(mut a: App, k: Press) {
+    let was = a.tasks.find.text.clone()
+    let w = a.tasks.find.press(k)
+    a.wants(w)
+    if was != a.tasks.find.text { a.tasks.top = 0 }
+}
+pub fn App.tasks_did(mut a: App, what: str, key: str) {
+    if what == "end" {
+        a.tasks.note = ""
+        a.ending = key.clone()
+        return
+    }
+    let t = a.tasks.task(key) ?? return
+    match what {
+        "open" => a.task_open(t),
+        "tab" => a.task_go(t),
+        "ask" => a.task_end(t),
+        "url" => if t.ports.len() > 0 { a.to_clip = .Some(t.ports[0].url.clone()) },
+        "pid" => a.to_clip = .Some("${t.pid}"),
+        "command" => a.to_clip = .Some(t.command.clone()),
+        _ => {}
+    }
+    if what == "url" || what == "pid" || what == "command" { a.say("Copied") }
+}
+pub fn App.tasks_tip(a: App, part: u32) -> str {
+    if a.task_part(part) is .Some(t) { return match (part - T_ROW) % 4 { 1 => "Open in browser tab", 2 => "Go to tab", 3 => "End process", _ => t.command.clone() } }
+    if part == T_DONE { "Close" } else if part == T_VIEW { "List" } else if part == T_VIEW + 1 { "Memory map" } else { "" }
+}
+
+test "the memory map covers all" {
+    let r = squares([900.0, 300.0, 200.0, 50.0, 1.0], 10.0, 20.0, 600.0, 260.0)
+    let sum = 0.0f64
+    for b in r { sum += b.w * b.h }
+    assert r.len() == 5
+    assert sum > 155999.0 && sum < 156001.0
+    assert hue_at(0) == 0xdb5757
+    assert !near(hue_at(0), hue_at(1))
+}

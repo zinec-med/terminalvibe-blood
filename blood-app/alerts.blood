@@ -1,0 +1,246 @@
+//! What terminals say, kept in files.
+namespace terminalvibe
+
+/// A terminal's words on their way to a file, without what only a screen understands. `wide`, `left`: a letter of several bytes that is not whole yet.
+pub struct Log { pub tab: str, pub path: str, pub state: u32 = 0, pub line: Vec<std.text.Char> = [], pub col: u64 = 0, pub wide: u32 = 0, pub left: u32 = 0 }
+/// A watched terminal. `at`: up to when its output is known. `said`: something came since, so silence means something.
+pub struct Watch { pub tab: str, pub at: u64, pub said: bool }
+const HUSH: u64 = 20_000
+
+fn Log.put(mut l: Log, b: [u8], mut out: Vec<u8>) {
+    for c in b {
+        if c >= 0x80 {
+            if c >= 0xc0 {
+                l.left = if c >= 0xf0 { 3 } else if c >= 0xe0 { 2 } else { 1 }
+                l.wide = c.to_u32() & if c >= 0xf0 { 7 } else if c >= 0xe0 { 15 } else { 31 }
+            } else if l.left > 0 {
+                l.left -= 1
+                l.wide = l.wide << 6 | c.to_u32() & 63
+                if l.left == 0 && l.wide < 1114112 && (l.wide < 55296 || l.wide > 57343) && l.state == 0 { l.letter(std.text.Char(l.wide)) }
+            }
+            continue
+        }
+        l.left = 0
+        let s = l.state
+        l.state = 0
+        if s == 1 { l.state = if c == '[' { 2 } else if c == ']' || c == 'P' || c == '_' || c == '^' || c == 'X' { 3 } else if c == '(' || c == ')' || c == '*' || c == '+' || c == '#' || c == '%' || c == ' ' { 5 } else { 0 } } else if s == 2 {
+            if c < 0x40 || c > 0x7e { l.state = 2 } else if c == 'K' { l.line.truncate(l.col) }
+        } else if s == 3 { l.state = if c == 7 { 0 } else if c == 27 { 4 } else { 3 } } else if s == 4 { l.state = if c == '\\' { 0 } else { 3 } } else if s == 5 {} else if c == 27 { l.state = 1 } else if c == '\n' {
+            l.flush(mut out)
+            out.push('\n')
+        } else if c == '\r' { l.col = 0 } else if c == 8 { if l.col > 0 { l.col -= 1 } } else if c == '\t' { for _ in 0..8 - l.col % 8 { l.letter(' ') } } else if c >= 32 && c != 127 { l.letter(std.text.Char(c.to_u32())) }
+    }
+}
+fn Log.letter(mut l: Log, c: std.text.Char) {
+    while l.line.len() < l.col { l.line.push(std.text.Char(32)) }
+    // A line that is written over again counts as it was in the end.
+    if l.col < l.line.len() { l.line[l.col] = c } else { l.line.push(c) }
+    l.col += 1
+}
+fn Log.flush(mut l: Log, mut out: Vec<u8>) {
+    let n = l.line.len()
+    while n > 0 && l.line[n - 1] == ' ' { n -= 1 }
+    let t = ""
+    for i in 0..n { t.push_scalar(l.line[i]) }
+    out.push_str(t)
+    l.line.clear()
+    l.col = 0
+}
+/// In sight: no need to call.
+fn App.seen(a: App, tab: str) -> bool { a.focused && a.pane(tab) is .Some(_) }
+/// Which terminals called, of those that are watched.
+pub fn App.alerts_tick(mut a: App) {
+    let n = a.alerts.len()
+    let l: Vec<str> = []
+    for t in a.alerts { if !a.seen(t) && a.model.of_tab(t) is .Some(_) { l.push(t.clone()) } }
+    a.alerts = l
+    if a.alerts.len() != n { a.all = true }
+    let now: Vec<Watch> = []
+    let calls: Vec<(str, str)> = []
+    for w in a.model.ws { for g in w.groups() { for t in g.tabs {
+        let talk = t.raw.yes("watchTalk")
+        let hush = t.raw.yes("watchHush")
+        if !talk && !hush { continue }
+        let i = a.screen(t.id) ?? continue
+        let at = a.screens[i].at
+        let x = Watch { tab: t.id.clone(), at, said: false }
+        for o in a.watched { if o.tab == t.id { x = o.clone() } }
+        let fresh = at > x.at
+        x.at = at
+        if fresh { x.said = true }
+        let quiet = x.said && a.now >= at + HUSH
+        if quiet { x.said = false }
+        now.push(x)
+        if a.seen(t.id) { continue }
+        if talk && fresh && !a.alerts.contains(t.id) { calls.push((t.id.clone(), "has new output")) } else if hush && quiet { calls.push((t.id.clone(), "has gone quiet")) }
+    } } }
+    a.watched = now
+    for c in calls { a.call_for(c.0, c.1) }
+}
+fn App.call_for(mut a: App, tab: str, what: str) {
+    a.alerts.retain({ t => t != tab })
+    a.alerts.push(tab.clone())
+    a.all = true
+    let w = a.model.of_tab(tab) ?? return
+    a.toast(.Info, "${a.label_of(tab)} ${what}", a.model.ws[w].label(), tab)
+}
+fn append(path: str, b: [u8]) needs { std.sys.Fs } {
+    if b.len() == 0 { return }
+    let fd = std.sys.Fs.open(path, .Append) catch { _ => return }
+    std.sys.Fs.write_all(fd, b) catch { _ => {} }
+    std.sys.Fs.close(fd) catch { _ => {} }
+}
+pub fn App.logged(a: App, tab: str) -> bool {
+    for l in a.logs { if l.tab == tab { return true } }
+    false
+}
+pub fn App.log(mut a: App, tab: str, b: [u8]) needs { std.sys.Fs } {
+    for i in 0..a.logs.len() { if a.logs[i].tab == tab {
+        let out: Vec<u8> = []
+        a.logs[i].put(b, mut out)
+        append(a.logs[i].path, out)
+    } }
+}
+/// A new file for a terminal, named after its tab and the time.
+fn App.file_for(a: App, tab: str, text: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let d = "${a.home}/logs"
+    std.sys.Fs.make_dir_all(d) catch { _ => return .None }
+    let n = ""
+    let count: u64 = 0
+    for u in std.text.chars(a.label_of(tab)) {
+        if count >= 40 { break }
+        count += 1
+        if u >= 'a' && u <= 'z' || u >= 'A' && u <= 'Z' || u >= '0' && u <= '9' || u == '-' || u == '_' || u == '.' || u > 127 { n.push_scalar(u) } else { n.push("-") }
+    }
+    while n.len() > 0 && (n.byte(0) == '-' || n.byte(0) == '.') { n = n[1..n.len()].clone() }
+    while n.len() > 0 && (n.byte(n.len() - 1) == '-' || n.byte(n.len() - 1) == '.') { n = n[0..n.len() - 1].clone() }
+    let when = std.time.local(std.sys.Clock.wall()) catch { _ => return .None }
+    let t = std.time.format_civil(when, "%Y%m%d-%H%M%S")
+    for i in 1..100 {
+        let p = "${d}/${n}-${t}${if i > 1 { "-${i}" } else { "" }}.log"
+        if std.sys.Fs.exists(p) ?? false { continue }
+        let v: Vec<u8> = []
+        v.push_str(text)
+        let fd = std.sys.Fs.open(p, .CreateNew) catch { _ => return .None }
+        // It may hold what only the user should read.
+        std.sys.set_file_mode(fd, 384) catch { _ => {} }
+        std.sys.Fs.write_all(fd, v) catch { _ => {} }
+        std.sys.Fs.close(fd) catch { _ => {} }
+        return .Some(p)
+    }
+    .None
+}
+/// In the program the desktop has for it, which goes on by itself.
+pub fn open_outside(what: str) needs { std.sys.Process } {
+    let _ = std.sys.Process.run(std.sys.Command { program: "/bin/sh", args: ["-c", "xdg-open \"$$0\" >/dev/null 2>&1 &", what.clone()], cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 3_000_000_000 }) catch { _ => return }
+}
+fn App.told_where(mut a: App, head: str, p: str) {
+    a.toast(.Good, head, p, p)
+    a.toasts[0].left = 8000
+}
+/// What was asked for and needs files.
+pub fn App.do_chores(mut a: App) needs { FrameSys, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Env } {
+    let l = std.mem.replace(mut a.chores, [])
+    for c in l {
+        let (tab, what) = c
+        match what {
+            "forget" | "logOutput" => {
+                let at: Option<u64> = .None
+                for i in 0..a.logs.len() { if a.logs[i].tab == tab { at = .Some(i) } }
+                if at is .Some(i) {
+                    let rest: Vec<u8> = []
+                    a.logs[i].flush(mut rest)
+                    let p = a.logs[i].path.clone()
+                    append(p, rest)
+                    a.logs.retain({ x => x.tab != tab })
+                    if what != "forget" { a.told_where("Written to a file", p) }
+                } else if what != "forget" {
+                    if a.file_for(tab, "") is .Some(p) {
+                        a.logs.push(Log { tab: tab.clone(), path: p.clone() })
+                        a.told_where("What it says goes to a file", p)
+                    } else { a.toast(.Bad, "Couldn't make the file", "", "") }
+                }
+            }
+            "saveOutput" => if a.screen(tab) is .Some(i) {
+                let t = "${a.screens[i].everything()}\n"
+                if a.file_for(tab, t) is .Some(p) { a.told_where("Saved", p) } else { a.toast(.Bad, "Couldn't save it", "", "") }
+            },
+            "copyOutput" => if a.screen(tab) is .Some(i) {
+                let t = a.screens[i].last_output()
+                if t == "" { a.say("There is no command's output here yet") } else {
+                    a.to_clip = .Some(t)
+                    a.say("Copied the last command's output")
+                }
+            },
+            "reveal" => {
+                let d = tab.clone()
+                while d.len() > 1 && !d.ends_with("/") { d = d[0..d.len() - 1].clone() }
+                open_outside(d)
+            }
+            "use-limits" | "use-scan" => a.use_chore(what, tab),
+            "run-tab" => {
+                let p = std.text.split(tab, "\x01")
+                a.add_shell("", "")
+                if p.len() > 1 { if a.model.now() is .Some(w) {
+                    let id = a.model.ws[w].active.clone()
+                    let _ = a.model.ws[w].change(a.model.ws[w].holder(id), { mut g => for k in 0..g.tabs.len() { if g.tabs[k].id == id { g.tabs[k].raw.set("label", js(p[0])) } } })
+                    a.type_in.push((id, p[1].clone()))
+                } }
+            }
+            "raise" => FrameSys.raise(),
+            "open" => open_outside(tab),
+            "as-chat" => {
+                let p = std.text.split(tab, "\t")
+                a.errand("as-chat", p[0], ". \"$$2\"; d=\"$${CLAUDE_CONFIG_DIR:-$$HOME/.claude}/projects/$$(printf %s \"$$1\" | sed 's/[^A-Za-z0-9]/-/g')\"; f=$$(ls -t \"$$d\" | grep 'jsonl$$' | head -n 1); [ -n \"$$f\" ] && { basename \"$$f\" .jsonl; printf '%s\\n' \"$$1\"; }", [p[1].clone(), a.env_file("claude", "as")])
+            }
+            "drop-thread" => {
+                a.drop_tab(tab)
+                let key = tab.clone()
+                a.closed.retain({ x => x.text("id") != key })
+            }
+            "retitle" => {
+                let p = std.text.split(tab, "\t")
+                a.auto_title(p[0], p[1])
+            }
+            "thread" => {
+                let p = std.text.split(tab, "\t")
+                a.shelf_act(p[0], p[1])
+            }
+            "attach" => a.choose_file("attach", "chat:${tab}"),
+            "hints" => a.hints_ask(tab),
+            "branches" => a.errand("branches", tab, "cd \"$$1\" && git for-each-ref --sort=-committerdate '--format=%(refname:short)' refs/heads", [a.chat_cwd(tab)]),
+            "switch" => {
+                let p = std.text.split(tab, "\t")
+                a.errand("switch", tab, "cd \"$$1\" || exit\nif [ \"$$(git branch --show-current)\" = \"$$2\" ]; then echo ok; elif e=$$(git switch \"$$2\" 2>&1); then echo ok; else printf '%s' \"$$e\" | tail -n 1; fi", [p[1].clone(), p[2].clone()])
+            }
+            "project" => {
+                let p = std.text.split(tab, "\t")
+                a.errand("project", "", "d=$${1:-$$HOME}/$$2\nif [ -e \"$$d\" ]; then echo \"Error: $$d already exists.\"; elif e=$$(mkdir \"$$d\" 2>&1 && git init \"$$d\" 2>&1 >/dev/null); then echo \"$$d\"; else printf 'Error: %s' \"$$e\" | tail -n 1; fi", [p[0].clone(), p[1].clone()])
+            }
+            "chat-in" => a.chat_in(tab),
+            "pick-project" => a.choose_file("folder", "project:"),
+            "pickcwd" => a.choose_file("folder", "chat:${tab}"),
+            "store" => { let _ = write_text("${a.home}/ui-storage.json", Json.Map(a.store.clone()).write()) }
+            "profiles" => { let _ = write_text("${a.home}/profiles.json", a.profiles.write()) }
+            "profile" => {
+                if tab != a.profiles.text("active") {
+                    save(mut a)
+                    a.other_profile(tab)
+                }
+            }
+            "profile-gone" => a.other_profile(tab),
+            "profile-drop" => std.sys.Fs.remove("${a.home}/profiles/${tab}.json") catch { _ => {} },
+            "theme" => a.dress(),
+            "outside" => open_outside(tab),
+            _ => if under(what, "set:") is .Some(w) { a.set_chore(w, tab) },
+        }
+    }
+}
+test "a log has the words alone" {
+    let l = Log { tab: "", path: "" }
+    let out: Vec<u8> = []
+    let v: Vec<u8> = []
+    v.push_str("\x1b[1mred\x1b[0m one  \r\n10%\r20%\r\n\x1b]0;name\x07ab\x08c\tx\r\né…\r\n")
+    l.put(v, mut out)
+    assert (std.text.from_utf8(out) ?? "") == "red one\n20%\nac      x\né…\n"
+}

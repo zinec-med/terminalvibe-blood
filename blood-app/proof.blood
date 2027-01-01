@@ -1,0 +1,68 @@
+//! Every component once, as a picture, to hold against the original's.
+namespace terminalvibe
+
+/// Writes proof.ppm.
+pub fn prove(k: f32) needs { std.sys.Fs } {
+    let cv = Canvas.new(1200, 900)
+    proof(mut cv, k)
+    let out: Vec<u8> = []
+    out.push_str("P6 1200 900 255\n")
+    for p in cv.px {
+        out.push((p >> 16 & 255).to_u8())
+        out.push((p >> 8 & 255).to_u8())
+        out.push((p & 255).to_u8())
+    }
+    std.sys.Fs.write("proof.ppm", out) catch { _ => {} }
+}
+/// Every component once, as scripts/proof does it with the original's.
+fn proof(mut cv: Canvas, k: f32) {
+    let l = Look { t: Theme.named("graphite", true), k }
+    cv.fill(cv.whole(), l.t.bg)
+    let y: i32 = 10
+    for s in ["The quick brown fox jumps over the lazy dog 0123456789", "AVATAR To We Yo. fi fl ff tt -> <- --> Ty, LT P. r, \"quoted\" kerning", "Üben äöü é ñ ß € — … · “x”"] {
+        for w in 0..3 {
+            for sz in [11.0f32, 12.5, 13.0, 14.0, 20.0] {
+                let _ = cv.text(10, y + 20, s, w.to_u32(), sz * k, l.t.fg)
+                y += (sz * k).to_i32() + 3
+                if y > 860 { break }
+            }
+        }
+        cv.mono(600, y, 500, s, 13.0 * k, l.t.accent)
+    }
+    let u: i32 = 20
+    for tone in [Tone.Plain, Tone.Primary, Tone.Ghost, Tone.Danger, Tone.Good, Tone.Warn] {
+        for hot in [0.0f32, 0.5, 1.0] {
+            l.button(mut cv, rect(620 + (hot * 300.0).to_i32(), u, l.z(120.0), l.z(28.0)), "Save all", "check", tone, Use { hot, focus: hot == 0.5 })
+        }
+        u += l.z(36.0)
+    }
+    l.switch(mut cv, 620, u, 0.0, 0.0, l.t.bg)
+    l.switch(mut cv, 680, u, 1.0, 0.0, l.t.bg)
+    l.check(mut cv, rect(740, u, l.z(16.0), l.z(16.0)), 1.0, false, Use {})
+    l.check(mut cv, rect(780, u, l.z(16.0), l.z(16.0)), 1.0, true, Use {})
+    l.check(mut cv, rect(820, u, l.z(16.0), l.z(16.0)), 0.0, true, Use { hot: 1.0 })
+    l.slider(mut cv, rect(860, u, l.z(120.0), l.z(18.0)), 0.4, Use { focus: true }, l.t.bg)
+    spinner(mut cv, rect(1000, u, l.z(18.0), l.z(18.0)), 0.3, l.t.accent)
+    u += l.z(40.0)
+    l.sheet(mut cv, rect(640, u, 200, 120), 14.0)
+    l.menu_row(mut cv, rect(645, u + 5, 190, l.z(28.0)), "trash", "Delete this folder", "Ctrl+D", true, true, false)
+    l.menu_row(mut cv, rect(645, u + 5 + l.z(30.0), 190, l.z(28.0)), "copy", "Copy a very long name of it", "", false, false, false)
+    l.field_box(mut cv, rect(880, u, 200, l.z(32.0)), Use { focus: true }, false)
+    l.select(mut cv, rect(880, u + 50, 200, l.z(32.0)), "Select", 0, false, Use {})
+    let bw = l.badge_width(mut cv, "Beta")
+    l.badge(mut cv, rect(880, u + 100, bw, l.z(18.0)), "Beta", .Warn)
+    l.progress(mut cv, rect(960, u + 100, 100, 6), 0.3, .Plain)
+    l.tip(mut cv, rect(960, u + 110, 20, 20), "A tip")
+    cv.dashed(rect(640, u + 140, 120, 60), 12.0 * k, 1.0 * k, l.t.accent)
+    cv.stroke(780.0, (u + 150).to_f32(), 840.0, (u + 190).to_f32(), 2.0 * k, l.t.error)
+    cv.bar(rect(860, u + 140, 30, 60), 20, 200, k, l.t.fg)
+    cv.hush(rect(900, u + 150, 100, 16), 13.0, l.t.fg, true, true, 900)
+    cv.poly([(1020.0, (u + 150).to_f32()), (1050.5, (u + 160).to_f32()), (1030.0, (u + 185).to_f32())], l.t.accent)
+    let x: f32 = 20.0
+    for n in ["gear", "folder", "git-branch", "robot", "terminal-window", "trash", "copy", "stop-circle", "users"] {
+        cv.icon(x, 880.0, icon(n), 16.0 * k, l.t.muted, false)
+        cv.icon(x + 300.3, 880.6, icon(n), 13.0 * k, l.t.accent, true)
+        x += 30.0
+    }
+    for i in 0..8 { cv.letter(20 + i.to_i32() * 16, 860, 65 + i.to_u32(), i % 2 == 0, i % 3 == 0, 14.0 * k, l.t.fg, cv.whole()) }
+}

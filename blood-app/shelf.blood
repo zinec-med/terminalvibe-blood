@@ -1,0 +1,999 @@
+//! The threads sidebar: every chat there is, open in a workspace or not, and how each one goes.
+namespace terminalvibe
+
+const CLOSED: str = "closedThreads"
+const SECTIONS: [(str, str, str); 6] = [("drafts", "Drafts", "note-pencil"), ("pinned", "Pinned", "push-pin"), ("working", "Working", "circle-notch"), ("active", "Threads", "chats-circle"), ("snoozed", "Snoozed", "clock"), ("settled", "Settled", "check-circle")]
+const DAY: i64 = 86400000
+const MONTH: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+@derive(Eq) pub enum Rack { Body, Find, Filter, New, Edge, Usage, Pulls, Issues, More, Sec(str), Settle(str), Unpin(str), Kids(str), Parent(str), Card(str), Kid(str) }
+/// A side chat, under the one it belongs to.
+struct Bairn { id: str, title: str, work: Option<(i64, bool)>, at: i64, made: i64 }
+struct Thread {
+    id: str, key: str, title: str, folder: str, cwd: str, project: str, branch: str, draft: bool, unsent: bool, updated: i64, work: Option<(i64, bool)>, pinned: bool, open: bool, done: bool, failed: bool, settled: i64,
+    unread: bool, off: i64, parent: str, forked: bool, agents: Vec<(str, str)>, room: str, kids: Vec<Bairn>,
+}
+/// A chat as it is kept. `room`: the workspace it is open in.
+struct Stored { id: str, label: str, chat: Json, cwd: str, room: str, open: bool }
+pub struct Shelf {
+    pub open: bool, pub w: f32, low: f32, pub top: i32, pub tall: i32, pub typing: u32, find: Field, name_id: str, name: Field, only: Option<str>, folds: Vec<(str, bool)>, shown: u64,
+    /// The list, and from when it is.
+    rows: Vec<Thread>, key: (u64, u64), pub wake: i64, pub busy: bool, frame: u64,
+    /// The branch each folder is on.
+    heads: Vec<(str, str)>, heads_at: u64,
+}
+fn stored_num(store: Obj, k: str) -> f32 { (Json.Num(store.str(k) ?? "0").number() ?? 0.0).to_f32() }
+pub fn Shelf.new(store: Obj) -> Shelf {
+    let w = stored_num(store, "tv-threads-w")
+    Shelf {
+        open: store.str("tv-threads-sidebar") == .Some("1"), w: if w > 0.0 { std.num.max(220.0f32, std.num.min(520.0f32, w)) } else { 284.0 }, low: stored_num(store, "tv-threads-left-h"), top: 0, tall: 0, typing: 0, find: Field.new("", false), name_id: "", name: Field.new("", false),
+        only: store.str("tv-threads-project"), folds: [], shown: 10, rows: [], key: (0, 0), wake: 0, busy: false, frame: 0, heads: [], heads_at: 0,
+    }
+}
+fn is_scratch(d: str) -> bool { d.contains("/.terminalvibe/scratch/") || d.contains("/scratch/") && d.contains("terminalvibe") }
+fn rack_folder(d: str) -> str { if d == "" || is_scratch(d) { "No project" } else { end_of_path(d) } }
+fn past_time(at: i64, now: i64, zone: i64) -> str {
+    if at == 0 { return "" }
+    let m = std.num.max(now - at, 0i64) / 60000
+    if m == 0 { "now" } else if m < 60 { "${m}m" } else if m < 1440 { "${m / 60}h" } else if m < 10080 { "${m / 1440}d" } else { day_name(at, zone) }
+}
+/// The month and the day of a time, here.
+fn day_name(at: i64, zone: i64) -> str {
+    let (_, m, d) = date_of((at / 1000 + zone) / 86400)
+    "${MONTH[m.to_u64() - 1]} ${d}"
+}
+/// Year, month and day of a day since 1970.
+fn date_of(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    (yoe + era * 400 + if m <= 2 { 1 } else { 0 }, m, d)
+}
+fn hour_name(at: i64, zone: i64) -> str {
+    let s = (at / 1000 + zone) % 86400
+    let h = s / 3600
+    let m = s % 3600 / 60
+    "${(h + 11) % 12 + 1}:${if m < 10 { "0" } else { "" }}${m} ${if h < 12 { "AM" } else { "PM" }}"
+}
+fn morning_of(at: i64, zone: i64) -> i64 { ((at / 1000 + zone) / 86400 * 86400 - zone) * 1000 }
+fn until_name(at: i64, now: i64, zone: i64) -> str { if morning_of(at, zone) == morning_of(now, zone) { hour_name(at, zone) } else { day_name(at, zone) } }
+fn long_secs(s: i64) -> str { if s < 60 { "${s}s" } else if s < 3600 { "${s / 60}m ${s % 60}s" } else { "${s / 3600}h ${s % 3600 / 60}m" } }
+fn ms_of(v: Json, k: str) -> i64 { v.num(k, 0.0).to_i64() }
+/// Until when a chat is put off; 0: it isn't. Anything new in it ends that.
+fn put_off(c: Json, updated: i64, now: i64) -> i64 {
+    let t = ms_of(c, "snoozedUntil")
+    if t > now && updated <= ms_of(c, "snoozedAt") { t } else { 0 }
+}
+/// When a chat counts as settled: the user said so, or it is unused for two days. 0: it doesn't.
+fn settled_at(c: Json, updated: i64, now: i64) -> i64 {
+    let at = ms_of(c, "settledAt")
+    if at > 0 && at >= updated { return at }
+    let from = std.num.max(updated, ms_of(c, "keptAt"))
+    if from > 0 && now - from > 2 * DAY { from + 2 * DAY } else { 0 }
+}
+fn updated_at(c: Json) -> i64 {
+    if ms_of(c, "updatedAt") > 0 { return ms_of(c, "updatedAt") }
+    let l = c.of("segments").items()
+    if l.len() > 0 { if ms_of(l[l.len() - 1], "since") > 0 { return ms_of(l[l.len() - 1], "since") } }
+    ms_of(c, "createdAt")
+}
+fn was_used(c: Json) -> bool {
+    if c.text("title") != "" || c.of("stopped").items().len() > 0 || c.of("queuedMessages").items().len() > 0 { return true }
+    for s in c.of("segments").items() { if s.yes("used") { return true } }
+    false
+}
+fn key_of(id: str, c: Json) -> str { if c.text("storeId") != "" { c.text("storeId") } else { id.clone() } }
+
+fn App.every_chat(a: App) -> Vec<Stored> {
+    let l: Vec<Stored> = []
+    for w in a.model.ws { for t in w.tabs() { if t.raw.is("chat") {
+        let c = t.raw.get("chat")
+        let d = if c.yes("scratch") || c.text("cwd") != "" { c.text("cwd") } else if (t.raw.str("cwd") ?? "") != "" { t.raw.str("cwd") ?? "" } else { w.raw.str("cwd") ?? "" }
+        l.push(Stored { id: t.id.clone(), label: t.label(), chat: c, cwd: d, room: a.veil.clean_label(w.label()), open: true })
+    } } }
+    for t in a.closed {
+        let c = t.of("chat")
+        if !(c is .Map(_)) { continue }
+        let d = if c.yes("scratch") || c.text("cwd") != "" { c.text("cwd") } else { t.text("cwd") }
+        l.push(Stored { id: t.text("id"), label: t.text("label"), chat: c, cwd: d, room: "", open: false })
+    }
+    l
+}
+fn Veil.clean_label(v: Veil, t: str) -> str { t.clone() }
+fn App.chat_works(a: App, id: str) -> Option<(i64, bool)> {
+    let i = a.chat_at(id) ?? return .None
+    let w = a.chats[i].work() ?? return .None
+    .Some((w.since, w.wait))
+}
+fn App.thread_rows(a: App) -> Vec<Thread> {
+    let all = a.every_chat()
+    let now = a.wall
+    let out: Vec<Thread> = []
+    for e in all {
+        let c = e.chat.clone()
+        if !(c.of("side") is .Null) || !(c.of("subagent") is .Null) { continue }
+        let work = a.chat_works(e.id)
+        let has = was_used(c) || work is .Some(_)
+        let draft = c.text("draft").trim().clone()
+        if !has && draft == "" { continue }
+        let agents: Vec<(str, str)> = []
+        let segs = c.of("segments").items()
+        for s in segs { if s.yes("used") || segs.len() == 1 {
+            let h = s.text("harness")
+            let there = false
+            for i in 0..agents.len() { if agents[i].0 == h {
+                agents[i].1 = s.text("model")
+                there = true
+            } }
+            if h != "" && !there { agents.push((h, s.text("model"))) }
+        } }
+        let folder = rack_folder(e.cwd)
+        let updated = updated_at(c)
+        let busy = work is .Some(_)
+        let parent = ""
+        let kids: Vec<Bairn> = []
+        let key = key_of(e.id, c)
+        for o in all {
+            if c.text("forkOf") != "" && key_of(o.id, o.chat) == c.text("forkOf") { parent = if o.chat.text("title") != "" { o.chat.text("title") } else { o.label.clone() } }
+            if o.chat.of("side").text("parentId") == key && was_used(o.chat) { kids.push(Bairn { id: o.id.clone(), title: if o.chat.text("title") != "" { o.chat.text("title") } else { o.label.clone() }, work: a.chat_works(o.id), at: updated_at(o.chat), made: ms_of(o.chat, "createdAt") }) }
+        }
+        kids.sort_by({ p, q => p.made.cmp(q.made) })
+        let branch = c.text("branch")
+        if branch == "" { if a.chat_at(e.id) is .Some(i) { branch = a.chats[i].branch.clone() } }
+        if branch == "" { for h in a.shelf.heads { if h.0 == e.cwd { branch = h.1.clone() } } }
+        out.push(Thread {
+            id: e.id.clone(), key, title: if c.text("title") != "" { c.text("title") } else if !has { first_letters(std.text.split(draft, "\n")[0], 80) } else { e.label.clone() }, folder: folder.clone(), cwd: e.cwd.clone(), project: if folder == "No project" { "" } else { e.cwd.clone() }, branch,
+            draft: !e.open && !has, unsent: draft != "", updated, work, pinned: c.yes("pinned"), open: c.yes("kidsOpen"), done: !busy && c.yes("unseenCompletion"), failed: !busy && (c.yes("lastFailed") || c.yes("unseenError")),
+            settled: if busy { 0 } else { settled_at(c, updated, now) }, unread: !busy && c.yes("unread"), off: if busy { 0 } else { put_off(c, updated, now) }, parent, forked: c.text("forkOf") != "", agents, room: e.room.clone(), kids,
+        })
+    }
+    out.sort_by({ p, q => q.updated.cmp(p.updated) })
+    out
+}
+pub fn App.shelf_low(a: App) -> bool { (a.store.str("tv-threads-place") ?? "") == "left" }
+pub fn App.shelf_px(a: App) -> i32 { if a.shelf.open && !a.shelf_low() { hi(lo(a.z(a.shelf.w), a.w - a.z(200.0)), 0) } else { 0 } }
+/// In the sidebar: its part of it.
+pub fn App.shelf_part(a: App) -> Rect {
+    let top = a.z(TITLE)
+    let room = a.h - a.z(48.0) - top
+    let n = hi(lo(if a.shelf.low > 0.0 { a.z(a.shelf.low) } else { ((a.h - top - a.z(10.0)).to_f32() * 0.64).to_i32() }, room - a.z(112.0)), a.z(120.0))
+    rect(a.z(6.0), a.h - a.z(48.0) - n, a.z(a.side_w) - a.z(13.0), n)
+}
+fn App.shelf_rect(a: App) -> Rect { if a.shelf_low() { a.shelf_part() } else { rect(a.w - a.shelf_px(), a.z(TITLE), a.shelf_px(), a.h - a.z(TITLE)) } }
+pub fn App.toggle_shelf(mut a: App) {
+    if a.shelf_low() { return }
+    a.shelf.open = !a.shelf.open
+    a.keep_store("tv-threads-sidebar", if a.shelf.open { "1" } else { "" })
+    a.shelf_away()
+    a.layout()
+}
+fn App.keep_store(mut a: App, k: str, v: str) {
+    if v == "" { a.store.drop(k) } else { a.store.set(k, js(v)) }
+    a.chores.push(("", "store"))
+    a.all = true
+}
+/// What is written in it is done with.
+pub fn App.shelf_away(mut a: App) {
+    if a.shelf.typing == 2 { a.shelf_named(true) }
+    if a.shelf.typing != 0 { a.all = true }
+    a.shelf.typing = 0
+}
+fn App.shelf_named(mut a: App, keep: bool) {
+    let id = std.mem.replace(mut a.shelf.name_id, "")
+    let t = first_letters(a.shelf.name.text.trim(), 80)
+    a.shelf.typing = 0
+    a.all = true
+    if keep && t != "" && id != "" { a.thread_named(id, t) }
+}
+fn App.thread_named(mut a: App, id: str, t: str) {
+    a.thread_set(id, { mut o => {
+        o.set("title", js(t))
+        o.drop("untitled")
+    } })
+    a.change_tab(id, { mut x => x.raw.set("label", js(first_letters(t, 28))) })
+}
+/// Change what is kept of a chat, open or closed.
+fn App.thread_set(mut a: App, id: str, f: |mut Obj| -> ()) {
+    a.all = true
+    a.shelf.key = (0, 0)
+    for i in 0..a.closed.len() { if a.closed[i].text("id") == id {
+        let c = a.closed[i].of("chat").obj()
+        f(mut c)
+        a.closed[i].set("chat", .Map(c))
+        return a.touch()
+    } }
+    a.chat_set(id, f)
+    a.touch()
+}
+fn App.thread_chat(a: App, id: str) -> Json {
+    for e in a.every_chat() { if e.id == id { return e.chat.clone() } }
+    .Null
+}
+fn App.thread_title(a: App, id: str) -> str {
+    for e in a.every_chat() { if e.id == id { return if e.chat.text("title") != "" { e.chat.text("title") } else { e.label.clone() } } }
+    ""
+}
+/// A tab with a chat goes: the chat stays in the list.
+pub fn App.keep_closed(mut a: App, id: str) {
+    let w = a.model.of_tab(id) ?? return
+    let t = a.model.ws[w].tab(id) ?? return
+    if !t.raw.is("chat") { return }
+    let c = t.raw.get("chat").obj()
+    if !was_used(.Map(c.clone())) && (c.str("draft") ?? "").trim() == "" { return }
+    let key = c.str("storeId") ?? id.clone()
+    if !c.has("storeId") { c.set("storeId", js(key)) }
+    a.closed.retain({ x => key_of(x.text("id"), x.of("chat")) != key })
+    let o = Obj.new()
+    o.set("id", js(id))
+    o.set("label", js(t.label()))
+    o.set("cwd", js(t.raw.str("cwd") ?? ""))
+    o.set("workspaceId", js(a.model.ws[w].id))
+    o.set("workspaceLabel", js(a.model.ws[w].label()))
+    o.set("threadHistory", .Bool(true))
+    o.set("_closed", .Bool(true))
+    o.set("_draft", js(c.str("draft") ?? ""))
+    o.set("chat", .Map(c))
+    a.closed.push(.Map(o))
+    a.shelf.key = (0, 0)
+}
+/// The chat with this key: where it is open, or in a tab of its own again.
+pub fn App.open_thread(mut a: App, key: str) needs { std.sys.Random } {
+    for e in a.every_chat() { if e.open && (e.id == key || key_of(e.id, e.chat) == key) {
+        a.cli.retain({ t => t != e.id })
+        return a.go_to(e.id)
+    } }
+    for i in 0..a.closed.len() {
+        let t = a.closed[i].clone()
+        if t.text("id") != key && key_of(t.text("id"), t.of("chat")) != key { continue }
+        let _ = a.closed.remove(i) catch { _ => .Null }
+        let c = t.of("chat").obj()
+        if !c.has("storeId") { c.set("storeId", js(t.text("id"))) }
+        let title_ = c.str("title") ?? ""
+        a.add_chat("", c, t.text("cwd"))
+        let id = a.active()
+        let name = if title_ != "" { title_ } else { t.text("label") }
+        a.change_tab(id, { mut x => x.raw.set("label", js(first_letters(name, 28))) })
+        a.shelf.key = (0, 0)
+        return
+    }
+    a.say("That thread was deleted")
+}
+fn App.by_project(a: App) -> bool { a.val("thread.layout").words() == "project" }
+fn App.racks_hidden(a: App) -> Vec<str> {
+    let l: Vec<str> = []
+    for x in a.set.get("threadSettings").of("shelvesHidden").items() { l.push(x.words()) }
+    l
+}
+fn App.folded(a: App, id: str) -> bool {
+    for f in a.shelf.folds { if f.0 == id { return f.1 } }
+    id == "settled" || id == "snoozed"
+}
+fn rack_of(r: Thread) -> str { if r.draft { "drafts" } else if r.off > 0 { "snoozed" } else if r.pinned { "pinned" } else if r.work is .Some(_) { "working" } else if r.settled > 0 { "settled" } else { "active" } }
+
+// ── What is clicked and typed ──
+pub fn App.shelf_press(mut a: App, on: Rack, button: Button) needs { std.sys.Random, FrameSys } {
+    a.all = true
+    if button is .Right { return a.shelf_menu(on) }
+    if !(button is .Left) { return }
+    if !(on is .Find) { a.shelf_away() }
+    match on {
+        .Body => {}
+        .Find => {
+            a.shelf.typing = 1
+            if a.clicks > 1 { a.shelf.find.all = a.shelf.find.text != "" }
+            a.caret()
+        }
+        .Filter => a.shelf_filter(),
+        .New => a.palette(.Projects),
+        .Edge => a.drag = .Rack,
+        .Usage => a.open_usage(),
+        .Pulls => a.later("The list of pull requests"),
+        .Issues => a.later("The list of issues"),
+        .More => a.shelf.shown += 25,
+        .Sec(s) => {
+            let was = a.folded(s)
+            a.shelf.folds.retain({ f => f.0 != s })
+            a.shelf.folds.push((s.clone(), !was))
+        }
+        .Settle(id) => a.shelf_act("settle", id),
+        .Unpin(id) => a.shelf_act("unpin", id),
+        .Kids(id) => {
+            let on = !a.thread_chat(id).yes("kidsOpen")
+            a.thread_set(id, { mut o => if on { o.set("kidsOpen", .Bool(true)) } else { o.drop("kidsOpen") } })
+        }
+        .Parent(id) => a.open_thread(a.thread_chat(id).text("forkOf")),
+        .Card(id) => if a.clicks == 2 { a.shelf_rename(id) } else { a.open_thread(id) },
+        .Kid(id) => a.open_thread(id),
+    }
+}
+fn App.shelf_rename(mut a: App, id: str) {
+    a.shelf.name = Field.new(a.thread_title(id), true)
+    a.shelf.name_id = id.clone()
+    a.shelf.typing = 2
+    a.caret()
+    a.all = true
+}
+pub fn App.shelf_drag(mut a: App) {
+    if a.shelf_low() {
+        let h = std.num.max((a.h - a.z(48.0) - a.my).to_f32() / a.scale, 120.0f32)
+        a.shelf.low = h
+        a.keep_store("tv-threads-left-h", "${round_i(h)}")
+    } else {
+        a.shelf.w = std.num.max(220.0f32, std.num.min(520.0f32, (a.w - a.mx).to_f32() / a.scale))
+        a.keep_store("tv-threads-w", "${round_i(a.shelf.w)}")
+    }
+    a.layout()
+}
+pub fn App.shelf_text(mut a: App, t: str) {
+    if a.shelf.typing == 1 {
+        a.shelf.find.put(t)
+        a.shelf.top = 0
+    } else { a.shelf.name.put(t) }
+    a.caret()
+}
+pub fn App.shelf_key(mut a: App, k: Press) needs { std.sys.Random } {
+    a.all = true
+    a.caret()
+    let one = a.shelf.typing == 1
+    match k.key {
+        .Escape => {
+            if !one { a.shelf_named(false) } else if a.shelf.find.text == "" { a.shelf.typing = 0 } else { a.shelf.find = Field.new("", false) }
+            return
+        }
+        .Enter => {
+            if !one { return a.shelf_named(true) }
+            for r in a.shelf_shown() {
+                a.shelf_away()
+                return a.open_thread(r.id)
+            }
+            return
+        }
+        _ => {}
+    }
+    let w = if one { a.shelf.find.press(k) } else { a.shelf.name.press(k) }
+    match w {
+        .Copy(t) => a.to_clip = .Some(t.clone()),
+        .Paste => a.from_clip = true,
+        .Nothing => {}
+    }
+    if one { a.shelf.top = 0 }
+}
+fn App.shelf_shown(a: App) -> Vec<Thread> {
+    let q = std.text.ascii_lower_str(a.shelf.find.text.trim())
+    let l: Vec<Thread> = []
+    for r in a.shelf.rows {
+        if a.shelf.only is .Some(o) { if o != r.project { continue } }
+        if q == "" || std.text.ascii_lower_str("${r.title} ${r.folder} ${r.branch} ${r.room}").contains(q) { l.push(r.clone()) }
+    }
+    l
+}
+fn rack_item(glyph: str, label: str, what: str, id: str) -> Item { item(icon(glyph), label, .Shelf(what.clone(), id.clone())) }
+fn App.shelf_filter(mut a: App) {
+    let l: Vec<Item> = []
+    let m = rack_item("folders", "All projects", "only", "*")
+    m.on = a.shelf.only is .None
+    l.push(move m)
+    let seen: Vec<str> = []
+    for r in a.shelf.rows { if !seen.contains(r.project) {
+        seen.push(r.project.clone())
+        let m = rack_item(if r.project == "" { "selection" } else { "folder" }, if r.project == "" { "No project" } else { a.veil.path(r.folder) }, "only", r.project)
+        m.on = a.shelf.only == .Some(r.project.clone())
+        l.push(move m)
+    } }
+    let at = rect(a.mx, a.my, 0, 0)
+    for h in a.hits { if h.hit is .Shelf(.Filter) { at = h.r } }
+    a.open_items(l)
+    if a.menu.clone() is .Some(m) {
+        m.x = at.x
+        m.y = at.bottom() + a.z(6.0)
+        m.pick = true
+        m.find = .Some(Field.new("", false))
+        m.hold = "Search projects…"
+        a.menu = .Some(m)
+    }
+}
+fn App.shelf_menu(mut a: App, on: Rack) {
+    a.shelf_away()
+    let id = match on {
+        .Card(i) | .Settle(i) | .Unpin(i) | .Kids(i) | .Parent(i) => i.clone(),
+        .Kid(i) => {
+            a.open_items([rack_item("chats-circle", "Open", "open", i), rack_item("pencil-simple", "Rename", "rename", i), rack_item("trash", "Delete side chat", "delete", i).ruled().bad()])
+            return
+        }
+        .Body | .Sec(_) | .More => {
+            if a.by_project() { return }
+            let hid = a.racks_hidden()
+            let l: Vec<Item> = []
+            for s in SECTIONS {
+                let m = rack_item(s.2, s.1, "shelf", s.0)
+                m.check = if hid.contains(s.0) { 1 } else { 2 }
+                l.push(move m)
+            }
+            return a.open_items(l)
+        }
+        _ => return,
+    }
+    for r in a.shelf.rows.clone() { if r.id == id {
+        let l = [rack_item("chats-circle", "Open", "open", id)].to_vec()
+        if r.parent != "" { l.push(rack_item("git-fork", "Open parent thread", "parent", id)) }
+        l.push(rack_item("pencil-simple", "Rename", "rename", id))
+        l.push(rack_item("sparkle", "Regenerate title", "title", id))
+        l.push(if r.pinned { rack_item("push-pin-slash", "Unpin", "unpin", id) } else { rack_item("push-pin", "Pin", "pin", id) })
+        if !r.draft && r.work is .None {
+            l.push(if r.unread || r.done || r.failed { rack_item("check-circle", "Mark as read", "read", id) } else { rack_item("bell", "Mark as unread", "unread", id) })
+            if r.off > 0 { l.push(rack_item("arrow-u-up-left", "Stop snoozing", "wake", id)) } else {
+                let m = rack_item("clock", "Snooze", "", id)
+                let day = morning_of(a.wall, a.zone)
+                let times: Vec<(str, i64)> = [("In an hour", a.wall + 3600000)]
+                if day + 64800000 - a.wall > 3600000 { times.push(("This evening", day + 64800000)) }
+                times.push(("Tomorrow morning", day + DAY + 32400000))
+                // (1970 began on a Thursday.)
+                let week = (day / 1000 + a.zone) / 86400
+                let to = (4 + 7 - week % 7) % 7
+                let days = if to == 0 { 7 } else { to }
+                if days > 1 { times.push(("Next Monday", day + days * DAY + 32400000)) }
+                for t in times { m.sub.push(rack_item("clock", t.0, "snooze:${t.1}", id).key(until_name(t.1, a.wall, a.zone))) }
+                m.sub.push(rack_item("timer", "Another time…", "snooze", id).ruled())
+                l.push(move m)
+            }
+        }
+        if !a.by_project() && r.off == 0 { l.push(if r.settled > 0 { rack_item("arrow-u-up-left", "Un-settle", "settle", id) } else { rack_item("check", "Settle", "settle", id) }) }
+        if a.chat_at(id) is .Some(i) { if a.chats[i].live is .Some(_) {
+            l.push(rack_item("terminal-window", "Show Claude Code terminal", "terminal", id).ruled())
+            l.push(rack_item("stop-circle", "Stop Claude Code", "stop", id))
+        } }
+        if r.cwd == "" { l.push(rack_item("copy", "Copy thread ID", "copy", r.key).ruled()) } else {
+            l.push(rack_item("copy", "Copy folder path", "copy", r.cwd).ruled())
+            l.push(rack_item("copy", "Copy thread ID", "copy", r.key))
+        }
+        l.push(rack_item("trash", "Delete thread", "delete", id).bad())
+        return a.open_items(l)
+    } }
+}
+/// Say what became of a thread, with a way back.
+fn App.put_away(mut a: App, what: str, id: str, back: str) { a.toast(.Plain, "“${first_letters(a.thread_title(id), 60).trim()}” is ${what}", "", "undo:${back}\t${id}") }
+pub fn App.shelf_act(mut a: App, what: str, id: str) needs { std.sys.Random, FrameSys } {
+    a.all = true
+    let now = a.wall
+    match what {
+        "only" => {
+            a.shelf.only = if id == "*" { .None } else { .Some(id.clone()) }
+            a.shelf.top = 0
+            if id == "*" { a.store.drop("tv-threads-project") } else { a.store.set("tv-threads-project", js(id)) }
+            a.chores.push(("", "store"))
+        }
+        "shelf" => {
+            let h = a.racks_hidden()
+            if h.contains(id) { h.retain({ s => s != id }) } else { h.push(id.clone()) }
+            let l: Vec<Json> = []
+            for s in h { l.push(js(s)) }
+            a.put("thread.shelvesHidden", .List(l))
+        }
+        "open" => a.open_thread(id),
+        "parent" => a.open_thread(a.thread_chat(id).text("forkOf")),
+        "rename" => a.shelf_rename(id),
+        "title" => {
+            let c = a.thread_chat(id)
+            a.thread_set(id, { mut o => o.set("untitled", .Bool(true)) })
+            a.chores.push(("${id}\t${c.text("title")}", "retitle"))
+        }
+        "pin" => a.thread_set(id, { mut o => o.set("pinned", .Bool(true)) }),
+        "unpin" => {
+            a.thread_set(id, { mut o => o.drop("pinned") })
+            a.put_away("no longer pinned", id, "pin")
+        }
+        "settle" => {
+            let c = a.thread_chat(id)
+            if put_off(c, updated_at(c), now) > 0 { return a.snooze(id, 0) }
+            let on = settled_at(c, updated_at(c), now) == 0
+            a.thread_set(id, { mut o => if on {
+                o.set("settledAt", .Num("${now}"))
+                o.drop("keptAt")
+            } else {
+                o.drop("settledAt")
+                o.set("keptAt", .Num("${now}"))
+            } })
+            if on { a.put_away("settled", id, "settle") }
+        }
+        "stop" => a.chat_end(id),
+        "terminal" => {
+            a.go_to(id)
+            if a.is_chat(id) { a.flip(id) }
+        }
+        "copy" => a.to_clip = .Some(id.clone()),
+        "unread" => a.thread_set(id, { mut o => o.set("unread", .Bool(true)) }),
+        "read" => a.thread_read(id),
+        "wake" => a.snooze(id, 0),
+        "snooze" => a.ask(Dialog.line("Snooze for how long? Like 2h, 45m or 3d", "1h", .Setup("thread-snooze", id.clone()))),
+        "delete" => a.ask(Dialog { title: "Delete thread?", label: "${strong(a.thread_title(id))} will be gone from TerminalVibe. Claude Code keeps its own record of it.", ok: "Delete", danger: true, act: .Setup("thread-delete", id.clone()) }),
+        _ => if what.starts_with("snooze:") { a.snooze(id, sum_num(what[7..what.len()].clone())) },
+    }
+}
+pub fn App.thread_read(mut a: App, id: str) { a.thread_set(id, { mut o => for k in ["unread", "unseenCompletion", "unseenError", "lastFailed"] { o.drop(k) } }) }
+/// Put a thread off, or with 0 take it back.
+fn App.snooze(mut a: App, id: str, until: i64) {
+    let now = a.wall
+    a.thread_set(id, { mut o => if until > 0 {
+        o.set("snoozedUntil", .Num("${until}"))
+        o.set("snoozedAt", .Num("${now}"))
+        o.drop("settledAt")
+        o.drop("keptAt")
+    } else {
+        o.drop("snoozedUntil")
+        o.drop("snoozedAt")
+    } })
+    if until > 0 { a.put_away("snoozed", id, "wake") }
+    a.shelf.wake = 0
+}
+/// A dialog about a thread was answered.
+pub fn App.thread_sure(mut a: App, what: str, id: str, said: str) {
+    if what == "thread-snooze" {
+        let t = said.trim()
+        let n = sum_num(t)
+        let one: i64 = if t.ends_with("h") { 3600000 } else if t.ends_with("d") { DAY } else if t.ends_with("m") { 60000 } else { 0 }
+        if n <= 0 || n > 10000 || one == 0 { return a.say("Write a time like 2h, 45m or 3d") }
+        return a.snooze(id, a.wall + n * one)
+    }
+    let key = key_of(id, a.thread_chat(id))
+    if a.model.of_tab(id) is .Some(_) { a.chores.push((id.clone(), "drop-thread")) }
+    a.closed.retain({ x => key_of(x.text("id"), x.of("chat")) != key })
+    a.shelf.key = (0, 0)
+    a.touch()
+}
+/// Threads whose time has come are back. In milliseconds, when that has to be looked at again.
+pub fn App.shelf_tick(mut a: App) needs { std.sys.Fs } {
+    if (a.shelf_px() > 0 || a.shelf_low()) && a.focused && a.now >= a.shelf.heads_at {
+        a.shelf.heads_at = a.now + 15000
+        let l: Vec<(str, str)> = []
+        for e in a.every_chat() {
+            let there = e.cwd == ""
+            for h in l { if h.0 == e.cwd { there = true } }
+            if !there { l.push((e.cwd.clone(), branch_of(e.cwd))) }
+        }
+        let same = l.len() == a.shelf.heads.len()
+        if same { for i in 0..l.len() { if l[i].1 != a.shelf.heads[i].1 { same = false } } }
+        if !same {
+            a.shelf.heads = move l
+            a.shelf.key = (0, 0)
+            a.all = true
+        }
+    }
+    if a.shelf.busy && a.shelf_px() > 0 && a.now >= a.shelf.frame {
+        a.shelf.frame = a.now + 66
+        a.all = true
+    }
+    if a.wall < a.shelf.wake { return }
+    a.shelf.wake = a.wall + 60000
+    for e in a.every_chat() {
+        let t = ms_of(e.chat, "snoozedUntil")
+        if t == 0 { continue }
+        if t > a.wall && updated_at(e.chat) <= ms_of(e.chat, "snoozedAt") {
+            a.shelf.wake = std.num.min(a.shelf.wake, t)
+            continue
+        }
+        let wake = a.shelf.wake
+        a.snooze(e.id, 0)
+        a.shelf.wake = wake
+        if t <= a.wall {
+            a.thread_set(e.id, { mut o => o.set("unread", .Bool(true)) })
+            a.toast(.Info, "${a.thread_title(e.id)} is back", "", "undo:open\t${e.id}")
+        }
+    }
+}
+pub fn App.shelf_tip(a: App, on: Rack) -> str {
+    match on {
+        .Filter => if a.shelf.only is .Some(p) { "Filter: ${rack_folder(p)}" } else { "Filter by project" },
+        .New => "New thread",
+        .Pulls => a.with_key("Pull requests", "pullRequests"),
+        .Issues => a.with_key("Issues", "issues"),
+        .Usage => a.with_key("Usage limits", "usageLimits"),
+        .Unpin(_) => "Unpin thread",
+        .Kids(_) => "Side chats",
+        .Card(id) => {
+            for r in a.shelf.rows { if r.id == id { return if r.draft { "Draft" } else { r.title.clone() } } }
+            ""
+        }
+        .Parent(id) => {
+            for r in a.shelf.rows { if r.id == id { return "Open parent: ${r.parent}" } }
+            ""
+        }
+        _ => "",
+    }
+}
+/// What else there is to say about a thread, under its title.
+pub fn App.shelf_hints(a: App, on: Rack, mut rows: Vec<Hint>, mut agents: Vec<Crew>) {
+    let id = if on is .Card(i) { i.clone() } else { return }
+    for r in a.shelf.rows { if r.id == id {
+        if r.updated > 0 {
+            let (y, _, _) = date_of((r.updated / 1000 + a.zone) / 86400)
+            rows.push(Hint { glyph: icon("clock"), text: "${day_name(r.updated, a.zone)}, ${y}, ${hour_name(r.updated, a.zone)}" })
+        }
+        rows.push(Hint { glyph: icon("folder"), text: if r.cwd == "" { "No project" } else { a.veil.path(r.cwd) } })
+        if r.room != "" { rows.push(Hint { glyph: icon("squares-four"), text: r.room.clone() }) }
+        if r.branch != "" { rows.push(Hint { glyph: icon("git-branch"), text: r.branch.clone() }) }
+        if r.forked { rows.push(Hint { glyph: icon("git-fork"), text: "Forked from ${if r.parent == "" { "a deleted thread" } else { r.parent.clone() }}" }) }
+        for g in r.agents {
+            let m = maker_of(g.0)
+            agents.push(Crew { logo: if m is .Some(q) { q.bin.clone() } else { g.0.clone() }, name: if g.1 == "" || g.1 == "default" { if m is .Some(q) { q.name.clone() } else { g.0.clone() } } else { model_title(g.1, true) }, more: "", c: if m is .Some(q) { q.color ?? a.theme.fg } else { a.theme.fg } })
+        }
+        return
+    } }
+}
+/// The folders that were worked in: this workspace's first.
+pub fn App.projects(a: App) -> Vec<str> {
+    let l: Vec<str> = []
+    if a.model.now() is .Some(i) { l.push(a.model.ws[i].raw.str("cwd") ?? "") }
+    for w in a.model.ws { l.push(w.raw.str("cwd") ?? "") }
+    for e in a.every_chat() { l.push(e.cwd.clone()) }
+    let out: Vec<str> = []
+    for d in l {
+        let d = if d.len() > 1 && d.ends_with("/") { d[0..d.len() - 1].clone() } else { d.clone() }
+        if d != "" && !is_scratch(d) && !d.contains("/worktrees/") && !out.contains(d) { out.push(d) }
+    }
+    out
+}
+pub struct Seek { pub id: str, pub title: str, pub place: str, pub ago: str, pub text: str }
+/// Every chat, for the search.
+pub fn App.found_threads(a: App) -> Vec<Seek> {
+    let out: Vec<Seek> = []
+    for r in a.thread_rows() { out.push(Seek { id: r.id.clone(), title: r.title.clone(), place: if r.branch == "" { r.folder.clone() } else { "${r.folder} · ${r.branch}" }, ago: past_time(r.updated, a.wall, a.zone), text: "${r.title} ${r.folder} ${r.branch} ${r.room}" }) }
+    out
+}
+
+// ── How it looks ──
+struct Desk { t: Theme, k: f32, x: i32, w: i32, all: Rect, active: str }
+fn Desk.z(l: Desk, v: f32) -> i32 { round_i(v * l.k) }
+fn rack_on(a: App, on: Rack) -> bool { if a.hover is .Shelf(o) { o == on } else { false } }
+fn rack_button(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, b: Rect, glyph: str, on: Rack, c: Option<u32>) {
+    let hot = rack_on(a, on)
+    if hot { cv.round(b, 10.0 * a.scale, a.theme.hover, 1.0, 4.0) }
+    cv.icon(b.cx(), b.cy(), icon(glyph), 16.0 * a.scale, c ?? if hot { a.theme.fg } else { a.theme.muted }, false)
+    add(mut hits, b, .Shelf(on.clone()))
+}
+/// A folder in its colour, or that there is none.
+pub fn project_mark(a: App, mut cv: Canvas, none: bool, cx: f32, cy: f32, size: f32, dim: f32, ground: u32) {
+    let c = if none { a.theme.muted } else if is_dark(a.theme.bg) { 0xdcb67a } else { 0xb88428 }
+    if dim < 1.0 {
+        let g = ((c >> 16 & 255) * 3 + (c >> 8 & 255) * 6 + (c & 255)) / 10
+        c = mix(ground, g << 16 | g << 8 | g, dim)
+    }
+    cv.icon(cx, cy, icon(if none { "selection" } else { "folder" }), size * a.scale, c, false)
+}
+pub fn paint_shelf(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos) {
+    let key = (a.save_at, a.now / 1000)
+    if a.shelf.key != key {
+        a.shelf.rows = a.thread_rows()
+        a.shelf.key = key
+    }
+    let t = a.theme.clone()
+    let k = a.scale
+    let one = hi(a.z(1.0), 1)
+    let low = a.shelf_low()
+    let r = a.shelf_rect()
+    add(mut hits, r, .Shelf(.Body))
+    if low {
+        cv.round(r, 16.0 * k, t.sidebar, 1.0, 4.0)
+        cv.frame(r, 16.0 * k, k, t.line_side)
+    } else {
+        cv.fill(r, t.sidebar)
+        cv.fill(rect(r.x, r.y, one, r.h), t.line_side)
+    }
+    let i = if low { r.inset(one) } else { rect(r.x + one, r.y, r.w, r.h) }
+    // Search, and which project.
+    let y = i.y + a.z(10.0)
+    let end = i.x + i.w - a.z(10.0)
+    rack_button(a, mut cv, mut hits, rect(end - a.z(30.0), y + a.z(1.0), a.z(30.0), a.z(30.0)), "note-pencil", .New, .None)
+    rack_button(a, mut cv, mut hits, rect(end - a.z(66.0), y + a.z(1.0), a.z(30.0), a.z(30.0)), "funnel-simple", .Filter, if a.shelf.only is .Some(_) { .Some(t.accent) } else { .None })
+    let s = rect(i.x + a.z(8.0), y, end - a.z(72.0) - i.x - a.z(8.0), a.z(32.0))
+    let typing = a.shelf.typing == 1
+    if typing || rack_on(a, .Find) { cv.round(s, 13.0 * k, mix(t.sidebar, t.fg, if typing { 0.08 } else { 0.05 }), 1.0, 4.0) }
+    cv.icon(s.x.to_f32() + 18.0 * k, s.y.to_f32() + 16.0 * k, icon("magnifying-glass"), 14.0 * k, t.muted, false)
+    let fx = s.x + a.z(33.0)
+    let fw = s.w - a.z(43.0)
+    let base = s.y + a.z(20.4)
+    if a.shelf.find.text == "" { cv.fit(fx, base, fw, "Search", REGULAR, 13.0 * k, 0x9ca3af) }
+    if typing { a.shelf.find.paint(mut cv, fx, base, fw, 13.0 * k, t, k) } else if a.shelf.find.text != "" { cv.fit(fx, base, fw, a.shelf.find.text, REGULAR, 13.0 * k, t.fg) }
+    add(mut hits, s, .Shelf(.Find))
+    // Its foot. In the sidebar those buttons are beside the settings.
+    let foot = if low { rect(0, a.h - a.z(48.0), a.z(a.side_w) - a.z(7.0), a.z(48.0)) } else { rect(i.x, r.bottom() - a.z(49.0), r.w - one, a.z(49.0)) }
+    if !low { cv.fill(rect(foot.x, foot.y, foot.w, one), t.line_side) }
+    let fr = if low { foot.right() } else { i.x + i.w }
+    rack_button(a, mut cv, mut hits, rect(fr - a.z(40.0), foot.bottom() - a.z(40.0), a.z(34.0), a.z(34.0)), "chart-bar", .Usage, .None)
+    rack_button(a, mut cv, mut hits, rect(fr - a.z(78.0), foot.bottom() - a.z(40.0), a.z(34.0), a.z(34.0)), "circle-dot", .Issues, .None)
+    rack_button(a, mut cv, mut hits, rect(fr - a.z(116.0), foot.bottom() - a.z(40.0), a.z(34.0), a.z(34.0)), "git-pull-request", .Pulls, .None)
+    // The list.
+    let top = i.y + a.z(48.0)
+    let room = rect(i.x, top, i.w, if low { i.bottom() } else { foot.y } - top)
+    let list = a.shelf_shown()
+    a.shelf.busy = false
+    for x in list { if x.work is .Some(_) { a.shelf.busy = true } }
+    let was = cv.clip
+    cv.clip = room.cut(was)
+    let d = Desk { t: t.clone(), k, x: i.x + a.z(8.0), w: i.w - a.z(16.0) - if a.shelf.tall > 0 { a.z(6.0) } else { 0 }, all: cv.clip, active: a.active() }
+    a.shelf.top = held(a.shelf.top, 0, a.shelf.tall)
+    let y0 = top + a.z(4.0) - a.shelf.top
+    y = y0
+    let none = ""
+    if list.len() == 0 {
+        none = if a.shelf.find.text.trim() != "" { "No threads match" } else if a.shelf.only is .Some(p) { "No threads in ${rack_folder(p)}" } else { "No threads yet. Open a Chat tab in a workspace and send a message." }
+    } else if a.by_project() {
+        let seen: Vec<str> = []
+        for r0 in list { if r0.off == 0 && !seen.contains(r0.project) {
+            if seen.len() > 0 { y += a.z(8.0) }
+            seen.push(r0.project.clone())
+            let l: Vec<Thread> = []
+            for x in list { if x.off == 0 && x.project == r0.project { l.push(x.clone()) } }
+            y += a.rack(mut cv, mut hits, mut logos, d, y, "project:${r0.project}", r0.folder, l, "project", l.len())
+        } }
+        let l: Vec<Thread> = []
+        for x in list { if x.off > 0 { l.push(x.clone()) } }
+        if l.len() > 0 { y += a.z(8.0) + a.rack(mut cv, mut hits, mut logos, d, y + a.z(8.0), "snoozed", "Snoozed", l, "snoozed", l.len()) }
+    } else {
+        let hid = a.racks_hidden()
+        let any = false
+        for sec in SECTIONS {
+            let l: Vec<Thread> = []
+            for x in list { if rack_of(x) == sec.0 { l.push(x.clone()) } }
+            if l.len() == 0 || hid.contains(sec.0) { continue }
+            if sec.0 == "settled" { l.sort_by({ p, q => q.settled.cmp(p.settled) }) }
+            if sec.0 == "snoozed" { l.sort_by({ p, q => p.off.cmp(q.off) }) }
+            if any { y += a.z(8.0) }
+            any = true
+            y += a.rack(mut cv, mut hits, mut logos, d, y, sec.0, sec.1, l, sec.0, if sec.0 == "settled" { a.shelf.shown } else { l.len() })
+        }
+        if !any { none = "All sections are hidden. Right-click here to choose which ones show." }
+    }
+    if none != "" {
+        let n = 0i32
+        for w in wrap(mut cv, none, d.w - a.z(20.0), 12.0 * k) {
+            let line = ""
+            for p in w { line.push(p.t) }
+            let _ = cv.text(d.x + a.z(10.0), y + a.z(28.0 + 19.2 * n.to_f32()), line, REGULAR, 12.0 * k, t.dim)
+            n += 1
+        }
+    }
+    let tall = hi(y - y0 + a.z(16.0) - room.h, 0)
+    a.shelf.tall = tall
+    cv.fades(room, a.shelf.top, tall, lo(a.z(48.0), room.h / 2), t.sidebar)
+    cv.bar(rect(room.x, room.y, room.w - a.z(4.0), room.h), a.shelf.top, tall, k, t.fg)
+    cv.clip = was
+    // Its edge.
+    let e = if low { rect(r.x, r.y - a.z(7.0), r.w, a.z(8.0)) } else { rect(r.x, r.y, a.z(4.0), r.h) }
+    if !low && (rack_on(a, .Edge) || a.drag is .Rack) { cv.fill(e, t.accent) }
+    add(mut hits, e, .Shelf(.Edge))
+}
+/// A section with its chats; how tall it is.
+fn App.rack(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, l: Desk, y0: i32, id: str, label: str, list: Vec<Thread>, kind: str, most: u64) -> i32 {
+    let k = l.k
+    let t = l.t
+    let folded = a.folded(id)
+    let project = kind == "project"
+    let r = rect(l.x, y0, l.w, l.z(32.0))
+    if !(r.y > cv.clip.bottom() || r.bottom() < cv.clip.y) {
+        let hot = rack_on(a, .Sec(id.clone()))
+        let base = y0 + l.z(20.4)
+        let x = r.x + l.z(8.0)
+        if project {
+            project_mark(a, mut cv, list[0].project == "", x.to_f32() + 6.25 * k, y0.to_f32() + 16.0 * k, 12.5, 1.0, t.sidebar)
+            x += l.z(20.5)
+        }
+        let s = "${list.len()}"
+        let sw = cv.width(s, REGULAR, 12.0 * k)
+        let end = r.right() - l.z(27.0) - sw
+        let _ = cv.text(end, base, s, REGULAR, 12.0 * k, t.dim)
+        let busy = 0u32
+        if project { for x in list { if x.work is .Some(_) { busy += 1 } } }
+        let bt = "${busy} working"
+        let bw = if busy > 0 { cv.width(bt, REGULAR, 11.0 * k) + l.z(8.0) } else { 0 }
+        let lw = lo(cv.width(label, MEDIUM, 12.5 * k), end - l.z(8.0) - bw - x)
+        cv.fit(x, base, lw + 1, label, MEDIUM, 12.5 * k, if hot || project { t.fg } else { t.muted })
+        if busy > 0 { let _ = cv.text(x + lw + l.z(8.0), base, bt, REGULAR, 11.0 * k, t.dim) }
+        cv.icon(r.right().to_f32() - 13.5 * k, y0.to_f32() + 16.0 * k, icon(if folded { "caret-right" } else { "caret-down" }), 11.0 * k, t.dim, false)
+        add(mut hits, r.cut(l.all), .Shelf(.Sec(id.clone())))
+    }
+    let y = y0 + l.z(32.0)
+    if folded { return y - y0 }
+    for j in 0..std.num.min(list.len(), most) {
+        if j > 0 { y += l.z(4.0) }
+        y += a.card(mut cv, mut hits, mut logos, l, y, list[j], kind)
+    }
+    if list.len() > most {
+        y += l.z(4.0)
+        let b = rect(l.x, y, l.w, l.z(30.0))
+        let hot = rack_on(a, .More)
+        if hot { cv.round(b, 10.0 * k, t.hover, 1.0, 4.0) }
+        let n = cv.text(b.x + l.z(10.0), y + l.z(19.2), "Show more", REGULAR, 12.0 * k, if hot { t.fg } else { t.muted })
+        let _ = cv.text(b.x + l.z(16.0) + n, y + l.z(19.2), "${list.len() - most}", REGULAR, 12.0 * k, t.dim)
+        add(mut hits, b.cut(l.all), .Shelf(.More))
+        y += l.z(30.0)
+    }
+    y - y0
+}
+fn rack_small(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, l: Desk, x: i32, cy: i32, w: f32, glyph: str, size: f32, on: Rack, lit: bool) {
+    let q = rect(x, cy - l.z(w / 2.0), l.z(w), l.z(w))
+    cv.icon(q.x.to_f32() + w * l.k / 2.0, cy.to_f32(), icon(glyph), size * l.k, if lit || rack_on(a, on) { l.t.fg } else { l.t.muted }, false)
+    add(mut hits, q.cut(l.all), .Shelf(on.clone()))
+}
+fn rack_agent(mut cv: Canvas, mut logos: Logos, l: Desk, id: str, x: i32, y: i32) {
+    let m = maker_of(id)
+    let c = if m is .Some(q) { q.color ?? l.t.fg } else { l.t.fg }
+    if !logos.put(mut cv, if m is .Some(q) { q.bin.clone() } else { id.clone() }, x, y, l.z(14.0), c) { cv.icon(x.to_f32() + 7.0 * l.k, y.to_f32() + 7.0 * l.k, icon("robot"), 14.0 * l.k, c, false) }
+}
+/// What it says at the right, with its icon before it; where it begins.
+fn rack_state(mut cv: Canvas, l: Desk, end: i32, mid: i32, glyph: str, s: str, c: u32) -> i32 {
+    let e = end - cv.width(s, REGULAR, 11.5 * l.k)
+    let _ = cv.text(e, mid + l.z(4.0), s, REGULAR, 11.5 * l.k, c)
+    e -= l.z(16.0)
+    cv.icon(e.to_f32() + 6.0 * l.k, mid.to_f32(), icon(glyph), 12.0 * l.k, c, false)
+    e
+}
+fn App.card_title(a: App, mut cv: Canvas, l: Desk, r: Thread, x: i32, base: i32, w: i32, size: f32, c: u32) {
+    if a.shelf.typing == 2 && a.shelf.name_id == r.id {
+        entry(mut cv, rect(x - l.z(7.0), base - l.z(16.6), w + l.z(14.0), l.z(24.0)), l.t, l.k, 10.0, true, 0.0, false)
+        return a.shelf.name.paint(mut cv, x, base, w, size * l.k, l.t, l.k)
+    }
+    cv.fit(x, base, w, r.title, MEDIUM, size * l.k, c)
+}
+/// One chat; how tall it is.
+fn App.card(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, l: Desk, y: i32, r: Thread, kind: str) -> i32 {
+    let t = l.t
+    let k = l.k
+    let slim = kind == "settled" || kind == "snoozed"
+    let named = kind == "project"
+    let kids = !r.draft && r.kids.len() > 0
+    let open = kids && r.open
+    let ground = t.sidebar
+    let meta: f32 = if r.draft || slim { 0.0 } else { 4.0 + if r.parent != "" { 20.0 } else if kids { 18.0 } else if named && r.branch == "" && r.agents.len() == 0 { 0.0 } else { 14.0 } }
+    let h = if slim { l.z(36.0) } else { l.z(if named { 42.0 } else { 64.9 } + meta) }
+    let more = if open { l.z(11.0) + r.kids.len().to_i32() * l.z(34.0) - l.z(2.0) } else { 0 }
+    let b = rect(l.x, y, l.w, h)
+    if y > cv.clip.bottom() || y + h + more < cv.clip.y { return h + more }
+    let hot = if a.hover is .Shelf(o) { match o { .Card(i) | .Settle(i) | .Unpin(i) | .Kids(i) | .Parent(i) => i == r.id, _ => false } } else { false }
+    let active = r.id == l.active
+    let unsent = r.draft || r.unsent && !active
+    let warn = warning(t)
+    let bg = if active { mix(ground, t.fg, 0.07) } else if unsent { mix(ground, warn, if hot { 0.10 } else { 0.06 }) } else if hot { t.hover } else if open { mix(ground, t.fg, 0.04) } else { ground }
+    if open { cv.round(rect(b.x, b.y, b.w, h + more), 16.0 * k, mix(ground, t.fg, 0.04), 1.0, 4.0) }
+    if active || unsent || hot { cv.round(b, if slim { 13.0 } else { 16.0 } * k, bg, 1.0, 4.0) }
+    add(mut hits, b.cut(l.all), .Shelf(.Card(r.id.clone())))
+    let x0 = b.x + l.z(11.0)
+    let x1 = b.right() - l.z(11.0)
+    let mid = if slim { y + h / 2 } else { y + l.z(21.0) }
+    let end = x1
+    let title_c = if named && !active { mix(t.sidebar, t.fg, 0.78) } else { t.fg }
+    // At the right: how it goes and when, or the way to put it away.
+    if r.work is .Some(w) {
+        let s = if w.1 { "Waiting" } else { "Working ${long_secs(std.num.max(a.wall - w.0, 0i64) / 1000)}" }
+        end -= cv.width(s, REGULAR, 11.5 * k)
+        let _ = cv.text(end, mid + l.z(4.0), s, REGULAR, 11.5 * k, t.accent)
+        end -= l.z(16.0)
+        spinner(mut cv, rect(end, mid - l.z(6.0), l.z(12.0), l.z(12.0)), (a.now % 900).to_f32() / 900.0, t.accent)
+        end -= l.z(8.0)
+    } else if hot && !named && !r.draft {
+        let on = Rack.Settle(r.id.clone())
+        let c = if rack_on(a, on) { t.fg } else { t.muted }
+        let w = if slim { l.z(26.0) } else { l.z(33.0) + cv.width("Settle", MEDIUM, 12.0 * k) }
+        let q = rect(end - w, mid - l.z(12.0), w, l.z(24.0))
+        if slim { cv.icon(q.x.to_f32() + 13.0 * k, mid.to_f32(), icon("arrow-u-up-left"), 14.0 * k, c, false) } else {
+            cv.icon(q.x.to_f32() + 14.0 * k, mid.to_f32(), icon("check"), 12.0 * k, c, false)
+            let _ = cv.text(q.x + l.z(25.0), mid + l.z(4.2), "Settle", MEDIUM, 12.0 * k, c)
+        }
+        add(mut hits, q.cut(l.all), .Shelf(on))
+        end -= w
+    } else if !r.draft {
+        let s = if r.off > 0 { until_name(r.off, a.wall, a.zone) } else { past_time(r.updated, a.wall, a.zone) }
+        let n = cv.width(s, REGULAR, 11.5 * k)
+        let _ = cv.text(end - n, mid + l.z(4.0), s, REGULAR, 11.5 * k, t.dim)
+        if r.off == 0 && (r.failed || r.done || r.unread) {
+            end -= n + l.z(8.0)
+            end = if r.failed { rack_state(mut cv, l, end, mid, "warning-circle", "Failed", t.error) } else if r.unread { rack_state(mut cv, l, end, mid, "bell", "Unread", t.accent) } else { rack_state(mut cv, l, end, mid, "check-circle", "Done", success(t)) }
+        } else { end -= hi(n, l.z(32.0)) }
+    }
+    end -= l.z(8.0)
+    let none = r.project == ""
+    if slim {
+        project_mark(a, mut cv, none, x0.to_f32() + 8.0 * k, mid.to_f32(), 15.0, if hot || active { 1.0 } else { 0.4 }, bg)
+        let x = x0 + l.z(26.0)
+        if unsent {
+            cv.icon(x.to_f32() + 6.5 * k, mid.to_f32(), icon("note-pencil"), 13.0 * k, warn, false)
+            x += l.z(23.0)
+        }
+        if r.pinned {
+            end -= l.z(20.0)
+            rack_small(a, mut cv, mut hits, l, end, mid, 20.0, "push-pin", 12.0, .Unpin(r.id.clone()), false)
+            end -= l.z(8.0)
+        }
+        a.card_title(mut cv, l, r, x, mid + l.z(4.6), end - x, 13.0, t.fg)
+        return h
+    }
+    let x = x0
+    if unsent {
+        cv.icon(x.to_f32() + 6.5 * k, mid.to_f32(), icon("note-pencil"), 13.0 * k, warn, false)
+        x += l.z(if named { 21.0 } else { 19.0 })
+    }
+    if named {
+        if r.pinned {
+            end -= l.z(20.0)
+            rack_small(a, mut cv, mut hits, l, end, mid, 20.0, "push-pin", 12.0, .Unpin(r.id.clone()), false)
+            end -= l.z(8.0)
+        }
+        a.card_title(mut cv, l, r, x, mid + l.z(5.0), end - x, 14.0, title_c)
+    } else {
+        project_mark(a, mut cv, none, x.to_f32() + 6.5 * k, mid.to_f32(), 13.0, 1.0, bg)
+        x += l.z(18.0)
+        let pin = if r.pinned { l.z(28.0) } else { 0 }
+        let name = if none { r.folder.clone() } else { end_of_path(a.veil.path(r.cwd)) }
+        let n = lo(cv.width(name, REGULAR, 12.0 * k), end - x - pin)
+        cv.fit(x, mid + l.z(4.2), end - x - pin, name, REGULAR, 12.0 * k, t.muted)
+        if r.pinned { rack_small(a, mut cv, mut hits, l, x + n + l.z(8.0), mid, 20.0, "push-pin", 12.0, .Unpin(r.id.clone()), false) }
+        a.card_title(mut cv, l, r, x0, y + l.z(50.9), x1 - x0, 14.0, title_c)
+    }
+    if meta > 0.0 {
+        let cy = y + h - l.z(9.0) - l.z((meta - 4.0) / 2.0)
+        let end = x1
+        if kids {
+            end -= l.z(18.0)
+            rack_small(a, mut cv, mut hits, l, end, cy, 18.0, "chat-circle-dots", 14.0, .Kids(r.id.clone()), open)
+            end -= l.z(6.0)
+        }
+        let g = r.agents.len()
+        while g > 0 {
+            g -= 1
+            end -= l.z(14.0)
+            rack_agent(mut cv, mut logos, l, r.agents[g].0, end, cy - l.z(7.0))
+            end -= l.z(4.0)
+        }
+        if r.parent != "" {
+            end -= l.z(20.0)
+            rack_small(a, mut cv, mut hits, l, end, cy, 20.0, "git-fork", 12.0, .Parent(r.id.clone()), false)
+            end -= l.z(4.0)
+        }
+        if r.branch != "" {
+            cv.icon(x0.to_f32() + 6.5 * k, cy.to_f32(), icon("git-branch"), 13.0 * k, t.muted, false)
+            let most = end - l.z(4.0) - x0 - l.z(18.0)
+            cv.mono(x0 + l.z(18.0), cy + l.z(4.0), most, cut_to(r.branch, hi((most.to_f32() / (6.9 * k)).to_i32(), 1).to_u64()), 11.5 * k, t.muted)
+        }
+    }
+    if open {
+        cv.fill(rect(b.x + l.z(10.0), y + h, b.w - l.z(20.0), hi(l.z(1.0), 1)), t.line_side)
+        let y = y + h + l.z(5.0)
+        for w in r.kids {
+            let q = rect(b.x + l.z(10.0), y, b.w - l.z(20.0), l.z(32.0))
+            let hot = rack_on(a, .Kid(w.id.clone()))
+            if hot { cv.round(q, 10.0 * k, t.hover, 1.0, 4.0) }
+            let cy = y + l.z(16.0)
+            let ix = q.x.to_f32() + l.z(8.0).to_f32() + 6.5 * k
+            let busy = w.work is .Some(_)
+            if w.work is .Some(x) { if x.1 { cv.icon(ix, cy.to_f32(), icon("question"), 13.0 * k, t.accent, false) } else { spinner(mut cv, rect(q.x + l.z(8.0), cy - l.z(6.5), l.z(13.0), l.z(13.0)), (a.now % 900).to_f32() / 900.0, t.accent) } } else { cv.icon(ix, cy.to_f32(), icon("chat-circle-dots"), 13.0 * k, t.dim, false) }
+            let end = q.right() - l.z(8.0)
+            if !busy {
+                let s = past_time(w.at, a.wall, a.zone)
+                end -= cv.width(s, REGULAR, 11.0 * k)
+                let _ = cv.text(end, cy + l.z(3.8), s, REGULAR, 11.0 * k, t.dim)
+                end -= l.z(8.0)
+            }
+            end -= l.z(14.0)
+            rack_agent(mut cv, mut logos, l, "claude", end, cy - l.z(7.0))
+            cv.fit(q.x + l.z(29.0), cy + l.z(4.4), end - l.z(8.0) - q.x - l.z(29.0), w.title, REGULAR, 12.5 * k, if hot || busy { t.fg } else { t.muted })
+            add(mut hits, q.cut(l.all), .Shelf(.Kid(w.id.clone())))
+            y += l.z(34.0)
+        }
+    }
+    h + more
+}
+
+test "times in the threads list" {
+    assert date_of(0) == (1970, 1, 1)
+    assert date_of(20454) == (2026, 1, 1)
+    assert past_time(1000, 1000 + 5 * 3600000, 0) == "5h"
+    assert day_name(1767225600000, 0) == "Jan 1"
+    assert hour_name(1767225600000 + 47700000, 0) == "1:15 PM"
+    assert rack_folder("/home/me/site") == "site" && rack_folder("") == "No project"
+    let c = Json.parse("{\"settledAt\":5,\"updatedAt\":9}")
+    assert settled_at(c, 9, 10) == 0 && settled_at(c, 4, 10) == 5
+}

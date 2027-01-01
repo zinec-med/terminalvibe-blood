@@ -1,0 +1,1316 @@
+//! Settings > Providers: the agents' programs, what each is started with, and adding one from the ACP Registry. What is
+//! chosen is in ~/.terminalvibe/providers.json, and counts wherever an agent is started.
+namespace terminalvibe
+
+pub struct Maker { pub id: str, pub name: str, pub bin: str, pub color: Option<u32>, pub source: str, pub agent: str }
+const MAKERS: [(str, str, str, u32); 10] = [("claude", "Claude Code", "claude", 0xd97757), ("codex", "Codex", "codex", 0), ("antigravity", "Antigravity CLI", "agy", 0), ("opencode", "OpenCode", "opencode", 0), ("cursor-agent", "Cursor Agent", "cursor-agent", 0), ("copilot", "Copilot CLI", "copilot", 0), ("amp", "Amp", "amp", 0), ("qwen", "Qwen Code", "qwen", 0x6950ef), ("aider", "Aider", "aider", 0), ("zcode", "ZCode", "zcode", 0)]
+const SIGN_INS: [(str, str); 5] = [("claude", "auth login"), ("codex", "login"), ("antigravity", ""), ("opencode", "auth login"), ("cursor-agent", "login")]
+const OWN_FOLDERS: [(str, str, str); 2] = [("claude", "CLAUDE_CONFIG_DIR", "~/.claude"), ("codex", "CODEX_HOME", "~/.codex")]
+const REGISTRY: str = "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json"
+
+/// Every agent there is: ours, and those of the settings.
+pub fn makers(config: Json) -> Vec<Maker> {
+    let out: Vec<Maker> = []
+    for o in MAKERS { out.push(Maker { id: o.0.clone(), name: o.1.clone(), bin: o.2.clone(), color: if o.3 == 0 { .None } else { .Some(o.3) }, source: "", agent: "" }) }
+    let c = config.obj()
+    for i in 0..c.keys.len() {
+        let s = c.values[i].text("source")
+        if s == "" || is_ours(c.keys[i]) { continue }
+        let agent = if c.values[i].text("agentId") == "" { c.keys[i].clone() } else { c.values[i].text("agentId") }
+        out.push(Maker { id: c.keys[i].clone(), name: if c.values[i].text("name") == "" { agent.clone() } else { c.values[i].text("name") }, bin: c.keys[i].clone(), color: .None, source: s, agent })
+    }
+    out
+}
+fn is_ours(id: str) -> bool {
+    for o in MAKERS { if o.0 == id { return true } }
+    false
+}
+/// Offered from the registry instead.
+fn in_registry(id: str) -> bool { is_ours(id) && id != "aider" && id != "zcode" }
+fn sign_in_of(id: str) -> Option<str> {
+    for l in SIGN_INS { if l.0 == id { return .Some(l.1.clone()) } }
+    .None
+}
+pub fn env_word(n: str) -> bool {
+    if n == "" || n.len() > 128 || n.byte(0) >= '0' && n.byte(0) <= '9' { return false }
+    for c in std.text.chars(n) { let u: u32 = c; if u > 127 || !wordy(u, "_") { return false } }
+    true
+}
+@derive(Eq)
+enum Offer { Ours(str), Listed(str), Local }
+struct Listing { id: str, name: str, version: str, says: str, authors: str, kinds: Vec<str>, package: str, cmd: str, archive: str, sha: str }
+pub struct Adding { list: Vec<Listing>, known: bool, busy: bool, error: str, local: str, sel: Option<Offer>, top: i32, tall: i32, rows: Vec<Offer>, moved: bool }
+pub struct Prov { pub agents: Json, pub config: Json, at: u64, busy: bool, pub known: bool, sel: str, usage: Json, usage_busy: bool, seen: Vec<str>, error: str, args: u64, vars: Vec<bool>, pub due: u64, due_look: bool, preparing: str, login: bool, pub add: Option<Adding> }
+pub fn Prov.new() -> Prov { Prov { agents: .Null, config: .Null, at: 0, busy: false, known: false, sel: "", usage: .Null, usage_busy: false, seen: [], error: "", args: 0, vars: [], due: 0, due_look: false, preparing: "", login: false, add: .None } }
+
+// ── The file ──
+/// Only what it may hold, so that nothing odd in the file reaches a command line.
+fn clean_config(v: Json) -> Json {
+    let out = Obj.new()
+    let m = v.obj()
+    for i in 0..m.keys.len() {
+        let id = m.keys[i].clone()
+        let c = m.values[i].clone()
+        let good = id != "" && id.len() <= 64 && id != "." && id != ".."
+        for x in std.text.chars(id) { let u: u32 = x; if u > 127 || !wordy(u, "_.-") { good = false } }
+        if !good { continue }
+        if c is .Map(_) {} else { continue }
+        let p = Obj.new()
+        if c.of("enabled") is .Bool(b) { p.set("enabled", .Bool(b)) }
+        for k in ["bin", "source", "agentId", "distribution", "name", "configDir"] {
+            let t = c.text(k).trim().clone()
+            if t == "" || t.len() > 4096 || k == "configDir" && id != "claude" && id != "codex" || k == "source" && t != "acp-registry" && t != "local" { continue }
+            p.set(k, js(t))
+        }
+        let args: Vec<Json> = []
+        for x in c.of("args").items() { if x.words() != "" && args.len() < 64 { args.push(x.clone()) } }
+        if args.len() > 0 { p.set("args", .List(args)) }
+        let env = Obj.new()
+        let e = c.of("env").obj()
+        for n in 0..e.keys.len() { if env_word(e.keys[n]) { if e.values[n] is .Str(_) { env.set(e.keys[n], e.values[n].clone()) } } }
+        let hid: Vec<Json> = []
+        for x in c.of("secret").items() { if env.has(x.words()) { hid.push(x.clone()) } }
+        if env.keys.len() > 0 { p.set("env", .Map(env)) }
+        if hid.len() > 0 { p.set("secret", .List(hid)) }
+        if p.keys.len() > 0 { out.set(id, .Map(p)) }
+    }
+    .Map(out)
+}
+pub fn maker_config(home: str) -> Json needs { std.sys.Fs } { clean_config(Json.parse(std.sys.Fs.read_text("${home}/providers.json") catch { _ => "" })) }
+fn App.keep_makers(mut a: App, look: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    a.sets.prov.due = 0
+    a.sets.prov.due_look = false
+    let to = "${a.home}/providers.json"
+    if !private_text("${to}.tmp", clean_config(a.sets.prov.config).write()) {
+        a.sets.prov.error = "Could not save: providers.json can't be written"
+        return
+    }
+    std.sys.Fs.rename("${to}.tmp", to) catch { _ => {
+        a.sets.prov.error = "Could not save: providers.json can't be written"
+        return
+    } }
+    a.sets.prov.error = ""
+    if look { a.makers_look() }
+}
+/// A file for a script to read first: the variables an agent is started with. Only the user can read it, and the script
+/// takes it away.
+pub fn App.env_file(a: App, id: str, who: str) -> str needs { std.sys.Fs } {
+    let c = maker_config(a.home).of(id)
+    let t = ""
+    for f in OWN_FOLDERS { if f.0 == id && c.text("configDir") != "" { t.push("export ${f.1}=${quoted(c.text("configDir"))}\ncase $$${f.1} in '~/'*) ${f.1}=$$HOME/$${${f.1}#??};; esac\n") } }
+    let e = c.of("env").obj()
+    for i in 0..e.keys.len() { t.push("export ${e.keys[i]}=${quoted(e.values[i].words())}\n") }
+    let p = "${a.home}/env-${id}-${who}-${a.now}"
+    if private_text(p, t) { p } else { "/dev/null" }
+}
+
+// ── What is installed ──
+/// $1: our folder, then a name and the program chosen for it, in turns. The PATH is that of the user's shell, which a
+/// program started from a menu isn't given; it is kept, as asking takes a moment.
+const LOOK_FOR: str = "h=$$1; shift; ask() { timeout 8 \"$${SHELL:-/bin/sh}\" -ilc 'echo \"__TV_PATH__$$PATH\"' 2>/dev/null </dev/null | sed -n 's/^.*__TV_PATH__//p' | head -1 >\"$$h/shell-path.new\"; [ -s \"$$h/shell-path.new\" ] && mv \"$$h/shell-path.new\" \"$$h/shell-path\"; }; [ -s \"$$h/shell-path\" ] || ask; [ -s \"$$h/shell-path\" ] && PATH=$$(cat \"$$h/shell-path\"):$$PATH; P2=$$HOME/.local/bin:$$HOME/.bun/bin:$$HOME/.npm-global/bin:/usr/local/bin; one() { b=$$2; [ -n \"$$b\" ] || b=$$1; case $$b in '~/'*) b=$$HOME/$${b#??};; esac; case $$b in */*) p=; [ -f \"$$b\" ] && p=$$b;; *) p=$$(command -v -- \"$$b\" || PATH=$$P2 command -v -- \"$$b\");; esac; case $$p in /*) ;; *) return;; esac; v=; case $$1 in npx|uvx) ;; *) v=$$(timeout 8 \"$$p\" --version 2>/dev/null </dev/null | grep -oE '[0-9]+\\.[0-9]+[A-Za-z0-9_.+-]*' | head -1);; esac; printf '%s\\t%s\\t%s\\n' \"$$1\" \"$$p\" \"$$v\"; }; while [ $$# -gt 1 ]; do one \"$$1\" \"$$2\" & shift 2; done; wait"
+/// Reads the program's own help for the command that signs in, and says that command's words, then the program's.
+const FIND_SIGN_IN: str = "help() { timeout 20 \"$$@\" --help 2>&1 </dev/null; }; pick() { grep -oiE \"^ +([a-z0-9_-]+ )?($$1)( |$$)\" | head -1 | awk '{print $$NF}'; }; l='login|signin|sign-in|log-in'; c=$$(help \"$$@\" | pick \"$$l\"); if [ -z \"$$c\" ]; then c=$$(help \"$$@\" | pick 'auth|authentication|account|accounts|oauth'); if [ -n \"$$c\" ]; then s=$$(help \"$$@\" \"$$c\" | pick \"$$l\"); c=\"$$c $$s\"; fi; fi; printf '%s\\n' \"$$c\" \"$$@\""
+const ASK_LIMITS: str = "d=$$(mktemp -d); trap 'rm -rf \"$$d\"' EXIT; trap '' PIPE; h=$$1; [ -s \"$$h/shell-path\" ] && PATH=$$(cat \"$$h/shell-path\"):$$PATH; talk() { n=$$1; f=$$2; end=$$3; say=$$4; shift 4; mkfifo \"$$d/$$n.i\"; : >\"$$d/$$n.o\"; ( . \"$$f\"; rm -f \"$$f\"; cd \"$$d\"; exec setsid \"$$@\" ) <\"$$d/$$n.i\" >\"$$d/$$n.o\" 2>/dev/null & p=$$!; exec 3>\"$$d/$$n.i\"; printf '%s\\n' \"$$say\" >&3; k=0; while kill -0 $$p 2>/dev/null && [ $$k -lt 150 ] && ! grep -q \"$$end\" \"$$d/$$n.o\"; do k=$$((k+1)); sleep 0.1; done; sleep 0.1; exec 3>&-; kill -- -$$p 2>/dev/null; printf '\\001%s\\n' \"$$n\"; grep -a -E 'control_response|\"id\" *: *[0-9]' \"$$d/$$n.o\" | head -c 400000; }; { [ -n \"$$2\" ] && talk claude \"$$3\" '\"request_id\" *: *\"usage\"' '{\"type\":\"control_request\",\"request_id\":\"init\",\"request\":{\"subtype\":\"initialize\"}}\n{\"type\":\"control_request\",\"request_id\":\"usage\",\"request\":{\"subtype\":\"get_usage\",\"skip_behaviors\":true}}' \"$$2\" -p --input-format stream-json --output-format stream-json --verbose --no-session-persistence >\"$$d/1\"; } & { [ -n \"$$4\" ] && talk codex \"$$5\" '\"id\" *: *3' '{\"method\":\"initialize\",\"id\":1,\"params\":{\"clientInfo\":{\"name\":\"terminalvibe\",\"title\":\"TerminalVibe\",\"version\":\"1.0.0\"}}}\n{\"method\":\"initialized\"}\n{\"method\":\"account/rateLimits/read\",\"id\":2,\"params\":null}\n{\"method\":\"account/read\",\"id\":3,\"params\":{\"refreshToken\":false}}' \"$$4\" app-server >\"$$d/2\"; } & wait; cat \"$$d/1\" \"$$d/2\" 2>/dev/null"
+pub fn App.makers_look(mut a: App) needs { std.sys.Process, std.sys.Fs } {
+    if a.sets.prov.config is .Null { a.sets.prov.config = maker_config(a.home) }
+    let args: Vec<str> = [a.home.clone()]
+    for m in makers(a.sets.prov.config) { if m.source != "acp-registry" {
+        args.push(m.bin.clone())
+        args.push(a.sets.prov.config.of(m.id).text("bin"))
+    } }
+    for x in ["npx", "uvx"] {
+        args.push(x.clone())
+        args.push("")
+    }
+    a.errand("prov", "", LOOK_FOR, args)
+}
+fn App.makers_open(mut a: App) needs { std.sys.Process, std.sys.Fs } {
+    if a.sets.prov.busy { return }
+    a.sets.prov.busy = true
+    a.sets.prov.usage_busy = true
+    a.makers_look()
+}
+pub fn App.limits_look(mut a: App, agents: Json) needs { std.sys.Process, std.sys.Fs } {
+    let c = maker_config(a.home)
+    let args: Vec<str> = [a.home.clone()]
+    for id in ["claude", "codex"] {
+        let off = c.of(id).of("enabled")
+        let p = if off is .Bool(b) { if b { agents.of(id).text("path") } else { "" } } else { agents.of(id).text("path") }
+        args.push(p.clone())
+        args.push(if p == "" { "" } else { a.env_file(id, "run") })
+    }
+    a.errand("prov-usage", "", ASK_LIMITS, args)
+}
+fn cap(t: str) -> str { if t == "" { "" } else { "${std.text.ascii_upper_str(t[0..1].clone())}${t[1..t.len()]}" } }
+fn half(v: Json) -> Option<f64> {
+    let n = v.number() ?? return .None
+    if n < 0.0 || n > 100.0 { return .None }
+    .Some(std.f64.floor(n + 0.5))
+}
+fn moment_of(v: Json) -> Json {
+    if v is .Str(s) { return if when_of(s) is .Some(t) { jn(t.to_f64()) } else { .Null } }
+    let n = v.number() ?? return .Null
+    if n <= 0.0 { .Null } else { jn(if n < 1e12 { n * 1000.0 } else { n }) }
+}
+/// "2026-01-02T03:04:05.6+01:00" as milliseconds since 1970.
+pub fn when_of(t: str) -> Option<u64> {
+    let d: Vec<i64> = []
+    let n: i64 = 0
+    let some = false
+    let i: u64 = 0
+    while i < t.len() && d.len() < 6 {
+        let b = t.byte(i)
+        if b >= '0' && b <= '9' {
+            n = n * 10 + (b - '0').to_i64()
+            some = true
+        } else {
+            if !some { return .None }
+            d.push(n)
+            n = 0
+            some = false
+            if d.len() == 6 { break }
+        }
+        i += 1
+    }
+    if some && d.len() < 6 { d.push(n) }
+    if d.len() < 6 { return .None }
+    let ms: i64 = 0
+    if i < t.len() && t.byte(i) == '.' {
+        let m: i64 = 100
+        i += 1
+        while i < t.len() && t.byte(i) >= '0' && t.byte(i) <= '9' {
+            ms += (t.byte(i) - '0').to_i64() * m
+            m = m / 10
+            i += 1
+        }
+    }
+    let off: i64 = 0
+    if i + 5 < t.len() && (t.byte(i) == '+' || t.byte(i) == '-') {
+        off = ((t.byte(i + 1) - '0').to_i64() * 10 + (t.byte(i + 2) - '0').to_i64()) * 60 + (t.byte(i + 4) - '0').to_i64() * 10 + (t.byte(i + 5) - '0').to_i64()
+        if t.byte(i) == '-' { off = -off }
+    }
+    let y = if d[1] <= 2 { d[0] - 1 } else { d[0] }
+    let era = y / 400
+    let yoe = y - era * 400
+    let doy = (153 * (d[1] + if d[1] > 2 { -3 } else { 9 }) + 2) / 5 + d[2] - 1
+    let days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+    let all = (days * 86400 + d[3] * 3600 + d[4] * 60 + d[5] - off * 60) * 1000 + ms
+    if all < 0 { .None } else { .Some(all.to_u64()) }
+}
+fn window_json(label: str, used: f64, at: Json, mins: Json) -> Json {
+    let o = Obj.new()
+    o.set("label", js(label))
+    o.set("used", jn(used))
+    o.set("resetsAt", at.clone())
+    o.set("mins", mins.clone())
+    .Map(o)
+}
+fn limits_json(plan: Json, mail: Json, l: Vec<Json>) -> Json {
+    let o = Obj.new()
+    o.set("plan", plan.clone())
+    o.set("windows", .List(l.clone()))
+    o.set("email", mail.clone())
+    if l.len() == 0 && mail.words() == "" { .Null } else { .Map(o) }
+}
+fn claude_limits(l: Vec<Json>) -> Json {
+    let mail: Json = .Null
+    let r: Json = .Null
+    for j in l {
+        let x = j.of("response")
+        if x.text("request_id") == "init" { mail = x.of("response").of("account").of("email") }
+        if x.text("request_id") == "usage" { r = x.of("response") }
+    }
+    let out: Vec<Json> = []
+    if r.yes("rate_limits_available") {
+        let m = r.of("rate_limits").obj()
+        let keys: Vec<str> = ["five_hour", "seven_day"]
+        for k in m.keys { if k == "seven_day_opus" || k == "seven_day_sonnet" || k == "seven_day_haiku" || k == "seven_day_fable" { keys.push(k.clone()) } }
+        for k in keys {
+            let w = m.get(k)
+            let used = half(w.of("utilization")) ?? continue
+            out.push(window_json(if k == "five_hour" { "Session" } else if k == "seven_day" { "Weekly" } else { "Weekly · ${cap(k[10..k.len()].clone())}" }, used, moment_of(w.of("resets_at")), jn(if k == "five_hour" { 300.0 } else { 10080.0 })))
+        }
+    }
+    limits_json(if out.len() > 0 { r.of("subscription_type") } else { .Null }, mail, out)
+}
+fn codex_limits(l: Vec<Json>) -> Json {
+    let mail: Json = .Null
+    let r: Json = .Null
+    for j in l {
+        if j.num("id", 0.0) == 2.0 { r = j.of("result") }
+        if j.num("id", 0.0) == 3.0 { mail = j.of("result").of("account").of("email") }
+    }
+    let p = r.of("rateLimitsByLimitId").of("codex")
+    if p is .Map(_) {} else { p = r.of("rateLimits") }
+    let out: Vec<Json> = []
+    for k in ["primary", "secondary"] {
+        let w = p.of(k)
+        let used = half(w.of("usedPercent")) ?? continue
+        let m = w.num("windowDurationMins", 0.0)
+        let label = if m <= 0.0 { "Limit" } else if m == 300.0 { "Session" } else if m == 10080.0 { "Weekly" } else if m == 43200.0 { "Monthly" } else if m < 60.0 { "${m.to_i64()}-minute" } else { "${(m / 60.0).to_i64()}-hour" }
+        out.push(window_json(label, used, moment_of(w.of("resetsAt")), if m > 0.0 { jn(m) } else { .Null }))
+    }
+    limits_json(if out.len() > 0 { p.of("planType") } else { .Null }, mail, out)
+}
+/// What the agents said of the user's plans.
+pub fn limits_of(t: str) -> Json {
+    let o = Obj.new()
+    for p in std.text.split(t, "\x01") {
+        let l = std.text.split(p, "\n")
+        let v: Vec<Json> = []
+        for i in 1..l.len() { if l[i].starts_with("{") { v.push(Json.parse(l[i])) } }
+        let x = if l[0] == "claude" { claude_limits(v) } else if l[0] == "codex" { codex_limits(v) } else { Json.Null }
+        if x is .Map(_) { o.set(l[0], x) }
+    }
+    .Map(o)
+}
+pub fn found_in(t: str) -> Obj {
+    let o = Obj.new()
+    for l in std.text.split(t, "\n") {
+        let c = std.text.split(l, "\t")
+        if c.len() < 3 { continue }
+        let m = Obj.new()
+        m.set("path", js(c[1]))
+        if c[2] != "" { m.set("version", js(c[2])) }
+        o.set(c[0], .Map(m))
+    }
+    o
+}
+pub fn App.maker_told(mut a: App, what: str, about: str, t: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    match what {
+        "prov" => {
+            let found = found_in(t)
+            for m in makers(a.sets.prov.config) { if m.source != "" {
+                let c = a.sets.prov.config.of(m.id)
+                found.set(m.id, if m.source == "local" {
+                    let o = found.get(m.id).obj()
+                    o.set("state", js(if c.text("bin") == "" { "unconfigured" } else if o.str("path") is .Some(_) { "ready" } else { "missing_runner" }))
+                    o.set("runner", js(c.text("bin")))
+                    .Map(o)
+                } else { a.look_up(m, c, found) })
+            } }
+            a.sets.prov.agents = .Map(found)
+            a.sets.prov.at = a.now
+            a.sets.prov.busy = false
+            let first = !a.sets.prov.known
+            a.sets.prov.known = true
+            let there = false
+            for g in makers(a.sets.prov.config) { if g.id == a.sets.prov.sel { there = true } }
+            if !there { a.sets.prov.sel = a.sets.makers_listed()[0].id.clone() }
+            if !there || first { a.sets.maker_form() }
+            if a.sets.prov.usage_busy { a.limits_look(a.sets.prov.agents) }
+        }
+        "prov-usage" => {
+            a.sets.prov.usage = limits_of(t)
+            a.sets.prov.usage_busy = false
+            a.limits_came(a.sets.prov.usage)
+        }
+        "prov-login" => {
+            a.sets.prov.login = false
+            let l = std.text.split(t, "\n")
+            if l[0].trim() == "" { a.sets.prov.error = "${about} has no sign-in command that its help names." } else {
+                let c = ""
+                for i in 1..l.len() { if l[i] != "" { c.push("${in_shell(l[i])} ") } }
+                a.sheet = .None
+                a.chores.push(("${about} sign-in\x01${c}${l[0].trim()}\r", "run-tab"))
+            }
+        }
+        "acp" => a.registry_read(),
+        "acp-ready" => {
+            let e = t.trim().clone()
+            a.maker_prepared(about, if e == "ok" { "" } else if e == "" { "The download did not finish." } else { e })
+        }
+        _ => {}
+    }
+}
+
+// ── The registry ──
+fn listing(v: Json) -> Option<Listing> {
+    let id = v.text("id")
+    if id == "" || id.len() > 128 { return .None }
+    for c in std.text.chars(id) { let u: u32 = c; if u > 127 || !wordy(u, "_.-") || (u >= 65 && u <= 90) { return .None } }
+    let (name, version) = (v.text("name").trim().clone(), v.text("version").trim().clone())
+    if name == "" || version == "" || std.text.contains(version, "/") || version.starts_with(".") { return .None }
+    let d = v.of("distribution")
+    let kinds: Vec<str> = []
+    let b = d.of("binary").of(OUR_TARGET)
+    if d.of("binary").obj().keys.len() > 0 { kinds.push("binary") }
+    let package = ""
+    for k in ["npx", "uvx"] { if d.of(k).text("package") != "" && !d.of(k).text("package").starts_with("-") {
+        kinds.push(k.clone())
+        if package == "" { package = d.of(k).text("package") }
+    } }
+    let who = ""
+    for x in v.of("authors").items() { who.push("${x.words()} ") }
+    .Some(Listing { id, name, version, says: v.text("description"), authors: who, kinds, package, cmd: b.text("cmd"), archive: if b.text("archive").starts_with("https://") { b.text("archive") } else { "" }, sha: std.text.ascii_lower_str(b.text("sha256")) })
+}
+const OUR_TARGET: str = "linux-x86_64"
+fn registry(home: str) -> Vec<Listing> needs { std.sys.Fs } {
+    let out: Vec<Listing> = []
+    let t = std.sys.Fs.read_text("${home}/acp-registry/registry.json") catch { _ => return out }
+    for x in Json.parse(t).of("agents").items() { if listing(x) is .Some(l) { out.push(l) } }
+    out
+}
+fn safe_path(c: str) -> str {
+    let n = std.text.replace(c.trim(), "\\", "/")
+    if n.starts_with("./") { n = n[2..n.len()].clone() }
+    if n == "" || n.starts_with("/") { return "" }
+    for s in std.text.split(n, "/") { if s == "." || s == ".." || s == "" { return "" } }
+    n
+}
+fn tool_dir(home: str, l: Listing) -> str { "${home}/tools/${l.id}/${std.text.replace(l.version, "+", "%2B")}/${OUR_TARGET}" }
+/// How this agent of the registry is run here, as far as the kept index says.
+fn App.look_up(a: App, m: Maker, c: Json, found: Obj) -> Json needs { std.sys.Fs } {
+    let o = Obj.new()
+    o.set("state", js("unknown"))
+    let l = registry(a.home)
+    if l.len() == 0 { return .Map(o) }
+    o.set("state", js("not_found"))
+    for x in l { if x.id == m.agent {
+        o.set("version", js(x.version))
+        let want = if c.text("distribution") == "" { "auto" } else { c.text("distribution") }
+        let kind = ""
+        for k in x.kinds { if kind == "" && (want == "auto" || want == k) && (k != "binary" || x.archive != "") { kind = k.clone() } }
+        if kind == "" {
+            o.set("state", js("unsupported"))
+            break
+        }
+        o.set("distribution", js(kind))
+        if kind == "binary" {
+            let cmd = safe_path(x.cmd)
+            let p = "${tool_dir(a.home, x)}/${cmd}"
+            let good = cmd != "" && (std.sys.Fs.exists(p) ?? false)
+            o.set("state", js(if good { "ready" } else { "unprepared" }))
+            if good { o.set("path", js(p)) }
+        } else {
+            let p = found.get(kind).text("path")
+            o.set("runner", js(kind))
+            o.set("state", js(if p == "" { "missing_runner" } else { "ready" }))
+            if p != "" { o.set("path", js(p)) }
+        }
+        break
+    } }
+    .Map(o)
+}
+fn App.registry_ask(mut a: App) needs { std.sys.Process } { a.errand("acp", "", "f=$$1/acp-registry/registry.json; [ -n \"$$(find \"$$f\" -mmin -5 2>/dev/null)\" ] && exit; mkdir -p \"$$1/acp-registry\"; curl -sSf -m 30 --max-filesize 1048576 -o \"$$f.new\" \"$$2\" && mv \"$$f.new\" \"$$f\"", [a.home.clone(), REGISTRY]) }
+fn App.registry_read(mut a: App) needs { std.sys.Fs } {
+    let .Some(d0) = std.mem.replace(mut a.sets.prov.add, .None) else { return }
+    let d = d0
+    d.list = registry(a.home)
+    d.known = true
+    d.busy = false
+    d.error = if d.list.len() == 0 { "Could not read the ACP Registry: Could not fetch the ACP Registry index from ${REGISTRY}." } else { "" }
+    d.sel = .None
+    d.top = 0
+    d.moved = true
+    a.sets.prov.add = .Some(move d)
+}
+/// Downloaded, compared with its sum, looked through for paths that lead out, and only then put in its place.
+const FETCH_AGENT: str = "set -e; n=$$1; u=$$2; sum=$$3; to=$$4; cmd=$$5; mkdir -p \"$$(dirname \"$$to\")\"; d=$$(mktemp -d \"$$(dirname \"$$to\")/.staging-XXXXXX\"); trap 'rm -rf \"$$d\"' EXIT; curl -sSfL --proto '=https' --proto-redir '=https' -m 1200 --max-filesize 1073741824 -o \"$$d/.archive\" \"$$u\" || { echo \"Could not download $$n.\"; exit; }; if [ -n \"$$sum\" ]; then [ \"$$(sha256sum \"$$d/.archive\" | cut -d' ' -f1)\" = \"$$sum\" ] || { echo \"Downloaded $$n failed its SHA-256 check.\"; exit; }; fi; case $$(printf %s \"$$u\" | tr A-Z a-z) in *.zip) unzip -Z1 \"$$d/.archive\" >\"$$d/.list\" || { echo 'Could not inspect the downloaded archive.'; exit; }; x=zip;; *.tar.gz|*.tgz|*.tar.bz2) tar -tf \"$$d/.archive\" >\"$$d/.list\" || { echo 'Could not inspect the downloaded archive.'; exit; }; x=tar;; *) x=;; esac; if [ -n \"$$x\" ]; then if grep -qE '^/|(^|/)\\.\\.(/|$$)' \"$$d/.list\"; then echo \"Downloaded $$n archive contains unsafe paths.\"; exit; fi; if [ $$x = zip ]; then unzip -qo \"$$d/.archive\" -d \"$$d\"; else tar -xf \"$$d/.archive\" -C \"$$d\"; fi || { echo \"Could not unpack $$n.\"; exit; }; rm -f \"$$d/.archive\" \"$$d/.list\"; else mkdir -p \"$$(dirname \"$$d/$$cmd\")\"; mv \"$$d/.archive\" \"$$d/$$cmd\"; fi; [ -f \"$$d/$$cmd\" ] || { echo \"Downloaded $$n archive did not contain $$cmd.\"; exit; }; chmod 755 \"$$d/$$cmd\"; rm -rf \"$$to\"; mv \"$$d\" \"$$to\"; echo ok"
+fn App.maker_prepare(mut a: App, id: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    a.sets.prov.preparing = id.clone()
+    let c = a.sets.prov.config.of(id)
+    for x in registry(a.home) { if x.id == c.text("agentId") {
+        let want = c.text("distribution")
+        let cmd = safe_path(x.cmd)
+        if x.archive != "" && cmd != "" && (want == "" || want == "auto" || want == "binary") && !(std.sys.Fs.exists("${tool_dir(a.home, x)}/${cmd}") ?? false) {
+            a.errand("acp-ready", id, FETCH_AGENT, [x.name.clone(), x.archive.clone(), x.sha.clone(), tool_dir(a.home, x), cmd])
+            return
+        }
+        if x.archive == "" && x.kinds.len() == 1 && x.kinds[0] == "binary" {
+            a.maker_prepared(id, "has no distribution for this platform.")
+            return
+        }
+        a.maker_prepared(id, "")
+        return
+    } }
+    a.maker_prepared(id, "is no longer in the ACP Registry.")
+}
+fn App.maker_prepared(mut a: App, id: str, e: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    a.sets.prov.preparing = ""
+    let name = a.sets.prov.config.of(id).text("name")
+    if a.sets.prov.add is .Some(_) {
+        if e.starts_with("has no") || e.starts_with("is no") {
+            let m = a.sets.prov.config.obj()
+            m.drop(id)
+            a.sets.prov.config = .Map(m)
+            a.keep_makers(false)
+            a.sets.add_error("${name} ${e}")
+            return
+        }
+        a.sets.prov.sel = id.clone()
+        a.sets.maker_form()
+        if e == "" { a.sets.add_shut() } else { a.sets.add_error("${name}: ${e}") }
+    } else if e != "" { a.sets.prov.error = e.clone() }
+    let was = a.sets.prov.error.clone()
+    a.keep_makers(true)
+    if was != "" { a.sets.prov.error = was }
+}
+fn Sets.add_error(mut s: Sets, e: str) {
+    let .Some(d0) = std.mem.replace(mut s.prov.add, .None) else { return }
+    let d = d0
+    d.error = e.clone()
+    s.prov.add = .Some(move d)
+}
+
+// ── The fields ──
+fn Sets.maker_found(s: Sets, g: Maker) -> Json { s.prov.agents.of(g.bin) }
+/// Unset: on when it is installed.
+fn Sets.maker_on(s: Sets, g: Maker) -> bool { if s.prov.config.of(g.id).of("enabled") is .Bool(b) { b } else { s.maker_found(g).text("path") != "" } }
+fn Sets.makers_listed(s: Sets) -> Vec<Maker> {
+    let out: Vec<Maker> = []
+    let rest: Vec<Maker> = []
+    for g in makers(s.prov.config) { if s.maker_found(g).text("path") != "" { out.push(g.clone()) } else { rest.push(g.clone()) } }
+    for g in rest { out.push(g.clone()) }
+    out
+}
+fn Sets.maker_state(s: Sets, g: Maker, t: Theme) -> (str, u32, str) {
+    let f = s.maker_found(g)
+    let off: (str, u32, str) = ("minus-circle", t.dim, "Disabled")
+    let st = f.text("state")
+    if g.source != "" && st != "" && st != "ready" {
+        if !s.maker_on(g) { return off }
+        return ("warning-circle", t.error, match st { "unprepared" => "Not prepared", "missing_runner" => "No ${if f.text("runner") == "" { "runner" } else { f.text("runner") }} found", "unsupported" => "Unsupported on this platform", "not_found" => "Not in the ACP Registry", "unavailable" => "Registry unavailable", "unknown" => "Not installed", _ => st })
+    }
+    if f.text("path") == "" { return ("warning-circle", t.error, if s.prov.config.of(g.id).text("bin") != "" { "Binary not found" } else { "Not installed" }) }
+    if !s.maker_on(g) { off } else { ("check-circle", success(t), "Ready") }
+}
+/// The chosen agent's settings into the fields.
+fn Sets.maker_form(mut s: Sets) {
+    let c = s.prov.config.of(s.prov.sel)
+    s.fields.retain({ f => !f.0.starts_with("p:") })
+    if s.on.starts_with("p:") { s.on = "find" }
+    s.fill("p:bin", c.text("bin"))
+    s.fill("p:dir", c.text("configDir"))
+    let args = c.of("args").items()
+    s.prov.args = args.len()
+    for i in 0..args.len() { s.fill("p:arg${i}", args[i].words()) }
+    s.prov.vars = []
+    let e = c.of("env").obj()
+    let hid = c.of("secret").items()
+    for i in 0..e.keys.len() {
+        s.fill("p:key${i}", e.keys[i])
+        s.fill("p:val${i}", e.values[i].words())
+        let h = false
+        for x in hid { if x.words() == e.keys[i] { h = true } }
+        s.prov.vars.push(h)
+    }
+}
+/// And back. They are written a moment later.
+fn App.maker_formed(mut a: App, bin: bool) {
+    if !a.sets.prov.known { return }
+    let id = a.sets.prov.sel.clone()
+    let c = a.sets.prov.config.of(id).obj()
+    c.set("bin", js(a.sets.field("p:bin").trim()))
+    if id == "claude" || id == "codex" { c.set("configDir", js(a.sets.field("p:dir").trim())) }
+    let args: Vec<Json> = []
+    for i in 0..a.sets.prov.args { args.push(js(a.sets.field("p:arg${i}"))) }
+    c.set("args", .List(args))
+    let e = Obj.new()
+    let hid: Vec<Json> = []
+    for i in 0..a.sets.prov.vars.len() {
+        let k = a.sets.field("p:key${i}").trim().clone()
+        if k == "" { continue }
+        e.set(k, js(a.sets.field("p:val${i}")))
+        if a.sets.prov.vars[i] { hid.push(js(k)) }
+    }
+    c.set("env", .Map(e))
+    c.set("secret", .List(hid))
+    a.sets.prov.put_in(id, .Map(c))
+    a.sets.prov.due = a.now + 600
+    if bin { a.sets.prov.due_look = true }
+}
+fn Prov.put_in(mut p: Prov, id: str, move v: Json) {
+    let m = p.config.obj()
+    m.set(id, v)
+    p.config = .Map(m)
+}
+pub fn App.maker_typed(mut a: App, id: str) {
+    if id.starts_with("p:") { a.maker_formed(id == "p:bin") } else if id == "acp" || id == "lcmd" { if a.sets.prov.add is .Some(_) {
+        let .Some(d0) = std.mem.replace(mut a.sets.prov.add, .None) else { return }
+        let d = d0
+        if id == "lcmd" { d.local = "" } else {
+            d.sel = .None
+            d.top = 0
+            d.moved = true
+        }
+        a.sets.prov.add = .Some(move d)
+    } }
+}
+/// What was typed is kept once its time has come.
+pub fn App.makers_tick(mut a: App) { if a.sets.prov.due != 0 && a.now >= a.sets.prov.due {
+    let look = a.sets.prov.due_look
+    a.sets.prov.due = 0
+    a.chores.push((if look { "look" } else { "" }, "set:prov-keep"))
+} }
+fn Sets.add_shut(mut s: Sets) {
+    s.prov.add = .None
+    for f in ["acp", "lcmd", "largs", "lname"] { s.unfield(f) }
+    s.on = "find"
+}
+/// A word of a command, in quotes when it needs them.
+fn in_shell(t: str) -> str {
+    for c in std.text.chars(t) { let u: u32 = c; if u < 128 && !wordy(u, "/_.@+-") { return quoted(t) } }
+    t.clone()
+}
+fn slug(t: str) -> str {
+    let out = ""
+    for c in std.text.chars(std.text.ascii_lower_str(t)) {
+        let u: u32 = c
+        if u < 128 && wordy(u, "") { out.push_scalar(c) } else if out != "" && !out.ends_with("-") { out.push("-") }
+    }
+    while out.ends_with("-") { out = out[0..out.len() - 1].clone() }
+    out
+}
+pub fn App.maker_chore(mut a: App, what: str, v: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    a.all = true
+    match what {
+        "prov-open" => {
+            a.sets.prov.config = maker_config(a.home)
+            if a.sets.prov.sel == "" {
+                a.sets.prov.sel = a.sets.makers_listed()[0].id.clone()
+                a.sets.maker_form()
+            }
+            a.makers_open()
+        }
+        "prov-look" => a.makers_open(),
+        "prov-keep" => a.keep_makers(v == "look"),
+        "prov-on" => for g in makers(a.sets.prov.config) { if g.id == v && a.sets.prov.known {
+            a.maker_switch(v, !a.sets.maker_on(g))
+        } },
+        "prov" => {
+            if a.sets.prov.due != 0 { a.keep_makers(false) }
+            a.sets.prov.sel = v.clone()
+            a.sets.maker_form()
+        }
+        "prov-ready" => a.maker_prepare(v),
+        "prov-dist" => {
+            let id = a.sets.prov.sel.clone()
+            let c = a.sets.prov.config.of(id).obj()
+            c.set("distribution", js(v))
+            a.sets.prov.put_in(id, .Map(c))
+            a.keep_makers(true)
+        }
+        "prov-new" => {
+            a.sets.add_shut()
+            a.sets.prov.add = .Some(Adding { list: [], known: false, busy: true, error: "", local: "", sel: .None, top: 0, tall: 0, rows: [], moved: true })
+            a.sets.on = "acp"
+            a.registry_ask()
+        }
+        "add" => a.maker_add(),
+        "prov-sign" => for g in makers(a.sets.prov.config) { if g.id == v {
+            a.sets.prov.login = true
+            let args: Vec<str> = [a.sets.maker_found(g).text("path")]
+            let by = a.sets.maker_found(g).text("runner")
+            if by == "npx" && g.source != "local" { args.push("-y") }
+            if g.source != "local" && by != "" { for x in registry(a.home) { if x.id == g.agent { args.push(x.package.clone()) } } }
+            a.errand("prov-login", g.name, FIND_SIGN_IN, args)
+        } },
+        _ => {}
+    }
+}
+fn App.maker_switch(mut a: App, id: str, on: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let c = a.sets.prov.config.of(id).obj()
+    c.set("enabled", .Bool(on))
+    a.sets.prov.put_in(id, .Map(c))
+    a.keep_makers(false)
+}
+fn App.maker_add(mut a: App) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let (sel, list) = if a.sets.prov.add is .Some(d) { (if d.sel is .Some(l) { l.clone() } else { return }, d.rows.len()) } else { return }
+    match sel {
+        .Ours(i) => {
+            a.maker_switch(i, true)
+            a.sets.prov.sel = i.clone()
+            a.sets.maker_form()
+        }
+        .Listed(i) => {
+            if !a.sets.prov.known || a.sets.prov.preparing != "" { return }
+            for g in makers(a.sets.prov.config) { if g.id == i { return } }
+            let o = Obj.new()
+            o.set("enabled", .Bool(true))
+            o.set("source", js("acp-registry"))
+            o.set("agentId", js(i))
+            o.set("name", js(a.sets.line_name(.Listed(i.clone())).0))
+            o.set("distribution", js("auto"))
+            a.sets.prov.put_in(i, .Map(o))
+            a.keep_makers(false)
+            a.sets.add_error("")
+            a.maker_prepare(i)
+        }
+        .Local => {
+            let cmd = a.sets.field("lcmd").trim().clone()
+            if cmd == "" {
+                let .Some(d0) = std.mem.replace(mut a.sets.prov.add, .None) else { return }
+                let d = d0
+                d.local = "Enter the command path or name."
+                a.sets.prov.add = .Some(move d)
+                a.sets.on = "lcmd"
+                return
+            }
+            let parts = std.text.split(cmd, "/")
+            let base = parts[parts.len() - 1].clone()
+            let name = a.sets.field("lname").trim().clone()
+            if name == "" { name = base.clone() }
+            let free = if slug(name) != "" { slug(name) } else if slug(base) != "" { slug(base) } else { "local-acp" }
+            let id = free.clone()
+            let n: u64 = 1
+            while is_ours(id) || !(a.sets.prov.config.of(id) is .Null) {
+                n += 1
+                id = "${free}-${n}"
+            }
+            let args: Vec<Json> = []
+            for w in in_words(a.sets.field("largs")) { args.push(js(w)) }
+            let o = Obj.new()
+            o.set("enabled", .Bool(true))
+            o.set("source", js("local"))
+            o.set("name", js(name))
+            o.set("bin", js(cmd))
+            o.set("args", .List(args))
+            a.sets.prov.put_in(id, .Map(o))
+            a.sets.add_shut()
+            a.sets.prov.sel = id
+            a.sets.maker_form()
+            a.keep_makers(true)
+        }
+    }
+}
+/// What needs no files. False: it does.
+pub fn App.maker_do(mut a: App, what: str, v: str) -> bool {
+    match what {
+        "prov-mail" => if a.sets.prov.seen.contains(v) { a.sets.prov.seen.retain({ x => x != v }) } else { a.sets.prov.seen.push(v.clone()) },
+        "add-shut" => a.sets.add_shut(),
+        "add-row" => {
+            let l: Offer = if v == "" { .Local } else if is_ours(v) && !in_registry(v) { .Ours(v.clone()) } else { .Listed(v.clone()) }
+            a.sets.on = if l is .Local { "lcmd" } else { "acp" }
+            let .Some(d0) = std.mem.replace(mut a.sets.prov.add, .None) else { return true }
+            let d = d0
+            d.sel = .Some(l)
+            a.sets.prov.add = .Some(move d)
+        }
+        "arg-add" => {
+            let n = "p:arg${a.sets.prov.args}"
+            a.sets.prov.args += 1
+            a.sets.fill(n, "")
+            a.sets.on = n
+        }
+        "env-add" => {
+            let i = a.sets.prov.vars.len()
+            a.sets.prov.vars.push(false)
+            a.sets.fill("p:key${i}", "")
+            a.sets.fill("p:val${i}", "")
+            a.sets.on = "p:key${i}"
+        }
+        "arg-del" => {
+            let i = std.num.parse_u64(v) catch { _ => 0 }
+            for j in i + 1..a.sets.prov.args { a.sets.fill("p:arg${j - 1}", a.sets.field("p:arg${j}")) }
+            if a.sets.prov.args > 0 { a.sets.prov.args -= 1 }
+            a.sets.on = "find"
+            a.maker_formed(false)
+        }
+        "env-del" => {
+            let i = std.num.parse_u64(v) catch { _ => 0 }
+            for j in i + 1..a.sets.prov.vars.len() { for f in ["key", "val"] { a.sets.fill("p:${f}${j - 1}", a.sets.field("p:${f}${j}")) } }
+            if i < a.sets.prov.vars.len() { let _ = a.sets.prov.vars.remove(i) catch { _ => false } }
+            a.sets.on = "find"
+            a.maker_formed(false)
+        }
+        "env-lock" => {
+            let i = std.num.parse_u64(v) catch { _ => 0 }
+            if i < a.sets.prov.vars.len() { a.sets.prov.vars[i] = !a.sets.prov.vars[i] }
+            a.maker_formed(false)
+        }
+        "prov-login" => for g in makers(a.sets.prov.config) { if g.id == v {
+            if g.source != "" {
+                if !a.sets.prov.login { a.chores.push((v.clone(), "set:prov-sign")) }
+                return true
+            }
+            let bin = if a.sets.maker_found(g).text("path") == "" { g.bin.clone() } else { a.sets.maker_found(g).text("path") }
+            let more = sign_in_of(v) ?? ""
+            a.sheet = .None
+            a.chores.push(("${g.name} sign-in\x01${in_shell(bin)}${if more == "" { "" } else { " ${more}" }}\r", "run-tab"))
+        } },
+        _ => return false,
+    }
+    true
+}
+/// Keys of the window for a new one. False: it isn't there.
+pub fn App.maker_key(mut a: App, k: Press) -> bool {
+    if a.sets.prov.add is .None {
+        if k.key is .Enter && a.sets.on.starts_with("p:arg") { return a.maker_do("arg-add", "") }
+        return false
+    }
+    match k.key {
+        .Escape => a.sets.add_shut(),
+        .Enter => a.chores.push(("", "set:add")),
+        .Up | .Down => {
+            if a.sets.on != "acp" { return true }
+            let .Some(d0) = std.mem.replace(mut a.sets.prov.add, .None) else { return true }
+            let d = d0
+            let n = d.rows.len()
+            if n > 0 {
+                let at: u64 = if k.key is .Up { n - 1 } else { 0 }
+                for i in 0..n { if d.sel == .Some(d.rows[i].clone()) { at = (i + if k.key is .Up { n - 1 } else { 1 }) % n } }
+                d.sel = .Some(d.rows[at].clone())
+                d.moved = true
+            }
+            a.sets.prov.add = .Some(move d)
+        }
+        _ => return false,
+    }
+    true
+}
+pub fn Sets.add_wheel(mut s: Sets, by: i32) -> bool {
+    let .Some(d0) = std.mem.replace(mut s.prov.add, .None) else { return false }
+    let d = d0
+    d.top = held(d.top + by, 0, d.tall)
+    s.prov.add = .Some(move d)
+    true
+}
+
+// ── The page ──
+fn Sets.maker_logo(mut s: Sets, mut cv: Canvas, p: Ink, bin: str, c: Option<u32>, x: i32, y: i32, n: i32, dim: f32, plain: bool) {
+    let ground = mix(p.t.bg, p.t.fg, 0.03)
+    if !s.logos.put(mut cv, if plain { "=${bin}" } else { bin }, x, y, n, if plain { p.t.fg } else { mix(c ?? p.t.fg, ground, dim) }) { cv.icon((x * 2 + n).to_f32() / 2.0, (y * 2 + n).to_f32() / 2.0, icon("robot"), n.to_f32(), p.t.muted, false) }
+}
+fn Sets.maker_toggle(mut s: Sets, mut cv: Canvas, p: Ink, x: i32, y: i32, g: Maker) {
+    p.l.switch(mut cv, x, y, if s.maker_on(g) { 1.0 } else { 0.0 }, 0.0, p.l.well())
+    let _ = s.can(cv, p, rect(x, y, p.z(30.0), p.z(18.0)).inset(-p.z(6.0)), .Do("prov-on", g.id.clone()))
+}
+fn little_width(mut cv: Canvas, p: Ink, l: str, glyph: str) -> i32 { cv.width(l, REGULAR, 12.0 * p.k) + p.z(if glyph == "" { 22.0 } else { 42.0 }) }
+fn Sets.little(mut s: Sets, mut cv: Canvas, p: Ink, x0: i32, y: i32, l: str, glyph: str, on: bool, move h: Hot) -> i32 {
+    let w = little_width(mut cv, p, l, glyph)
+    let r = rect(x0, y, w, p.z(30.0))
+    let hot = s.can(cv, p, r, h)
+    if hot || on { cv.round(r, 16.0 * p.k, p.t.hover, 1.0, 4.0) }
+    cv.frame(r, 16.0 * p.k, p.k, p.t.border)
+    let x = x0 + p.z(11.0)
+    if glyph != "" {
+        cv.icon(x.to_f32() + 7.0 * p.k, y.to_f32() + 15.0 * p.k, icon(glyph), 14.0 * p.k, p.t.muted, false)
+        x += p.z(20.0)
+    }
+    let _ = cv.text(x, y + p.z(19.3), l, REGULAR, 12.0 * p.k, p.t.fg)
+    w
+}
+fn flat(l: Vec<Word>) -> str {
+    let out = ""
+    for w in l { out.push(w.t) }
+    out.trim_end().clone()
+}
+/// A note under a setting, on as many lines as it takes. Returns its height.
+fn note(mut cv: Canvas, p: Ink, x: i32, y: i32, w: i32, t: str) -> i32 {
+    let l = wrap(mut cv, t, w, 11.5 * p.k)
+    for i in 0..l.len() { let _ = cv.text(x, y + p.z(12.8 + 17.25 * i.to_f32()), flat(l[i]), REGULAR, 11.5 * p.k, p.t.dim) }
+    p.z(17.25 * l.len().to_f32())
+}
+fn rule(mut cv: Canvas, p: Ink, x: i32, y: i32, w: i32) { cv.fill(rect(x, y, w, p.l.one()), p.t.line) }
+pub fn Sets.makers_page(mut s: Sets, a: App, mut cv: Canvas, p: Ink, x: i32, y: i32, w: i32) -> i32 {
+    let k = p.k
+    let t = p.t
+    let m = if a.now > s.prov.at { (a.now - s.prov.at) / 60000 } else { 0 }
+    let l = if s.prov.busy { "Refreshing providers" } else if s.prov.at == 0 { "" } else if m == 0 { "Checked just now" } else if m < 60 { "Checked ${m}m ago" } else { "Checked ${m / 60}h ago" }
+    let lw = cv.width(l, REGULAR, 12.0 * k)
+    let b = rect(x + w - lw - p.z(36.0), y, lw + p.z(36.0), p.z(28.0))
+    let hot = s.can(cv, p, b, .Do("prov-look", ""))
+    if hot { cv.round(b, 10.0 * k, t.hover, 1.0, 4.0) }
+    let c = if hot { t.fg } else { t.muted }
+    cv.icon(b.x.to_f32() + 15.0 * k, b.y.to_f32() + 14.0 * k, icon("arrows-clockwise"), 14.0 * k, c, false)
+    let _ = cv.text(b.x + p.z(28.0), b.y + p.z(18.2), l, REGULAR, 12.0 * k, c)
+    let end = y + p.z(40.0)
+    end += s.card_on(a, mut cv, p, Chunk { kind: "Makers", name: "", find: "", rows: [] }, x, end, w, mix(t.bg, t.fg, 0.025), mix(t.bg, t.fg, 0.085))
+    if s.prov.error != "" {
+        cv.fit(x, end + p.z(20.0), w, s.prov.error, REGULAR, 12.0 * k, t.error)
+        end += p.z(26.0)
+    }
+    end - y
+}
+pub fn Sets.makers_card(mut s: Sets, a: App, mut cv: Canvas, p: Ink, x: i32, y: i32, w: i32) -> i32 {
+    let k = p.k
+    let t = p.t
+    let one = p.l.one()
+    let wide = w >= p.z(640.0)
+    let lw = if wide { p.z(240.0) } else { w }
+    let at = y
+    let n: u64 = 0
+    for g in s.makers_listed() {
+        if !s.maker_on(g) && g.id != s.prov.sel { continue }
+        n += 1
+        let end = y + p.z(59.75 * n.to_f32())
+        let r = rect(x, at, lw, end - at)
+        at = end
+        let (sel, on) = (g.id == s.prov.sel, s.maker_on(g))
+        let st = s.maker_state(g, t)
+        let hot = s.can(cv, p, r, .Do("prov", g.id.clone()))
+        if sel || hot { cv.shade(r, t.fg, if hot && !sel { 0.09 } else { 0.06 }) }
+        cv.fill(rect(r.x, r.y + r.h - one, r.w, one), t.line)
+        let f = s.maker_found(g)
+        let dim: f32 = if sel || hot || (on && f.text("path") != "") { 0.0 } else { 0.4 }
+        let ground = mix(t.bg, t.fg, 0.03)
+        s.maker_logo(mut cv, p, g.bin, g.color, r.x + p.z(14.0), r.y + p.z(21.4), p.z(16.0), dim, false)
+        let room = lw - p.z(100.0)
+        let nw = lo(cv.width(g.name, MEDIUM, 13.0 * k), room)
+        cv.fit(r.x + p.z(40.0), r.y + p.z(24.6), nw + 1, g.name, MEDIUM, 13.0 * k, mix(t.fg, ground, dim))
+        cv.mono(r.x + p.z(46.0) + nw, r.y + p.z(24.6), lo(room - nw - p.z(6.0), p.z(90.0)), f.text("version"), 11.0 * k, mix(t.dim, ground, dim))
+        cv.icon(r.x.to_f32() + 45.7 * k, r.y.to_f32() + 40.2 * k, icon(st.0), 11.5 * k, mix(st.1, ground, dim), false)
+        let _ = cv.text(r.x + p.z(56.5), r.y + p.z(44.2), st.2, REGULAR, 11.5 * k, mix(t.muted, ground, dim))
+        s.maker_toggle(mut cv, p, r.x + lw - p.z(46.0), r.y + p.z(20.4), g)
+    }
+    let r = rect(x + p.z(8.0), at + p.z(8.0), lw - p.z(17.0), p.z(32.0))
+    let hot = s.can(cv, p, r, .Do("prov-new", ""))
+    if hot { cv.round(r, 10.0 * k, t.hover, 1.0, 4.0) }
+    let c = if hot { t.fg } else { t.muted }
+    cv.icon(r.x.to_f32() + 17.0 * k, r.y.to_f32() + 16.0 * k, icon("plus"), 14.0 * k, c, false)
+    let _ = cv.text(r.x + p.z(32.0), r.y + p.z(20.6), "New provider", MEDIUM, 13.0 * k, c)
+    at += p.z(48.0)
+    if !wide {
+        cv.fill(rect(x, at, w, one), t.line)
+        return s.maker_editor(a, mut cv, p, x, at + one, w) - y
+    }
+    let e = s.maker_editor(a, mut cv, p, x + lw, y, w - lw) - y
+    let h = hi(hi(e, at - y), p.z(460.0))
+    cv.fill(rect(x + lw - one, y, one, h), t.line)
+    h
+}
+struct Entry { key: str, l: str, n: str, hint: str }
+/// A heading with a line above it.
+fn title_of_part(mut cv: Canvas, p: Ink, x: i32, y: i32, w: i32, l: str) -> i32 {
+    rule(mut cv, p, x, y + p.z(24.0), w)
+    let _ = cv.text(x, y + p.z(24.0) + p.z(31.0), l, SEMIBOLD, 13.0 * p.k, p.t.fg)
+    y + p.z(24.0) + p.z(40.5)
+}
+fn Sets.list_head(mut s: Sets, mut cv: Canvas, p: Ink, x: i32, y: i32, w: i32, l: str, n: str, more: str, act: str) -> i32 {
+    let bw = little_width(mut cv, p, more, "plus")
+    let _ = cv.text(x, y + p.z(32.6), l, MEDIUM, 13.0 * p.k, p.t.fg)
+    let nh = note(mut cv, p, x, y + p.z(41.5), w - bw - p.z(24.0), n)
+    let _ = s.little(mut cv, p, x + w - bw, y + p.z(14.0), more, "plus", false, .Do(act.clone(), ""))
+    y + p.z(41.5) + nh
+}
+fn Sets.maker_editor(mut s: Sets, a: App, mut cv: Canvas, p: Ink, x0: i32, y0: i32, w0: i32) -> i32 {
+    let g: Option<Maker> = .None
+    for m in makers(s.prov.config) { if m.id == s.prov.sel { g = .Some(m.clone()) } }
+    let .Some(g) = g else { return y0 }
+    let k = p.k
+    let t = p.t
+    let (x, w) = (x0 + p.z(20.0), w0 - p.z(40.0))
+    let v = s.maker_found(g)
+    let c = s.prov.config.of(g.id)
+    let on = s.maker_on(g)
+    s.maker_logo(mut cv, p, g.bin, g.color, x, y0 + p.z(18.5), p.z(16.0), 0.0, false)
+    cv.fit(x + p.z(24.0), y0 + p.z(31.6), w - p.z(70.0), g.name, SEMIBOLD, 14.0 * k, t.fg)
+    s.maker_toggle(mut cv, p, x + w - p.z(32.0), y0 + p.z(17.5), g)
+    let y = y0 + p.z(49.0)
+    let green = success(t)
+    let st = s.maker_state(g, t)
+    let vx = x + p.z(108.0)
+    rule(mut cv, p, x, y, w)
+    let _ = cv.text(x, y + p.z(22.6), "Status", MEDIUM, 12.0 * k, t.muted)
+    cv.icon(vx.to_f32() + 6.5 * k, y.to_f32() + 18.5 * k, icon(st.0), 13.0 * k, st.1, false)
+    let _ = cv.text(vx + p.z(19.0), y + p.z(23.0), st.2, REGULAR, 13.0 * k, t.fg)
+    y += p.z(36.0)
+    for q in [("Path", "path"), ("Version", "version")] {
+        let text = v.text(q.1)
+        if text == "" { continue }
+        if q.1 == "path" { text = a.veil.path(text) }
+        let most: u64 = std.num.max(((w - p.z(108.0)).to_f32() / (7.2 * k)).to_u64(), 8)
+        // A long one goes on under itself, broken at a slash or a dash.
+        let l: Vec<str> = []
+        while letters_in(text) > most {
+            let n: u64 = 0
+            let (end, cut) = (0u64, 0u64)
+            while n < most {
+                end = after(text, end)
+                n += 1
+                let b = text.byte(end - 1)
+                if b == '/' || b == '-' || b == ' ' { cut = end }
+            }
+            if cut == 0 { cut = end }
+            l.push(text[0..cut].clone())
+            text = text[cut..text.len()].clone()
+        }
+        l.push(text)
+        let many = l.len() > 1
+        let h: f32 = if many { 13.0 + 14.0 * l.len().to_f32() } else { 36.0 }
+        rule(mut cv, p, x, y, w)
+        let _ = cv.text(x, y + p.z(h / 2.0 + 4.6), q.0, MEDIUM, 12.0 * k, t.muted)
+        for i in 0..l.len() { cv.mono(vx, y + if many { p.z(17.6 + 14.0 * i.to_f32()) } else { p.z(22.6) }, w - p.z(108.0), l[i], 12.0 * k, t.muted) }
+        y += p.z(h)
+    }
+    let u = s.prov.usage.of(g.id)
+    let mail = u.text("email")
+    let known = mail != "" || u.of("windows").items().len() > 0
+    let plan = if known { cap(u.text("plan").trim()) } else { "" }
+    let can = v.text("path") != "" && on && (sign_in_of(g.id) is .Some(_) || g.source != "")
+    let checking = s.prov.usage_busy && v.text("path") != "" && on && (g.id == "claude" || g.id == "codex")
+    if known || checking || can {
+        rule(mut cv, p, x, y, w)
+        let h: f32 = if known || checking { 36.0 } else { 43.0 }
+        let _ = cv.text(x, y + p.z(h / 2.0 + 4.6), "Account", MEDIUM, 12.0 * k, t.muted)
+        if known {
+            let e = vx
+            if mail != "" {
+                let hide = a.val("streamer.enabled").truth() && a.val("streamer.emails").truth()
+                let mw = (letters_in(mail).to_f32() * 7.2 * k).to_i32()
+                let b = rect(vx - p.z(6.0), y + p.z(7.0), mw + p.z(12.0), p.z(22.0))
+                if hide { if s.can(cv, p, b, .Do("prov-mail", g.id.clone())) { cv.round(b, 6.0 * k, t.hover, 1.0, 4.0) } }
+                if hide && !s.prov.seen.contains(g.id) { cv.hush(rect(vx, y + p.z(11.0), mw, p.z(14.0)), 12.0 * k, t.muted, true, true, vx) } else { cv.mono(vx, y + p.z(22.6), mw + 4, mail, 12.0 * k, t.muted) }
+                e += mw + p.z(12.0)
+            } else {
+                cv.icon(vx.to_f32() + 6.5 * k, y.to_f32() + 18.5 * k, icon("check-circle"), 13.0 * k, green, false)
+                e += p.z(19.0) + cv.text(vx + p.z(19.0), y + p.z(23.0), "Signed in", REGULAR, 13.0 * k, t.fg) + p.z(8.0)
+            }
+            if plan != "" {
+                let pw = cv.width(plan, MEDIUM, 11.0 * k)
+                cv.round(rect(e, y + p.z(9.0), pw + p.z(12.0), p.z(18.0)), 6.0 * k, t.hover, 1.0, 4.0)
+                let _ = cv.text(e + p.z(6.0), y + p.z(21.8), plan, MEDIUM, 11.0 * k, t.muted)
+            }
+        } else if checking {
+            cv.icon(vx.to_f32() + 6.5 * k, y.to_f32() + 18.5 * k, icon("circle-notch"), 13.0 * k, t.dim, false)
+            let _ = cv.text(vx + p.z(19.0), y + p.z(23.0), "Checking…", REGULAR, 13.0 * k, t.dim)
+        } else { let _ = s.little(mut cv, p, vx, y + p.z(7.0), if s.prov.login { "Checking…" } else { "Sign in" }, if s.prov.login { "circle-notch" } else { "sign-in" }, false, .Do("prov-login", g.id.clone())) }
+        y += p.z(h)
+    }
+    // What it is started with.
+    y = title_of_part(mut cv, p, x, y, w, "Runtime")
+    let side = w > p.z(520.0)
+    let first = true
+    if g.source == "acp-registry" {
+        let busy = s.prov.preparing == g.id
+        let l = if busy { "Preparing…" } else { "Prepare" }
+        let bw = little_width(mut cv, p, l, "download-simple")
+        let info = if v.text("version") == "" { "" } else { "v${v.text("version")}" }
+        for q in ["distribution", "state"] { if v.text(q) != "" { info = if info == "" { v.text(q) } else { "${info} · ${v.text(q)}" } } }
+        let _ = cv.text(x, y + p.z(28.0), "ACP Registry", MEDIUM, 13.0 * k, t.fg)
+        let n = note(mut cv, p, x, y + p.z(38.0), w - bw - p.z(24.0), if info == "" { "Registry agent" } else { info })
+        let _ = s.little(mut cv, p, x + w - bw, y + p.z(14.0), l, if busy { "circle-notch" } else { "download-simple" }, false, .Do(if busy { "prov-none" } else { "prov-ready" }, g.id.clone()))
+        y += p.z(52.0) + n
+        rule(mut cv, p, x, y, w)
+        let _ = cv.text(x, y + p.z(28.0), "Distribution", MEDIUM, 13.0 * k, t.fg)
+        let n = note(mut cv, p, x, y + p.z(38.0), w, "How the agent is installed and run.")
+        let bx = x
+        let by = y + p.z(44.0) + n
+        let now = if c.text("distribution") == "" { "auto" } else { c.text("distribution") }
+        for d in [("auto", "Auto"), ("binary", "Binary"), ("npx", "Npx"), ("uvx", "Uvx")] { bx += s.little(mut cv, p, bx, by, d.1, "", now == d.0, .Do("prov-dist", d.0.clone())) + p.z(6.0) }
+        y = by + p.z(44.0)
+        first = false
+    }
+    let l: Vec<Entry> = [if g.source == "local" { Entry { key: "p:bin", l: "Command", n: "The ACP command to run: a path or a name on PATH. The launch arguments below are passed literally, with no shell expansion.", hint: "" } } else if g.source == "" { Entry { key: "p:bin", l: "Binary path", n: "A command name or full path. Empty: found on PATH.", hint: g.bin.clone() } } else { Entry { key: "p:bin", l: "Executable override", n: "Leave empty to use the ACP Registry distribution.", hint: g.agent.clone() } }]
+    for f in OWN_FOLDERS { if f.0 == g.id { l.push(Entry { key: "p:dir", l: "${f.1} path", n: "Leave empty for the default. Agents you start in a terminal use it too.", hint: f.2.clone() }) } }
+    for e in l {
+        if !first { rule(mut cv, p, x, y, w) }
+        first = false
+        let iw = if side { held((w - p.z(24.0)) / 2, p.z(200.0), p.z(280.0)) } else { w }
+        let tw = if side { w - iw - p.z(24.0) } else { w }
+        let dy = if side { p.z(7.0) } else { 0 }
+        let _ = cv.text(x, y + dy + p.z(28.6), e.l, MEDIUM, 13.0 * k, t.fg)
+        let n = note(mut cv, p, x, y + dy + p.z(37.5), tw, e.n)
+        let iy = if side { y + p.z(14.0) } else { y + p.z(43.5) + n }
+        s.input_mono(mut cv, p, rect(x + w - iw, iy, iw, p.z(34.0)), e.key, e.hint, false)
+        y = hi(iy + p.z(34.0), y + dy + p.z(37.5) + n) + p.z(14.0)
+    }
+    // Lists: arguments, and variables of its environment.
+    rule(mut cv, p, x, y, w)
+    y = s.list_head(mut cv, p, x, y, w, "Launch arguments", "One literal argument per row, in launch order.", "Add argument", "arg-add")
+    if s.prov.args > 0 {
+        let n = s.prov.args.to_i32()
+        let b = rect(x, y + p.z(12.0), w, p.z(20.0) + n * p.z(34.0) + (n - 1) * p.z(6.0))
+        cv.round(b, 16.0 * k, mix(t.bg, t.fg, 0.045), 1.0, 4.0)
+        cv.frame(b, 16.0 * k, k, t.line)
+        for i in 0..n {
+            let iy = b.y + p.z(10.0) + i * p.z(40.0)
+            s.input_mono(mut cv, p, rect(b.x + p.z(10.0), iy, w - p.z(54.0), p.z(34.0)), "p:arg${i}", "--flag", false)
+            s.small(mut cv, p, rect(b.x + w - p.z(36.0), iy + p.z(3.0), p.z(28.0), p.z(28.0)), "x", true, .Do("arg-del", "${i}"))
+        }
+        y = b.y + b.h
+    }
+    y += p.z(14.0)
+    y = title_of_part(mut cv, p, x, y, w, "Environment")
+    y = s.list_head(mut cv, p, x, y, w, "Variables", "API keys, base URLs and other settings for this CLI.", "Add variable", "env-add")
+    if s.prov.vars.len() > 0 { y += p.z(4.0) }
+    for i in 0..s.prov.vars.len() {
+        let hid = s.prov.vars[i]
+        let name = s.field("p:key${i}").trim().clone()
+        let bad = name != "" && !env_word(name)
+        let e = if bad { p.z(23.3) } else { 0 }
+        let b = rect(x, y + p.z(8.0), w, p.z(96.0) + e)
+        cv.round(b, 16.0 * k, mix(t.bg, t.fg, 0.045), 1.0, 4.0)
+        cv.frame(b, 16.0 * k, k, t.line)
+        let n = w - p.z(54.0)
+        let q = rect(b.x + p.z(10.0), b.y + p.z(10.0), n, p.z(34.0))
+        s.input_mono(mut cv, p, q, "p:key${i}", "VARIABLE_NAME", false)
+        if bad {
+            cv.frame(q, 10.0 * k, k, t.error)
+            let _ = cv.text(b.x + p.z(10.0), b.y + p.z(62.0), "Use letters, digits and _, not starting with a digit", REGULAR, 11.5 * k, t.error)
+        }
+        s.small(mut cv, p, rect(b.x + w - p.z(36.0), b.y + p.z(13.0), p.z(28.0), p.z(28.0)), "x", true, .Do("env-del", "${i}"))
+        s.input_mono(mut cv, p, rect(b.x + p.z(10.0), b.y + p.z(52.0) + e, n, p.z(34.0)), "p:val${i}", "value", hid)
+        s.small(mut cv, p, rect(b.x + w - p.z(36.0), b.y + p.z(55.0) + e, p.z(28.0), p.z(28.0)), if hid { "lock-simple" } else { "lock-simple-open" }, false, .Do("env-lock", "${i}"))
+        y = b.y + b.h
+    }
+    y += p.z(8.0)
+    y += note(mut cv, p, x, y, w, "Sensitive values are hidden here. All values are saved as plain text in ~/.terminalvibe/providers.json.") + p.z(14.0)
+    rule(mut cv, p, x, y, w)
+    y += p.z(13.0)
+    y += note(mut cv, p, x, y, w, "Changes apply to chats started after you save.")
+    y + p.z(20.0)
+}
+
+// ── A new one ──
+fn rank(l: Listing, q: str) -> Option<u32> {
+    if q == "" { return .Some(100) }
+    let (id, name) = (std.text.ascii_lower_str(l.id), std.text.ascii_lower_str(l.name))
+    if id == q || name == q { return .Some(0) }
+    if id.starts_with(q) || name.starts_with(q) { return .Some(10) }
+    let heads = " ${std.text.replace(std.text.replace("${id} ${name}", "-", " "), ".", " ")}"
+    let who = std.text.ascii_lower_str(l.authors)
+    let whole_ = "${id} ${name} ${who} ${std.text.ascii_lower_str(l.says)}"
+    let (r1, r2, r3, r4) = (true, true, true, true)
+    for w in in_words(q) {
+        if !std.text.contains(heads, " ${w}") { r1 = false }
+        if !std.text.contains(id, w) && !std.text.contains(name, w) { r2 = false }
+        if !std.text.contains(who, w) { r3 = false }
+        if !std.text.contains(whole_, w) { r4 = false }
+    }
+    if r1 { .Some(20) } else if r2 { .Some(30) } else if r3 { .Some(40) } else if r4 { .Some(50) } else { .None }
+}
+fn Sets.add_rows(s: Sets, list: Vec<Listing>) -> Vec<Offer> {
+    let q = std.text.ascii_lower_str(s.field("acp").trim())
+    let out: Vec<Offer> = []
+    for g in s.makers_listed() { if !s.maker_on(g) && g.source == "" && !in_registry(g.id) && (q == "" || std.text.contains(std.text.ascii_lower_str(g.name), q) || std.text.contains(g.id, q)) { out.push(.Ours(g.id.clone())) } }
+    let l: Vec<(u32, str)> = []
+    for x in list { if rank(x, q) is .Some(r) { l.push((r, x.id.clone())) } }
+    l.sort()
+    for x in l { out.push(.Listed(x.1.clone())) }
+    out.push(.Local)
+    out
+}
+/// Name, id, and what its logo goes by.
+fn name_in(list: Vec<Listing>, l: Offer) -> (str, str, str) {
+    match l {
+        .Ours(i) => for o in MAKERS { if o.0 == i { return (o.1.clone(), i.clone(), o.2.clone()) } },
+        .Listed(i) => {
+            for x in list { if x.id == i { return (x.name.clone(), i.clone(), i.clone()) } }
+            return (i.clone(), i.clone(), i.clone())
+        }
+        .Local => {}
+    }
+    ("Local ACP command", "local", "")
+}
+fn Sets.line_name(s: Sets, l: Offer) -> (str, str, str) { if s.prov.add is .Some(d) { name_in(d.list, l) } else { name_in([], l) } }
+fn paras(mut cv: Canvas, p: Ink, x: i32, y: i32, w: i32, t: str, c: u32) -> i32 {
+    let at = y
+    for l in wrap(mut cv, t, w, 12.0 * p.k) {
+        let _ = cv.text(x, at + p.z(13.2), flat(l), REGULAR, 12.0 * p.k, c)
+        at += p.z(18.0)
+    }
+    at + p.z(10.0)
+}
+fn fact(mut cv: Canvas, p: Ink, x: i32, y: i32, w: i32, l: str, v0: str) -> i32 {
+    if v0 == "" { return y }
+    let _ = cv.text(x, y + p.z(19.0), l, REGULAR, 11.5 * p.k, p.t.dim)
+    let most = std.num.max(((w - p.z(90.0)).to_f32() / (7.2 * p.k)).to_u64(), 4)
+    let v = ""
+    for c in std.text.chars(v0) { if letters_in(v) < most { v.push_scalar(c) } }
+    let vw = (letters_in(v).to_f32() * 7.2 * p.k).to_i32()
+    cv.mono(x + w - vw, y + p.z(19.2), vw + 4, v, 12.0 * p.k, p.t.fg)
+    rule(mut cv, p, x, y + p.z(31.0) - p.l.one(), w)
+    y + p.z(31.0) + p.z(10.0)
+}
+pub fn Sets.add_paint(mut s: Sets, a: App, mut cv: Canvas, p: Ink) {
+    let .Some(d0) = std.mem.replace(mut s.prov.add, .None) else { return }
+    let d = d0
+    let k = p.k
+    let t = p.t
+    let one = p.l.one()
+    let rows = s.add_rows(d.list)
+    let known: Vec<str> = []
+    for g in makers(s.prov.config) { known.push(g.id.clone()) }
+    let good = false
+    if d.sel is .Some(l) { if rows.contains(l) { good = true } }
+    if !good {
+        d.sel = .None
+        for r in rows { if d.sel is .None { if r is .Listed(i) { if !known.contains(i) { d.sel = .Some(r.clone()) } } } }
+        if d.sel is .None { if !(rows[0] is .Local) || !d.busy { d.sel = .Some(rows[0].clone()) } }
+    }
+    let local = d.sel == .Some(.Local)
+    cv.shade(rect(0, 0, a.w, a.h), 0, 0.5)
+    let w = lo(p.z(720.0), a.w - p.z(32.0))
+    let h = lo(hi(p.z(if local { 580.0 } else { 480.0 }), lo(lo(p.z(640.0), a.h - p.z(96.0)), p.z(214.0) + p.z(34.0) * rows.len().to_i32())), a.h - p.z(32.0))
+    let r = rect((a.w - w) / 2, (a.h - h) / 2, w, h)
+    let _ = s.can(cv, p, rect(0, 0, a.w, a.h), .Do("add-shut", ""))
+    let _ = s.can(cv, p, r, .Do("prov-none", ""))
+    cv.round(r, 19.0 * k, t.bg, 1.0, 4.0)
+    let _ = cv.text(r.x + p.z(17.0), r.y + p.z(34.4), "New provider", SEMIBOLD, 15.0 * k, t.fg)
+    s.small(mut cv, p, rect(r.x + w - p.z(41.0), r.y + p.z(15.0), p.z(28.0), p.z(28.0)), "x", false, .Do("add-shut", ""))
+    let by = r.y + p.z(49.0)
+    cv.icon(r.x.to_f32() + 25.0 * k, by.to_f32() + 21.5 * k, icon("magnifying-glass"), 16.0 * k, t.dim, false)
+    let b = rect(r.x + p.z(43.0), by, w - p.z(60.0), p.z(43.0))
+    let _ = s.can(cv, p, b, .Type("acp"))
+    s.words(mut cv, p, b.x, b.y + b.h / 2 + p.z(5.0), b.w, "acp", "Search providers and the ACP Registry", s.on == "acp", 14.0)
+    rule(mut cv, p, r.x + 1, by + p.z(44.0) - one, w - 2)
+    let y = by + p.z(44.0)
+    let foot = r.y + h - p.z(42.0)
+    let l = if d.error != "" { d.error.clone() } else if d.busy { "Searching the ACP Registry…" } else { "" }
+    if l != "" {
+        y += p.z(8.0)
+        for x in wrap(mut cv, l, w - p.z(34.0), 12.0 * k) {
+            let _ = cv.text(r.x + p.z(17.0), y + p.z(12.4), flat(x), REGULAR, 12.0 * k, if d.error == "" { t.muted } else { t.error })
+            y += p.z(16.0)
+        }
+    }
+    let full = cv.clip
+    let side = if w < p.z(560.0) { w / 2 } else { p.z(300.0) }
+    let v = rect(r.x + 1, y, w - side - 1, foot - y)
+    cv.clip = v.cut(full)
+    let at = y + p.z(6.0) - d.top
+    let part: u32 = 0
+    if rows[0] is .Ours(_) {
+        let _ = cv.text(r.x + p.z(17.0), at + p.z(2.0) + p.z(12.4), "TerminalVibe providers", REGULAR, 12.0 * k, t.dim)
+        at += p.z(2.0) + p.z(20.0)
+        part = 1
+    }
+    for i in rows {
+        if !(i is .Ours(_)) && part < 2 {
+            at += p.z(if part == 0 { 2.0 } else { 8.0 })
+            let _ = cv.text(r.x + p.z(17.0), at + p.z(12.4), "ACP Registry", REGULAR, 12.0 * k, t.dim)
+            at += p.z(20.0)
+            part = 2
+            let some = false
+            for q in rows { if q is .Listed(_) { some = true } }
+            if d.known && !d.busy && !some {
+                let _ = cv.text(r.x + p.z(17.0), at + p.z(20.4), "No agents match your search.", REGULAR, 12.0 * k, t.muted)
+                at += p.z(34.0)
+            }
+        }
+        let b = rect(r.x + p.z(7.0), at, v.w - p.z(12.0), p.z(32.0))
+        at += p.z(34.0)
+        let sel = d.sel == .Some(i.clone())
+        if sel && d.moved {
+            d.moved = false
+            let (up, down) = (v.y + p.z(6.0) - b.y, b.y + b.h + p.z(6.0) - v.y - v.h)
+            if up > 0 && d.top > 0 {
+                d.top = hi(d.top - up, 0)
+                s.again = true
+            } else if down > 0 {
+                d.top += down
+                s.again = true
+            }
+        }
+        if b.y > v.y + v.h || b.y + b.h < v.y { continue }
+        let (name, id, bin) = name_in(d.list, i)
+        let hot = s.can(cv, p, b, .Do("add-row", if i is .Local { "" } else { id.clone() }))
+        if sel || hot { cv.round(b, 10.0 * k, t.hover, 1.0, 4.0) }
+        if i is .Local { cv.icon(b.x.to_f32() + 18.0 * k, b.y.to_f32() + 16.0 * k, icon("terminal-window"), 16.0 * k, t.muted, false) } else { s.maker_logo(mut cv, p, bin, .None, b.x + p.z(10.0), b.y + p.z(8.0), p.z(16.0), 0.0, true) }
+        if s.prov.preparing != "" && s.prov.preparing == id { id = "Preparing…" }
+        let iw = (letters_in(id).to_f32() * 6.9 * k).to_i32()
+        cv.mono(b.x + b.w - p.z(10.0) - iw, b.y + p.z(20.2), iw + 4, id, 11.5 * k, t.dim)
+        cv.fit(b.x + p.z(36.0), b.y + p.z(20.6), b.w - iw - p.z(56.0), name, MEDIUM, 13.0 * k, t.fg)
+    }
+    d.tall = hi(at + p.z(6.0) + d.top - v.y - v.h, 0)
+    if d.top > d.tall {
+        d.top = d.tall
+        s.again = true
+    }
+    cv.clip = full
+    cv.bar(v, d.top, d.tall, k, t.fg)
+    // What the chosen one is.
+    let c = rect(r.x + w - side, y, side - 1, foot - y)
+    cv.fill(rect(c.x, c.y, one, c.h), t.line)
+    let (x, cw) = (c.x + p.z(17.0), c.w - p.z(33.0))
+    at = y + p.z(16.0)
+    cv.clip = c.cut(full)
+    let (what, can) = ("Add", false)
+    if d.sel.clone() is .Some(l) {
+        let (name, id, bin) = name_in(d.list, l)
+        if l is .Local { cv.icon(x.to_f32() + 16.0 * k, at.to_f32() + 16.0 * k, icon("terminal-window"), 24.0 * k, t.muted, false) } else {
+            let n: f32 = if l is .Ours(_) { 24.0 } else { 32.0 }
+            s.maker_logo(mut cv, p, bin, .None, x + p.z((32.0 - n) / 2.0), at + p.z((32.0 - n) / 2.0), p.z(n), 0.0, true)
+        }
+        at += p.z(42.0)
+        cv.fit(x, at + p.z(15.4), cw, name, SEMIBOLD, 15.0 * k, t.fg)
+        at += p.z(30.0)
+        match l {
+            .Ours(i) => for g in makers(s.prov.config) { if g.id == i {
+                let st = s.maker_state(g, t)
+                cv.icon(x.to_f32() + 6.5 * k, at.to_f32() + 7.5 * k, icon(st.0), 13.0 * k, st.1, false)
+                at = paras(mut cv, p, x + p.z(19.0), at, cw - p.z(19.0), "${st.2} — a TerminalVibe built-in provider.", t.muted)
+                at = fact(mut cv, p, x, at, cw, "ID", id)
+                at = fact(mut cv, p, x, at, cw, "Binary", g.bin)
+                at = fact(mut cv, p, x, at, cw, "Source", "TerminalVibe built-in")
+                what = "Activate ${name}"
+                can = true
+            } },
+            .Listed(i) => for q in d.list { if q.id == i {
+                let kinds = ""
+                for n in 0..q.kinds.len() { kinds.push("${if n > 0 { " · " } else { "" }}${q.kinds[n]}") }
+                let old = known.contains(i)
+                at = paras(mut cv, p, x, at, cw, if q.says == "" { i.clone() } else { q.says.clone() }, t.muted)
+                at = fact(mut cv, p, x, at, cw, "ID", i)
+                at = fact(mut cv, p, x, at, cw, "Version", "v${q.version}")
+                at = fact(mut cv, p, x, at, cw, "Distributions", kinds)
+                at = fact(mut cv, p, x, at, cw, "Source", "ACP Registry")
+                at = paras(mut cv, p, x, at, cw, if is_ours(i) { "Already a TerminalVibe provider — manage it in Settings › Providers." } else if old { "Already added — manage it in Settings › Providers." } else if q.kinds.contains("binary") { "Downloads the binary for this platform and prepares it before the first chat." } else { "Runs through its package runner, which downloads it on the first chat." }, t.dim)
+                if s.prov.preparing == i { what = "Adding…" } else if old { what = if is_ours(i) { "Built-in" } else { "Added" } } else {
+                    what = "Add ${name}"
+                    can = s.prov.preparing == ""
+                }
+            } },
+            .Local => {
+                at = paras(mut cv, p, x, at, cw, "Any ACP-compatible command that isn't in the registry. Arguments are passed literally, with no shell expansion.", t.muted)
+                for f in [("lcmd", "Command", "Path or name on PATH"), ("largs", "Arguments", "Space-separated"), ("lname", "Display name", "Optional")] {
+                    let _ = cv.text(x, at + p.z(12.4), f.1, REGULAR, 12.0 * k, t.muted)
+                    let q = rect(x, at + p.z(22.0), cw, p.z(34.0))
+                    if f.0 == "lname" { s.input(mut cv, p, q, f.0, f.2, false) } else { s.input_mono(mut cv, p, q, f.0, f.2, false) }
+                    at += p.z(66.0)
+                }
+                if d.local != "" { let _ = cv.text(x, at + p.z(12.0), d.local, REGULAR, 12.0 * k, t.error) }
+                what = "Add local provider"
+                can = true
+            }
+        }
+    }
+    cv.clip = full
+    let b = rect(x, foot - p.z(44.0), cw, p.z(28.0))
+    if can {
+        let hot = s.can(cv, p, b, .Do("add", ""))
+        cv.round(b, 14.0 * k, if hot { mix(t.accent, 0xffffff, 0.15) } else { t.accent }, 1.0, 4.0)
+    } else { cv.round(b, 14.0 * k, mix(t.bg, t.accent, 0.5), 1.0, 4.0) }
+    let lw = lo(cv.width(what, MEDIUM, 13.0 * k), cw - p.z(10.0))
+    cv.fit(b.x + (cw - lw) / 2, b.y + p.z(18.6), lw + 1, what, MEDIUM, 13.0 * k, 0x0d1017)
+    cv.clip = rect(r.x, foot, w, r.y + h - foot).cut(full)
+    cv.round(r, 19.0 * k, mix(t.bg, t.fg, 0.045), 1.0, 4.0)
+    cv.clip = full
+    rule(mut cv, p, r.x, foot, w)
+    let base = foot + p.z(25.6)
+    let right = r.x + w - p.z(17.0)
+    for q in [("Esc", "Close", "add-shut"), ("↵", "Add", "add")] {
+        let esc = q.0 == "Esc"
+        let lw = cv.width(q.1, REGULAR, 12.0 * k)
+        let kw = p.z(if esc { 31.8 } else { 20.0 })
+        let b = rect(right - lw - p.z(6.0) - kw, foot + p.z(11.0), kw, p.z(20.0))
+        if esc || can { let _ = s.can(cv, p, rect(b.x - p.z(4.0), foot + p.z(9.0), right - b.x + p.z(8.0), p.z(24.0)), .Do(q.2.clone(), "")) }
+        let _ = cv.text(right - lw, base, q.1, REGULAR, 12.0 * k, t.dim)
+        cv.round(b, 6.0 * k, t.hover, 1.0, 4.0)
+        cv.frame(b, 6.0 * k, k, t.border)
+        cv.mono(b.x + p.z(if esc { 6.0 } else { 6.6 }), base - p.z(0.6), kw, q.0, 11.0 * k, t.muted)
+        right = b.x - p.z(12.0)
+    }
+    cv.fit(r.x + p.z(17.0), base, right - r.x - p.z(24.0), "Registry agents are third-party code — review before adding.", REGULAR, 12.0 * k, t.dim)
+    cv.frame(r, 19.0 * k, k, mix(t.bg, t.fg, 0.14))
+    d.rows = rows
+    s.prov.add = .Some(move d)
+}
+test "moments and limits are read" {
+    assert when_of("1970-01-02T00:00:01Z") == .Some(86401000)
+    assert when_of("2024-02-29T12:00:00.5+01:00") == .Some(1709204400500)
+    let v = limits_of("\x01claude\n{\"type\":\"control_response\",\"response\":{\"request_id\":\"init\",\"response\":{\"account\":{\"email\":\"a@b.c\"}}}}\n{\"type\":\"control_response\",\"response\":{\"request_id\":\"usage\",\"response\":{\"rate_limits_available\":true,\"subscription_type\":\"max\",\"rate_limits\":{\"five_hour\":{\"utilization\":2.5,\"resets_at\":\"1970-01-02T00:00:00Z\"},\"seven_day\":{\"utilization\":97}}}}}\n\x01codex\n{\"id\":2,\"result\":{\"rateLimits\":{\"primary\":{\"usedPercent\":10,\"windowDurationMins\":300}}}}\n")
+    assert v.of("claude").text("email") == "a@b.c" && v.of("claude").text("plan") == "max"
+    let w = v.of("claude").of("windows").items()
+    assert w.len() == 2 && w[0].num("used", 0.0) == 3.0 && w[0].num("resetsAt", 0.0) == 86400000.0
+    assert v.of("codex").of("windows").items()[0].text("label") == "Session"
+}
+test "what an agent is started with is clean" {
+    let v = clean_config(Json.parse("{\"claude\":{\"bin\":\" /x \",\"args\":[\"-a\",\"\",3],\"env\":{\"K\":\"v\",\"1b\":\"x\"},\"secret\":[\"K\",\"Z\"],\"configDir\":\"~/c\"},\"../x\":{\"bin\":\"y\"},\"amp\":{\"configDir\":\"no\"}}"))
+    assert v.obj().keys.len() == 1 && v.of("claude").text("bin") == "/x" && v.of("claude").of("args").items().len() == 1
+    assert v.of("claude").of("env").obj().keys.len() == 1 && v.of("claude").of("secret").items().len() == 1
+    assert safe_path("./a/b") == "a/b" && safe_path("../a") == "" && safe_path("/a") == "" && safe_path("a/../../b") == ""
+    assert slug("My Agent!") == "my-agent"
+}

@@ -1,0 +1,430 @@
+//! Menus: what the right button and the "more" buttons open. An item may open a second menu beside it.
+namespace terminalvibe
+
+pub const SUB: u32 = 1000
+pub const PENCIL: u32 = 0xe1f9
+pub const COPY: u32 = 0xe09e
+pub const PASTE: u32 = 0xe086
+pub const CHECK: u32 = 0xe06c
+pub const TERMINAL: u32 = 0xe20a
+pub const SEARCH: u32 = 0xe151
+pub const TRASH: u32 = 0xe18e
+
+/// What a menu's item, a dialog's answer or a message's button does.
+pub enum Act {
+    Nothing, AskWs, MakeWs, AddFolder, Quit, Go(str), NewTab(str), NewIn(str), NewWs(str), Rename(str), RenameWs(str), RenameFolder(str), FolderFor(str), Pin(bool, str), Into(str, str),
+    Setup(str, str), Lock(str), CloseTab(str), Unlocked(str), CloseMany(Vec<str>), CloseWs(str), DropFolder(str), SplitRight(str), SplitDown(str), Full(str), Copy(str), Paste(str), All(str), Clear(str), Find(str), More(str, str), Shell(str, str), Join(str, str), Part(str), Float(str), Dock(str), Lane(str, str, Lane), LaneName(str, str), Away(str, str), Set(str, str), SnippetName, Snippet(str), Sheet(str, str), Chat(str, str), NewChat(str), NewWeb(str), Shelf(str, str),
+}
+/// `on`: it is what is chosen now: nothing to do. `check`: 1 off, 2 on, and the menu stays.
+pub struct Item { pub icon: u32 = 0, pub label: str = "", pub keys: str = "", pub act: Act = Act.Nothing, pub danger: bool = false, pub sep: bool = false, pub sub: Vec<Item> = [], pub tint: Option<u32> = Option<u32>.None, pub logo: str = "", pub on: bool = false, pub off: bool = false, pub check: u32 = 0 }
+pub struct Spot1 { pub chat: str, pub button: str }
+pub struct Menu { pub x: i32, pub y: i32, pub items: Vec<Item>, pub sel: Option<u32>, pub open: Option<u64>, pub top: i32, pub by_key: bool,
+    /// Where it opens to, whether one of them is the one chosen now and stays lit, and the button of a chat that opened it.
+    pub up: bool = false, pub right: bool = false, pub pick: bool = false, pub chip: Spot1 = Spot1 { chat: "", button: "" },
+    /// What is written over the items, to find one, and what it says while empty.
+    pub find: Option<Field> = Option<Field>.None, pub hold: str = "",
+}
+
+pub fn item(glyph: u32, label: str, move act: Act) -> Item { Item { icon: glyph, label: label.clone(), act: move act } }
+fn Item.ruled(move i: Item) -> Item {
+    let x = move i
+    x.sep = true
+    x
+}
+fn Item.bad(move i: Item) -> Item {
+    let x = move i
+    x.danger = true
+    x.sep = true
+    x
+}
+fn Item.key(move i: Item, k: str) -> Item {
+    let x = move i
+    x.keys = k.clone()
+    x
+}
+fn Item.with(move i: Item, move sub: Vec<Item>) -> Item {
+    let x = move i
+    x.sub = move sub
+    x
+}
+pub fn Menu.item(m: Menu, n: u32) -> Option<Item> {
+    if n < SUB { return if n.to_u64() < m.items.len() { .Some(m.items[n.to_u64()].clone()) } else { .None } }
+    let o = m.open ?? return .None
+    let i = (n - SUB).to_u64()
+    if i < m.items[o].sub.len() { .Some(m.items[o].sub[i].clone()) } else { .None }
+}
+pub fn Menu.over(mut m: Menu, n: u32) {
+    m.sel = .Some(n)
+    if n < SUB { m.open = if m.items[n.to_u64()].sub.len() > 0 && !m.items[n.to_u64()].off { .Some(n.to_u64()) } else { .None } }
+}
+pub fn App.open_items(mut a: App, move items: Vec<Item>) {
+    a.hover = .None
+    a.untip()
+    a.menu = if items.len() == 0 { .None } else { .Some(Menu { x: a.mx, y: a.my, items: move items, sel: .None, open: .None, top: 0, by_key: false }) }
+    a.all = true
+}
+pub fn App.menu_click(mut a: App, n: u32) needs { std.sys.Random } {
+    a.untip()
+    let m = a.menu.clone() ?? return
+    let i = m.item(n) ?? return
+    if i.on || i.off { return }
+    if i.check > 0 && n < SUB {
+        m.items[n.to_u64()].check = 3 - i.check
+        a.act(i.act, false)
+        a.menu = .Some(move m)
+        a.all = true
+        return
+    }
+    if i.sub.len() > 0 {
+        m.over(n)
+        a.menu = .Some(move m)
+        a.all = true
+        return
+    }
+    a.menu = .None
+    a.act(i.act, false)
+    a.all = true
+}
+fn Menu.shows(m: Menu, n: u64) -> bool { if m.find is .Some(f) { f.text.trim() == "" || std.text.ascii_lower_str(m.items[n].label).contains(std.text.ascii_lower_str(f.text.trim())) } else { true } }
+fn Menu.seek(mut m: Menu) {
+    m.sel = .None
+    for i in 0..m.items.len() { if m.sel is .None && m.shows(i) { m.sel = .Some(i.to_u32()) } }
+    m.by_key = true
+}
+pub fn App.menu_text(mut a: App, t: str) {
+    let m = a.menu.clone() ?? return
+    let f = m.find.clone() ?? return
+    f.put(t)
+    m.find = .Some(f)
+    m.seek()
+    a.menu = .Some(move m)
+    a.caret()
+}
+pub fn App.menu_wheel(mut a: App, by: i32) {
+    let m = a.menu.clone() ?? return
+    m.top -= by
+    m.sel = .None
+    a.menu = .Some(move m)
+    a.all = true
+}
+pub fn App.menu_key(mut a: App, k: Press) needs { std.sys.Random } {
+    let m = a.menu.clone() ?? return
+    m.by_key = true
+    if m.find.clone() is .Some(f) { if !(k.key is .Down | .Up | .Enter | .Escape) {
+        let was = f.text.clone()
+        a.wants(f.press(k))
+        let moved = was != f.text
+        m.find = .Some(f)
+        if moved { m.seek() }
+        a.menu = .Some(move m)
+        return a.caret()
+    } }
+    let inner = if m.sel is .Some(s) { s >= SUB } else { false }
+    let l: Vec<u32> = []
+    let count = if inner { if m.open is .Some(o) { m.items[o].sub.len() } else { 0 } } else { m.items.len() }
+    for i in 0..count {
+        let n = i.to_u32() + if inner { SUB } else { 0 }
+        if m.item(n) is .Some(x) { if !x.off && (inner || m.shows(i)) { l.push(n) } }
+    }
+    let at: i64 = -1
+    if m.sel is .Some(s) { for i in 0..l.len() { if l[i] == s { at = i.to_i64() } } }
+    let len = l.len().to_i64()
+    match k.key {
+        .Down => if len > 0 { m.sel = .Some(l[((at + 1) % len).to_u64()]) },
+        .Up => if len > 0 { m.sel = .Some(l[(if at <= 0 { len - 1 } else { at - 1 }).to_u64()]) },
+        .Right => if m.sel is .Some(s) { if !inner && m.items[s.to_u64()].sub.len() > 0 {
+            m.open = .Some(s.to_u64())
+            m.sel = .Some(SUB)
+        } },
+        .Left => if inner { if m.open is .Some(o) {
+            m.sel = .Some(o.to_u32())
+            m.open = .None
+        } },
+        .Enter | .Space => if m.sel is .Some(s) {
+            if !inner && m.items[s.to_u64()].sub.len() > 0 {
+                m.open = .Some(s.to_u64())
+                m.sel = .Some(SUB)
+            } else {
+                a.menu_click(s)
+                return
+            }
+        },
+        .Escape => {
+            a.menu = .None
+            a.all = true
+            return
+        }
+        _ => return,
+    }
+    a.menu = .Some(move m)
+    a.all = true
+}
+pub fn shell_logo(name: str) -> str { match name { "bash" => "@gnubash", "zsh" => "@zsh", "fish" => "@fishshell", "nu" => "@nushell", "pwsh" => "@powershell", _ => "@terminal" } }
+/// The shells of this computer, each with a tab of its own.
+fn App.shell_items(a: App, g: str) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for s in a.shells {
+        let n = last_of(s)
+        out.push(Item { label: if (a.set.str("defaultShell") ?? "") == s { "${n} (default)" } else { n.clone() }, logo: shell_logo(n), act: Act.Shell(g.clone(), s.clone()), sep: out.len() == 0 })
+    }
+    for h in a.ssh_names {
+        let id = "ssh:${h}"
+        out.push(Item { label: if (a.set.str("defaultShell") ?? "") == id { "ssh ${h} (default)" } else { "ssh ${h}" }, logo: "@server", act: Act.Shell(g.clone(), id), sep: out.len() == 0 })
+    }
+    out
+}
+pub fn last_of(p: str) -> str {
+    let b = p.len()
+    while b > 0 && p.byte(b - 1) != '/' { b -= 1 }
+    p[b..p.len()].clone()
+}
+pub fn App.key_label(a: App, name: str) -> str {
+    for c in shortcuts() { if c.name == name { return std.text.replace(a.keys_of(c), "Arrow", "") } }
+    ""
+}
+fn chosen(key: str, value: str, now: str, label: str, glyph: str) -> Item {
+    let i = item(icon(glyph), label, .Set(key.clone(), value.clone()))
+    i.on = value == now
+    i
+}
+/// How the sidebar looks, and what is in it.
+pub fn App.side_menu(mut a: App) {
+    let l: Vec<Item> = []
+    let now = a.set.str("sidebarMode") ?? "normal"
+    l.push(chosen("sidebarMode", "normal", now, "Default", "sidebar-simple"))
+    l.push(chosen("sidebarMode", "hover", now, "Expand on hover", "mouse-pointer-2"))
+    l.push(chosen("sidebarMode", "hidden", now, "Hidden (toggle button)", "eye-slash"))
+    let procs = item(icon("list"), "Process details", .Set("showWsProcs", ""))
+    procs.check = if !a.set.has("showWsProcs") || a.set.yes("showWsProcs") { 2 } else { 1 }
+    l.push(move procs.ruled())
+    let at = a.set.str("thread.place") ?? "right"
+    l.push(item(icon("chats-circle"), "Threads position", .Nothing).with([chosen("thread.place", "right", at, "Right sidebar", "panel-right"), chosen("thread.place", "swap", at, "Left sidebar (workspaces on the right)", "panel-left"), chosen("thread.place", "left", at, "Under the workspaces", "rows")]))
+    l.push(item(PLUS, "New workspace", .AskWs).ruled())
+    l.push(item(icon("folder-simple-plus"), "New folder", .AddFolder))
+    l.push(item(icon("gear-six"), "Sidebar settings", .Set("sidebarMode", "?")).ruled())
+    a.open_items(move l)
+}
+pub fn App.open_menu(mut a: App, hit: Hit) {
+    let l: Vec<Item> = []
+    match hit {
+        .Ws(id) => {
+            let i = a.model.find(id) ?? return
+            let w = a.model.ws[i].clone()
+            l.push(item(PLUS, "New terminal", .NewIn(id.clone())).key(a.key_label("newTerminal")))
+            l.push(item(icon(if w.pinned() { "push-pin-slash" } else { "push-pin" }), if w.pinned() { "Unpin from top" } else { "Pin to top" }, .Pin(false, id.clone())).ruled())
+            l.push(item(PENCIL, "Edit workspace", .RenameWs(id.clone())))
+            if a.model.folders.len() > 0 {
+                let sub: Vec<Item> = []
+                let home = w.folder()
+                if home != "" { sub.push(item(icon("folder-minus"), "Remove from folder", .Into(id.clone(), ""))) }
+                for n in 0..a.model.folders.len() {
+                    let fid = a.model.folders[n].str("id") ?? ""
+                    let on = home == fid
+                    let x = item(icon(if on { "folder-open" } else { "folder" }), a.model.folders[n].str("label") ?? "Folder", .Into(id.clone(), fid))
+                    x.on = on
+                    x.sep = n == 0 && home != ""
+                    sub.push(move x)
+                }
+                sub.push(item(icon("folder-simple-plus"), "New folder…", .FolderFor(id.clone())).ruled())
+                l.push(item(icon("folder-simple"), "Move to folder", .Nothing).ruled().with(move sub))
+            }
+            l.push(item(CLOSE, "Close workspace", .CloseWs(id.clone())).bad())
+        }
+        .Folder(id) | .FolderAdd(id) | .FolderMore(id) => {
+            let pinned = if a.model.folder(id) is .Some(i) { a.model.folders[i].yes("pinned") } else { false }
+            l.push(item(PLUS, "New workspace here", .NewWs(id.clone())))
+            l.push(item(icon(if pinned { "push-pin-slash" } else { "push-pin" }), if pinned { "Unpin from top" } else { "Pin to top" }, .Pin(true, id.clone())).ruled())
+            l.push(item(PENCIL, "Edit folder", .RenameFolder(id.clone())))
+            l.push(item(CLOSE, "Delete folder", .DropFolder(id.clone())).bad())
+        }
+        .Bar(g) | .Plus(g) => {
+            l.push(item(PLUS, "New terminal", .NewTab(g.clone())).key(a.key_label("newTerminal")))
+            l.push(item(GLOBE, "New browser tab", .NewWeb(g.clone())).key(a.key_label("browserTab")))
+            let c = item(icon("chats-circle"), "Chat", .Nothing)
+            let m = item(0, "Claude Code", .NewChat(g.clone()))
+            m.logo = "claude"
+            m.tint = if maker_of("claude") is .Some(q) { q.color } else { .None }
+            c.sub = [move m]
+            l.push(move c)
+            for s in a.shell_items(g) { l.push(s.clone()) }
+        }
+        .More(g) => {
+            l.push(item(GLOBE, "New browser tab", .NewWeb(g.clone())).key(a.key_label("browserTab")))
+            l.push(item(icon("chats-circle"), "New chat", .NewChat(g.clone())).key(a.key_label("newChat")))
+            l.push(item(SPLIT_H, "Split horizontal", .SplitRight(g.clone())).key(a.key_label("splitH")))
+            l.push(item(SPLIT_V, "Split vertical", .SplitDown(g.clone())).key(a.key_label("splitV")))
+            l.push(item(FULL, "Maximize", .Full(g.clone())).key(a.key_label("maximizeTab")))
+        }
+        .Lane(b, x) => for i in a.lane_menu(b, x) { l.push(i.clone()) },
+        .Tab(t) | .TabClose(t) | .Term(t) | .Grip(t, _) | .Dock(t) => {
+            let w = a.model.now() ?? return
+            let body = hit is .Term(_)
+            let h = a.model.ws[w].holder(t)
+            let ids: Vec<str> = []
+            let bar = a.bar(h) ?? return
+            for x in bar.tabs { ids.push(x.id.clone()) }
+            let tab = a.model.ws[w].tab(t) ?? return
+            let max = a.model.ws[w].max != ""
+            l.push(item(if max { SMALL } else { FULL }, if max { "Restore tab" } else { "Maximize tab" }, .Full(h.clone())))
+            if !body {
+                l.push(item(PLUS, "New terminal", .NewTab(h.clone())).key(a.key_label("newTerminal")))
+                l.push(item(PENCIL, "Edit tab", .Rename(t.clone())))
+                for x in join_menu(bar, tab) { l.push(x.clone()) }
+            }
+            if !tab.web() {
+                let on = tab.raw.is("locked")
+                l.push(item(icon(if on { "lock-simple-open" } else { "lock-simple" }), if on { "Unlock terminal" } else { "Lock terminal" }, .Lock(t.clone())))
+            }
+            if tab.floats() { l.push(item(icon("arrow-square-in"), "Dock", .Dock(t.clone()))) } else if a.can_float(t) { l.push(item(icon("picture-in-picture"), "Float", .Float(t.clone()))) }
+            match a.set.str("backgroundMode") ?? "" {
+                "per-tab" => l.push(if tab.raw.has("bgImage") { item(icon("image"), "Clear tab background", .Setup("unback", "tab:${t}")) } else { item(icon("image"), "Set tab background", .Setup("picture", "tab:${t}")) }),
+                "per-workspace" => l.push(if has_picture(a.model.ws[w].raw.get("bgImage")) { item(icon("image"), "Clear workspace background", .Setup("unback", "ws:${a.model.ws[w].id}")) } else { item(icon("image"), "Set workspace background", .Setup("picture", "ws:${a.model.ws[w].id}")) }),
+                _ => {}
+            }
+            if a.screen(t) is .Some(_) {
+                if body {
+                    l.push(item(COPY, "Copy", .Copy(t.clone())).key(a.key_label("copy")))
+                    l.push(item(PASTE, "Paste", .Paste(t.clone())).key(a.key_label("paste")))
+                    l.push(item(TERMINAL, "Select all", .All(t.clone())))
+                    l.push(item(SEARCH, "Search", .Find(t.clone())).key(a.key_label("search")))
+                    l.push(item(TRASH, "Clear", .Clear(t.clone())))
+                }
+                let talk = item(0, "When it says something", .More(t.clone(), "watchTalk"))
+                talk.check = if tab.raw.is("watchTalk") { 2 } else { 1 }
+                let hush = item(0, "When it goes quiet", .More(t.clone(), "watchHush"))
+                hush.check = if tab.raw.is("watchHush") { 2 } else { 1 }
+                l.push(item(icon("bell"), "Alert me", .Nothing).ruled().with([move talk, move hush]))
+                let on = a.logged(t)
+                l.push(item(icon("file-text"), "Output", .Nothing).with([item(icon("copy"), "Copy last output", .More(t.clone(), "copyOutput")), item(icon("download-simple"), "Save what it has said", .More(t.clone(), "saveOutput")), item(icon(if on { "stop-circle" } else { "pencil-simple" }), if on { "Stop writing to a file" } else { "Write to a file from now on" }, .More(t.clone(), "logOutput"))]))
+                l.push(item(icon("arrow-clockwise"), "Restart terminal", .More(t.clone(), "restart")))
+            }
+            let first = l.len()
+            if ids.len() > 1 && !body {
+                let rest: Vec<str> = []
+                let right: Vec<str> = []
+                let past = false
+                for x in ids {
+                    if past { right.push(x.clone()) }
+                    if x == t { past = true } else { rest.push(x.clone()) }
+                }
+                if a.spare(rest).len() > 0 { l.push(item(0xe175, "Close other tabs", .CloseMany(move rest))) }
+                if a.spare(right).len() > 0 { l.push(item(0xe459, "Close tabs to the right", .CloseMany(move right))) }
+                l.push(item(0xe084, "Close all tabs", .CloseMany(move ids)))
+            }
+            if !body && !a.stays(t) {
+                let x = item(CLOSE, "Close terminal", .CloseTab(t.clone())).key(a.key_label("closeTerminal"))
+                x.danger = true
+                l.push(move x)
+            }
+            if first < l.len() { l[first].sep = true }
+        }
+        _ => return,
+    }
+    a.open_items(move l)
+}
+
+fn tall_of(i: Item, k: f32) -> i32 { round_i(28.0 * k) + if i.sep { round_i(9.0 * k) } else { 0 } }
+fn room_of(a: App, mut cv: Canvas, l: Vec<Item>, pick: bool) -> (i32, i32) {
+    let k = a.scale
+    let w: i32 = 0
+    let h = a.z(8.0) + 2 * hi(a.z(1.0), 1)
+    for i in l {
+        let more = if i.sub.len() > 0 || i.on && pick { a.z(26.0) } else if i.on || i.check > 0 { a.z(34.0) } else if i.keys == "" { 0 } else { (letters_in(i.keys).to_f32() * 6.6 * k).to_i32() + a.z(20.0) }
+        w = hi(w, cv.width(i.label, REGULAR, 12.5 * k) + more + a.z(48.0))
+        h += tall_of(i, k)
+    }
+    (w, h)
+}
+fn list(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, r: Rect, l: Vec<Item>, base: u32, m: Menu) -> i32 {
+    let t = a.theme
+    let k = a.scale
+    let one = hi(a.z(1.0), 1)
+    add(mut hits, r, .Inside)
+    let ground = mix(t.bg, t.fg, 0.05)
+    cv.shadow(r, 10.0 * k, 24.0 * k, a.z(8.0), 0.33)
+    cv.round(r, 10.0 * k, ground, 1.0, 4.0)
+    cv.frame(r, 10.0 * k, k, t.border)
+    let y = r.y + a.z(4.0) + one
+    let at: i32 = 0
+    let was = cv.clip
+    if base == 0 { if m.find.clone() is .Some(f) {
+        let b = r.y + one + a.z(24.6)
+        cv.icon(r.x.to_f32() + 20.0 * k, r.y.to_f32() + 21.5 * k, icon("magnifying-glass"), 14.0 * k, t.muted, false)
+        if f.text == "" { let _ = cv.text(r.x + a.z(35.0), b, m.hold, REGULAR, 12.5 * k, t.dim) }
+        f.paint(mut cv, r.x + a.z(35.0), b, r.w - a.z(45.0), 12.5 * k, t, k)
+        cv.fill(rect(r.x + a.z(4.0), r.y + a.z(38.0), r.w - a.z(8.0), one), t.line)
+        y = r.y + a.z(43.0)
+    } }
+    let inner = rect(r.x, y, r.w, r.bottom() - y - a.z(4.0) - one)
+    let rows: i32 = 0
+    for n in 0..l.len() { if base > 0 || m.shows(n) { rows += tall_of(l[n], k) } }
+    if base == 0 {
+        cv.clip = inner.cut(was)
+        y -= m.top
+    }
+    for n in 0..l.len() {
+        let i = l[n]
+        if base == 0 && !m.shows(n) { continue }
+        if i.sep && n > 0 {
+            cv.fill(rect(r.x + one, y + a.z(4.0), r.w - 2 * one, one), t.line)
+            y += a.z(9.0)
+        }
+        let id = n.to_u32() + base
+        let b = rect(r.x + a.z(4.0) + one, y, r.w - a.z(8.0) - 2 * one, a.z(28.0))
+        let sel = if m.sel is .Some(s) { s == id } else { false }
+        let opened = if m.open is .Some(o) { base == 0 && o == n } else { false }
+        let lit = if m.pick { i.on || sel } else { !i.on && !i.off && (sel || opened) }
+        let red = !m.pick && lit && i.danger
+        if lit { cv.round(b, 10.0 * k, if i.danger && !m.pick { mix(ground, t.error, 0.14) } else { t.hover }, 1.0, 4.0) }
+        let c = if red { t.error } else if i.off { t.dim } else if i.on && !m.pick { t.muted } else { t.fg }
+        let faint = if m.pick { t.muted } else { mix(ground, t.muted, 0.7) }
+        let logo = i.logo != "" && logos.put(mut cv, i.logo, b.x + a.z(8.0), b.y + a.z(7.0), a.z(14.0), i.tint ?? t.muted)
+        if i.icon != 0 && !logo { cv.icon(b.x.to_f32() + 15.0 * k, b.y.to_f32() + 14.0 * k, i.icon, 14.0 * k, i.tint ?? if red { t.error } else if lit && !m.pick { t.fg } else { faint }, false) }
+        cv.fit(b.x + a.z(30.0), b.y + a.z(18.4), b.w - a.z(38.0), i.label, REGULAR, 12.5 * k, c)
+        let mark = if i.sub.len() > 0 { icon("caret-right") } else if i.on && !m.pick || i.check == 2 { CHECK } else { 0 }
+        if mark != 0 { cv.icon(b.right().to_f32() - 15.0 * k, b.y.to_f32() + 14.0 * k, mark, if i.sub.len() == 0 { 14.0 } else { 11.0 } * k, if i.sub.len() == 0 { t.dim } else if lit { t.fg } else { faint }, false) } else if i.keys != "" {
+            let kw = round_i(letters_in(i.keys).to_f32() * 6.6 * k)
+            cv.mono(b.right() - a.z(8.0) - kw, b.y + a.z(18.0), kw + a.z(4.0), i.keys, 11.0 * k, t.dim)
+        }
+        if opened { at = b.y }
+        add(mut hits, b.cut(cv.clip), .Item(id))
+        y += a.z(28.0)
+    }
+    cv.clip = was
+    if base == 0 { cv.bar(inner, m.top, hi(rows - inner.h, 0), k, t.fg) }
+    at
+}
+pub fn paint_menu(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos) {
+    let m = a.menu.clone() ?? return
+    let k = a.scale
+    add(mut hits, rect(0, 0, a.w, a.h), .Outside)
+    let (mw0, whole) = room_of(a, mut cv, m.items, m.pick)
+    let edge = a.z(8.0) + 2 * hi(a.z(1.0), 1)
+    let seeks = m.find is .Some(_)
+    if seeks {
+        let rows: i32 = 0
+        for i in 0..m.items.len() { if m.shows(i) { rows += tall_of(m.items[i], k) } }
+        edge += a.z(39.0)
+        whole = edge + rows
+    }
+    let mw = if seeks { hi(mw0, a.z(232.0)) } else if m.pick { held(mw0, a.z(180.0), a.z(360.0)) } else { hi(mw0, a.z(200.0)) }
+    let mh = lo(lo(whole, a.h - a.z(8.0)), if seeks { edge + a.z(288.0) } else { whole })
+    let body = mh - edge
+    if m.by_key { if m.sel is .Some(s) { if s < SUB {
+        let top: i32 = 0
+        for i in 0..s.to_u64() { if m.shows(i) { top += tall_of(m.items[i], k) } }
+        m.top = held(m.top, hi(top + tall_of(m.items[s.to_u64()], k) - body, 0), top)
+    } } }
+    m.by_key = false
+    m.top = held(m.top, 0, whole - mh)
+    let r = rect(hi(lo(if m.right { m.x - mw } else { m.x }, a.w - mw - a.z(4.0)), 0), hi(lo(if m.up { m.y - mh } else { m.y }, a.h - mh - a.z(4.0)), 0), mw, mh)
+    let y = list(a, mut cv, mut hits, mut logos, r, m.items, 0, m)
+    if m.open is .Some(o) {
+        let (w0, sh) = room_of(a, mut cv, m.items[o].sub, false)
+        let sw = lo(hi(w0, a.z(200.0)), a.z(280.0))
+        let x = r.right() - a.z(3.0)
+        if x + sw > a.w { x = hi(r.x - sw + a.z(3.0), 0) }
+        let _ = list(a, mut cv, mut hits, mut logos, rect(x, hi(lo(y - a.z(5.0), a.h - sh - a.z(4.0)), 0), sw, sh), m.items[o].sub, SUB, m)
+    }
+    a.menu = .Some(move m)
+}

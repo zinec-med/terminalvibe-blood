@@ -1,0 +1,95 @@
+//! Icons by the names used for them.
+namespace terminalvibe
+
+/// Kinds of files: a sheet with letters on it. These are drawn, not in the font: the first has this number.
+pub const LETTERED: u32 = 0xf0000
+pub const STOP: u32 = 0xe083
+pub const LETTERS: [str; 32] = ["JS", "JSX", "TS", "TSX", "HTML", "XML", "CSS", "MD", "JSON", "YML", "ENV", "PY", "RS", "GO", "C", "C++", "C#", "JAVA", "RB", "PHP", "SH", "VUE", "SVL", "SQL", "TXT", "PDF", "XLS", "CSV", "DOC", "PPT", "SVG", "ZIP"]
+
+pub struct Icon { pub name: str, pub code: u32 }
+
+/// A name from the short list, or 0. Every other icon of Lucide is asked for through `Fonts.icon_named`.
+pub fn icon(name: str) -> u32 {
+    if name == "arrow-down-to-line" { return 0xe455 }
+    if name == "arrow-left-right" { return 0xe24a }
+    if name == "arrow-left-to-line" { return 0xe457 }
+    if name == "arrow-right-to-line" { return 0xe459 }
+    if name == "arrow-up-to-line" { return 0xe45b }
+    if name == "equal" { return 0xe1bd }
+    if name == "layout-grid" { return 0xe0ff }
+    if name == "list-ordered" { return 0xe1d1 }
+    if name == "panel-left" { return 0xe12a }
+    if name == "panel-right" { return 0xe431 }
+    if name == "bell" { return 0xe059 }
+    if name == "mouse-pointer-2" { return 0xe1c3 }
+    let lo: u64 = 0
+    let hi = ICON_NAMES.len()
+    while lo < hi {
+        let m = (lo + hi) / 2
+        match std.text.cmp(ICON_NAMES[m], name) {
+            .Equal => return ICON_CODES[m],
+            .Less => { lo = m + 1 },
+            .Greater => { hi = m },
+        }
+    }
+    0
+}
+/// The name of one of these by its code.
+pub fn icon_name_of(code: u32) -> Option<str> {
+    for i in 0..ICON_CODES.len() { if code != 0 && ICON_CODES[i] == code { return .Some(ICON_NAMES[i]) } }
+    .None
+}
+
+const ICON_NAMES: [str; 231] = [
+    "activity", "archive", "arrow-bend-down-right", "arrow-bend-up-left", "arrow-circle-up", "arrow-clockwise", "arrow-counter-clockwise", "arrow-elbow-up-right",
+    "arrow-left", "arrow-line-right", "arrow-right", "arrow-square-in", "arrow-square-out", "arrow-u-up-left", "arrow-u-up-right", "arrow-up",
+    "arrow-up-right", "arrows-clockwise", "arrows-down-up", "arrows-in-line-vertical", "arrows-left-right", "arrows-out", "at", "brackets-curly",
+    "brain", "browser", "browsers", "caret-double-down", "caret-double-up", "caret-down", "caret-left", "caret-right",
+    "caret-up", "chart-bar", "chat-circle-dots", "chat-circle-plus", "chat-circle-text", "chats-circle", "check", "check-circle",
+    "chevron-down", "chevron-up", "chevrons-down-up", "chevrons-up-down", "circle", "circle-dot", "circle-half", "circle-notch",
+    "clipboard-text", "clock", "clock-counter-clockwise", "cloud", "code", "columns", "columns-2", "copy",
+    "corners-in", "corners-out", "cursor", "desktop", "dot", "dots-six", "dots-six-vertical", "dots-three",
+    "dots-three-vertical", "download-simple", "eraser", "eye", "eye-slash", "faders-horizontal", "file", "file-archive",
+    "file-audio", "file-c", "file-code", "file-cpp", "file-cs", "file-css", "file-csv", "file-diff",
+    "file-doc", "file-env", "file-go", "file-html", "file-image", "file-ini", "file-java", "file-jpg",
+    "file-js", "file-json", "file-jsx", "file-md", "file-pdf", "file-php", "file-png", "file-ppt",
+    "file-py", "file-rb", "file-rs", "file-sh", "file-sql", "file-svelte", "file-svg", "file-text",
+    "file-ts", "file-tsx", "file-txt", "file-video", "file-vue", "file-xls", "file-xml", "file-yml",
+    "flask-conical", "flip-horizontal", "folder", "folder-git", "folder-minus", "folder-open", "folder-plus", "folder-simple",
+    "folder-simple-plus", "folder-tree", "folders", "funnel-simple", "gauge", "gear", "gear-six", "git-branch",
+    "git-commit", "git-diff", "git-fork", "git-merge", "git-pull-request", "globe", "globe-hemisphere-west", "hammer",
+    "hand-pointing", "hand-wave", "hard-drives", "highlighter", "image", "image-broken", "infinity", "info",
+    "keyboard", "layout-dashboard", "lightning", "line-segment", "linux-logo", "list", "list-checks", "lock",
+    "lock-simple", "lock-simple-open", "magic-wand", "magnifying-glass", "magnifying-glass-minus", "magnifying-glass-plus", "microphone", "minus-circle",
+    "note-pencil", "open-ai-logo", "panel-bottom", "panel-right-close", "panel-right-open", "paperclip", "pause", "pencil-simple",
+    "pencil-simple-line", "picture-in-picture", "pilcrow", "play", "plus", "push-pin", "push-pin-simple", "push-pin-slash",
+    "puzzle-piece", "question", "quotes", "reply", "robot", "rows", "rows-2", "selection",
+    "selection-all", "server", "shapes", "shield", "shield-slash", "sidebar-right", "sidebar-simple", "sign-in",
+    "sliders-horizontal", "sort-ascending", "sort-descending", "sparkle", "speaker-high", "speaker-x", "square", "square-activity",
+    "square-dashed-mouse-pointer", "square-dot", "square-minus", "square-plus", "square-split-horizontal", "square-split-vertical", "squares-four", "stack",
+    "star", "stop", "stop-circle", "sun", "terminal", "terminal-window", "text-aa", "text-t",
+    "text-wrap", "timer", "trash", "trend-down", "trend-up", "user", "user-circle", "user-switch",
+    "users", "warning", "warning-circle", "wrench", "x", "x-circle", "x-square",
+]
+const ICON_CODES: [u32; 231] = [
+    0xe038, 0xe041, 0xe0a2, 0xe0a7, 0xe07b, 0xe149, 0xe148, 0xe0a8, 0xe048, 0xe459, 0xe049, 0xe4b5,
+    0xe0b9, 0xe2a1, 0xe2a0, 0xe04a, 0xe04d, 0xe145, 0xe046, 0xe228, 0xe24a, 0xe21a, 0xe04e, 0xe36a,
+    0xe3c6, 0xe426, 0xe426, 0xe071, 0xe074, 0xe06d, 0xe06e, 0xe06f, 0xe070, 0xe2a3, 0xe565, 0xe567,
+    0xe116, 0xe40d, 0xe06c, 0xe226, 0xe06d, 0xe070, 0xe228, 0xe211, 0xe076, 0xe345, 0xe09d, 0xe10a,
+    0xe086, 0xe087, 0xe1f5, 0xe088, 0xe093, 0xe098, 0xe098, 0xe09e, 0xe11a, 0xe112, 0xe1c3, 0xe11d,
+    0xe44f, 0xe0ea, 0xe0eb, 0xe0b6, 0xe0b7, 0xe0b2, 0xe28f, 0xe0ba, 0xe0bb, 0xe29a, 0xe0c0, 0xf001f,
+    0xe31a, 0xf000e, 0xe0c3, 0xf000f, 0xf0010, 0xf0006, 0xf001b, 0xe317, 0xf001c, 0xf000a, 0xf000d, 0xf0004,
+    0xe31c, 0xe316, 0xf0011, 0xe31c, 0xf0000, 0xf0008, 0xf0001, 0xf0007, 0xf0019, 0xf0013, 0xe31c, 0xf001d,
+    0xf000b, 0xf0012, 0xf000c, 0xf0014, 0xf0017, 0xf0016, 0xf001e, 0xe0cc, 0xf0002, 0xf0003, 0xf0018, 0xe321,
+    0xf0015, 0xf001a, 0xf0005, 0xf0009, 0xe0d5, 0xe360, 0xe0d7, 0xe409, 0xe0d8, 0xe247, 0xe0d9, 0xe0d7,
+    0xe0d9, 0xe33c, 0xe33f, 0xe460, 0xe1bf, 0xe154, 0xe154, 0xe0e2, 0xe0e3, 0xe317, 0xe28d, 0xe0e4,
+    0xe0e5, 0xe0e8, 0xe1f3, 0xe0ec, 0xe1e8, 0xe1d7, 0xe0ed, 0xe0f4, 0xe0f6, 0xe1c0, 0xe1e7, 0xe0f9,
+    0xe284, 0xe1c1, 0xe1b4, 0xe51d, 0xe181, 0xe106, 0xe1d0, 0xe10b, 0xe10b, 0xe10c, 0xe357, 0xe151,
+    0xe1b7, 0xe1b6, 0xe118, 0xe07e, 0xe172, 0xe1bb, 0xe42c, 0xe432, 0xe434, 0xe12d, 0xe12e, 0xe1f9,
+    0xe130, 0xe3af, 0xe3a3, 0xe13c, 0xe13d, 0xe259, 0xe259, 0xe2b6, 0xe29c, 0xe082, 0xe239, 0xe22a,
+    0xe1bb, 0xe439, 0xe439, 0xe1cb, 0xe509, 0xe153, 0xe4b3, 0xe158, 0xe15a, 0xe431, 0xe12a, 0xe10d,
+    0xe29a, 0xe04c, 0xe047, 0xe47e, 0xe1ab, 0xe1ac, 0xe167, 0xe4b4, 0xe509, 0xe16e, 0xe171, 0xe173,
+    0xe098, 0xe439, 0xe0ff, 0xe529, 0xe176, 0xe167, 0xe083, 0xe178, 0xe181, 0xe20a, 0xe198, 0xe198,
+    0xe248, 0xe1e0, 0xe18e, 0xe190, 0xe191, 0xe19f, 0xe461, 0xe46a, 0xe1a4, 0xe193, 0xe077, 0xe1b1,
+    0xe1b2, 0xe084, 0xe175,
+]

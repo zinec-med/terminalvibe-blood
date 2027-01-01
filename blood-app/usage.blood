@@ -1,0 +1,797 @@
+//! What the agents' plans have left, and what was used and what it would cost: the Usage page.
+namespace terminalvibe
+
+const PLANNED: [str; 2] = ["claude", "codex"]
+const SPANS: [(str, str); 4] = [("24h", "Past 24h"), ("7", "7 days"), ("30", "30 days"), ("90", "90 days")]
+const USE_TABS: [(str, str); 3] = [("cost", "Cost"), ("tokens", "Tokens"), ("limits", "Limits")]
+pub const DAY_NAMES: [str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+pub const MONTH_NAMES: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+/// Asking starts every agent once, so it is done seldom.
+const LIMITS_AGE: f64 = 600000.0
+/// `at`, `asked`: milliseconds since 1970. `names`: times as they are written here, by their value.
+pub struct Usage { pub limits: Json, pub at: f64, asked: f64, pub busy: bool, read: bool, tab: str, span: str, by_day: bool, env: str, who: str, s: Json, loading: bool, n: u64, scanned: f64, wall: f64, top: i32, tall: i32, room: Rect, line: Rect, days: u64, spot: u64, shown: Vec<str>, tips: Vec<str>, hits: Vec<Spot2>, times: Map<u64, [i32; 7]> }
+pub fn Usage.new() -> Usage { Usage { limits: .Null, at: 0.0, asked: 0.0, busy: false, read: false, tab: "cost", span: "30", by_day: false, env: "all", who: "all", s: .Null, loading: false, n: 0, scanned: 0.0, wall: 0.0, top: 0, tall: 0, room: rect(0, 0, 0, 0), line: rect(0, 0, 0, 0), days: 0, spot: 1 << 40, shown: [], tips: [], hits: [], times: Map.new() } }
+
+// ── What is known ──
+fn App.limits_read(mut a: App) {
+    if a.usage.read { return }
+    a.usage.read = true
+    let v = Json.parse(a.store.str("tv-usage-limits") ?? "")
+    let o = Obj.new()
+    for id in PLANNED { if v.of(id).of("windows").items().len() > 0 || v.of(id).text("email") != "" { o.set(id, v.of(id)) } }
+    a.usage.limits = .Map(o)
+}
+pub fn App.ask_limits(mut a: App, force: bool) {
+    a.limits_read()
+    if a.usage.busy { return }
+    a.usage.busy = true
+    a.chores.push((if force { "force" } else { "" }, "use-limits"))
+}
+pub fn App.limits_came(mut a: App, v: Json) {
+    a.usage.busy = false
+    let m = v.obj()
+    a.usage.at = a.usage.wall
+    if m.keys.len() > 0 {
+        let all = a.usage.limits.obj()
+        for i in 0..m.keys.len() { all.set(m.keys[i], m.values[i].clone()) }
+        a.usage.limits = .Map(all)
+        a.store.set("tv-usage-limits", js(a.usage.limits.write()))
+        a.chores.push(("", "store"))
+    }
+    a.all = true
+}
+fn App.use_keep(mut a: App) {
+    let o = Obj.new()
+    o.set("tab", js(a.usage.tab))
+    o.set("range", if a.usage.span == "24h" { js("24h") } else { jn(num_of(a.usage.span)) })
+    o.set("by", js(if a.usage.by_day { "day" } else { "model" }))
+    a.store.set("tv-usage-view", js(Json.Map(o).write()))
+    a.chores.push(("", "store"))
+}
+pub fn App.open_usage(mut a: App) {
+    a.menu = .None
+    a.dialog = .None
+    a.untip()
+    a.limits_read()
+    let v = Json.parse(a.store.str("tv-usage-view") ?? "")
+    for t in USE_TABS { if t.0 == v.text("tab") { a.usage.tab = t.0.clone() } }
+    let r = if v.text("range") == "" { "${v.num("range", 30.0).to_i64()}" } else { v.text("range") }
+    for t in SPANS { if t.0 == r { a.usage.span = t.0.clone() } }
+    a.usage.by_day = v.text("by") == "day"
+    a.usage.env = "all"
+    a.usage.who = "all"
+    a.usage.s = .Null
+    a.usage.top = 0
+    a.usage.shown = []
+    a.sheet = .Usage
+    a.all = true
+    a.ask_limits(true)
+    a.use_load(false)
+}
+fn App.use_load(mut a: App, fresh: bool) {
+    a.usage.loading = true
+    a.usage.n += 1
+    a.chores.push((if fresh { "fresh" } else { "" }, "use-scan"))
+}
+/// The transcripts that changed in 90 days, and the prices when they are a day old. The request for those says nothing
+/// about the user.
+const SCAN: str = "h=$$1; me=$$2; if [ -n \"$$6\" ]; then l=; else p=$$h/model-prices.json; if [ -z \"$$(find \"$$p\" -mtime -1 2>/dev/null)\" ] && [ -z \"$$(find \"$$h/model-prices.tried\" -mmin -60 2>/dev/null)\" ]; then : >\"$$h/model-prices.tried\"; curl -sSf -m 10 -o \"$$h/model-prices.part\" https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json && mv \"$$h/model-prices.part\" \"$$h/model-prices.new\"; fi; l=$$0.list; of() { k=$$1; shift; find \"$$@\" -mtime -91 2>/dev/null | sort | sed \"s/^/$$k\t/\"; }; c=$${CLAUDE_CONFIG_DIR:-$$HOME/.claude}; x=$${CODEX_HOME:-$$HOME/.codex}; { of claude \"$$c/projects\" -maxdepth 9 -type f -name '*.jsonl'; of codex \"$$x/sessions\" \"$$x/archived_sessions\" -maxdepth 9 -type f -name '*.jsonl'; for d in \"$$HOME/.gemini/antigravity-cli/brain\"/*/.system_generated/logs; do if [ -f \"$$d/transcript_full.jsonl\" ]; then of antigravity \"$$d/transcript_full.jsonl\"; elif [ -f \"$$d/transcript.jsonl\" ]; then of antigravity \"$$d/transcript.jsonl\"; fi; done; o=$${XDG_DATA_HOME:-$$HOME/.local/share}/opencode/opencode.db; [ -f \"$$o\" ] && printf 'opencode\t%s\\n' \"$$o\"; } >\"$$l\"; fi; \"$$me\" usage-scan \"$$h\" \"$$l\" \"$$3\" \"$$4\" \"$$5\"; [ -n \"$$l\" ] && rm -f \"$$l\""
+/// What needs programs or files, or the time of day.
+pub fn App.use_chore(mut a: App, what: str, v: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, FrameSys } {
+    a.usage.wall = (std.sys.Clock.wall().ns / 1_000_000).to_f64()
+    match what {
+        "use-limits" => {
+            if v == "" && a.usage.wall - std.num.max(a.usage.asked, a.usage.at) < LIMITS_AGE {
+                a.usage.busy = false
+                return
+            }
+            a.usage.asked = a.usage.wall
+            if a.sets.prov.known { a.limits_look(a.sets.prov.agents) } else {
+                a.sets.prov.usage_busy = true
+                a.makers_look()
+            }
+        }
+        "use-scan" => {
+            // What was read a moment ago counts for another look at it.
+            let old = v != "fresh" && a.usage.wall - a.usage.scanned < 60000.0
+            if !old { a.usage.scanned = a.usage.wall }
+            let args: Vec<str> = [a.home.clone(), std.sys.Fs.read_link("/proc/self/exe") catch { _ => "terminalvibe" }, a.usage.span.clone(), a.usage.env.clone(), a.usage.who.clone(), if old { "old" } else { "" }]
+            a.errand("usage", "${a.usage.n}", SCAN, args)
+        }
+        _ => {}
+    }
+}
+pub fn App.usage_came(mut a: App, n: str, t: str) {
+    if n != "${a.usage.n}" { return }
+    a.usage.loading = false
+    a.usage.s = Json.parse(t)
+}
+/// The times a picture of it needs, as they are here.
+pub fn App.use_times(mut a: App) needs { FrameSys, std.sys.Clock } {
+    a.usage.wall = (std.sys.Clock.wall().ns / 1_000_000).to_f64()
+    let l: Vec<f64> = [a.usage.at, a.usage.wall, a.usage.s.of("pricing").num("at", 0.0)]
+    for b in a.usage.s.of("buckets").items() { l.push(b.num("t", 0.0)) }
+    for id in PLANNED { for w in a.usage.limits.of(id).of("windows").items() { l.push(w.num("resetsAt", 0.0)) } }
+    if a.usage.times.len() > 500 { a.usage.times.clear() }
+    for t in l { if t > 0.0 {
+        let k = t.to_u64()
+        if !a.usage.times.contains(k) { a.usage.times.insert(k, here(t)) }
+    } }
+}
+fn Usage.time(s: Usage, t: f64) -> [i32; 7] { s.times.get_cloned(t.to_u64()) ?? [2000, 1, 1, 0, 0, 0, 0] }
+fn Usage.day(s: Usage, t: f64, week: bool) -> str {
+    let d = s.time(t)
+    let l = "${MONTH_NAMES[(hi(d[1], 1) - 1).to_u64() % 12]} ${d[2]}"
+    if week { "${DAY_NAMES[d[6].to_u64() % 7][0..3]}, ${l}" } else { l }
+}
+fn Usage.clock(s: Usage, t: f64) -> str {
+    let d = s.time(t)
+    "${two_digits(d[3])}:${two_digits(d[4])}"
+}
+
+// ── Words ──
+/// "2d 3h", "4h 5m", "6m".
+pub fn time_left(ms: f64) -> str {
+    let m = std.num.max(std.f64.round(ms / 60000.0), 0.0f64).to_i64()
+    let (d, h) = (m / 1440, m % 1440 / 60)
+    if d > 0 { "${d}d ${h}h" } else if h > 0 { "${h}h ${m % 60}m" } else { "${m}m" }
+}
+/// With so many digits after the point.
+pub fn decimals(v: f64, n: u32) -> str {
+    let p: u64 = 1
+    for _ in 0..n { p *= 10 }
+    let x = std.f64.round_ties_even(v * p.to_f64()).to_u64()
+    if n == 0 { return "${x}" }
+    let d = "${x % p}"
+    while d.len() < n.to_u64() { d = "0${d}" }
+    "${x / p}.${d}"
+}
+fn without_zero(t: str) -> str { if t.ends_with(".0") { t[0..t.len() - 2].clone() } else { t.clone() } }
+pub fn short_count(v: f64) -> str { if v >= 1000000.0 { "${without_zero(decimals(v / 1000000.0, 1))}M" } else if v >= 1000.0 { "${without_zero(decimals(v / 1000.0, 1))}k" } else { "${v.to_i64()}" } }
+fn tokens_said(n: f64) -> str { if n >= 1000000000.0 { "${decimals(n / 1000000000.0, 2)}B" } else if n >= 1000000.0 { "${decimals(n / 1000000.0, 1)}M" } else if n >= 1000.0 { "${decimals(n / 1000.0, 1)}K" } else { decimals(n, 0) } }
+fn dollars(n: f64) -> str {
+    if n > 0.0 && n < 0.005 { return "<$$0.01" }
+    let s = decimals(n, 2)
+    let a = s.len() - 3
+    let o = "$$"
+    for i in 0..a {
+        if i > 0 && (a - i) % 3 == 0 { o.push(",") }
+        o.push(s[i..i + 1])
+    }
+    "${o}${s[a..s.len()]}"
+}
+fn share_said(x: f64) -> str { if !(x > 0.0) { "0%" } else if x < 0.005 { "<1%" } else { "${decimals(x * 100.0, 0)}%" } }
+fn sessions_said(n: f64) -> str { "${n.to_i64()} session${if n == 1.0 { "" } else { "s" }}" }
+/// The steps of an axis: at most five, of 1, 2, 2.5 or 5 times a power of ten.
+fn steps(m: f64) -> Vec<f64> {
+    if !(m > 0.0) { return [0.0, 1.0] }
+    let p = 1.0f64
+    while p * 10.0 <= m / 5.0 { p *= 10.0 }
+    while p > m / 5.0 { p /= 10.0 }
+    let s = 10.0 * p
+    for q in [5.0f64, 2.5, 2.0, 1.0] { if m / (q * p) <= 5.0 { s = q * p } }
+    let out: Vec<f64> = [0.0]
+    while out[out.len() - 1] < m - s * 1e-9 { out.push(out.len().to_f64() * s) }
+    out
+}
+/// A smooth line through the points that never goes past them.
+pub fn smooth(p: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
+    let n = p.len()
+    if n < 3 { return p.clone() }
+    let d: Vec<f32> = []
+    for i in 0..n - 1 { d.push((p[i + 1].1 - p[i].1) / (p[i + 1].0 - p[i].0)) }
+    let m: Vec<f32> = []
+    for i in 0..n { m.push(if i == 0 { d[0] } else if i == n - 1 { d[n - 2] } else if d[i - 1] * d[i] <= 0.0 { 0.0 } else { 2.0 / (1.0 / d[i - 1] + 1.0 / d[i]) }) }
+    let o: Vec<(f32, f32)> = [p[0]]
+    for i in 0..n - 1 {
+        let h = p[i + 1].0 - p[i].0
+        if p[i].1 == p[i + 1].1 {
+            o.push(p[i + 1])
+            continue
+        }
+        let k = held((h / 3.0).to_i32(), 4, 24)
+        for j in 1..=k {
+            let t = j.to_f32() / k.to_f32()
+            let t2 = t * t
+            let t3 = t2 * t
+            o.push((p[i].0 + h * t, (2.0 * t3 - 3.0 * t2 + 1.0) * p[i].1 + (t3 - 2.0 * t2 + t) * h * m[i] + (3.0 * t2 - 2.0 * t3) * p[i + 1].1 + (t3 - t2) * h * m[i + 1]))
+        }
+    }
+    o
+}
+/// 0: Sunday.
+fn weekday_of(y0: i64, m: i64, d: i64) -> u64 {
+    let k: [i64; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4]
+    let y = if m < 3 { y0 - 1 } else { y0 }
+    ((y + y / 4 - y / 100 + y / 400 + k[(m - 1).to_u64() % 12] + d) % 7).to_u64()
+}
+pub fn maker_of(id: str) -> Option<Maker> {
+    for m in makers(.Null) { if m.id == id { return .Some(m.clone()) } }
+    .None
+}
+pub fn maker_name(id: str) -> str { if maker_of(id) is .Some(m) { m.name.clone() } else { id.clone() } }
+fn use_ink(t: Theme, id: str) -> u32 { if id == "antigravity" { 0x9784db } else if id == "opencode" { t.dim } else if maker_of(id) is .Some(m) { m.color ?? t.fg } else { t.fg } }
+fn maker_mark(mut logos: Logos, mut cv: Canvas, p: Ink, id: str, x: i32, y: i32, size: f32, c0: u32) {
+    let m = maker_of(id)
+    let c = if m is .Some(q) { if q.color is .None { p.t.fg } else { c0 } } else { p.t.fg }
+    let n = p.z(size)
+    if !logos.put(mut cv, if m is .Some(q) { q.bin.clone() } else { id.clone() }, x, y, n, c) { cv.icon((2 * x + n).to_f32() / 2.0, (2 * y + n).to_f32() / 2.0, icon("robot"), n.to_f32(), c, false) }
+}
+
+// ── The page ──
+fn Usage.hit(mut s: Usage, cv: Canvas, r: Rect, part: u32) { add(mut s.hits, r.cut(cv.clip), .Sheet(part)) }
+/// A tooltip for a part of the page.
+fn Usage.note(mut s: Usage, cv: Canvas, r: Rect, move t: str) {
+    s.tips.push(t)
+    s.hit(cv, r, 498 + s.tips.len().to_u32())
+}
+fn Usage.seg(mut s: Usage, mut cv: Canvas, p: Ink, right: i32, y: i32, h: f32, l: [(str, str)], on: str, part: u32) -> i32 {
+    let w = p.z(2.0) * (l.len().to_i32() - 1) + p.z(6.0)
+    for i in l { w += cv.width(i.1, MEDIUM, 12.5 * p.k) + p.z(20.0) }
+    cv.frame(rect(right - w, y, w, p.z(h)), 13.0 * p.k, p.k, p.t.border)
+    let x = right - w + p.z(3.0)
+    for i in 0..l.len() {
+        let b = rect(x, y + p.z(3.0), cv.width(l[i].1, MEDIUM, 12.5 * p.k) + p.z(20.0), p.z(h - 6.0))
+        let q = part + i.to_u32()
+        if l[i].0 == on { cv.round(b, 8.0 * p.k, p.t.hover, 1.0, 4.0) }
+        let _ = cv.text(b.x + p.z(10.0), b.y + b.h / 2 + p.z(4.4), l[i].1, MEDIUM, 12.5 * p.k, if l[i].0 == on || p.on == q.to_i64() { p.t.fg } else { p.t.muted })
+        s.hit(cv, b, q)
+        x += b.w + p.z(2.0)
+    }
+    right - w
+}
+fn Usage.limits_part(mut s: Usage, a: App, mut cv: Canvas, p: Ink, mut logos: Logos, x0: i32, y0: i32, room: i32) -> i32 {
+    let t = p.t
+    let k = p.k
+    let y = y0
+    let w = lo(room, p.z(920.0))
+    let x = x0 + (room - w) / 2
+    let rem = a.val("thread.usageDisplay").words() == "remaining"
+    let hide = a.val("streamer.enabled").truth() && a.val("streamer.emails").truth()
+    let none = true
+    for n in 0..PLANNED.len() {
+        let id = PLANNED[n].clone()
+        let u = s.limits.of(id)
+        let wins = u.of("windows").items()
+        if wins.len() == 0 { continue }
+        none = false
+        let c = use_ink(t, id)
+        maker_mark(mut logos, mut cv, p, id, x, y + p.z(2.0), 16.0, c)
+        let e = x + p.z(24.0)
+        e += cv.text(e, y + p.z(15.2), maker_name(id), MEDIUM, 14.0 * k, t.fg) + p.z(8.0)
+        if u.text("plan") != "" {
+            let l = cap(u.text("plan"))
+            let bw = cv.width(l, MEDIUM, 11.0 * k) + p.z(12.0)
+            cv.round(rect(e, y + p.z(1.0), bw, p.z(18.0)), 6.0 * k, t.hover, 1.0, 4.0)
+            let _ = cv.text(e + p.z(6.0), y + p.z(14.0), l, MEDIUM, 11.0 * k, t.dim)
+            e += bw + p.z(12.0)
+        }
+        if u.text("email") != "" {
+            let m = u.text("email")
+            let mw = (letters_in(m).to_f32() * 7.2 * k).to_i32()
+            let b = rect(e - p.z(6.0), y - p.z(1.0), mw + p.z(12.0), p.z(22.0))
+            let part = 60 + n.to_u32()
+            if hide && p.on == part.to_i64() { cv.round(b, 6.0 * k, t.hover, 1.0, 4.0) }
+            if hide && !s.shown.contains(id) { cv.hush(rect(e, y + p.z(3.0), mw, p.z(14.0)), 12.0 * k, t.muted, true, true, e) } else { cv.mono(e, y + p.z(14.4), mw + 4, m, 12.0 * k, t.muted) }
+            if hide { s.hit(cv, b, part) }
+        }
+        y += p.z(31.0)
+        for v in wins {
+            let used = std.num.max(0.0f64, std.num.min(v.num("used", 0.0), 100.0f64))
+            let lv = 100.0 - used
+            let val = if rem { lv } else { used }
+            let word_ = if rem { "remaining" } else { "consumed" }
+            let at = v.num("resetsAt", 0.0)
+            let mins = v.num("mins", 0.0)
+            let even = if at > 0.0 && mins > 0.0 { std.num.max(0.0f64, std.num.min((at - s.wall) / (mins * 60000.0) * 100.0, 100.0f64)) } else { -1.0 }
+            let r = rect(x, y, w, p.z(92.0))
+            cv.round(r, 16.0 * k, mix(t.bg, t.fg, 0.02), 1.0, 4.0)
+            cv.frame(r, 16.0 * k, k, t.line)
+            let _ = cv.text(r.x + p.z(21.0), r.y + p.z(33.0), v.text("label"), REGULAR, 13.0 * k, t.muted)
+            let nw = cv.text(r.x + p.z(21.0), r.y + p.z(66.0), "${without_zero(decimals(val, 1))}%", SEMIBOLD, 28.0 * k, t.fg)
+            let mw = cv.text(r.x + p.z(27.0) + nw, r.y + p.z(66.0), word_, REGULAR, 12.5 * k, t.muted)
+            let (ic, why) = if even < 0.0 { ("gauge", "") } else if lv < even - 5.0 { ("trend-down", "Using it faster than it resets") } else if lv > even + 5.0 { ("trend-up", "Under pace: it lasts until the reset") } else { ("gauge", "On pace") }
+            let i = rect(r.x + p.z(33.0) + nw + mw, r.y + p.z(54.0), p.z(14.0), p.z(14.0))
+            cv.icon(i.x.to_f32() + 7.0 * k, i.y.to_f32() + 7.0 * k, icon(ic), 14.0 * k, t.muted, false)
+            if why != "" { s.note(cv, i, why.clone()) }
+            let b = rect(r.x + p.z(241.0), r.y + p.z(28.0), r.w - p.z(262.0), p.z(36.0))
+            cv.round(b, 10.0 * k, mix(t.bg, t.fg, 0.05), 1.0, 4.0)
+            let fw = (b.w.to_f64() * val / 100.0).to_i32()
+            if fw > 0 {
+                let was = cv.clip
+                cv.clip = b.cut(was)
+                cv.round(rect(b.x, b.y, hi(fw, p.z(6.0)), b.h), 10.0 * k, mix(t.bg, c, 0.32), 1.0, 4.0)
+                cv.clip = was
+            }
+            if even >= 0.0 {
+                let e2 = if rem { even } else { 100.0 - even }
+                let m = rect(b.x + (b.w.to_f64() * e2 / 100.0).to_i32() - p.z(1.0), b.y + p.z(4.0), p.z(2.0), b.h - p.z(8.0))
+                cv.round(m, k, t.fg, 1.0, 2.0)
+                s.note(cv, m.inset(-p.z(3.0)), "Even pace: ${decimals(e2, 0)}% ${word_} now")
+            }
+            if at > 0.0 {
+                let l = time_left(at - s.wall)
+                let lw = cv.width(l, MEDIUM, 11.0 * k)
+                let q = rect(b.x + b.w - lw - p.z(33.0), b.y + p.z(8.0), lw + p.z(27.0), p.z(20.0))
+                cv.round(q, 6.0 * k, t.bg, 0.8, 4.0)
+                cv.icon(q.x.to_f32() + 11.5 * k, q.y.to_f32() + 10.0 * k, icon("arrow-clockwise"), 11.0 * k, t.muted, false)
+                let _ = cv.text(q.x + p.z(21.0), q.y + p.z(14.0), l, MEDIUM, 11.0 * k, t.fg)
+            }
+            y += p.z(102.0)
+        }
+        y += p.z(10.0)
+    }
+    if none {
+        if s.busy {
+            let l = "Reading usage…"
+            let _ = cv.text(x0 + (room - cv.width(l, REGULAR, 13.0 * k)) / 2, y + p.z(84.0), l, REGULAR, 13.0 * k, t.muted)
+        } else {
+            let l = "No usage limits to show. Claude Code and Codex report them when signed in."
+            let n = lo(cv.width(l, REGULAR, 13.0 * k), room - p.z(40.0))
+            cv.fit(x0 + (room - n) / 2, y + p.z(74.0), n + 2, l, REGULAR, 13.0 * k, t.muted)
+            let bw = cv.width("Retry", MEDIUM, 13.0 * k) + p.z(22.0)
+            let b = rect(x0 + room / 2 + p.z(28.0) - bw, y + p.z(92.0), bw, p.z(24.0))
+            if p.on == 4 { cv.round(b, 16.0 * k, t.hover, 1.0, 4.0) }
+            cv.frame(b, 16.0 * k, k, t.border)
+            let _ = cv.text(b.x + p.z(11.0), b.y + p.z(16.6), "Retry", MEDIUM, 13.0 * k, t.fg)
+            s.hit(cv, b, 4)
+        }
+        y += p.z(160.0)
+    }
+    if s.at > 0.0 {
+        let l = "Updated ${s.clock(s.at)}"
+        let _ = cv.text(x0 + (room - cv.width(l, REGULAR, 12.0 * k)) / 2, y + p.z(14.0), l, REGULAR, 12.0 * k, t.dim)
+        y += p.z(20.0)
+    }
+    y - y0
+}
+fn block(mut cv: Canvas, p: Ink, r: Rect) {
+    cv.round(r, 16.0 * p.k, mix(p.t.bg, p.t.fg, 0.02), 1.0, 4.0)
+    cv.frame(r, 16.0 * p.k, p.k, p.t.line)
+}
+fn money_or(cost: bool, v: f64) -> str { if cost { dollars(v) } else { tokens_said(v) } }
+fn along(pl: Rect, i: u64, n: u64) -> f32 { if n > 1 { pl.x.to_f32() + i.to_f32() / (n - 1).to_f32() * pl.w.to_f32() } else { pl.x.to_f32() + pl.w.to_f32() / 2.0 } }
+fn Usage.stats(mut s: Usage, a: App, mut cv: Canvas, p: Ink, mut logos: Logos, x0: i32, y0: i32, room: i32) -> i32 {
+    let t = p.t
+    let k = p.k
+    let one = p.l.one()
+    let y = y0
+    let d = s.s.clone()
+    let tt = d.of("totals")
+    let none = !(d is .Map(_))
+    if none || tt.num("tokens", 0.0) <= 0.0 {
+        let l = if none { if s.loading { "Reading the agents’ sessions…" } else { "The agents’ sessions could not be read" } } else { "No Claude Code, Codex, Antigravity CLI or OpenCode sessions in this range." }
+        let n = lo(cv.width(l, REGULAR, 13.0 * k), room)
+        cv.fit(x0 + (room - n) / 2, y + p.z(84.0), n + 2, l, REGULAR, 13.0 * k, if none && !s.loading { t.error } else { t.muted })
+        return p.z(160.0)
+    }
+    let cost = s.tab == "cost"
+    let metric = if cost { "cost" } else { "tokens" }
+    let w = lo(room, p.z(1160.0))
+    let x = x0 + (room - w) / 2
+    let total = tt.num(metric, 0.0)
+    let all_ = if total > 0.0 { total } else { 1.0 }
+    let provs = d.of("providers").items()
+    let bk = d.of("buckets").items()
+    let hourly = d.yes("hourly")
+    let wide = w >= p.z(860.0)
+    // The total and who made it.
+    let sw = if wide { p.z(300.0) } else { w }
+    let _ = cv.text(x - p.z(2.0), y + p.z(43.0), money_or(cost, total), SEMIBOLD, 48.0 * k, t.fg)
+    let count = sessions_said(tt.num("sessions", 0.0))
+    let e = x + cv.text(x, y + p.z(70.0), if cost { "${count} · " } else { "${count} · ${dollars(tt.num("cost", 0.0))} " }, REGULAR, 12.0 * k, t.muted)
+    let n0 = cv.text(e, y + p.z(70.0), "API estimate", REGULAR, 12.0 * k, t.muted)
+    let pr = d.of("pricing")
+    let src = if pr.text("source") == "LiteLLM" { "LiteLLM's price list${if pr.num("at", 0.0) > 0.0 { ", updated ${s.day(pr.num("at", 0.0), false)}" } else { "" }}" } else { "built-in prices: the live list could not be loaded" }
+    s.note(cv, rect(e, y + p.z(56.0), n0, p.z(18.0)), "What these tokens would cost at API prices (${src}). OpenCode's own recorded cost is used when it has one. A subscription bills differently.")
+    let py = y + p.z(91.0)
+    for v in provs {
+        let id = v.text("id")
+        cv.fill(rect(x, py, sw, one), t.line)
+        maker_mark(mut logos, mut cv, p, id, x, py + p.z(12.0), 16.0, use_ink(t, id))
+        let val = money_or(cost, v.num(metric, 0.0))
+        let n = cv.width(val, MEDIUM, 13.0 * k)
+        cv.fit(x + p.z(26.0), py + p.z(25.6), sw - p.z(34.0) - n, maker_name(id), MEDIUM, 13.0 * k, t.fg)
+        let _ = cv.text(x + sw - n, py + p.z(25.6), val, MEDIUM, 13.0 * k, t.fg)
+        cv.fit(x + p.z(26.0), py + p.z(45.0), sw - p.z(26.0), "${sessions_said(v.num("sessions", 0.0))} · ${share_said(v.num(metric, 0.0) / all_)} of ${metric} · ${if cost { "${tokens_said(v.num("tokens", 0.0))} tokens" } else { dollars(v.num("cost", 0.0)) }}", REGULAR, 11.5 * k, t.dim)
+        py += p.z(60.0)
+    }
+    // The chart.
+    let ch = rect(if wide { x + p.z(316.0) } else { x }, if wide { y } else { py + p.z(16.0) }, if wide { w - p.z(316.0) } else { w }, p.z(292.0))
+    block(mut cv, p, ch)
+    let _ = cv.text(ch.x + p.z(17.0), ch.y + p.z(33.4), "${if hourly { "Hourly" } else { "Daily" }} ${if cost { "cost" } else { "processed tokens" }}", MEDIUM, 13.0 * k, t.fg)
+    if provs.len() > 1 {
+        let e2 = ch.x + ch.w - p.z(17.0)
+        for i in 0..provs.len() {
+            let id = provs[provs.len() - 1 - i].text("id")
+            let nw = cv.width(maker_name(id), REGULAR, 12.0 * k)
+            let _ = cv.text(e2 - nw, ch.y + p.z(33.0), maker_name(id), REGULAR, 12.0 * k, t.muted)
+            cv.round(rect(e2 - nw - p.z(14.0), ch.y + p.z(25.0), p.z(8.0), p.z(8.0)), 2.0 * k, use_ink(t, id), 1.0, 2.0)
+            e2 -= nw + p.z(28.0)
+        }
+    }
+    let pl = rect(ch.x + p.z(65.0), ch.y + p.z(55.0), ch.w - p.z(82.0), p.z(200.0))
+    let grid: Vec<Vec<f64>> = []
+    let top = 0.0f64
+    for v in provs {
+        let l: Vec<f64> = []
+        for b in bk {
+            let q = b.of("byProvider").of(v.text("id")).num(metric, 0.0)
+            l.push(q)
+            top = std.num.max(top, q)
+        }
+        grid.push(l)
+    }
+    let ax = steps(top)
+    let high = ax[ax.len() - 1]
+    let n = bk.len()
+    for v in ax {
+        let gy = pl.y + pl.h - (v / high * pl.h.to_f64()).to_i32()
+        cv.fill(rect(pl.x, gy, pl.w, one), t.line)
+        let l = if v == 0.0 { "0" } else { money_or(cost, v) }
+        // "$$5.00" is "$$5", "1.0M" is "1M".
+        if place_of(l, ".", false) is .Some(i) {
+            let j = i + 1
+            let zero = true
+            while j < l.len() && l.byte(j) >= '0' && l.byte(j) <= '9' {
+                if l.byte(j) != '0' { zero = false }
+                j += 1
+            }
+            if zero { l = "${l[0..i]}${l[j..l.len()]}" }
+        }
+        text_end(mut cv, p, pl.x - p.z(8.0), gy + p.z(4.0), l, REGULAR, 11.0, t.dim)
+    }
+    let was = cv.clip
+    cv.clip = rect(pl.x - p.z(2.0), pl.y - p.z(4.0), pl.w + p.z(4.0), pl.h + p.z(6.0)).cut(was)
+    for i in 0..provs.len() {
+        let c = use_ink(t, provs[i].text("id"))
+        let pts: Vec<(f32, f32)> = []
+        for j in 0..n { pts.push((along(pl, j, n), pl.y.to_f32() + pl.h.to_f32() * (1.0 - (grid[i][j] / high).to_f32()))) }
+        let l = smooth(pts)
+        if l.len() > 1 {
+            for j in 0..l.len() - 1 {
+                let (ax2, ay) = l[j]
+                let (bx, by) = l[j + 1]
+                for xx in round_i(ax2)..round_i(bx) {
+                    let f = std.num.max(0.0f32, std.num.min((xx.to_f32() + 0.5 - ax2) / std.num.max(bx - ax2, 0.01f32), 1.0f32))
+                    let yy = round_i(ay + (by - ay) * f)
+                    if yy < pl.y + pl.h { cv.shade(rect(xx, yy, 1, pl.y + pl.h - yy), c, 0.1) }
+                }
+            }
+            for j in 0..l.len() - 1 { cv.stroke(l[j].0, l[j].1, l[j + 1].0, l[j + 1].1, 2.0 * k, c) }
+        }
+    }
+    cv.clip = was
+    let xs: Vec<u64> = if n > 2 { [0, (n - 1) / 2, n - 1] } else if n == 2 { [0, 1] } else { [0] }
+    for j in 0..xs.len() { if xs[j] < n {
+        let at = bk[xs[j]].num("t", 0.0)
+        let l = if hourly { s.clock(at) } else { s.day(at, false) }
+        let lw = cv.width(l, REGULAR, 11.0 * k)
+        let px = along(pl, xs[j], n).to_i32()
+        let _ = cv.text(if j == 0 { px } else if j == xs.len() - 1 { px - lw } else { px - lw / 2 }, pl.y + pl.h + p.z(18.4), l, REGULAR, 11.0 * k, t.dim)
+    } }
+    s.hit(cv, pl, 5)
+    s.line = pl
+    s.days = n
+    let hover = if p.on == 5 && n > 0 { s.nearest(a.mx) } else { n }
+    y = (if wide { hi(py, y + p.z(292.0)) } else { ch.y + ch.h }) + p.z(16.0)
+    // The sums.
+    let per = held((w - p.z(34.0) + p.z(16.0)) / p.z(166.0), 1, 5)
+    let rows_ = (5 + per - 1) / per
+    let r = rect(x, y, w, p.z(30.0) + rows_ * p.z(52.0) + (rows_ - 1) * p.z(12.0))
+    block(mut cv, p, r)
+    let cw = (w - p.z(34.0) - (per - 1) * p.z(16.0)) / per
+    for i in 0i32..5 {
+        let (l, v, tip) = match i {
+            0 => ("Processed tokens", tokens_said(tt.num("tokens", 0.0)), ""),
+            1 => ("Cached input", tokens_said(tt.num("cacheRead", 0.0)), ""),
+            2 => ("Uncached input", tokens_said(tt.num("input", 0.0) + tt.num("cacheWrite", 0.0)), "${tokens_said(tt.num("input", 0.0))} new, ${tokens_said(tt.num("cacheWrite", 0.0))} written to the cache"),
+            3 => ("Output", tokens_said(tt.num("output", 0.0)), ""),
+            _ => ("Cache savings", dollars(tt.num("savings", 0.0)), "What the cached input would have cost at the full input price"),
+        }
+        let (cx, cy) = (x + p.z(17.0) + i % per * (cw + p.z(16.0)), y + p.z(15.0) + i / per * p.z(64.0))
+        let _ = cv.text(cx, cy + p.z(13.2), l, REGULAR, 12.0 * k, t.muted)
+        let _ = cv.text(cx, cy + p.z(44.0), v, SEMIBOLD, 20.0 * k, t.fg)
+        if tip != "" { s.note(cv, rect(cx, cy, cw, p.z(52.0)), tip) }
+    }
+    y += r.h + p.z(16.0)
+    // By type.
+    let kinds: [(str, str, str, u64); 4] = [("input", "costInput", "Input", 12), ("cacheRead", "costCacheRead", "Cache read", 14), ("cacheWrite", "costCacheWrite", "Cache write", 11), ("output", "costOutput", "Output", 13)]
+    let sum = 0.0f64
+    let parts: i32 = 0
+    for q in kinds {
+        let v = tt.num(if cost { q.1 } else { q.0 }, 0.0)
+        sum += v
+        if v > 0.0 { parts += 1 }
+    }
+    sum = std.num.max(sum, 0.000000000001f64)
+    block(mut cv, p, rect(x, y, w, p.z(126.0)))
+    let _ = cv.text(x + p.z(17.0), y + p.z(33.4), if cost { "Cost by type" } else { "Tokens by type" }, MEDIUM, 13.0 * k, t.fg)
+    let bw = (w - p.z(34.0) - hi(parts - 1, 0) * p.z(2.0)).to_f64()
+    let bx = (x + p.z(17.0)).to_f64()
+    let lx = x + p.z(17.0)
+    for q in kinds {
+        let v = tt.num(if cost { q.1 } else { q.0 }, 0.0)
+        let c = t.palette[q.3]
+        if v > 0.0 {
+            let part = v / sum
+            let ww = std.num.max(bw * part, 2.0f64)
+            let b = rect(bx.to_i32(), y + p.z(55.0), ww.to_i32(), p.z(28.0))
+            cv.round(b, 6.0 * k, c, 1.0, 4.0)
+            if part >= 0.08 { let _ = cv.text(b.x + p.z(8.0), b.y + p.z(18.0), share_said(part), MEDIUM, 11.5 * k, 0x0d1017) }
+            s.note(cv, b, "${q.2}: ${money_or(cost, v)} · ${share_said(part)}")
+            bx += ww + p.z(2.0).to_f64()
+        }
+        cv.round(rect(lx, y + p.z(98.0), p.z(8.0), p.z(8.0)), 2.0 * k, c, 1.0, 2.0)
+        lx += p.z(14.0)
+        lx += cv.text(lx, y + p.z(106.0), q.2, REGULAR, 12.0 * k, t.muted) + p.z(6.0)
+        lx += cv.text(lx, y + p.z(106.0), money_or(cost, v), MEDIUM, 12.0 * k, t.fg) + p.z(14.0)
+    }
+    y += p.z(142.0)
+    // Each model, or each day.
+    let l = d.of(if s.by_day { "days" } else { "models" }).items()
+    if !s.by_day { l.sort_by(|a, b| {
+        let ac: f64 = if cost { a.num("cost", 0.0) } else { 0.0 }
+        let bc: f64 = if cost { b.num("cost", 0.0) } else { 0.0 }
+        let (at, bt) = (a.num("tokens", 0.0), b.num("tokens", 0.0))
+        if ac > bc || ac == bc && at > bt { Ordering.Less } else if ac == bc && at == bt { Ordering.Equal } else { Ordering.Greater }
+    }) }
+    let un = ""
+    for m in d.of("unpriced").items() { un.push("${if un == "" { "" } else { ", " }}${model_word(m.words())}") }
+    let br = rect(x, y, w, p.z(100.0) + l.len().to_i32() * p.z(38.0) + if un == "" { 0 } else { p.z(28.0) })
+    block(mut cv, p, br)
+    let _ = cv.text(x + p.z(17.0), y + p.z(33.4), "Breakdown", MEDIUM, 13.0 * k, t.fg)
+    let _ = s.seg(mut cv, p, x + w - p.z(17.0), y + p.z(15.0), 28.0, [("model", "Model"), ("day", "Day")], if s.by_day { "day" } else { "model" }, 40)
+    let (xx, ww) = (x + p.z(17.0), w - p.z(34.0))
+    let (r0, r1, r2) = (xx + (ww.to_f32() * 0.65).to_i32() - p.z(10.0), xx + (ww.to_f32() * 0.81).to_i32() - p.z(10.0), xx + ww - p.z(10.0))
+    let ry = y + p.z(55.0)
+    text_end(mut cv, p, xx + p.z(22.0), ry + p.z(19.4), "#", MEDIUM, 12.0, t.muted)
+    let _ = cv.text(xx + p.z(42.0), ry + p.z(19.4), if s.by_day { "Day" } else { "Model" }, MEDIUM, 12.0 * k, t.muted)
+    text_end(mut cv, p, r0, ry + p.z(19.4), "Cost", MEDIUM, 12.0, t.muted)
+    text_end(mut cv, p, r1, ry + p.z(19.4), "Share", MEDIUM, 12.0, t.muted)
+    text_end(mut cv, p, r2, ry + p.z(19.4), "Tokens", MEDIUM, 12.0, t.muted)
+    ry += p.z(30.0)
+    cv.fill(rect(xx, ry, ww, one), t.line)
+    ry += one
+    for i in 0..l.len() {
+        let v = l[i].clone()
+        let b = rect(xx, ry, ww, p.z(38.0))
+        ry += p.z(38.0)
+        if b.y > cv.clip.y + cv.clip.h || b.y + b.h < cv.clip.y { continue }
+        let q = 1000 + i.to_u32()
+        if p.on == q.to_i64() { cv.fill(b, t.hover) }
+        s.hit(cv, b, q)
+        if i + 1 < l.len() { cv.fill(rect(xx, ry - one, ww, one), t.line) }
+        let base = b.y + p.z(22.6)
+        text_end(mut cv, p, xx + p.z(22.0), base, "${i + 1}", REGULAR, 13.0, t.dim)
+        let part = v.num(metric, 0.0) / all_
+        let nw = r0 - p.z(80.0) - xx - p.z(42.0)
+        let c = t.muted
+        if s.by_day {
+            let y4 = std.text.split(v.text("day"), "-")
+            if y4.len() == 3 {
+                let (yy, mm, dd) = (num_of(y4[0]).to_i64(), num_of(y4[1]).to_i64(), num_of(y4[2]).to_i64())
+                cv.fit(xx + p.z(42.0), base - p.z(2.0), nw, "${DAY_NAMES[weekday_of(yy, mm, dd)][0..3]}, ${MONTH_NAMES[(mm - 1).to_u64() % 12]} ${dd}", REGULAR, 13.0 * k, t.fg)
+            }
+        } else {
+            let id = v.text("provider")
+            c = use_ink(t, id)
+            maker_mark(mut logos, mut cv, p, id, xx + p.z(42.0), b.y + p.z(8.0), 16.0, c)
+            cv.mono(xx + p.z(66.0), base - p.z(2.6), nw - p.z(24.0), model_word(v.text("model")), 12.0 * k, t.fg)
+        }
+        let bar_ = (nw.to_f64() * std.num.min(part, 1.0f64)).to_i32()
+        if bar_ > 0 { cv.round(rect(xx + p.z(42.0), b.y + p.z(27.0), bar_, p.z(2.0)), k, c, 1.0, 2.0) }
+        if !s.by_day && !v.yes("priced") {
+            text_end(mut cv, p, r0, base, "—", REGULAR, 13.0, t.dim)
+            s.note(cv, rect(r0 - p.z(24.0), b.y, p.z(28.0), b.h), "No price for this model: counted in tokens only")
+        } else { text_end(mut cv, p, r0, base, dollars(v.num("cost", 0.0)), REGULAR, 13.0, t.fg) }
+        text_end(mut cv, p, r1, base, share_said(part), REGULAR, 13.0, t.fg)
+        text_end(mut cv, p, r2, base, tokens_said(v.num("tokens", 0.0)), REGULAR, 13.0, t.fg)
+    }
+    if un != "" {
+        cv.icon(xx.to_f32() + 6.0 * k, ry.to_f32() + 19.0 * k, icon("info"), 12.0 * k, t.muted, false)
+        cv.fit(xx + p.z(18.0), ry + p.z(23.2), ww - p.z(18.0), "No price for ${un}: counted in tokens, left out of the cost.", REGULAR, 12.0 * k, t.muted)
+    }
+    y += br.h
+    // What the pointer is on.
+    if hover < n {
+        let cx = round_i(along(pl, hover, n))
+        cv.fill(rect(cx, pl.y, one, pl.h), t.border)
+        let tw = p.z(180.0)
+        for i in 0..provs.len() {
+            let id = provs[i].text("id")
+            let cy = pl.y.to_f32() + pl.h.to_f32() * (1.0 - (grid[i][hover] / high).to_f32())
+            cv.round(rect((cx.to_f32() - 6.0 * k).to_i32(), (cy - 6.0 * k).to_i32(), p.z(12.0), p.z(12.0)), 6.0 * k, t.bg, 1.0, 2.0)
+            cv.round(rect((cx.to_f32() - 4.0 * k).to_i32(), (cy - 4.0 * k).to_i32(), p.z(8.0), p.z(8.0)), 4.0 * k, use_ink(t, id), 1.0, 2.0)
+            tw = hi(tw, cv.width(maker_name(id), REGULAR, 12.0 * k) + cv.width(money_or(cost, grid[i][hover]), MEDIUM, 12.0 * k) + p.z(58.0))
+        }
+        let b = rect(if (cx - pl.x) * 100 > pl.w * 55 { cx - p.z(12.0) - tw } else { cx + p.z(12.0) }, pl.y + p.z(8.0), tw, p.z(42.0) + provs.len().to_i32() * p.z(20.0))
+        cv.shadow(b, 13.0 * k, 24.0 * k, p.z(8.0), 0.3)
+        cv.round(b, 13.0 * k, t.bg, 1.0, 4.0)
+        cv.frame(b, 13.0 * k, k, t.border)
+        let at = bk[hover].num("t", 0.0)
+        let _ = cv.text(b.x + p.z(11.0), b.y + p.z(22.0), if hourly { "${s.day(at, false)}, ${s.clock(at)}" } else { s.day(at, true) }, REGULAR, 12.0 * k, t.muted)
+        let ty = b.y + p.z(33.0)
+        for i in 0..provs.len() {
+            let id = provs[i].text("id")
+            cv.round(rect(b.x + p.z(11.0), ty + p.z(6.0), p.z(8.0), p.z(8.0)), 2.0 * k, use_ink(t, id), 1.0, 2.0)
+            let _ = cv.text(b.x + p.z(27.0), ty + p.z(14.2), maker_name(id), REGULAR, 12.0 * k, t.fg)
+            text_end(mut cv, p, b.x + b.w - p.z(11.0), ty + p.z(14.2), money_or(cost, grid[i][hover]), MEDIUM, 12.0, t.fg)
+            ty += p.z(20.0)
+        }
+    }
+    y - y0
+}
+/// A model's name without the names of the services it came through.
+pub fn model_word(raw: str) -> str {
+    let p = std.text.split(raw.trim(), "/")
+    let s = p[p.len() - 1].trim().clone()
+    if s == "" { raw.clone() } else { s }
+}
+fn Usage.nearest(s: Usage, x: i32) -> u64 { if s.days < 2 { 0 } else { std.f32.round(std.num.max(0.0f32, std.num.min((x - s.line.x).to_f32() / hi(s.line.w, 1).to_f32(), 1.0f32)) * (s.days - 1).to_f32()).to_u64() } }
+pub fn paint_usage(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos) {
+    let s = std.mem.replace(mut a.usage, Usage.new())
+    s.hits = []
+    s.tips = []
+    let p = Ink { t: a.theme.clone(), k: a.scale, l: Look { t: a.theme.clone(), k: a.scale }, on: if a.hover is .Sheet(n) { n.to_i64() } else { -1 } }
+    s.page(mut a, mut cv, p, mut logos)
+    for h in s.hits { add(mut hits, h.r, h.hit.clone()) }
+    a.usage = move s
+}
+fn Usage.page(mut s: Usage, mut a: App, mut cv: Canvas, p: Ink, mut logos: Logos) {
+    let k = p.k
+    let t = p.t
+    let one = p.l.one()
+    cv.frost(0.5)
+    let room = a.h - p.z(40.0) - p.z(24.0)
+    let (w, h) = (hi(lo(p.z(1440.0), a.w - 2 * p.z(24.0)), 1), hi(lo(p.z(760.0), room), 1))
+    let r = rect((a.w - w) / 2, p.z(40.0) + (room - h) / 2, w, h)
+    add(mut s.hits, rect(0, 0, a.w, a.h), .Outside)
+    add(mut s.hits, r, .Sheet(0))
+    cv.round(r, 19.0 * k, t.bg, 1.0, 4.0)
+    let clip = cv.clip
+    let lim = s.tab == "limits"
+    let tight = r.w < p.z(840.0)
+    let mid = r.y + p.z(25.0)
+    let x = r.x + p.z(21.0)
+    x += cv.text(x, mid + p.z(4.4), "Usage", REGULAR, 13.0 * k, t.muted) + p.z(8.0)
+    if !lim {
+        let env = "All environments"
+        if s.env != "all" { env = "Linux" }
+        for q in [(env, 1u32), (if s.who == "all" { "All providers" } else { maker_name(s.who) }, 2)] {
+            let _ = cv.text(x, mid + p.z(4.4), "/", REGULAR, 13.0 * k, t.dim)
+            x += p.z(14.0)
+            let b = rect(x, mid - p.z(14.0), cv.width(q.0, MEDIUM, 13.0 * k) + p.z(28.0), p.z(28.0))
+            if p.on == q.1.to_i64() { cv.round(b, 10.0 * k, t.hover, 1.0, 4.0) }
+            let _ = cv.text(b.x + p.z(6.0), mid + p.z(4.4), q.0, MEDIUM, 13.0 * k, t.fg)
+            cv.icon((b.x + b.w).to_f32() - 12.0 * k, mid.to_f32(), icon("caret-down"), 12.0 * k, t.muted, false)
+            s.hit(cv, b, q.1)
+            x += b.w + p.z(8.0)
+        }
+    }
+    s.square(mut cv, p, rect(r.x + r.w - p.z(41.0), mid - p.z(15.0), p.z(30.0), p.z(30.0)), icon("x"), 6)
+    let b = rect(r.x + r.w - p.z(79.0), mid - p.z(15.0), p.z(30.0), p.z(30.0))
+    if if lim { s.busy } else { s.loading } { cv.icon(b.x.to_f32() + 15.0 * k, b.y.to_f32() + 15.0 * k, icon("circle-notch"), 16.0 * k, t.accent, false) } else { s.square(mut cv, p, b, icon("arrows-clockwise"), 3) }
+    let e = s.seg(mut cv, p, b.x - p.z(8.0), mid - p.z(16.0), 32.0, USE_TABS, s.tab.clone(), 20)
+    let head = p.z(50.0)
+    if !lim {
+        if tight {
+            let _ = s.seg(mut cv, p, r.x + r.w - p.z(11.0), mid + p.z(24.0), 32.0, SPANS, s.span.clone(), 30)
+            head = p.z(90.0)
+        } else { let _ = s.seg(mut cv, p, e - p.z(8.0), mid - p.z(16.0), 32.0, SPANS, s.span.clone(), 30) }
+    }
+    cv.fill(rect(r.x + one, r.y + head - one, r.w - 2 * one, one), t.line)
+    let body = rect(r.x + one, r.y + head, r.w - 2 * one, r.h - head - p.z(8.0))
+    s.room = body
+    s.top = held(s.top, 0, hi(s.tall - body.h, 0))
+    add(mut s.hits, body, .Sheet(0))
+    cv.clip = body.cut(clip)
+    let (bx, bw, by) = (body.x + p.z(20.0), body.w - p.z(46.0), body.y + p.z(20.0) - s.top)
+    let tall = p.z(40.0) + if lim { s.limits_part(a, mut cv, p, mut logos, bx, by, bw) } else { s.stats(a, mut cv, p, mut logos, bx, by, bw) }
+    if s.top > hi(tall - body.h, 0) { a.sets.again = true }
+    s.tall = tall
+    cv.clip = clip
+    cv.bar(body, s.top, hi(tall - body.h, 0), k, t.fg)
+    cv.frame(r, 19.0 * k, k, mix(t.bg, t.fg, 0.14))
+}
+fn Usage.square(mut s: Usage, mut cv: Canvas, p: Ink, b: Rect, glyph: u32, part: u32) {
+    let hot = p.on == part.to_i64()
+    if hot { cv.round(b, 10.0 * p.k, p.t.hover, 1.0, 4.0) }
+    cv.icon(b.cx(), b.cy(), glyph, 15.0 * p.k, if hot { p.t.fg } else { p.t.muted }, false)
+    s.hit(cv, b, part)
+}
+
+// ── What it does ──
+pub fn App.usage_click(mut a: App, part: u32) {
+    match part {
+        6 => a.sheet = .None,
+        4 => a.ask_limits(true),
+        3 => if a.usage.tab == "limits" { a.ask_limits(true) } else { a.use_load(true) },
+        1 | 2 => {
+            let l: Vec<Item> = []
+            if part == 1 { for e in [("all", "All environments", "stack"), ("local", "Linux", "desktop")] {
+                let i = item(icon(e.2), e.1, .Sheet("env", e.0.clone()))
+                i.on = a.usage.env == e.0
+                l.push(move i)
+            } } else {
+                let i = item(icon("stack"), "All providers", .Sheet("who", "all"))
+                i.on = a.usage.who == "all"
+                l.push(move i)
+                for h in ["claude", "codex", "antigravity", "opencode"] { if maker_of(h) is .Some(m) {
+                    let q = item(0, m.name, .Sheet("who", h.clone()))
+                    q.logo = m.bin.clone()
+                    q.tint = .Some(if m.color is .None { a.theme.fg } else { use_ink(a.theme, h) })
+                    q.on = a.usage.who == h
+                    l.push(move q)
+                } }
+            }
+            let at: Option<Rect> = .None
+            for h in a.hits { if h.hit is .Sheet(q) { if q == part { at = .Some(h.r) } } }
+            a.open_items(move l)
+            if at is .Some(r) { if a.menu.clone() is .Some(m) {
+                let n = m
+                n.x = r.x
+                n.y = r.y + r.h + a.z(6.0)
+                a.menu = .Some(move n)
+            } }
+        }
+        20 | 21 | 22 => if a.usage.tab != USE_TABS[(part - 20).to_u64()].0 {
+            a.usage.tab = USE_TABS[(part - 20).to_u64()].0.clone()
+            a.usage.top = 0
+            a.use_keep()
+        },
+        30 | 31 | 32 | 33 => if a.usage.span != SPANS[(part - 30).to_u64()].0 {
+            a.usage.span = SPANS[(part - 30).to_u64()].0.clone()
+            a.use_keep()
+            a.use_load(false)
+        },
+        40 | 41 => {
+            a.usage.by_day = part == 41
+            a.use_keep()
+        }
+        60 | 61 => {
+            let id = PLANNED[(part - 60).to_u64()].clone()
+            if a.usage.shown.contains(id) { a.usage.shown.retain({ x => x != id }) } else { a.usage.shown.push(id) }
+        }
+        _ => {}
+    }
+}
+pub fn App.usage_did(mut a: App, what: str, v: str) {
+    if what == "env" { a.usage.env = v.clone() } else if what == "who" { a.usage.who = v.clone() } else { return }
+    a.use_load(false)
+}
+/// The pointer went along the chart to another day.
+pub fn App.usage_roams(mut a: App) {
+    let n = a.usage.nearest(a.mx)
+    if n != a.usage.spot {
+        a.usage.spot = n
+        a.all = true
+    }
+}
+pub fn App.usage_wheel(mut a: App, by: i32) { a.usage.top = held(a.usage.top + by, 0, hi(a.usage.tall - a.usage.room.h, 0)) }
+pub fn App.usage_key(mut a: App, k: Press) {
+    let h = a.usage.room.h - 60
+    match k.key {
+        .Escape => a.sheet = .None,
+        .Down => a.usage_wheel(60),
+        .Up => a.usage_wheel(-60),
+        .PageDown => a.usage_wheel(h),
+        .PageUp => a.usage_wheel(-h),
+        .Home => a.usage.top = 0,
+        .End => a.usage_wheel(1 << 28),
+        _ => {}
+    }
+}
+pub fn App.usage_tip(a: App, part: u32) -> str {
+    if part >= 499 && part < 1000 { return if (part - 499).to_u64() < a.usage.tips.len() { a.usage.tips[(part - 499).to_u64()].clone() } else { "" } }
+    match part { 3 => "Refresh", 6 => "Close (Esc)", 60 | 61 => if a.usage.shown.contains(PLANNED[(part - 60).to_u64()]) { "Hide email" } else { "Show email" }, _ => "" }
+}
+test "what is used is said shortly" {
+    assert time_left(59.0 * 60000.0) == "59m" && time_left(125.0 * 60000.0) == "2h 5m" && time_left(3000.0 * 60000.0) == "2d 2h"
+    assert short_count(999.0) == "999" && short_count(1000.0) == "1k" && short_count(70500.0) == "70.5k" && short_count(1000000.0) == "1M"
+    assert dollars(0.001) == "<$$0.01" && dollars(0.0) == "$$0.00" && dollars(1234567.891) == "$$1,234,567.89"
+    assert share_said(0.0) == "0%" && share_said(0.001) == "<1%" && share_said(0.456) == "46%"
+    assert steps(230.0).len() == 6 && steps(230.0)[5] == 250.0 && steps(0.6).len() == 4 && weekday_of(2026, 12, 23) == 3
+    let c = smooth([(0.0, 10.0), (100.0, 10.0), (200.0, 0.0), (300.0, 0.0)])
+    for q in c { assert q.1 >= 0.0 && q.1 <= 10.0 }
+}

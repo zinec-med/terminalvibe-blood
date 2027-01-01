@@ -1,0 +1,355 @@
+//! What runs in the terminals, read from /proc: no other program is started for it.
+namespace terminalvibe
+
+pub struct Prog { pub pid: u64, pub ppid: u64, pub mem: u64, pub cpu: f64, pub start: u64, pub exe: str, pub command: str, pub name: str, pub pane: str }
+pub struct Port { pub port: u64, pub url: str }
+/// A program of a terminal, with everything it started.
+pub struct Task { pub key: str, pub term: str, pub name: str, pub command: str, pub pid: u64, pub cpu: f64, pub mem: u64, pub kids: u64, pub ports: Vec<Port>, pub own: bool, pub pids: Vec<u64> }
+/// The head of a terminal's processes.
+pub struct Root { pub id: str, pub pid: u64, pub app: bool }
+struct Listener { address: str, port: u64, pid: u64, url: str, key: str }
+/// Since when, and what each had used of the processor by then.
+pub struct Before { pub at: u64, pub cpu: Vec<(u64, f64)>, pub idle: u64, pub all: u64 }
+pub struct Load { pub tasks: Vec<Task>, pub cpu: f64, pub used: u64, pub total: u64 }
+
+pub fn count_of(t: str) -> u64 { std.num.parse_u64(t.trim()) ?? 0 }
+/// The pieces between zeros.
+fn strings_in(b: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..b.len() + 1 { if i == b.len() || b[i] == 0 {
+        if i > from { out.push(std.text.from_utf8_lossy(b[from..i])) }
+        from = i + 1
+    } }
+    out
+}
+fn no_bytes() -> Vec<u8> { [] }
+/// Whether it is one of these words.
+pub fn one_of(t: str, l: str) -> bool { t != "" && !t.contains(" ") && " ${l} ".contains(" ${t} ") }
+fn digits_only(t: str) -> bool {
+    for i in 0..t.len() { if t.byte(i) < '0' || t.byte(i) > '9' { return false } }
+    t.len() > 0
+}
+/// "node vite.js" → vite.
+fn shown_name(args: Vec<str>) -> str {
+    let exe = last_of(args[0])
+    let low = std.text.ascii_lower_str(exe)
+    let runs = one_of(low, "node nodejs ruby perl php deno bun lua java")
+    if low.starts_with("python") {
+        runs = true
+        for i in 6..low.len() { if low.byte(i) != '.' && (low.byte(i) < '0' || low.byte(i) > '9') { runs = false } }
+    }
+    if !runs { return exe }
+    for i in 1..args.len() {
+        let x = args[i].clone()
+        if x == "-m" && i + 1 < args.len() { return args[i + 1].clone() }
+        if x.starts_with("-") { continue }
+        while x.ends_with("/") { x = x[0..x.len() - 1].clone() }
+        let n = last_of(x)
+        for e in [".js", ".mjs", ".cjs", ".ts", ".py", ".rb", ".pl", ".lua", ".php", ".sh", ".jar"] { if n.len() > e.len() && n.ends_with(e) { return n[0..n.len() - e.len()].clone() } }
+        return if n == "" { exe } else { n }
+    }
+    exe
+}
+fn read_proc(pid: u64) -> Option<Prog> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read("/proc/${pid}/stat") catch { _ => return .None }
+    let s = std.text.from_utf8_lossy(raw)
+    let open: u64 = 0
+    while open < s.len() && s.byte(open) != '(' { open += 1 }
+    let shut = s.len()
+    while shut > 0 && s.byte(shut - 1) != ')' { shut -= 1 }
+    if shut < open + 2 || shut + 1 >= s.len() { return .None }
+    let rest = s[shut + 1..s.len()].clone()
+    let f = std.text.split(rest, " ")
+    if f.len() < 22 { return .None }
+    let args = strings_in(std.sys.Fs.read("/proc/${pid}/cmdline") ?? no_bytes())
+    if args.len() == 0 { args.push("[${s[open + 1..shut - 1].clone()}]") }
+    let all = ""
+    for x in args {
+        if all != "" { all.push(" ") }
+        all.push(x)
+    }
+    let pane = ""
+    for v in strings_in(std.sys.Fs.read("/proc/${pid}/environ") ?? no_bytes()) { if pane == "" && v.starts_with("TERMINALVIBE_PANE_ID=") { pane = v[21..v.len()].clone() } }
+    .Some(Prog { pid, ppid: count_of(f[1]), mem: count_of(f[21]) * 4096, cpu: (count_of(f[11]) + count_of(f[12])).to_f64() / 100.0, start: count_of(f[19]), exe: args[0].clone(), name: shown_name(args), command: all.trim().clone(), pane })
+}
+/// All of them, by number.
+fn all_procs() -> Vec<Prog> needs { std.sys.Fs } {
+    let l: Vec<u64> = []
+    for e in std.sys.Fs.list("/proc") catch { _ => [] } { if digits_only(e.name) { l.push(count_of(e.name)) } }
+    l.sort()
+    let out: Vec<Prog> = []
+    for p in l { if read_proc(p) is .Some(x) { out.push(x.clone()) } }
+    out
+}
+fn proc_at(t: Vec<Prog>, pid: u64) -> Option<u64> {
+    let a: u64 = 0
+    let b = t.len()
+    while a < b {
+        let m = (a + b) / 2
+        if t[m].pid == pid { return .Some(m) }
+        if t[m].pid < pid { a = m + 1 } else { b = m }
+    }
+    .None
+}
+fn nibble(c: u8) -> u64 { if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else { 0 } }
+/// An address as /proc/net/tcp writes it: words of four bytes, each back to front.
+fn address_of(t: str) -> str {
+    let b: Vec<u64> = []
+    for w in 0..t.len() / 8 { for i in 0..4 {
+        let at = w * 8 + 6 - 2 * i
+        b.push(nibble(t.byte(at)) * 16 + nibble(t.byte(at + 1)))
+    } }
+    if b.len() == 4 { return "${b[0]}.${b[1]}.${b[2]}.${b[3]}" }
+    if b.len() != 16 { return "" }
+    let zero: u64 = 0
+    while zero < 16 && b[zero] == 0 { zero += 1 }
+    if zero == 16 { return "::" }
+    if zero == 15 && b[15] == 1 { return "::1" }
+    if zero == 10 && b[10] == 255 && b[11] == 255 { return "${b[12]}.${b[13]}.${b[14]}.${b[15]}" }
+    let out = ""
+    for i in 0..8 {
+        if i > 0 { out.push(":") }
+        out.push(std.text.ascii_lower_str(hex_word(b[2 * i] * 256 + b[2 * i + 1])))
+    }
+    out
+}
+fn hex_word(n: u64) -> str {
+    let out = ""
+    let on = false
+    for i in 0..4 {
+        let d = n >> (12 - 4 * i) & 15
+        if d != 0 || on || i == 3 {
+            on = true
+            out.push("0123456789abcdef"[d..d + 1])
+        }
+    }
+    out
+}
+/// The ports that `pids` listen on.
+fn listeners_of(pids: Vec<u64>) -> Vec<Listener> needs { std.sys.Fs } {
+    let rows: Vec<(str, str, u64)> = []
+    for f in ["tcp", "tcp6"] {
+        let t = std.sys.Fs.read_text("/proc/net/${f}") catch { _ => "" }
+        for l in std.text.split(t, "\n") {
+            let w = in_words(l)
+            if w.len() < 10 || w[3] != "0A" { continue }
+            let c: u64 = 0
+            while c < w[1].len() && w[1].byte(c) != ':' { c += 1 }
+            if c + 4 >= w[1].len() { continue }
+            let port: u64 = 0
+            for i in c + 1..w[1].len() { port = port * 16 + nibble(w[1].byte(i)) }
+            let addr = w[1][0..c].clone()
+            rows.push((w[9].clone(), address_of(addr), port))
+        }
+    }
+    let owner: Vec<(str, u64)> = []
+    if rows.len() > 0 { for p in pids { for e in std.sys.Fs.list("/proc/${p}/fd") catch { _ => [] } {
+        let to = std.sys.Fs.read_link("/proc/${p}/fd/${e.name}") catch { _ => "" }
+        if !to.starts_with("socket:[") { continue }
+        let n = to[8..to.len() - 1].clone()
+        for r in rows { if r.0 == n {
+            owner.push((n.clone(), p))
+            break
+        } }
+    } } }
+    let out: Vec<Listener> = []
+    for r in rows {
+        let (node, address, port) = r.clone()
+        if port == 0 { continue }
+        let pid: u64 = 0
+        for o in owner { if pid == 0 && o.0 == node { pid = o.1 } }
+        let host = if address == "0.0.0.0" || address == "::" { "localhost" } else { address.clone() }
+        let auth = if host.contains(":") { "[${host}]" } else { host.clone() }
+        let key = "${host}:${port}"
+        let known = false
+        for i in 0..out.len() { if out[i].key == key {
+            known = true
+            out[i].address = address.clone()
+            if pid != 0 { out[i].pid = pid }
+        } }
+        if !known { out.push(Listener { address, port, pid, url: "${if port == 443 || port == 8443 { "https" } else { "http" }}://${auth}:${port}", key }) }
+    }
+    out.sort_by_key({ l => (l.port, l.address.clone()) })
+    out
+}
+/// What several use together: programs of many processes share much of it, which would be counted again for each.
+fn together(t: Vec<Prog>, l: Vec<u64>) -> u64 needs { std.sys.Fs } {
+    if l.len() < 2 { return t[l[0]].mem }
+    let sum: u64 = 0
+    for i in l {
+        let m = t[i].mem
+        let s = std.sys.Fs.read_text("/proc/${t[i].pid}/smaps_rollup") catch { _ => "" }
+        for x in std.text.split(s, "\n") { if x.starts_with("Pss:") {
+            let w = in_words(x)
+            if w.len() > 1 { m = count_of(w[1]) * 1024 }
+        } }
+        sum += m
+    }
+    sum
+}
+/// One and everything it started, without going into another root's.
+fn tree_of(t: Vec<Prog>, top: u64, stop: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = [top]
+    let i: u64 = 0
+    while i < out.len() {
+        let pid = t[out[i]].pid
+        for k in 0..t.len() { if t[k].ppid == pid && !stop.contains(t[k].pid) && !out.contains(k) { out.push(k) } }
+        i += 1
+    }
+    out
+}
+fn is_shell(n: str) -> bool { one_of(n, "bash zsh sh fish dash ash ksh tcsh csh pwsh powershell nu login") }
+fn workloads(t: Vec<Prog>, i: u64, stop: Vec<u64>, mut out: Vec<u64>) {
+    let n = last_of(t[i].exe)
+    while n.starts_with("-") { n = n[1..n.len()].clone() }
+    if !is_shell(std.text.ascii_lower_str(n)) {
+        out.push(i)
+        return
+    }
+    for k in 0..t.len() { if t[k].ppid == t[i].pid && k != i && !stop.contains(t[k].pid) { workloads(t, k, stop, mut out) } }
+}
+fn is_app(n_: str) -> bool {
+    let n = std.text.ascii_lower_str(n_)
+    n == "terminalvibe" || n == "terminalvibe-app"
+}
+/// A process with a pane's id its parent doesn't have is the head of that pane's, also once it left its terminal. Not
+/// the id this app was started with, nor what is under another TerminalVibe, whose panes can have our ids.
+fn tagged(t: Vec<Prog>, me: u64, mine: str, mut out: Vec<Root>) {
+    for p in t {
+        if p.pane == "" || p.pane == mine { continue }
+        let up = proc_at(t, p.ppid)
+        if up is .Some(u) { if t[u].pane == p.pane { continue } }
+        let foreign = false
+        for _ in 0..128 {
+            let u = up ?? break
+            if t[u].pid == me { break }
+            if is_app(t[u].name) {
+                foreign = true
+                break
+            }
+            up = proc_at(t, t[u].ppid)
+        }
+        if !foreign { out.push(Root { id: p.pane.clone(), pid: p.pid, app: false }) }
+    }
+}
+fn rows_of(t: Vec<Prog>, roots: Vec<Root>) -> Vec<(str, Vec<u64>, bool)> {
+    let stop: Vec<u64> = []
+    for r in roots { stop.push(r.pid) }
+    let out: Vec<(str, Vec<u64>, bool)> = []
+    let done: Vec<u64> = []
+    for r in roots {
+        let top = proc_at(t, r.pid) ?? continue
+        if done.contains(r.pid) { continue }
+        done.push(r.pid)
+        if !r.app {
+            let w: Vec<u64> = []
+            workloads(t, top, stop, mut w)
+            for p in w { out.push((r.id.clone(), tree_of(t, p, stop), false)) }
+            continue
+        }
+        // TerminalVibe itself: its own processes as one row, then whatever else it started.
+        let own: Vec<u64> = [top]
+        let other: Vec<u64> = []
+        let i: u64 = 0
+        while i < own.len() {
+            let pid = t[own[i]].pid
+            for k in 0..t.len() { if t[k].ppid == pid && !stop.contains(t[k].pid) { if t[k].exe == t[top].exe { own.push(k) } else { other.push(k) } } }
+            i += 1
+        }
+        out.push((r.id.clone(), move own, true))
+        for p in other { out.push((r.id.clone(), tree_of(t, p, stop), false)) }
+    }
+    out
+}
+fn whole_list(t: Vec<Prog>, roots: Vec<Root>) -> Vec<Root> needs { std.sys.Fs, std.sys.Env } {
+    let me = count_of(std.sys.Fs.read_link("/proc/self") ?? "")
+    let out = roots.clone()
+    tagged(t, me, std.sys.Env.var("TERMINALVIBE_PANE_ID") ?? "", mut out)
+    out.push(Root { id: "app", pid: me, app: true })
+    out
+}
+/// All of it now. `b` is how it was the last time.
+pub fn look_at_tasks(roots: Vec<Root>, mut b: Before, now: u64, cores: u64) -> Load needs { std.sys.Fs, std.sys.Env } {
+    let t = all_procs()
+    let l = rows_of(t, whole_list(t, roots))
+    let pids: Vec<u64> = []
+    for r in l { for i in r.1 { pids.push(t[i].pid) } }
+    let ears = listeners_of(pids)
+    let passed = if b.at == 0 { 0.0f64 } else { (now - b.at).to_f64() / 1000.0 }
+    let next: Vec<(u64, f64)> = []
+    let out: Vec<Task> = []
+    for r in l {
+        let (id, all, own) = r.clone()
+        let p = t[all[0]].clone()
+        let cpu = 0.0f64
+        let mine: Vec<u64> = []
+        for i in all {
+            mine.push(t[i].pid)
+            next.push((t[i].pid, t[i].cpu))
+            if passed > 0.0 { for x in b.cpu { if x.0 == t[i].pid && t[i].cpu > x.1 { cpu += (t[i].cpu - x.1) / passed / cores.to_f64() * 100.0 } } }
+        }
+        let ports: Vec<Port> = []
+        for e in ears { if mine.contains(e.pid) { ports.push(Port { port: e.port, url: e.url.clone() }) } }
+        out.push(Task { key: "${p.pid}", term: id, name: if own { "TerminalVibe" } else { p.name.clone() }, command: p.command.clone(), pid: p.pid, cpu, mem: together(t, all), kids: all.len() - 1, ports, own, pids: mine })
+    }
+    let st = std.sys.Fs.read_text("/proc/stat") catch { _ => "" }
+    let line = std.text.split(st, "\n")[0].clone()
+    let w = in_words(line)
+    let idle: u64 = 0
+    let sum: u64 = 0
+    if w.len() > 6 {
+        idle = count_of(w[4])
+        sum = count_of(w[1]) + count_of(w[2]) + count_of(w[3]) + idle + count_of(w[6])
+    }
+    let busy = if b.at == 0 || sum <= b.all { 0.0f64 } else { (1.0 - (idle - lower(idle, b.idle)).to_f64() / (sum - b.all).to_f64()) * 100.0 }
+    b = Before { at: now, cpu: next, idle, all: sum }
+    let total: u64 = 0
+    let free: u64 = 0
+    let mem = std.sys.Fs.read_text("/proc/meminfo") catch { _ => "" }
+    for x in std.text.split(mem, "\n") {
+        let v = in_words(x)
+        if v.len() > 1 && v[0] == "MemTotal:" { total = count_of(v[1]) * 1024 }
+        if v.len() > 1 && v[0] == "MemAvailable:" { free = count_of(v[1]) * 1024 }
+    }
+    Load { tasks: out, cpu: std.num.max(0.0f64, std.num.min(busy, 100.0f64)), used: total - lower(free, total), total }
+}
+fn lower(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+/// Ends one and everything it started: only what is listed right now, never TerminalVibe itself. What went wrong, or "".
+pub fn end_task(key: str, roots: Vec<Root>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let t = all_procs()
+    for r in rows_of(t, whole_list(t, roots)) {
+        let (_, all, own) = r.clone()
+        if "${t[all[0]].pid}" != key { continue }
+        if own { return "That is TerminalVibe itself." }
+        let args: Vec<str> = ["-TERM"]
+        for n in 0..all.len() {
+            let p = t[all[all.len() - 1 - n]].clone()
+            // Still the one that was listed, not another that got its number.
+            if read_proc(p.pid) is .Some(x) { if x.start == p.start { args.push("${p.pid}") } }
+        }
+        if args.len() > 1 { let _ = std.sys.Process.run(std.sys.Command { program: "/bin/kill", args, cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 3_000_000_000 }) catch { _ => return "Could not end it." } }
+        return ""
+    }
+    "That process is no longer running."
+}
+
+fn made_up(pid: u64, ppid: u64, command: str, pane: str) -> Prog {
+    let args = in_words(command)
+    Prog { pid, ppid, mem: 1, cpu: 0.0, start: pid, exe: args[0].clone(), name: shown_name(args), command: command.clone(), pane: pane.clone() }
+}
+test "rows are as in the original" {
+    let t: Vec<Prog> = [made_up(1, 0, "/sbin/init", ""), made_up(50, 1, "/opt/terminalvibe", ""), made_up(56, 50, "git status", ""), made_up(60, 50, "-bash", "t1"), made_up(61, 60, "node vite.js", "t1"), made_up(62, 61, "esbuild --service", "t1"),
+        made_up(70, 1, "node server.js", "t1"), made_up(80, 1, "/opt/terminalvibe", ""), made_up(81, 80, "-bash", "t1"), made_up(90, 1, "bash", "outer")]
+    let r: Vec<Root> = []
+    tagged(t, 50, "outer", mut r)
+    assert r.len() == 2
+    assert r[0].pid == 60 && r[1].pid == 70
+    r.push(Root { id: "app", pid: 50, app: true })
+    let said = ""
+    for x in rows_of(t, r) { said.push("${t[x.1[0]].name}:${x.1.len()} ") }
+    assert said == "vite:2 server:1 terminalvibe:1 git:1 "
+    assert shown_name(["python3", "-m", "http.server"]) == "http.server"
+    assert address_of("0100007F") == "127.0.0.1"
+    assert address_of("00000000000000000000000001000000") == "::1"
+}

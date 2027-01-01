@@ -1,0 +1,302 @@
+//! What the window is: what is open in it, where everything is, and what a click or a key does.
+namespace terminalvibe
+
+pub const TITLE: f32 = 32.0
+pub const HEAD: f32 = 32.0
+pub const SASH: f32 = 4.0
+pub const STRIP: f32 = 43.0
+pub const CAPS: f32 = 96.0
+pub const PLUS: u32 = 0xe13d
+pub const GLOBE: u32 = 0xe0e8
+pub const SPLIT_H: u32 = 0xe098
+pub const SPLIT_V: u32 = 0xe439
+pub const FULL: u32 = 0xe112
+pub const SMALL: u32 = 0xe11a
+pub const DOTS: u32 = 0xe0b7
+pub const CLOSE: u32 = 0xe1b2
+pub const CHAT: u32 = 0xe116
+pub const WARN: u32 = 0xe077
+pub const GEAR: u32 = 0xe154
+pub const PANEL: u32 = 0xe12a
+
+@derive(Eq)
+pub enum Hit {
+    None, Title, Toggle, Users, Tasks, Threads, Settings, Min, Max, Close, AddWs, AddFolder, Pins, Edge, Outside, Inside, Ok, Cancel, FindPrev, FindNext, FindClose,
+    Ws(str), Folder(str), FolderAdd(str), FolderMore(str), Bar(str), Tab(str), TabClose(str), Plus(str), Globe(str), Right(str), Down(str), Full(str), More(str),
+    Slide(str, i32), Sash(u64), Term(str), Thumb(str), Item(u32), Ask(u32), Toast(u64, u32), Lane(str, str), LockShut(str), Grip(str, i32), Dock(str), Sheet(u32), Turn(u64), Chat(str, On), Flip(str), Beside(str, i32), Shelf(Rack),
+}
+pub struct Spot2 { pub r: Rect, pub hit: Hit }
+pub fn add(mut hits: Vec<Spot2>, r: Rect, move hit: Hit) { hits.push(Spot2 { r, hit: move hit }) }
+
+pub struct Pane { pub group: str, pub tab: str, pub rect: Rect, pub area: Rect, pub float: bool }
+pub struct Sash { pub rect: Rect, pub id: str, pub i: u64, pub row: bool, pub len: f64 }
+/// How far a bar's tabs are slid, and for what.
+pub struct Slid { pub group: str, pub by: i32, pub tab: str, pub room: i32, pub wide: i32 }
+/// A program that runs in front of a tab's shell.
+pub struct Runs { pub tab: str, pub name: str }
+
+/// A terminal whose letters have a size of their own.
+pub struct Zoom { pub tab: str, pub px: i32, pub ty: Type }
+pub struct App {
+    pub zooms: Vec<Zoom>,
+    pub motion: Motion,
+    pub model: Model,
+    /// The settings, and which of them were chosen here.
+    pub set: Obj,
+    pub state: Obj,
+    pub theme: Theme,
+    pub themes: std.json.Value,
+    pub w: i32,
+    pub h: i32,
+    pub scale: f32,
+    pub ty: Type,
+    pub mx: i32,
+    pub my: i32,
+    pub hover: Hit,
+    pub hits: Vec<Spot2>,
+    pub panes: Vec<Pane>,
+    pub sashes: Vec<Sash>,
+    pub slid: Vec<Slid>,
+    pub screens: Vec<Screen>,
+    pub running: Vec<Runs>,
+    pub alerts: Vec<str>,
+    pub side: bool,
+    pub side_w: f32,
+    pub side_top: i32,
+    pub side_tall: i32,
+    pub focused: bool,
+    pub maximized: bool,
+    pub blink_on: bool,
+    /// Everything is to be painted again.
+    pub all: bool,
+    /// When the state is to be written, in milliseconds.
+    pub save_at: u64,
+    /// The folder of what is kept.
+    pub home: str,
+    /// The time, in milliseconds, and when the caret turns.
+    pub now: u64,
+    pub blink_at: u64,
+    pub recent: Vec<str>,
+    /// Tabs whose shells are to end.
+    pub ends: Vec<str>,
+    pub quit: bool,
+    pub drag: Drag,
+    /// What came from the window and waits to be done.
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    /// What the clipboard is to get, and whether it is wanted.
+    pub to_clip: Option<str>,
+    pub from_clip: bool,
+    /// Text that was marked, for the middle button, and whether that button asks for it.
+    pub to_mark: Option<str>,
+    pub from_mark: bool,
+    /// When something was typed last.
+    pub typed_at: u64,
+    pub wheel: f32,
+    pub fds: Vec<i32>,
+    /// The letters are to be measured again.
+    pub fresh_type: bool,
+    pub veil: Veil,
+    pub askers: Vec<Asker>,
+    /// The dialog another one was asked from.
+    pub beneath: Option<Dialog>,
+    pub menu: Option<Menu>,
+    pub dialog: Option<Dialog>,
+    pub find: Option<Find>,
+    pub tip: Option<Tip>,
+    pub tip_at: u64,
+    pub tip_warm: u64,
+    pub toasts: Vec<Toast>,
+    pub toast_next: u64,
+    pub toasts_open: bool,
+    pub logos: Logos,
+    /// The shells of this computer.
+    pub shells: Vec<str>,
+    /// The last thing used was a key: what has the keyboard shows it.
+    pub keyed: bool,
+    /// The whole sidebar lies over the window while the mouse is on the narrow one.
+    pub peek: bool,
+    /// Floating tabs, the front one last, and locked ones whose note was put away.
+    pub front: Vec<str>,
+    pub unnoted: Vec<str>,
+    /// Where the button went down, and what it carries where.
+    pub press_x: i32,
+    pub press_y: i32,
+    pub ghost: Option<Ghost>,
+    pub stops: Vec<Stops>,
+    pub drop_at: Option<(str, u64)>,
+    pub drop_half: Option<(str, Half)>,
+    pub lane_at: Option<LaneSpot>,
+    pub side_spot: Option<SideSpot>,
+    /// What is done after this turn, where files can be reached.
+    pub type_in: Vec<(str, str)>, pub chores: Vec<(str, str)>,
+    /// Terminals whose words go to a file.
+    pub logs: Vec<Log>,
+    /// What opens over the whole window.
+    pub sheet: Sheet,
+    pub pal: Palette,
+    pub profiles: Json,
+    pub who_sel: u64,
+    pub who_cols: u64,
+    pub who_top: i32,
+    pub who_tall: i32,
+    /// What the pages of the app keep, by name.
+    pub store: Obj,
+    pub clips: Vec<str>,
+    /// What copy mode goes on looking for.
+    pub sought: str = "",
+    /// What runs in the terminals, to tell when it ends, and when that was looked at last.
+    pub busy: Vec<Busy> = [],
+    pub ticked: u64 = 0,
+    /// Terminals that are typed into together.
+    pub picked: Vec<str>,
+    /// Until when the panes show their numbers.
+    pub numbers: u64,
+    pub gone: Vec<Gone>,
+    pub watched: Vec<Watch>,
+    /// What a new terminal is told first.
+    pub again: Vec<(str, str)>,
+    /// What is typed comes here.
+    pub keyboard: bool,
+    pub sets: Sets,
+    /// How often the button went down at one place, one after the other.
+    pub clicks: u32,
+    /// The hosts of ~/.ssh/config.
+    pub ssh_names: Vec<str>,
+    pub errands: Vec<Errand>,
+    pub tasks: Tasks,
+    pub usage: Usage,
+    /// A process that is to be ended.
+    pub ending: str,
+    pub turning: Option<Turn>,
+    pub poke: Option<Poke>,
+    /// A colour of the app that is only tried so far.
+    pub tried: (str, str),
+    pub chats: Vec<Chat> = [], pub picker: Picker, pub faces: Fonts,
+    /// Chats that show their agent's own program in a terminal.
+    pub cli: Vec<str> = [],
+    /// The threads sidebar, and the chats that are in no tab.
+    pub shelf: Shelf, pub closed: Vec<Json>,
+    /// What the composer of a chat suggests.
+    pub hints: Hints,
+    /// Programs that were told to end.
+    pub dying: Vec<i32> = [],
+    /// The time of day in milliseconds since 1970, and how many seconds it is ahead here.
+    pub wall: i64 = 0, pub zone: i64 = 0,
+    /// The chat the wheel turns.
+    pub rolled: str = "",
+}
+/// What the held button does.
+pub enum Drag { None, Window, Frame(i32), Sash(u64), Edge(i32), Select(str), Thumb(str, i32), Ask(u32), Sheet(u32), Word, Tab(str, bool), Lane(str, str, bool), Side(bool, str, bool), Grip(str, i32, i32, i32, [f64; 4]), Chat(str, i32), Rack }
+pub fn App.z(a: App, v: f32) -> i32 { round_i(v * a.scale) }
+pub fn App.type_of(a: App, mut cv: Canvas, px: f32) -> Type {
+    let s = std.num.max(6.0f32, std.num.min(px, 60.0f32)) * a.scale
+    let (w, up, down) = cv.fonts.cell(s)
+    let u = std.f32.round(up)
+    let tall = u + std.f32.round(down)
+    let high = a.set.num("lineHeight", 1.2).to_f32()
+    let h = std.num.max(4.0f32, std.f32.floor(tall * std.num.max(1.0f32, std.num.min(high, 3.0f32))))
+    Type { size: s, w: hi(floor_i(w), 2), h: h.to_i32(), base: round_i((h - tall) / 2.0) + round_i(u), px: hi(round_i(a.scale), 1) }
+}
+pub fn App.side_px(a: App) -> i32 { if a.slid_to() is .Some(n) { n } else if a.side { a.z(a.side_w) + a.z(SASH) } else if (a.set.str("sidebarMode") ?? "") == "hidden" { 0 } else { a.z(STRIP) } }
+/// The workspace: all but the title and the sidebar.
+pub fn App.full_rect(a: App) -> Rect { rect(a.side_px(), a.z(TITLE), hi(a.w - a.side_px() - a.shelf_px(), 0), a.h - a.z(TITLE)) }
+pub fn App.grid(a: App, tab: str, r: Rect) -> (i32, i32) {
+    let ty = a.ty_of(tab)
+    (held((r.w - a.z(16.0) - a.z(14.0)) / ty.w, 2, 1000), held((r.h - a.z(8.0)) / ty.h, 1, 1000))
+}
+/// The letters of a terminal, which may have a size of their own.
+pub fn App.ty_of(a: App, tab: str) -> Type {
+    for z in a.zooms { if z.tab == tab { return z.ty } }
+    a.ty
+}
+/// The letters of one terminal grow or shrink by a pixel.
+pub fn App.zoom(mut a: App, tab: str, by: i32) {
+    let now = a.set.num("fontSize", 14.0).to_i32_sat()
+    for z in a.zooms { if z.tab == tab { now = z.px } }
+    let new = held(now + by, 8, 32)
+    if new == now { return }
+    a.zooms.retain({ z => z.tab != tab })
+    a.zooms.push(Zoom { tab: tab.clone(), px: new, ty: a.ty })
+    a.fresh_type = true
+    a.toasts.retain({ t => t.show != "zoom" })
+    a.toast(.Plain, "${new}px", "", "zoom")
+    if a.toasts.len() > 0 { a.toasts[a.toasts.len() - 1].left = 800 }
+}
+pub fn App.screen(a: App, tab: str) -> Option<u64> {
+    for i in 0..a.screens.len() { if a.screens[i].id == tab { return .Some(i) } }
+    .None
+}
+pub fn App.pane(a: App, tab: str) -> Option<u64> {
+    for i in 0..a.panes.len() { if a.panes[i].tab == tab { return .Some(i) } }
+    .None
+}
+/// What has the keyboard.
+pub fn App.active(a: App) -> str { if a.model.now() is .Some(i) { a.model.ws[i].active.clone() } else { "" } }
+/// The last terminal or chat of a workspace stays.
+pub fn App.stays(a: App, tab: str) -> bool {
+    let i = a.model.of_tab(tab) ?? return false
+    if a.model.ws[i].rooms() != 1 { return false }
+    if a.model.ws[i].tab(tab) is .Some(t) { !t.web() } else { false }
+}
+pub fn App.program(a: App, tab: str) -> str {
+    for r in a.running { if r.tab == tab { return r.name.clone() } }
+    ""
+}
+
+struct Site { group: str, tab: str, r: Rect }
+fn place(n: Node, r: Rect, s: i32, k: f64, mut out: Vec<Site>, mut sashes: Vec<Sash>) {
+    if !n.split {
+        out.push(Site { group: n.id.clone(), tab: n.active.clone(), r })
+        return
+    }
+    let count = n.kids.len()
+    let len = hi(if n.row { r.w } else { r.h } - s * (count.to_i32() - 1), 0).to_f64()
+    // Those with a size of their own take it; the others share the rest.
+    let taken: f64 = 0.0
+    let sum: f64 = 0.0
+    let all = true
+    for i in 0..count {
+        if n.kids[i].given(n.row, n.row, k) is .Some(g) { taken += g } else {
+            sum += n.sizes[i]
+            all = false
+        }
+    }
+    let at = if n.row { r.x } else { r.y }.to_f64()
+    for i in 0..count {
+        let long = if n.kids[i].given(n.row, n.row, k) is .Some(g) { if (all || taken > len) && taken > 0.0 { g * if all { len / taken } else { std.num.min(len / taken, 1.0f64) } } else { g } } else { std.num.max(len - taken, 0.0f64) * n.sizes[i] / sum }
+        let p = std.f64.round(at).to_i32()
+        let q = std.f64.round(at + long).to_i32()
+        let most = if n.row { r.h } else { r.w }
+        let across = if n.kids[i].given(n.row, !n.row, k) is .Some(g) { lo(std.f64.round(g).to_i32(), most) } else { most }
+        place(n.kids[i], if n.row { rect(p, r.y + r.h - across, q - p, across) } else { rect(r.x + r.w - across, p, across, q - p) }, s, k, mut out, mut sashes)
+        at += long
+        if i + 1 < count {
+            let c = std.f64.round(at).to_i32()
+            sashes.push(Sash { rect: if n.row { rect(c, r.y, s, r.h) } else { rect(r.x, c, r.w, s) }, id: n.id.clone(), i, row: n.row, len })
+            at += s.to_f64()
+        }
+    }
+}
+pub fn App.layout(mut a: App) {
+    let full = a.full_rect()
+    let spots: Vec<Site> = []
+    let sashes: Vec<Sash> = []
+    if a.model.now() is .Some(i) {
+        for g in a.model.ws[i].groups() { let _ = a.model.ws[i].change(g.id, { mut x => x.settle() }) }
+        let big = false
+        if a.model.ws[i].max != "" { for g in a.model.ws[i].groups() { if g.id == a.model.ws[i].max {
+            spots.push(Site { group: g.id.clone(), tab: g.active.clone(), r: full })
+            big = true
+        } } }
+        if !big { if a.model.ws[i].layout is .Some(l) { place(l, full, a.z(SASH), a.scale.to_f64(), mut spots, mut sashes) } }
+    }
+    a.sashes = move sashes
+    let head = a.z(HEAD)
+    let panes: Vec<Pane> = []
+    for p in spots { panes.push(Pane { group: p.group.clone(), tab: p.tab.clone(), rect: p.r, area: rect(p.r.x, p.r.y + head, p.r.w, hi(p.r.h - head, 0)), float: false }) }
+    for p in a.floating() { panes.push(p.clone()) }
+    a.panes = move panes
+    a.all = true
+}

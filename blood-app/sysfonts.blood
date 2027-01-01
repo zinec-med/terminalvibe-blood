@@ -1,0 +1,530 @@
+//! The system's fonts, and those the user brought along: for letters the program's own have not, and for the terminal.
+namespace terminalvibe
+
+/// One font of the system. `dual`: its letters are as wide as one or two; whether the font calls itself fixed isn't known yet. `slant`: 0 upright, 1 italic, 2 oblique. `place`: where it stands among the files.
+pub struct SysFace { pub file: str, pub index: u64, pub names: Vec<str>, pub weight: u32, pub slant: u32, pub mono: bool, pub dual: bool, pub wide: u32, pub place: u64 }
+pub struct Brought { pub name: str, pub size: u64, pub face: u32 }
+pub struct System { pub faces: Vec<SysFace>, pub known: bool, pub open: Vec<(str, u32)>, pub own: Vec<Brought>, pub list: str }
+
+const FONT_FILES: str = "h=\"$${XDG_DATA_HOME:-$$HOME/.local/share}/fonts\"; find -L /usr/share/fonts /usr/local/share/fonts \"$$HOME/.fonts\" \"$$h\" -type f 2>/dev/null; echo ==; fc-list --format '%{file}\\t%{index}\\t%{family}\\t%{weight}\\t%{slant}\\t%{spacing}\\t%{width}\\t%{fontformat}\\n' 2>/dev/null"
+const HAVE: str = "for c; do echo \"= $$c\"; fc-list \":charset=$$c\" --format '%{file}\\t%{index}\\n' 2>/dev/null; done"
+
+fn said_by(script: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let l: Vec<str> = ["-c", script.clone(), "sh"]
+    for x in args { l.push(x.clone()) }
+    let o = std.sys.Process.run(std.sys.Command { program: "/bin/sh", args: l, cwd: "", stdout: .Capture, stderr: .Null, timeout_ns: 6_000_000_000 }) catch { _ => return "" }
+    o.stdout.clone()
+}
+fn whole_num(s: str) -> u64 { std.num.parse_u64(s.trim()) ?? 0 }
+/// fontconfig's weights, as CSS has them.
+fn css_weight(w: u64) -> u32 { if w < 20 { 100 } else if w < 45 { 200 } else if w < 53 { 300 } else if w < 65 { 350 } else if w < 78 { 380 } else if w < 90 { 400 } else if w < 140 { 500 } else if w < 190 { 600 } else if w < 203 { 700 } else if w < 208 { 800 } else { 900 } }
+fn System.look(mut s: System) needs { std.sys.Process } {
+    if s.known { return }
+    s.known = true
+    let t = said_by(FONT_FILES, [])
+    let files: Map<str, u64> = Map.new()
+    let n: u64 = 0
+    let second = false
+    for line in std.text.split(t, "\n") {
+        if line == "==" {
+            second = true
+            continue
+        }
+        if !second {
+            n += 1
+            let _ = files.put(line.clone(), n)
+            continue
+        }
+        let p = std.text.split(line, "\t")
+        if p.len() < 8 || !(p[7] == "TrueType" || p[7] == "CFF") { continue }
+        let index = whole_num(p[1])
+        // (Above that are the cuts of a variable font: its own default stands for them all.)
+        if index > 65535 { continue }
+        let names: Vec<str> = []
+        for x in std.text.split(p[2], ",") { names.push(x.clone()) }
+        s.faces.push(SysFace { file: p[0].clone(), index, names, weight: if p[3].starts_with("[") || p[3] == "" { 400 } else { css_weight(whole_num(p[3])) }, slant: if p[4] == "100" { 1 } else if p[4] == "110" { 2 } else { 0 }, mono: p[5] == "100", dual: p[5] == "90", wide: if p[6] == "" || p[6].starts_with("[") { 100 } else { whole_num(p[6]).to_u32() }, place: files.get(p[0]) ?? 999999 })
+    }
+}
+fn apart(a: u32, b: u32) -> u32 { if a > b { a - b } else { b - a } }
+/// The font among its family that comes nearest, as CSS has it.
+fn System.pick(s: System, name: str, weight: u32, italic: bool) -> Option<u64> {
+    let best: Option<u64> = .None
+    let worth: u64 = 0
+    for i in 0..s.faces.len() {
+        let f = s.faces[i]
+        let mine = false
+        for x in f.names { if x == name { mine = true } }
+        if !mine { continue }
+        let wide = apart(f.wide, 100).to_u64() * 2 + if f.wide > 100 { 1 } else { 0 }
+        let slant: u64 = if italic { [2u64, 0, 1][f.slant.to_u64()] } else { [0u64, 2, 1][f.slant.to_u64()] }
+        // The same; a little more for a regular one; then away from the middle before the other way.
+        let w: u64 = if f.weight == weight { 0 } else if weight == 400 { if f.weight == 500 { 1 } else if f.weight < 400 { 10 + (400 - f.weight).to_u64() } else { 1000 + f.weight.to_u64() } } else if f.weight > weight { 10 + f.weight.to_u64() } else { 2000 - f.weight.to_u64() }
+        let v = wide << 40 | slant << 32 | w << 20 | (if f.place > 999999 { 999999 } else { f.place })
+        if best is .None || v < worth {
+            best = .Some(i)
+            worth = v
+        }
+    }
+    best
+}
+/// Opens one and puts it among the faces.
+fn Fonts.system_face(mut f: Fonts, i: u64) -> Option<u32> needs { std.sys.Fs } {
+    let key = "${f.system.faces[i].file}:${f.system.faces[i].index}"
+    for o in f.system.open { if o.0 == key { return if o.1 == NO_GLYPH { .None } else { .Some(o.1) } } }
+    let b = std.sys.Fs.read(f.system.faces[i].file) ?? no_bytes()
+    let n = f.take_in(b, f.system.faces[i].index)
+    f.system.open.push((key, n ?? NO_GLYPH))
+    n
+}
+fn Fonts.take_in(mut f: Fonts, move b: Vec<u8>, index: u64) -> Option<u32> {
+    let s = Sfnt.open_at(b, index) ?? return .None
+    f.faces.push(s)
+    .Some((f.faces.len() - 1).to_u32())
+}
+/// The terminal's font, from a CSS list of names. `own`: what the user brought along.
+pub fn Fonts.set_terminal_font(mut f: Fonts, list: str, own: Json) needs { std.sys.Fs, std.sys.Process } {
+    f.own_fonts(own)
+    f.mono = geist_mono()
+    f.forget()
+    for part_ in std.text.split(list, ",") {
+        let name = std.text.replace(std.text.replace(part_, "'", ""), "\"", "").trim().clone()
+        if name == "Geist Mono" { return }
+        if name == "" || name == "monospace" { continue }
+        for o in f.system.own { if o.name == name {
+            f.mono = one_face(o.face)
+            return
+        } }
+        f.system.look()
+        let a = f.system.pick(name, 400, false) ?? continue
+        let face = f.system_face(a) ?? continue
+        let out = one_face(face)
+        for k in 1..4 {
+            let heavy = k == 1 || k == 3
+            let italic = k >= 2
+            let i = f.system.pick(name, if heavy { 700 } else { 400 }, italic) ?? continue
+            let bold = heavy && f.system.faces[i].weight < 600
+            let slant = italic && f.system.faces[i].slant == 0
+            if f.system_face(i) is .Some(n) { out[k] = MonoFace { face: n, bold, italic: slant } }
+        }
+        f.mono = out
+        return
+    }
+}
+fn one_face(n: u32) -> [MonoFace; 4] { [MonoFace { face: n, bold: false, italic: false }, MonoFace { face: n, bold: true, italic: false }, MonoFace { face: n, bold: false, italic: true }, MonoFace { face: n, bold: true, italic: true }] }
+fn Fonts.own_fonts(mut f: Fonts, v: Json) {
+    let m = v.obj()
+    let l: Vec<Brought> = []
+    for i in 0..m.keys.len() {
+        let name = std.text.replace(std.text.replace(m.keys[i], "'", ""), "\"", "").trim().clone()
+        let url = m.values[i].text("dataUrl")
+        let had = false
+        for o in f.system.own { if o.name == name && o.size == url.len() {
+            l.push(Brought { name: o.name.clone(), size: o.size, face: o.face })
+            had = true
+        } }
+        if had { continue }
+        let b = plain_font(data_bytes(url)) ?? continue
+        if f.take_in(b, 0) is .Some(n) { l.push(Brought { name, size: url.len(), face: n }) }
+    }
+    f.system.own = l
+}
+/// What an address that holds its own data holds.
+pub fn data_bytes(url: str) -> Vec<u8> {
+    let p = std.text.split_once(url, ",") ?? return []
+    std.enc.base64_decode_vec(std.bytes.of_str(p.after).view_of(), .Standard) ?? no_bytes()
+}
+struct Wish { rank: u64, at: u64 }
+/// Looks for the letters that were missing in the last picture. True: some are there now.
+pub fn Fonts.find_missing(mut f: Fonts) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if f.missing.len() == 0 { return false }
+    f.system.look()
+    let want = f.missing.clone()
+    f.missing.clear()
+    let args: Vec<str> = []
+    for c in want { args.push(code_hex(c)) }
+    let t = said_by(HAVE, args)
+    let any = false
+    let n: u64 = 0
+    for block in std.text.split(t, "= ") {
+        if block == "" { continue }
+        if n >= want.len() { break }
+        let c = want[n]
+        n += 1
+        // Another letter's font may have it too.
+        let there = false
+        for s in f.spare { if f.faces[s.to_u64()].glyph_id(c) != 0 { there = true } }
+        if there {
+            any = true
+            continue
+        }
+        let l: Vec<(u64, u64)> = []
+        let emoji = c >= 0x1f000 && c <= 0x1faff
+        for line in std.text.split(block, "\n") {
+            let p = std.text.split_once(line, "\t") ?? continue
+            let index = whole_num(p.after)
+            for i in 0..f.system.faces.len() {
+                let s = f.system.faces[i]
+                if s.index != index || s.file != p.before { continue }
+                let mono = s.mono
+                if s.dual {
+                    mono = says_fixed(std.sys.Fs.read(s.file) ?? no_bytes(), s.index)
+                    f.system.faces[i].mono = mono
+                    f.system.faces[i].dual = false
+                }
+                let s = f.system.faces[i]
+                let name = s.names[0]
+                let rank: u64 = (if name.contains("Emoji") != emoji { 1u64 << 50 } else { 0 }) | (if s.slant != 0 { 1u64 << 49 } else { 0 }) | apart(s.weight, 400).to_u64() << 32 | (if mono { 0 } else { 1u64 << 31 }) | (if name.contains("DejaVu") { 0 } else { 1u64 << 30 }) | (if name.contains("Noto") { 0 } else { 1u64 << 29 }) | s.place
+                l.push((rank, i))
+            }
+        }
+        l.sort_by_key({ x => x.0 })
+        let found_ = false
+        for x in l {
+            let face = f.system_face(x.1) ?? continue
+            if f.faces[face.to_u64()].glyph_id(c) == 0 { continue }
+            f.spare.push(face)
+            found_ = true
+            any = true
+            break
+        }
+        if !found_ { let _ = f.absent.put(c, true) }
+    }
+    while n < want.len() {
+        let _ = f.absent.put(want[n], true)
+        n += 1
+    }
+    if any { f.forget() }
+    any
+}
+fn says_fixed(b: Vec<u8>, index: u64) -> bool {
+    let start = if num_at(b, 0, 4) == 0x74746366 { num_at(b, 12 + 4 * index, 4) } else { 0 }
+    for i in 0..num_at(b, start + 4, 2) { if num_at(b, start + 12 + 16 * i, 4) == 0x706f7374 { return num_at(b, num_at(b, start + 20 + 16 * i, 4) + 12, 4) != 0 } }
+    false
+}
+fn code_hex(c: u32) -> str {
+    let out = ""
+    let on = false
+    for i in 0..8 {
+        let d = c >> (28 - 4 * i).to_u32() & 15
+        if d != 0 { on = true }
+        if on { out.push("0123456789abcdef"[d.to_u64()..d.to_u64() + 1]) }
+    }
+    out
+}
+
+// ── Files of web fonts ──
+fn put32(mut o: Vec<u8>, v: u64) { for i in 0..4 { o.push((v >> (24 - 8 * i).to_u32() & 255).to_u8()) } }
+fn put16(mut o: Vec<u8>, v: u64) {
+    o.push((v >> 8 & 255).to_u8())
+    o.push((v & 255).to_u8())
+}
+struct Part { tag: u64, data: Vec<u8> }
+fn packed_up(flavor: u64, l: Vec<Part>) -> Vec<u8> {
+    let o: Vec<u8> = []
+    put32(mut o, flavor)
+    put16(mut o, l.len())
+    for _ in 0..3 { put16(mut o, 0) }
+    let at = 12 + 16 * l.len()
+    for p in l {
+        put32(mut o, p.tag)
+        put32(mut o, 0)
+        put32(mut o, at)
+        put32(mut o, p.data.len())
+        at += (p.data.len() + 3) / 4 * 4
+    }
+    for p in l {
+        for x in p.data { o.push(x) }
+        while o.len() % 4 != 0 { o.push(0) }
+    }
+    o
+}
+/// A font file as the shapes are read from it: web fonts are packed.
+pub fn plain_font(move b: Vec<u8>) -> Option<Vec<u8>> {
+    let kind = u32_at(b, 0)
+    let out = if kind == 0x774f4646 { woff1(b) ?? return .None } else if kind == 0x774f4632 { woff2(b) ?? return .None } else { b }
+    if Sfnt.open_at(out.clone(), 0) is .None { return .None }
+    .Some(out)
+}
+fn woff1(b: Vec<u8>) -> Option<Vec<u8>> {
+    let l: Vec<Part> = []
+    for i in 0..u16_at(b, 12).to_u64() {
+        let r = 44 + 20 * i
+        let at = num_at(b, r + 4, 4)
+        let n = num_at(b, r + 8, 4)
+        let full = num_at(b, r + 12, 4)
+        if at + n > b.len() || full > 1 << 27 { return .None }
+        let data = if n == full { b[at..at + n].to_vec() } else if n > 6 { std.compress.deflate.inflate_raw(b[at + 2..at + n], full) ?? return .None } else { return .None }
+        l.push(Part { tag: num_at(b, r, 4), data })
+    }
+    .Some(packed_up(num_at(b, 4, 4), l))
+}
+const TABLES: str = "cmapheadhheahmtxmaxpnameOS/2postcvt fpgmglyflocaprepCFF VORGEBDTEBLCgasphdmxkernLTSHPCLTVDMXvheavmtxBASEGDEFGPOSGSUBEBSCJSTFMATHCBDTCBLCCOLRCPALSVG sbixacntavarbdatblocbslncvarfdscfeatfmtxfvargvarhstyjustlcarmortmorxopbdproptrakZapfSilfGlatGlocFeatSill"
+struct Tape { at: u64 }
+fn Tape.byte(mut t: Tape, b: Vec<u8>) -> u64 {
+    t.at += 1
+    num_at(b, t.at - 1, 1)
+}
+fn Tape.two(mut t: Tape, b: Vec<u8>) -> u64 {
+    t.at += 2
+    num_at(b, t.at - 2, 2)
+}
+fn Tape.base128(mut t: Tape, b: Vec<u8>) -> u64 {
+    let v: u64 = 0
+    for _ in 0..5 {
+        let c = t.byte(b)
+        v = v << 7 | c & 127
+        if c & 128 == 0 { break }
+    }
+    v
+}
+fn Tape.short255(mut t: Tape, b: Vec<u8>) -> u64 {
+    let c = t.byte(b)
+    if c == 253 { t.two(b) } else if c == 255 { t.byte(b) + 253 } else if c == 254 { t.byte(b) + 506 } else { c }
+}
+struct Entry2 { tag: u64, how: u64, size: u64 }
+fn woff2(b: Vec<u8>) -> Option<Vec<u8>> {
+    let flavor = num_at(b, 4, 4)
+    if flavor == 0x74746366 { return .None }
+    let t = Tape { at: 48 }
+    let l: Vec<Entry2> = []
+    let whole_: u64 = 0
+    for _ in 0..u16_at(b, 12) {
+        let fl = t.byte(b)
+        let tag = if fl & 63 == 63 {
+            t.at += 4
+            num_at(b, t.at - 4, 4)
+        } else {
+            let v: u64 = 0
+            for k in 0..4 { v = v << 8 | TABLES.byte((fl & 63) * 4 + k).to_u64() }
+            v
+        }
+        let how = fl >> 6
+        let size = t.base128(b)
+        let shaped = tag == 0x676c7966 || tag == 0x6c6f6361
+        let changed_ = if shaped { how == 0 } else { how != 0 }
+        if changed_ { size = t.base128(b) }
+        l.push(Entry2 { tag, how: if changed_ { 1 } else { 0 }, size })
+        whole_ += size
+    }
+    let n = num_at(b, 20, 4)
+    if t.at + n > b.len() || whole_ > 1 << 27 { return .None }
+    let d = brotli.decompress(b[t.at..t.at + n], whole_) catch { _ => return .None }
+    if d.len() < whole_ { return .None }
+    let out: Vec<Part> = []
+    let at: u64 = 0
+    let metrics: u64 = 0
+    for e in l {
+        if e.tag == 0x68686561 { metrics = num_at(d, at + 34, 2) }
+        at += e.size
+    }
+    at = 0
+    for e in l {
+        if e.how == 0 { out.push(Part { tag: e.tag, data: d[at..at + e.size].to_vec() }) } else if e.tag == 0x676c7966 {
+            let g = glyphs_back(d, at)
+            out.push(Part { tag: e.tag, data: g.0.clone() })
+            out.push(Part { tag: 0x6c6f6361, data: g.1.clone() })
+        } else if e.tag == 0x686d7478 {
+            let m: Vec<u8> = []
+            for i in 0..metrics {
+                put16(mut m, num_at(d, at + 1 + 2 * i, 2))
+                put16(mut m, 0)
+            }
+            out.push(Part { tag: e.tag, data: m })
+        }
+        at += e.size
+    }
+    // The places of the shapes are four bytes each here.
+    for p in mut out { if p.tag == 0x68656164 && p.data.len() > 51 { p.data[51] = 1 } }
+    .Some(packed_up(flavor, out))
+}
+/// The shapes as they were before they were packed, and where each begins. Without hints, which nobody here reads.
+fn glyphs_back(d: Vec<u8>, at: u64) -> (Vec<u8>, Vec<u8>) {
+    let count = num_at(d, at + 4, 2)
+    let sizes: Vec<u64> = []
+    for i in 0..7 { sizes.push(num_at(d, at + 8 + 4 * i, 4)) }
+    let contours = Tape { at: at + 36 }
+    let many_ = Tape { at: contours.at + sizes[0] }
+    let flags = Tape { at: many_.at + sizes[1] }
+    let places = Tape { at: flags.at + sizes[2] }
+    let mixed = Tape { at: places.at + sizes[3] }
+    let g: Vec<u8> = []
+    let loca: Vec<u8> = []
+    for _ in 0..count {
+        put32(mut loca, g.len())
+        let n = contours.two(d)
+        if n == 0 { continue }
+        put16(mut g, n)
+        for _ in 0..4 { put16(mut g, 0) }
+        if n == 0xffff {
+            let hints = false
+            loop {
+                let fl = mixed.two(d)
+                let size: u64 = 2 + (if fl & 1 != 0 { 4 } else { 2 }) + if fl & 8 != 0 { 2 } else if fl & 64 != 0 { 4 } else if fl & 128 != 0 { 8 } else { 0 }
+                put16(mut g, fl & ~256)
+                for k in 0..size { g.push(num_at(d, mixed.at + k, 1).to_u8()) }
+                mixed.at += size
+                if fl & 256 != 0 { hints = true }
+                if fl & 32 == 0 { break }
+            }
+            if hints { let _ = places.short255(d) }
+        } else {
+            let total: u64 = 0
+            for _ in 0..n {
+                total += many_.short255(d)
+                put16(mut g, total - 1)
+            }
+            // (More points than there are bytes: a broken file.)
+            if total > d.len() { return ([], []) }
+            put16(mut g, 0)
+            let xs: Vec<i32> = []
+            let ys: Vec<i32> = []
+            for _ in 0..total {
+                let fl = flags.byte(d)
+                g.push(if fl & 128 == 0 { 1 } else { 0 })
+                let p = three(mut places, d, (fl & 127).to_i32())
+                xs.push(p.0)
+                ys.push(p.1)
+            }
+            let _ = places.short255(d)
+            for x in xs { put16(mut g, (x & 0xffff).to_u64()) }
+            for y in ys { put16(mut g, (y & 0xffff).to_u64()) }
+        }
+        while g.len() % 4 != 0 { g.push(0) }
+    }
+    put32(mut loca, g.len())
+    (g, loca)
+}
+fn signed(fl: i32, v: i32) -> i32 { if fl & 1 != 0 { v } else { -v } }
+/// How far the next point is.
+fn three(mut t: Tape, d: Vec<u8>, fl: i32) -> (i32, i32) {
+    let a = t.byte(d).to_i32()
+    if fl < 10 { return (0, signed(fl, ((fl & 14) << 7) + a)) }
+    if fl < 20 { return (signed(fl, ((fl - 10 & 14) << 7) + a), 0) }
+    if fl < 84 {
+        let b = fl - 20
+        return (signed(fl, 1 + (b & 48) + (a >> 4)), signed(fl >> 1, 1 + ((b & 12) << 2) + (a & 15)))
+    }
+    let b2 = t.byte(d).to_i32()
+    if fl < 120 {
+        let b = fl - 84
+        return (signed(fl, 1 + (b / 12 << 8) + a), signed(fl >> 1, 1 + (b % 12 >> 2 << 8) + b2))
+    }
+    let b3 = t.byte(d).to_i32()
+    if fl < 124 { return (signed(fl, (a << 4) + (b2 >> 4)), signed(fl >> 1, ((b2 & 15) << 8) + b3)) }
+    let b4 = t.byte(d).to_i32()
+    (signed(fl, (a << 8) + b2), signed(fl >> 1, (b3 << 8) + b4))
+}
+
+// ── Letters that are pictures ──
+fn mitchell(v: f32) -> f32 {
+    let x = std.f32.abs(v)
+    if x < 1.0 { std.f32.abs((16.0 + x * x * (21.0 * x - 36.0)) / 18.0) } else if x < 2.0 { std.f32.abs((32.0 + x * (-60.0 + x * (36.0 - 7.0 * x))) / 18.0) } else { 0.0 }
+}
+/// Made `to` wide, and turned on its side: twice, and it stands again.
+fn resample(src: Vec<u8>, w: u64, h: u64, to: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(to * h * 4, 0)
+    let ratio = w.to_f32() / to.to_f32()
+    let wide = std.f32.max(ratio, 1.0)
+    let support = 2.0 * wide
+    for x in 0..to {
+        let at = (x.to_f32() + 0.5) * ratio
+        let from = held(std.f32.floor(at - support).to_i32(), 0, w.to_i32() - 1).to_u64()
+        let end = lo(hi(std.f32.ceil(at + support).to_i32(), from.to_i32() + 1), w.to_i32()).to_u64()
+        at -= 0.5
+        while end - from > 64 {
+            end -= 1
+            from += 1
+        }
+        let ws: Vec<f32> = []
+        let sum: f32 = 0.0
+        for i in from..end {
+            let v = mitchell((i.to_f32() - at) / wide)
+            ws.push(v)
+            sum += v
+        }
+        for y in 0..h {
+            let acc: [f32; 4] = [0.0; 4]
+            for i in from..end {
+                let p = (y * w + i) * 4
+                let k = ws[i - from] / sum
+                let a = src[p + 3].to_f32() / 255.0
+                for c in 0..3 { acc[c] = acc[c] + src[p + c].to_f32() / 255.0 * k * a }
+                acc[3] = acc[3] + a * k
+            }
+            let o = (x * h + y) * 4
+            if acc[3] != 0.0 { for c in 0..3 { out[o + c] = (std.f32.clamp(acc[c] / acc[3], 0.0, 1.0) * 255.0).to_u8() } }
+            out[o + 3] = (std.f32.clamp(acc[3], 0.0, 1.0) * 255.0).to_u8()
+        }
+    }
+    out
+}
+/// A letter that is a picture in its font (emoji): the strike that is nearest above, made as big as asked for.
+fn color_glyph(f: Sfnt, g: u32, size: f32) -> Option<Glyph> {
+    let b = f.bytes
+    let strike: u64 = 0
+    let most: u32 = 0
+    for i in 0..num_at(b, f.cblc + 4, 4) {
+        let s = f.cblc + 8 + 48 * i
+        if g < u16_at(b, s + 40) || g > u16_at(b, s + 42) { continue }
+        let ppem = num_at(b, s + 44, 1).to_u32()
+        if ppem > most {
+            most = ppem
+            strike = s
+        }
+        if ppem >= size.to_u32() { break }
+    }
+    if strike == 0 { return .None }
+    let list = f.cblc + num_at(b, strike, 4)
+    for i in 0..num_at(b, strike + 8, 4) {
+        let e = list + 8 * i
+        let first = u16_at(b, e)
+        if g < first || g > u16_at(b, e + 2) { continue }
+        let t = list + num_at(b, e + 4, 4)
+        let n = (g - first).to_u64()
+        let kind = u16_at(b, t)
+        let pic = u16_at(b, t + 2)
+        let data = f.cbdt + num_at(b, t + 4, 4)
+        let from: u64 = 0
+        let to: u64 = 0
+        let size_at: u64 = 0
+        match kind {
+            1 => {
+                from = num_at(b, t + 8 + 4 * n, 4)
+                to = num_at(b, t + 12 + 4 * n, 4)
+            }
+            2 => {
+                let s = num_at(b, t + 8, 4)
+                from = s * n
+                to = from + s
+                size_at = t + 12
+            }
+            3 => {
+                from = num_at(b, t + 8 + 2 * n, 2)
+                to = num_at(b, t + 10 + 2 * n, 2)
+            }
+            4 => for j in 0..num_at(b, t + 8, 4) { if u16_at(b, t + 12 + 4 * j) == g {
+                from = num_at(b, t + 14 + 4 * j, 2)
+                to = num_at(b, t + 18 + 4 * j, 2)
+            } },
+            _ => return .None,
+        }
+        if to <= from { return .None }
+        let at = data + from
+        if pic != 19 { size_at = at }
+        let skip: u64 = if pic == 17 { 5 } else if pic == 18 { 8 } else if pic == 19 { 0 } else { return .None }
+        let long = num_at(b, at + skip, 4)
+        let start = at + skip + 4
+        if start + long > b.len() || size_at == 0 { return .None }
+        let im = image.decode(b[start..start + long], image.Caps.default()) catch { _ => return .None }
+        let k = size / most.to_f32()
+        let w = (im.w.to_f32() * k).to_u64()
+        let h = (im.h.to_f32() * k).to_u64()
+        if w == 0 || h == 0 { return .None }
+        let flat = resample(im.pixels, im.w.to_u64(), im.h.to_u64(), w)
+        let px = resample(flat, im.h.to_u64(), w, h)
+        let left = (num_at(b, size_at + 2, 1).to_i32() ^ 128) - 128
+        let top = (num_at(b, size_at + 3, 1).to_i32() ^ 128) - 128
+        return .Some(Glyph { left: (left.to_f32() * k).to_i32(), top: (top.to_f32() * k).to_i32(), w: w.to_i32(), h: h.to_i32(), color: true, data: px })
+    }
+    .None
+}

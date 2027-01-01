@@ -1,0 +1,318 @@
+//! The model picker of a chat: the agents at the left, their models in the middle, how hard to think at the right.
+namespace terminalvibe
+
+const FAVS: str = "tv-model-favs"
+const RAIL: u32 = 10
+const LEVEL: u32 = 200
+const MODEL_ROW: u32 = 1000
+const STAR: u32 = 100000
+pub struct Picker { chat: str, from: str, field: Field, favs: Vec<str>, rows: Vec<(str, str)>, top: i32, tall: i32, at: i64, list: Rect }
+pub fn Picker.new() -> Picker { Picker { chat: "", from: "", field: Field.new("", false), favs: [], rows: [], top: 0, tall: 0, at: -1, list: rect(0, 0, 0, 0) } }
+pub fn App.pick_open(mut a: App, id: str) {
+    let p = Picker.new()
+    p.chat = id.clone()
+    for x in Json.parse(a.store.str(FAVS) ?? "").items() { p.favs.push(x.words()) }
+    p.from = if p.favs.len() > 0 { "" } else { "claude" }
+    p.fill()
+    a.picker = move p
+    a.sheet = .Models
+    a.all = true
+}
+fn Picker.stars(p: Picker) -> Vec<(str, str)> {
+    let l: Vec<(str, str)> = []
+    for m in claude_models() { if p.favs.contains("claude:${m.0}") { l.push(m.clone()) } }
+    l
+}
+/// What the list shows: a search looks through every agent.
+fn Picker.fill(mut p: Picker) {
+    let q = std.text.ascii_lower_str(p.field.text.trim())
+    p.rows = if q == "" && p.from == "" { p.stars() } else {
+        let l: Vec<(str, str)> = []
+        for m in claude_models() { if q == "" || std.text.ascii_lower_str("${m.1} Claude Code ${m.0}").contains(q) { l.push(m.clone()) } }
+        l
+    }
+    if p.at >= p.rows.len().to_i64() { p.at = -1 }
+}
+pub fn paint_picker(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos) {
+    let p = std.mem.replace(mut a.picker, Picker.new())
+    a.picker_page(mut p, mut cv, mut hits, mut logos)
+    a.picker = move p
+}
+fn App.picker_page(mut a: App, mut p: Picker, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos) {
+    let t = a.theme.clone()
+    let k = a.scale
+    let one = hi(a.z(1.0), 1)
+    let on: i64 = if a.hover is .Sheet(n) { n.to_i64() } else { -1 }
+    let now = a.pick_of(p.chat)
+    let chip = rect(a.w - a.z(20.0), a.h - a.z(60.0), 0, 0)
+    for h in hits { if h.hit is .Chat(i, .Btn(b)) { if i == p.chat && b == "model" { chip = h.r } } }
+    let narrow = a.w < a.z(560.0)
+    let w = lo(a.z(560.0), a.w - a.z(16.0))
+    let h = lo(a.z(400.0), a.h - a.z(16.0))
+    let r = rect(hi(lo(chip.right() - w, a.w - w - a.z(8.0)), a.z(8.0)), hi(chip.y - a.z(8.0) - h, a.z(8.0)), w, h)
+    let ground = mix(t.bg, t.fg, 0.055)
+    let hot = mix(ground, t.fg, 0.06)
+    let dip = mix(t.bg, t.fg, 0.06)
+    let line = mix(ground, t.fg, 0.09)
+    add(mut hits, rect(0, 0, a.w, a.h), .Outside)
+    add(mut hits, r, .Sheet(0))
+    cv.shadow(r, 19.0 * k, 32.0 * k, a.z(12.0), 0.35)
+    cv.round(r, 19.0 * k, ground, 1.0, 4.0)
+    let x0 = r.x + one
+    let y0 = r.y + one
+    let bottom = r.bottom() - a.z(48.0)
+    let rail = a.z(52.0)
+    let side = if narrow { 0 } else { a.z(190.0) }
+    let mid = r.right() - one - side
+    for x in [x0 + rail - one, mid] { if x < r.right() - one { cv.fill(rect(x, y0, one, bottom - y0), line) } }
+    cv.fill(rect(x0, bottom, r.w - 2 * one, one), line)
+    // The agents.
+    let y = y0 + a.z(8.0)
+    for i in 0u32..2 {
+        let b = rect(x0 + a.z(8.0), y, a.z(36.0), a.z(36.0))
+        y += a.z(42.0)
+        let part = RAIL + i
+        let here_ = p.from == (if i == 0 { "" } else { "claude" })
+        let over = on == part.to_i64()
+        if here_ || over { cv.round(b, 13.0 * k, hot, 1.0, 4.0) }
+        if here_ { cv.fill(rect(x0 + rail - a.z(2.0), b.y + a.z(6.0), a.z(2.0), a.z(24.0)), t.accent) }
+        let c = if here_ || over { t.fg } else { t.muted }
+        if i == 0 { cv.icon(b.cx(), b.cy(), icon("star"), 18.0 * k, c, false) } else { maker_mark(mut logos, mut cv, Ink { t: t.clone(), k, l: Look { t: t.clone(), k }, on }, "claude", b.x + a.z(9.0), b.y + a.z(9.0), 18.0, if maker_of("claude") is .Some(q) { q.color ?? c } else { c }) }
+        add(mut hits, b, .Sheet(part))
+    }
+    // The search, and the models.
+    let m = rect(x0 + rail + a.z(8.0), y0 + a.z(8.0), mid - x0 - rail - a.z(16.0), a.z(34.0))
+    cv.icon(m.x.to_f32() + 17.0 * k, m.cy(), icon("magnifying-glass"), 14.0 * k, t.muted, false)
+    let base = m.y + a.z(21.6)
+    if p.field.text == "" { let _ = cv.text(m.x + a.z(32.0), base, "Search models…", REGULAR, 13.0 * k, 0x9ca3af) }
+    p.field.poke(mut a.poke, mut cv, m.x + a.z(32.0), 13.0 * k)
+    p.field.paint(mut cv, m.x + a.z(32.0), base, m.w - a.z(42.0), 13.0 * k, t, k)
+    cv.fill(rect(m.x, m.bottom() - one, m.w, one), line)
+    add(mut hits, m, .Sheet(1))
+    let l = rect(m.x, m.y + a.z(40.0), m.w, bottom - m.y - a.z(48.0))
+    p.list = l
+    let step = a.z(36.0)
+    let tall = p.rows.len().to_i32() * step
+    let most = hi(tall - l.h, 0)
+    p.tall = most
+    p.top = held(p.top, 0, most)
+    let wide = l.w - if most > 0 { a.z(6.0) } else { 0 }
+    let quick = p.stars()
+    let was = cv.clip
+    cv.clip = l.cut(was)
+    for i in 0..p.rows.len() {
+        let (id, name0) = p.rows[i].clone()
+        let b = rect(l.x, l.y + i.to_i32() * step - p.top, wide, a.z(34.0))
+        if b.bottom() < l.y || b.y > l.bottom() { continue }
+        let part = MODEL_ROW + i.to_u32()
+        let star = STAR + i.to_u32()
+        let over = on == part.to_i64() || on == star.to_i64() || p.at == i.to_i64()
+        let mine = now.model == id
+        if mine || over { cv.round(b, 10.0 * k, hot, 1.0, 4.0) }
+        maker_mark(mut logos, mut cv, Ink { t: t.clone(), k, l: Look { t: t.clone(), k }, on }, "claude", b.x + a.z(10.0), b.y + a.z(9.0), 16.0, if maker_of("claude") is .Some(q) { q.color ?? t.fg } else { t.fg })
+        add(mut hits, b.cut(cv.clip), .Sheet(part))
+        let fav = p.favs.contains("claude:${id}")
+        let e = b.right() - a.z(10.0)
+        for n in 0..quick.len() { if quick[n].0 == id && n < 9 {
+            let s = "Ctrl+${n + 1}"
+            let sw = (s.len().to_f32() * 6.3 * k).to_i32() + a.z(14.0)
+            let q = rect(e - sw, b.y + a.z(8.0), sw, a.z(18.0))
+            cv.round(q, 6.0 * k, hot, 1.0, 4.0)
+            cv.frame(q, 6.0 * k, k, t.border)
+            cv.mono(q.x + a.z(7.0), q.y + a.z(12.6), sw, s, 10.5 * k, t.dim)
+            e = q.x - a.z(10.0)
+        } }
+        let s = rect(e - a.z(20.0), b.y + a.z(7.0), a.z(20.0), a.z(20.0))
+        if fav || over {
+            if on == star.to_i64() { cv.round(s, 6.0 * k, mix(hot, t.fg, 0.08), 1.0, 4.0) }
+            cv.icon(s.cx(), s.cy(), icon("star"), 13.0 * k, if fav { warning(t) } else if on == star.to_i64() { t.fg } else { t.dim }, false)
+        }
+        add(mut hits, s.cut(cv.clip), .Sheet(star))
+        e = s.x - a.z(6.0)
+        let x = b.x + a.z(36.0)
+        let weight = if mine { MEDIUM } else { REGULAR }
+        let room = e - x - if mine { a.z(23.0) } else { 0 }
+        let n = lo(cv.width(name0, weight, 13.0 * k), room)
+        cv.fit(x, b.y + a.z(21.6), room, name0, weight, 13.0 * k, t.fg)
+        if mine { cv.icon((x + n).to_f32() + 16.5 * k, b.cy(), icon("check"), 13.0 * k, t.muted, false) }
+    }
+    cv.fades(rect(l.x, l.y, wide, l.h), p.top, most, lo(a.z(48.0), l.h / 2), ground)
+    cv.clip = was
+    cv.bar(rect(l.x, l.y, l.w + a.z(7.0), l.h), p.top, most, k, t.fg)
+    if p.rows.len() == 0 { cv.fit(l.x + a.z(10.0), l.y + a.z(27.0), l.w - a.z(20.0), if p.field.text.trim() == "" { "Star a model to add it here" } else { "No models match" }, REGULAR, 12.0 * k, t.dim) }
+    // How hard to think.
+    if side > 0 {
+        let s = rect(mid + one + a.z(8.0), y0 + a.z(8.0), side - a.z(17.0), a.z(34.0))
+        let n = cv.text(s.x + a.z(10.0), s.y + a.z(21.2), "Reasoning", REGULAR, 12.0 * k, t.muted)
+        let nm = model_title(now.model, true)
+        let w = lo(cv.width(nm, REGULAR, 12.0 * k), s.w - lo(n, a.z(80.0)) - a.z(20.0))
+        cv.fit(s.right() - a.z(10.0) - w, s.y + a.z(21.2), hi(w, 1), nm, REGULAR, 12.0 * k, t.dim)
+        let (l, own) = efforts_of(now.model)
+        let y = s.y + a.z(40.0)
+        for i in 0..l.len() {
+            let mine = l[i] != "default" && own == l[i]
+            let here_ = now.effort == l[i] || mine && now.effort == "default"
+            let b = rect(s.x, y, s.w, a.z(34.0))
+            y += a.z(36.0)
+            if b.bottom() > bottom { break }
+            let part = LEVEL + i.to_u32()
+            if here_ || on == part.to_i64() { cv.round(b, 10.0 * k, hot, 1.0, 4.0) }
+            let weight = if here_ { MEDIUM } else { REGULAR }
+            let _ = cv.text(b.x + a.z(10.0), b.y + a.z(21.6), effort_name(l[i]), weight, 13.0 * k, t.fg)
+            let e = b.right() - a.z(10.0)
+            if here_ {
+                cv.icon(e.to_f32() - 6.5 * k, b.cy(), icon("check"), 13.0 * k, t.muted, false)
+                e -= a.z(29.0)
+            }
+            if mine { let _ = cv.text(e - cv.width("Default", weight, 11.0 * k), b.y + a.z(21.0), "Default", weight, 11.0 * k, t.dim) }
+            add(mut hits, b, .Sheet(part))
+        }
+    }
+    // Speed, Ultracode, and what it may do.
+    let y = bottom + one + a.z(8.5)
+    let x = r.x + a.z(11.0)
+    let a1 = cv.width("Standard", MEDIUM, 12.5 * k) + a.z(20.0)
+    let b1 = cv.width("Fast", MEDIUM, 12.5 * k) + a.z(38.0)
+    cv.round(rect(x, y, a1 + b1 + a.z(6.0), a.z(30.0)), 13.0 * k, dip, 1.0, 4.0)
+    for i in 0u32..2 {
+        let fast = i == 1
+        let b = rect(x + a.z(2.0) + if fast { a1 + a.z(2.0) } else { 0 }, y + a.z(2.0), if fast { b1 } else { a1 }, a.z(26.0))
+        let here_ = now.fast == fast
+        if here_ { cv.round(b, 10.0 * k, hot, 1.0, 4.0) }
+        let c = if here_ || on == 5 + i.to_i64() { t.fg } else { t.muted }
+        let tx = b.x + a.z(10.0)
+        if fast {
+            cv.icon(tx.to_f32() + 6.5 * k, b.cy(), icon("lightning"), 13.0 * k, c, false)
+            tx += a.z(18.0)
+        }
+        let _ = cv.text(tx, b.y + a.z(17.4), if fast { "Fast" } else { "Standard" }, MEDIUM, 12.5 * k, c)
+        add(mut hits, b, .Sheet(5 + i))
+    }
+    x += a1 + b1 + a.z(14.0)
+    let b = rect(x, y, cv.width("Ultracode", MEDIUM, 12.5 * k) + a.z(40.0), a.z(30.0))
+    let c = if now.ultra { t.accent } else if on == 7 { t.fg } else { t.muted }
+    cv.round(b, 13.0 * k, if now.ultra { mix(t.bg, t.accent, 0.16) } else { dip }, 1.0, 4.0)
+    cv.icon(b.x.to_f32() + 17.0 * k, b.cy(), icon("infinity"), 14.0 * k, c, false)
+    let _ = cv.text(b.x + a.z(30.0), b.y + a.z(19.4), "Ultracode", MEDIUM, 12.5 * k, c)
+    add(mut hits, b, .Sheet(7))
+    for q in ACCESS { if q.0 == now.access {
+        let n = cv.width(q.1, REGULAR, 12.5 * k)
+        let b = rect(r.right() - a.z(69.0) - n, y, n + a.z(58.0), a.z(30.0))
+        let c = if q.0 == "bypassPermissions" { t.error } else if on == 8 { t.fg } else { t.muted }
+        if on == 8 { cv.round(b, 10.0 * k, hot, 1.0, 4.0) }
+        cv.icon(b.x.to_f32() + 15.0 * k, b.cy(), icon(q.2), 14.0 * k, c, false)
+        let _ = cv.text(b.x + a.z(30.0), b.y + a.z(19.4), q.1, REGULAR, 12.5 * k, c)
+        cv.icon(b.right().to_f32() - 13.0 * k, b.cy(), icon("caret-up"), 10.0 * k, t.dim, false)
+        add(mut hits, b, .Sheet(8))
+    } }
+    cv.frame(r, 19.0 * k, k, mix(t.bg, t.fg, 0.14))
+}
+fn App.picker_take(mut a: App, model: str) {
+    let now = a.pick_of(a.picker.chat)
+    now.model = model.clone()
+    let (l, own) = efforts_of(model)
+    if now.effort != "default" && !l.contains(now.effort) { now.effort = own }
+    a.pick_set(a.picker.chat.clone(), now)
+}
+pub fn App.picker_click(mut a: App, part: u32) {
+    let id = a.picker.chat.clone()
+    let now = a.pick_of(id)
+    if part == 1 { return a.poke_here() }
+    if part == 5 || part == 6 {
+        now.fast = part == 6
+        return a.pick_set(id, now)
+    }
+    if part == 7 {
+        now.ultra = !now.ultra
+        return a.pick_set(id, now)
+    }
+    if part == 8 {
+        let l: Vec<Item> = []
+        for x in ACCESS {
+            let m = chat_item(id, x.2, x.1, "access:${x.0}")
+            m.on = x.0 == now.access
+            m.danger = x.0 == "bypassPermissions"
+            l.push(move m)
+        }
+        return a.open_items(l)
+    }
+    if part >= STAR {
+        let i = (part - STAR).to_u64()
+        if i >= a.picker.rows.len() { return }
+        let key = "claude:${a.picker.rows[i].0}"
+        if a.picker.favs.contains(key) { a.picker.favs.retain({ f => f != key }) } else { a.picker.favs.push(key) }
+        let l: Vec<Json> = []
+        for f in a.picker.favs { l.push(js(f)) }
+        a.store.set(FAVS, js(Json.List(l).write()))
+        a.chores.push(("", "store"))
+        a.picker.fill()
+    } else if part >= MODEL_ROW {
+        let i = (part - MODEL_ROW).to_u64()
+        a.picker.at = -1
+        if i < a.picker.rows.len() { a.picker_take(a.picker.rows[i].0.clone()) }
+    } else if part >= LEVEL {
+        let (l, own) = efforts_of(now.model)
+        let i = (part - LEVEL).to_u64()
+        if i < l.len() {
+            now.effort = if l[i] == own { "default" } else { l[i].clone() }
+            a.pick_set(id, now)
+        }
+    } else if part >= RAIL {
+        a.picker.from = if part == RAIL { "" } else { "claude" }
+        a.picker.field = Field.new("", false)
+        a.picker.top = 0
+        a.picker.at = -1
+        a.picker.fill()
+    }
+}
+pub fn App.picker_text(mut a: App, t: str) {
+    a.picker.field.put(t)
+    a.picker.top = 0
+    a.picker.at = -1
+    a.picker.fill()
+}
+pub fn App.picker_key(mut a: App, k: Press) {
+    let n = a.picker.rows.len().to_i64()
+    match k.key {
+        .Escape => {
+            a.sheet = .None
+            return
+        }
+        .Down | .Up => if n > 0 {
+            a.picker.at = if k.key is .Down { (a.picker.at + 1) % n } else if a.picker.at <= 0 { n - 1 } else { a.picker.at - 1 }
+            let y = a.picker.at.to_i32() * a.z(36.0)
+            a.picker.top = hi(lo(a.picker.top, y), y + a.z(36.0) - a.picker.list.h)
+            return
+        },
+        .Enter => {
+            let i = std.num.max(a.picker.at, 0i64).to_u64()
+            if i < a.picker.rows.len() { a.picker_take(a.picker.rows[i].0.clone()) }
+            return
+        }
+        .Char { ch } => if k.ctrl && ch >= '1' && ch <= '9' {
+            let l = a.picker.stars()
+            let i = (ch - '1').to_u64()
+            if i < l.len() { a.picker_take(l[i].0.clone()) }
+            return
+        },
+        _ => {}
+    }
+    let was = a.picker.field.text.clone()
+    match a.picker.field.press(k) {
+        .Copy(t) => a.to_clip = .Some(t.clone()),
+        .Paste => a.from_clip = true,
+        .Nothing => {}
+    }
+    if was != a.picker.field.text { a.picker_text("") }
+}
+pub fn App.picker_tip(a: App, p: u32) -> str {
+    if p == 7 { return "Ultracode: Claude Code's deepest coding mode" }
+    if p == 8 { return "Permissions for the next agent the chat starts" }
+    if p == RAIL { return "Favorites" }
+    if p == RAIL + 1 { return "Claude Code" }
+    if p >= STAR {
+        let i = (p - STAR).to_u64()
+        return if i < a.picker.rows.len() && a.picker.favs.contains("claude:${a.picker.rows[i].0}") { "Remove from favorites" } else { "Add to favorites" }
+    }
+    if p >= MODEL_ROW && (p - MODEL_ROW).to_u64() < a.picker.rows.len() { a.picker.rows[(p - MODEL_ROW).to_u64()].1.clone() } else { "" }
+}

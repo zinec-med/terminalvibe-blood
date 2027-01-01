@@ -1,0 +1,387 @@
+//! What the composer suggests while typing: files (@), skills ($), commands (/), pull requests and issues (#); and the drafts put aside (Ctrl+S).
+namespace terminalvibe
+
+/// A folder's files: git's list when it is a repository, else a bounded walk. "F" before a file, "D" before a folder.
+const LIST_FILES: str = "cd \"$$1\" || exit; { if [ \"$$(git rev-parse --is-inside-work-tree 2>/dev/null)\" = true ]; then git ls-files -co --exclude-standard; else find . -type d \\( -name .git -o -name node_modules -o -name dist -o -name build -o -name out -o -name .next -o -name .cache -o -name target -o -name vendor -o -name __pycache__ -o -name .venv -o -name venv -o -name coverage -o -name '.?*' \\) -prune -o -type f -print 2>/dev/null | sed 's,^\\./,,'; fi; } | head -n 8000 | awk '{ print \"F\" $$0; n = split($$0, p, \"/\"); d = \"\"; for (i = 1; i < n; i++) { d = d (i > 1 ? \"/\" : \"\") p[i]; if (!(d in seen)) { seen[d] = 1; print \"D\" d } } }'"
+/// Commands and skills on the disk, a line for each: its name, where it is from, and what it does.
+const LIST_COMMANDS: str = "up() { d=$$(readlink -f \"$$1\"); while [ -n \"$$d\" ] && [ \"$$d\" != / ] && [ \"$$d\" != \"$$HOME\" ]; do printf '%s\\n' \"$$d\"; d=$$(dirname \"$$d\"); done; }\nmd() { [ -d \"$$1\" ] && ( cd \"$$1\" && find . -name '*.md' -type f | sort | sed 's,^\\./,,' ) | while IFS= read -r f; do n=$$(printf %s \"$${f%.md}\" | tr / :); printf '%s\\t%s\\t%s\\n' \"$$3$$n\" \"$$2\" \"$$1/$$f\"; done; }\nsk() { for f in \"$$1\"/*/SKILL.md; do [ -f \"$$f\" ] && { n=$${f%/SKILL.md}; printf '%s\\t%s\\t%s\\n' \"$$3$${n##*/}\" \"$$2\" \"$$f\"; }; done; }\ncwd=$$1; conf=$$2; shift 2\n{ up \"$$cwd\" | while IFS= read -r d; do md \"$$d/.claude/commands\" project; sk \"$$d/.claude/skills\" project; done\nmd \"$$conf/commands\" personal; sk \"$$conf/skills\" personal\nfor b in \"$$conf\"/skills/synced/*/; do sk \"$${b%/}\" account; done\nfor p in \"$$@\"; do md \"$${p#*=}/commands\" app \"$${p%%=*}:\"; sk \"$${p#*=}/skills\" app \"$${p%%=*}:\"; done\nup \"$$cwd\" | while IFS= read -r d; do sk \"$$d/.agents/skills\" project; done; up \"$$cwd\" | while IFS= read -r d; do sk \"$$d/.agent/skills\" project; done\nsk \"$$HOME/.agents/skills\" personal; sk \"$$HOME/.agent/skills\" personal; } | awk -F '\\t' '{\nif (tolower($$1) in seen || $$1 !~ /^[A-Za-z0-9_:.-]+$$/) next; seen[tolower($$1)] = 1; f = $$3; D = \"\"; P = \"\"; s = 0; b = 0; n = 0\nwhile ((getline l < f) > 0 && n++ < 80) { sub(/\\r$$/, \"\", l)\nif (n == 1 && l == \"---\") { s = 1; continue }\nif (s == 1 && l == \"---\") { if (D != \"\") break; s = 2; continue }\nif (s == 1) { if (b) { if (l ~ /^[ \\t]/ || l == \"\") { sub(/^[ \\t]+/, \"\", l); D = D (D == \"\" ? \"\" : \" \") l; continue } b = 0 }\nif (l ~ /^description:/) { sub(/^description:[ \\t]*/, \"\", l); sub(/[ \\t]+$$/, \"\", l); if (l ~ /^[>|][+-]?$$/) { b = 1; continue } gsub(/^[\"'\"'\"']|[\"'\"'\"']$$/, \"\", l); D = l } continue }\nif (l ~ /[^ \\t]/) { P = l; break } }\nclose(f); if (D == \"\") D = P; sub(/^#+[ \\t]*/, \"\", D); gsub(/\\t/, \" \", D); print $$1 \"\\t\" $$2 \"\\t\" substr(D, 1, 400) }'"
+const LIST_PULLS: str = "cd \"$$1\" && { gh pr list -L 50 --json number,title,url,isDraft | tr -d '\\n'; echo; gh issue list -L 50 --json number,title,url | tr -d '\\n'; echo; }"
+const CLAUDE_COMMANDS: str = "add-dir|Add a new working directory\nadvisor|Let Claude consult a stronger model at key moments\nartifact-capabilities|Runtime capabilities for published Artifacts\nartifact-diagramming|Diagramming guidance for Artifacts\nartifacts|Browse your published and shared artifacts\nauto-mode-setup|Teach auto mode about your environment, plus optional rule tweaks\nautocompact|Set how full the context gets before auto-summarizing\nautofix-pr|Monitor and autofix any issues with the current PR\nbackground|Send this session to the background and free the terminal\nbatch|Plan a large change; background agents each open a PR\nbranch|Create a branch of the current conversation at this point\nbtw|Ask a quick side question without interrupting the main conversation\nbug|Report a bug or share your conversation\ncd|Move this session to a new working directory\nchrome|Open Claude in Chrome settings\nclaude-api|Build and debug apps that use the Claude API\nclaude-in-chrome|Let Claude browse and interact with pages in your Chrome\nclear|Start a new session with empty context\ncode-review|Review the current diff or a PR for bugs and cleanups\ncolor|Set the prompt bar color for this session\ncompact|Free up context by summarizing the conversation so far\nconfig|Open settings\ncontext|Visualize current context usage as a colored grid\ncopy|Copy Claude's last response to clipboard\ndataviz|Chart and dashboard design guidance\ndebug|Turn on debug logging and investigate problems\ndesign|Make a new Design artifact from a brief\ndesign-login|Authorize design-system access for /design-sync\ndesign-sync|Push your design system components to claude.ai/design\ndiff|Toggle the diff panel showing uncommitted changes\ndoctor|Health-check your setup and fix issues\neffort|Set effort level for model usage\nexit|Exit the CLI\nexport|Export the current conversation to a file or clipboard\nfast|Toggle fast mode\nfeedback|Send feedback to Anthropic or report a bug\nfewer-permission-prompts|Pre-approve safe read-only commands based on your usage\nfocus|Toggle focus view: just your prompt, summary, and response\nfork|Copy this conversation into a new background session\ngoal|Set a goal Claude checks before stopping\nhelp|Show help and available commands\nhooks|View hook configurations for tool events\nide|Manage IDE integrations and show status\nimport|Import config from another AI coding agent\ninit|Initialize a new CLAUDE.md file with codebase documentation\ninsights|Generate a report analyzing your Claude Code sessions\ninstall-github-app|Set up Claude GitHub Actions for a repository\ninstall-slack-app|Install the Claude Slack app\nkeybindings|Open your keyboard shortcuts file\nlist-agents|List subagents, teammates, and other Claude sessions\nlogin|Sign in with your Anthropic account\nlogout|Sign out from your Anthropic account\nloop|Repeat a prompt or command on an interval\nmcp|Manage MCP servers\nmemory|Edit CLAUDE.md files and memory settings\nmobile|Show QR code to download the Claude mobile app\nmodel|Set the AI model for Claude Code\noutput-style|List output styles or switch to one\npermissions|Manage allow and deny tool permission rules\nplan|Enable plan mode or view the current session plan\nplugin|Manage Claude Code plugins\nplugin-authoring|Write a mod: a live pane, view or behaviour change in Claude Code\npowerup|Discover Claude Code features through quick interactive lessons\nprivacy-settings|View and update your privacy settings\nradio|Listen to Claude FM lo-fi radio\nrate-limit-options|Manage usage limits and upgrade options\nrecap|Generate a one-line session recap now\nrelease-notes|View release notes\nreload-plugins|Activate pending plugin changes in the current session\nreload-skills|Pick up skills added or changed on disk during this session\nremote-control|Control this session from your phone or claude.ai/code\nremote-env|Choose the default environment for cloud agents\nrename|Rename the current conversation\nrestart|Restart Claude Code and keep this session\nresume|Resume a previous conversation\nrewind|Restore the code and/or conversation to a previous point\nrun|Launch this project's app to see your change working\nrun-skill-generator|Create a skill that knows how to run this project's app\nsandbox|Configure sandboxing\nschedule|Create and manage routines: cloud agents on a schedule\nscroll-speed|Adjust mouse wheel scroll speed\nsecurity-review|Complete a security review of the pending changes on the current branch\nsend-to-project|Send this session's work to a Claude Project\nsimplify|Clean up the changed code without changing behavior\nskill-doctor|Show which loaded skills are unused and costing context\nskills|List available skills\nslides|Make a new Slides deck artifact from a brief\nstatus|Show Claude Code status: version, model, account, connectivity\nstatusline|Set up Claude Code's status line UI\nstickers|Check Claude Code sticker availability\nsubtask|Send a subagent off with your full context\ntasks|View and manage everything running in the background\nteam-onboarding|Help teammates ramp on Claude Code with a guide from your usage\nteleport|Send this session to the cloud, or resume one from claude.ai\nterminal-setup|Install Shift+Enter key binding for newlines\ntheme|Change the theme\ntui|Set the terminal UI renderer (default | fullscreen)\nultrareview|Find and verify bugs in your branch using a cloud session\nupdate-config|Change settings: hooks, permissions, environment variables\nupgrade|Upgrade your plan for higher rate limits and more Opus\nusage|Show session cost, plan usage, and activity stats\nusage-credits|Configure usage credits or request them from your admin\nverify|Try your change and report if it works\nvoice|Toggle voice mode\nweb-setup|Set up cloud sessions with your GitHub account\nwhiteboard|Make a new Whiteboard artifact from a brief"
+const STASH: str = "tv-prompt-stash"
+const BUNDLED: [str; 8] = ["batch", "claude-api", "code-review", "debug", "loop", "run", "simplify", "verify"]
+fn is_bundled(n: str) -> bool {
+    for b in BUNDLED { if b == n { return true } }
+    false
+}
+
+struct Seeking { kind: u8, start: u64, end: u64, query: str }
+struct Nudge { glyph: str, ink: u32, name: str, more: str, end: str, put: str }
+/// A list that was asked for, and when it is asked for again.
+struct Known { key: str, text: str, until: u64, busy: bool }
+pub struct Hints { chat: str, ask: Seeking, rows: Vec<Nudge>, at: u64, top: i32, follow: bool, word: str, room: Rect, shut: i64, known: Vec<Known> }
+pub fn Hints.new() -> Hints { Hints { chat: "", ask: Seeking { kind: 0, start: 0, end: 0, query: "" }, rows: [], at: 0, top: 0, follow: false, word: "", room: rect(0, 0, 0, 0), shut: -1, known: [] } }
+fn name_byte(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == ':' || c == '.' || c == '-' }
+fn gap_byte(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' }
+/// What is being typed at `at`, if it is one of these.
+fn seeking(t: str, at: u64) -> Option<Seeking> {
+    let end = at
+    while end < t.len() && name_byte(t.byte(end)) { end += 1 }
+    let a = at
+    while a > 0 && name_byte(t.byte(a - 1)) { a -= 1 }
+    if a == 1 && t.byte(0) == '/' && !(end < t.len() && t.byte(end) == '/') { return .Some(Seeking { kind: '/', start: 0, end, query: t[1..at].clone() }) }
+    if a > 0 && t.byte(a - 1) == '$' { if a == 1 || gap_byte(t.byte(a - 2)) || t.byte(a - 2) == '(' || t.byte(a - 2) == '[' || t.byte(a - 2) == '{' { return .Some(Seeking { kind: '$', start: a - 1, end, query: t[a..at].clone() }) } }
+    // A word from the gap before it on.
+    let w = at
+    while w > 0 && !gap_byte(t.byte(w - 1)) { w -= 1 }
+    if w < at { if t.byte(w) == '@' || t.byte(w) == '#' { return .Some(Seeking { kind: t.byte(w), start: w, end: at, query: t[w + 1..at].clone() }) } }
+    .None
+}
+struct Ranked { how: u64, text: str, dir: bool }
+/// Best first: the name starts with it, has it, the path has it, its letters come in this order.
+fn ranked(l: Vec<str>, q0: str) -> Vec<Ranked> {
+    let q = std.text.ascii_lower_str(q0)
+    let out: Vec<Ranked> = []
+    for x in l {
+        if x.len() < 2 { continue }
+        let p = x[1..x.len()].clone()
+        let dir = x.byte(0) == 'D'
+        if q == "" {
+            if !p.contains("/") { out.push(Ranked { how: if dir { 0 } else { 1 }, text: p, dir }) }
+            continue
+        }
+        let low = std.text.ascii_lower_str(p)
+        let base = last_of(low)
+        let how: u64 = if base.starts_with(q) { 0 } else if base.contains(q) { 1 } else if low.contains(q) { 2 } else {
+            let n: u64 = 0
+            for i in 0..low.len() { if n < q.len() { if low.byte(i) == q.byte(n) { n += 1 } } }
+            if n < q.len() { continue }
+            3
+        }
+        out.push(Ranked { how: how * 100000 + low.len(), text: p, dir })
+    }
+    if q == "" { out.sort_by({ a, b => if a.how != b.how { a.how.cmp(b.how) } else { std.text.cmp(std.text.ascii_lower_str(a.text), std.text.ascii_lower_str(b.text)) } }) } else { out.sort_by({ a, b => a.how.cmp(b.how) }) }
+    out.truncate(50)
+    out
+}
+/// A list by its key: none while it never came.
+fn App.known(mut a: App, key: str) -> Option<str> {
+    for i in 0..a.hints.known.len() { if a.hints.known[i].key == key {
+        if !a.hints.known[i].busy && a.now >= a.hints.known[i].until {
+            a.hints.known[i].busy = true
+            a.chores.push((key.clone(), "hints"))
+        }
+        return if a.hints.known[i].until == 0 { .None } else { .Some(a.hints.known[i].text.clone()) }
+    } }
+    a.hints.known.push(Known { key: key.clone(), text: "", until: 0, busy: true })
+    a.chores.push((key.clone(), "hints"))
+    .None
+}
+/// Have it looked for.
+pub fn App.hints_ask(mut a: App, key: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let d = key[1..key.len()].clone()
+    if key.byte(0) == '@' { return a.errand("hints", key, LIST_FILES, [d]) }
+    if key.byte(0) == '#' { return a.errand("hints", key, LIST_PULLS, [d]) }
+    let c = maker_config(a.home).of("claude").text("configDir")
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let conf = if c.starts_with("~/") { "${home}${c[1..c.len()]}" } else if c != "" { c } else { std.sys.Env.var_non_empty("CLAUDE_CONFIG_DIR") ?? "${home}/.claude" }
+    let args: Vec<str> = [if d == "" { "/" } else { d }, conf.clone()]
+    let on = Json.parse(std.sys.Fs.read_text("${conf}/settings.json") catch { _ => "" }).of("enabledPlugins")
+    let all = Json.parse(std.sys.Fs.read_text("${conf}/plugins/installed_plugins.json") catch { _ => "" }).of("plugins").obj()
+    for i in 0..all.keys.len() {
+        let id = all.keys[i].clone()
+        let l = all.values[i].items()
+        if l.len() == 0 { continue }
+        let off = if on.of(id) is .Bool(b) { !b } else { false }
+        let at = l[0].text("installPath")
+        if at == "" || off { continue }
+        let name = Json.parse(std.sys.Fs.read_text("${at}/.claude-plugin/plugin.json") catch { _ => "" }).text("name")
+        args.push("${if name == "" { std.text.split(id, "@")[0].clone() } else { name }}=${at}")
+    }
+    a.errand("hints", key, LIST_COMMANDS, args)
+}
+pub fn App.hints_came(mut a: App, key: str, t: str) {
+    for i in 0..a.hints.known.len() { if a.hints.known[i].key == key {
+        a.hints.known[i].text = t.clone()
+        a.hints.known[i].busy = false
+        a.hints.known[i].until = a.now + 15000
+    } }
+    if a.chat_here() is .Some(i) { a.hint(i) }
+}
+pub fn App.unhint(mut a: App) {
+    if a.hints.chat == "" { return }
+    a.hints = Hints.new()
+    a.all = true
+}
+/// Look at the text again: what to suggest now.
+pub fn App.hint(mut a: App, i: u64) {
+    if a.hints.chat != "" && a.hints.ask.kind == 's' { return }
+    let (p, q) = a.chats[i].edit.span()
+    let s = if p == q { seeking(a.chats[i].edit.text, a.chats[i].edit.cur) } else { Option<Seeking>.None }
+    let ask = s ?? {
+        a.hints.shut = -1
+        return a.unhint()
+    }
+    if a.hints.shut == ask.start.to_i64() { return }
+    a.hints.shut = -1
+    a.all = true
+    let id = a.chats[i].id.clone()
+    let cwd = if a.chat_of(id).yes("scratch") { "" } else { a.chat_cwd(id) }
+    let same = a.hints.chat == id && a.hints.ask.kind == ask.kind && a.hints.ask.query == ask.query
+    let rows: Vec<Nudge> = []
+    let word = ""
+    if ask.kind == '@' {
+        if cwd != "" {
+            // `@../..`: the folder it climbs to, and the rest is looked for in there.
+            let rest = ask.query.clone()
+            let up = ""
+            while rest == ".." || rest.starts_with("../") {
+                up.push("../")
+                rest = if rest == ".." { "" } else { rest[3..rest.len()].clone() }
+            }
+            let t = a.known("@${cwd}/${up}") ?? {
+                a.hints.chat = id.clone()
+                a.hints.ask = ask
+                return
+            }
+            for r in ranked(std.text.split(t, "\n"), rest) {
+                let b = last_of(r.text)
+                let (g, ink) = file_look(if r.dir { "x/" } else { b }, is_dark(a.theme.bg))
+                let rel = "${up}${r.text}"
+                rows.push(Nudge { glyph: g, ink, name: b.clone(), more: if rel.len() > b.len() { rel[0..rel.len() - b.len() - 1].clone() } else { "" }, end: "", put: if rel.contains(" ") { "@\"${rel}\"" } else { "@${rel}" } })
+            }
+        }
+        // Projects that are called so come after the best files.
+        if ask.query != "" && !ask.query.contains("/") && !ask.query.contains(".") {
+            let n = std.num.min(rows.len(), 5u64)
+            let most: u64 = 0
+            let low = std.text.ascii_lower_str(ask.query)
+            for d in a.projects() { if d != cwd && most < 3 && std.text.ascii_lower_str(end_of_path(d)).starts_with(low) {
+                rows.insert(n + most, Nudge { glyph: "folder-open", ink: 0, name: end_of_path(d), more: a.veil.path(d), end: "Project", put: if d.contains(" ") { "@\"${d}\"" } else { "@${d}" } }) catch { _ => {} }
+                most += 1
+            } }
+        }
+    } else if ask.kind == '#' {
+        if cwd == "" { return a.unhint() }
+        let t = a.known("#${cwd}")
+        if t is .None { word = "Loading pull requests…" }
+        let two = std.text.split(t ?? "", "\n")
+        let low = std.text.ascii_lower_str(ask.query)
+        for n in 0u64..2 { if n < two.len() { for x in Json.parse(two[n]).items() {
+            let no = "${x.num("number", 0.0).to_i64()}"
+            if !(no.starts_with(low) || std.text.ascii_lower_str(x.text("title")).contains(low)) || rows.len() >= 50 { continue }
+            rows.push(Nudge { glyph: if n == 1 { "circle-dot" } else { "git-pull-request" }, ink: if x.yes("isDraft") { 0 } else { success(a.theme) }, name: "#${no}", more: x.text("title"), end: if n == 1 { "Issue" } else if x.yes("isDraft") { "Draft" } else { "" }, put: x.text("url") })
+        } } }
+    } else {
+        let slash = ask.kind == '/'
+        let t = a.known("/${cwd}")
+        let then: Vec<Nudge> = []
+        let low = std.text.ascii_lower_str(ask.query)
+        let seen: Vec<str> = []
+        let all = std.text.split(t ?? "", "\n")
+        for l in std.text.split(CLAUDE_COMMANDS, "\n") {
+            let p = std.text.split(l, "|")
+            if !slash && !is_bundled(p[0]) || slash && (p[0] == "model" || p[0] == "effort") { continue }
+            all.push("${p[0]}\t${if slash { "" } else { "system" }}\t${p[1]}")
+        }
+        for l in all {
+            let p = std.text.split(l, "\t")
+            if p.len() < 3 { continue }
+            if seen.contains(p[0]) { continue }
+            seen.push(p[0].clone())
+            let end = match p[1] { "personal" => "Personal", "app" => "App", "system" => "System", "project" => "Project", "account" => "Account", _ => "" }
+            let o = Nudge { glyph: if slash && p[1] == "" { "terminal" } else { "lightning" }, ink: 0, name: "${if slash { "/" } else { "$$" }}${p[0]}", more: p[2].clone(), end, put: "/${p[0]}" }
+            let n = std.text.ascii_lower_str(p[0])
+            if n.starts_with(low) { rows.push(o) } else if n.contains(low) { then.push(o) }
+        }
+        for o in then { rows.push(o.clone()) }
+        rows.truncate(50)
+        if t is .None { if slash { word = "Loading commands…" } else if rows.len() == 0 { word = "Loading skills…" } } else if !slash && rows.len() == 0 { word = "No matching skills" }
+    }
+    if rows.len() == 0 && word == "" {
+        a.hints.rows = []
+        a.hints.word = ""
+        a.hints.chat = id
+        a.hints.ask = ask
+        return
+    }
+    if !same {
+        a.hints.at = 0
+        a.hints.top = 0
+    }
+    a.hints.at = std.num.min(a.hints.at, if rows.len() > 0 { rows.len() - 1 } else { 0 })
+    a.hints.word = if rows.len() == 0 { word } else { "" }
+    a.hints.rows = move rows
+    a.hints.chat = id
+    a.hints.ask = ask
+}
+/// A key while the list is open; false: not one of its own.
+pub fn App.hint_key(mut a: App, i: u64, k: Press) -> bool {
+    if a.hints.chat != a.chats[i].id || a.hints.rows.len() == 0 && a.hints.word == "" { return false }
+    let n = a.hints.rows.len()
+    if k.key is .Escape {
+        let at = a.hints.ask.start.to_i64()
+        a.unhint()
+        a.hints.shut = at
+        return true
+    }
+    if n == 0 || k.ctrl || k.alt || k.meta { return false }
+    match k.key {
+        .Down => a.hints.at = (a.hints.at + 1) % n,
+        .Up => a.hints.at = (a.hints.at + n - 1) % n,
+        .Enter | .Tab => {
+            if k.shift { return false }
+            a.hint_take(i, a.hints.at)
+            return true
+        }
+        _ => return false,
+    }
+    a.hints.follow = true
+    a.all = true
+    true
+}
+pub fn App.hint_take(mut a: App, i: u64, n: u64) {
+    if n >= a.hints.rows.len() { return }
+    let put = a.hints.rows[n].put.clone()
+    let s = a.hints.ask.start
+    let e = a.hints.ask.end
+    let kind = a.hints.ask.kind
+    a.unhint()
+    if kind == 's' {
+        let l = a.stashed()
+        for j in 0..l.len() { if "${l[j].num("at", 0.0).to_i64()}" == put {
+            a.chats[i].edit.set(l[j].text("text"))
+            let _ = l.remove(j) catch { _ => Json.Null }
+            a.keep_stash(l)
+            a.keep_draft(i)
+            return a.caret()
+        } }
+        return
+    }
+    let t = a.chats[i].edit.text.clone()
+    if e > t.len() { return }
+    // Skills have a list of their own.
+    let all = put == "/skills" && t.trim() == t[s..e]
+    let after = if e < t.len() { t.byte(e) } else { 0 }
+    a.chats[i].edit.from = s
+    a.chats[i].edit.cur = e
+    a.chats[i].edit.put(if all { "$$" } else if gap_byte(after) { put } else { "${put} " }, a.now)
+    if !all && gap_byte(after) {
+        a.chats[i].edit.cur += 1
+        a.chats[i].edit.from = a.chats[i].edit.cur
+    }
+    a.keep_draft(i)
+    a.caret()
+}
+fn App.stashed(a: App) -> Vec<Json> { if Json.parse(a.store.str(STASH) ?? "") is .List(l) { l.clone() } else { [] } }
+fn App.keep_stash(mut a: App, l: Vec<Json>) {
+    a.store.set(STASH, js(Json.List(l.clone()).write()))
+    a.chores.push(("", "store"))
+}
+/// Ctrl+S: the draft goes aside; with none, those put aside show.
+pub fn App.stash(mut a: App, i: u64) {
+    if a.chats[i].editing != "" { return }
+    let l = a.stashed()
+    if a.chats[i].edit.text.trim() != "" {
+        let o = Obj.new()
+        o.set("text", js(a.chats[i].edit.text))
+        o.set("files", .List([]))
+        o.set("at", .Num("${a.wall}"))
+        l.insert(0, .Map(o)) catch { _ => {} }
+        l.truncate(100)
+        a.keep_stash(l)
+        a.chats[i].edit.set("")
+        a.keep_draft(i)
+        a.unhint()
+        return a.toast(.Plain, "Prompt stashed", "Press Ctrl+S in an empty composer to restore it", "")
+    }
+    if l.len() == 0 { return a.toast(.Plain, "No stashed prompts", "Ctrl+S stashes the current draft", "") }
+    let h = Hints.new()
+    h.chat = a.chats[i].id.clone()
+    h.ask.kind = 's'
+    for s in l { h.rows.push(Nudge { glyph: "clock-counter-clockwise", ink: 0, name: first_letters(std.text.split(s.text("text").trim(), "\n")[0], 160), more: "", end: past_time(s.num("at", 0.0).to_i64(), a.wall, a.zone), put: "${s.num("at", 0.0).to_i64()}" }) }
+    a.hints = move h
+    a.all = true
+}
+/// The list on the composer's edge. `bx`: the composer; `top`: where the pane starts.
+pub fn paint_hints(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, id: str, bx: Rect, top: i32, tall: i32) {
+    if a.hints.chat != id || a.hints.rows.len() == 0 && a.hints.word == "" { return }
+    let t = a.theme.clone()
+    let k = a.scale
+    let one = hi(a.z(1.0), 1)
+    let clip = cv.clip
+    let w = lo(bx.w - a.z(36.0), a.z(752.0))
+    let head = a.z(32.0)
+    let step = a.z(32.0)
+    let kind = a.hints.ask.kind
+    let all = a.hints.rows.len().to_i32() * step + if a.hints.word == "" { 0 } else { a.z(28.0) }
+    let high = hi(lo(lo(lo(head + all + a.z(7.0), a.z(300.0)), tall / 2), bx.y - top - a.z(8.0)), a.z(60.0))
+    let r = rect(bx.x + (bx.w - w) / 2, bx.y - one - high, w, high + a.z(26.0))
+    let shown = rect(r.x, r.y, r.w, high)
+    cv.clip = shown.cut(clip)
+    cv.round(r, 26.0 * k, t.surface, 1.0, 4.0)
+    cv.frame(r, 26.0 * k, k, t.border)
+    add(mut hits, shown, .Chat(id.clone(), .Hint(1000000)))
+    let more = false
+    for x in a.hints.rows { if x.end != "" { more = true } }
+    let title = if kind == 's' { "Stash" } else if kind == '/' { "Commands" } else if kind == '$' { "Skills" } else if kind == '#' { "Pull requests and issues" } else if more { "Files and more" } else { "Files" }
+    let n = r.x + a.z(15.0) + cv.text(r.x + a.z(15.0), r.y + a.z(22.5), title, MEDIUM, 12.0 * k, t.muted)
+    if a.hints.rows.len() > 0 { let _ = cv.text(n + a.z(6.0), r.y + a.z(22.5), "${a.hints.rows.len()}", REGULAR, 12.0 * k, t.dim) }
+    if kind == 's' {
+        let b = rect(r.x + w - a.z(62.0), r.y + a.z(8.0), a.z(48.0), a.z(17.0))
+        cv.round(b, 6.0 * k, mix(t.surface, t.fg, 0.07), 1.0, 4.0)
+        cv.mono(b.x + a.z(5.0), b.y + a.z(12.4), b.w, "Ctrl S", 10.5 * k, t.muted)
+    }
+    let l = rect(r.x + a.z(7.0), r.y + head, w - a.z(14.0), high - head - a.z(6.0))
+    a.hints.room = l
+    let most = hi(all - l.h, 0)
+    if a.hints.follow {
+        a.hints.follow = false
+        let y = a.hints.at.to_i32() * step
+        a.hints.top = if y + step > l.h { lo(y + step - l.h, most) } else { 0 }
+    }
+    a.hints.top = held(a.hints.top, 0, most)
+    cv.clip = l.cut(cv.clip)
+    for i in 0..a.hints.rows.len() {
+        let b = rect(l.x, l.y + i.to_i32() * step - a.hints.top, l.w - if most > 0 { a.z(6.0) } else { 0 }, step)
+        if b.bottom() < l.y || b.y > l.bottom() { continue }
+        let on = if a.hover is .Chat(c, .Hint(h)) { c == id && h == i } else { false }
+        if i == a.hints.at || on { cv.round(b, 10.0 * k, mix(t.surface, t.fg, 0.07), 1.0, 4.0) }
+        add(mut hits, b.cut(l), .Chat(id.clone(), .Hint(i)))
+        let x = a.hints.rows[i].clone()
+        cv.icon(b.x.to_f32() + 15.0 * k, b.y.to_f32() + 16.0 * k, icon(x.glyph), 14.0 * k, if x.ink == 0 { t.muted } else { x.ink }, false)
+        let base = b.y + a.z(20.6)
+        let e = b.right() - a.z(8.0)
+        if x.end != "" {
+            let n = cv.width(x.end, REGULAR, 11.0 * k)
+            let _ = cv.text(e - n, base, x.end, REGULAR, 11.0 * k, t.dim)
+            e -= n + a.z(10.0)
+        }
+        let s = b.x + a.z(32.0)
+        if kind == 's' {
+            cv.fit(s, base, e - s, x.name, REGULAR, 13.0 * k, t.fg)
+            continue
+        }
+        let n = lo(cv.width(x.name, REGULAR, 13.0 * k), (b.w.to_f32() * 0.6).to_i32())
+        cv.fit(s, base, n, x.name, REGULAR, 13.0 * k, t.fg)
+        s += n + a.z(10.0)
+        if x.more != "" && e - s > a.z(20.0) { cv.fit(s, base, e - s, x.more, REGULAR, 12.0 * k, t.dim) }
+    }
+    if a.hints.word != "" { let _ = cv.text(l.x + a.z(8.0), l.y + a.hints.rows.len().to_i32() * step - a.hints.top + a.z(18.4), a.hints.word, REGULAR, 12.0 * k, t.muted) }
+    cv.bar(l, a.hints.top, most, k, t.fg)
+    cv.clip = clip
+}
+fn sought(t: str, at: u64) -> str { if seeking(t, at) is .Some(s) { "${s.kind} ${s.start} ${s.end} ${s.query}" } else { "-" } }
+test "what is asked for while typing" {
+    assert sought("/rev", 3) == "47 0 4 re"
+    assert sought("/home/x", 5) == "-"
+    assert sought("use $$deb now", 8) == "36 4 8 deb"
+    assert sought("cost5$$x", 7) == "-"
+    assert sought("see @src/a", 10) == "64 4 10 src/a"
+    assert sought("a@b.c", 5) == "-"
+    assert sought("@", 1) == "64 0 1 "
+    assert sought("", 0) == "-"
+    let l: Vec<str> = ["Fsrc/main.rs", "Dsrc", "Fdomain/x", "FREADME.md", "Fm/a/i/n"]
+    let r = ranked(l, "main")
+    assert r.len() == 3 && r[0].text == "src/main.rs" && r[1].text == "domain/x" && r[2].text == "m/a/i/n"
+    assert ranked(l, "")[0].text == "src"
+}

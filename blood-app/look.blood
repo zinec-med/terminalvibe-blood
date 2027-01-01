@@ -1,0 +1,196 @@
+//! How each component looks, and nothing else: where it is and its state go in, pixels come out.
+namespace terminalvibe
+
+/// The colours, and how many pixels one point is.
+pub struct Look { pub t: Theme, pub k: f32 }
+/// What a button is for.
+@derive(Copy, Eq)
+pub enum Tone { Plain, Primary, Ghost, Danger, Good, Warn }
+/// How a component is being used at this moment. `hot`: 0 to 1, as the mouse comes over it.
+@derive(Copy, Eq)
+pub struct Use { pub hot: f32 = 0.0, pub held: bool = false, pub focus: bool = false, pub off: bool = false }
+
+pub fn hover(on: bool) -> Use { Use { hot: if on { 1.0 } else { 0.0 } } }
+pub fn Look.z(l: Look, v: f32) -> i32 { round_i(v * l.k) }
+pub fn Look.one(l: Look) -> i32 { hi(l.z(1.0), 1) }
+/// The ground of fields and lists.
+pub fn Look.well(l: Look) -> u32 { mix(l.t.bg, l.t.fg, 0.03) }
+/// What is written on the accent.
+pub const ON_ACCENT: u32 = 0x0d1017
+pub fn Look.colour(l: Look, tone: Tone) -> u32 {
+    match tone {
+        .Plain | .Ghost => l.t.muted,
+        .Primary => l.t.accent,
+        .Danger => l.t.error,
+        .Good => l.t.palette[2],
+        .Warn => l.t.palette[3],
+    }
+}
+/// The line around whatever has the keyboard.
+pub fn Look.focus_ring(l: Look, mut cv: Canvas, r: Rect, rad: f32) { cv.frame(r.inset(-l.z(2.0)), (rad + 2.0) * l.k, 2.0 * l.k, mix(l.t.bg, l.t.accent, 0.45)) }
+pub fn Look.button_width(l: Look, mut cv: Canvas, label: str, glyph: str) -> i32 {
+    if label.is_empty() { return l.z(28.0) }
+    cv.width(label, MEDIUM, 13.0 * l.k) + l.z(22.0) + (if glyph.is_empty() { 0 } else { l.z(19.0) })
+}
+pub fn Look.button(l: Look, mut cv: Canvas, r: Rect, label: str, glyph: str, tone: Tone, s: Use) {
+    let t = l.t
+    let k = l.k
+    let rad = 10.0 * k
+    let loud = tone is .Danger | .Good | .Warn
+    let solid = tone is .Primary
+    let ink = if solid { ON_ACCENT } else if loud { l.colour(tone) } else { t.fg }
+    if s.off { ink = mix(ink, if solid { t.accent } else { t.bg }, 0.55) }
+    if solid {
+        let c = if s.off { mix(t.accent, t.bg, 0.55) } else { mix(t.accent, 0xffffff, 0.12 * s.hot) }
+        cv.round(r, rad, if s.held { mix(c, 0, 0.12) } else { c }, 1.0, 4.0)
+    } else {
+        let over = if loud { mix(t.bg, ink, 0.14) } else { t.hover }
+        if s.hot > 0.0 && !s.off { cv.round(r, rad, if s.held { t.active } else { over }, s.hot, 4.0) }
+        if !(tone is .Ghost) {
+            if s.hot <= 0.0 && tone is .Plain { cv.round(r, rad, l.well(), 1.0, 4.0) }
+            cv.frame(r, rad, k, mix(mix(t.bg, t.fg, 0.11), mix(t.bg, t.fg, 0.18), s.hot))
+        }
+    }
+    if s.focus { l.focus_ring(mut cv, r, 10.0) }
+    let text = if label.is_empty() { 0 } else { cv.width(label, MEDIUM, 13.0 * k) }
+    let mark = if glyph.is_empty() { 0 } else { l.z(13.0) }
+    let gap = if text > 0 && mark > 0 { l.z(6.0) } else { 0 }
+    let x = r.x + (r.w - text - mark - gap) / 2
+    if mark > 0 {
+        cv.icon(x.to_f32() + 6.5 * k, r.cy(), icon(glyph), (if text > 0 { 13.0 } else { 15.0 }) * k, ink, false)
+        x += mark + gap
+    }
+    if text > 0 { let _ = cv.text(x, r.y + r.h / 2 + l.z(4.6), label, MEDIUM, 13.0 * k, ink) }
+}
+/// 30 by 18 points. `on` goes from 0 to 1 as it slides over; `dim`: how faded it is, on `ground`.
+pub fn Look.switch(l: Look, mut cv: Canvas, x: i32, y: i32, on: f32, dim: f32, ground: u32) {
+    let r = rect(x, y, l.z(30.0), l.z(18.0))
+    let off = mix(ground, l.t.fg, 0.13)
+    let knob = if is_dark(l.t.bg) { mix(l.t.muted, l.t.bg, on) } else { l.t.bg }
+    cv.round(r, 9.0 * l.k, mix(mix(off, l.t.accent, on), ground, dim), 1.0, 4.0)
+    cv.round(rect(x + l.z(2.0 + 12.0 * on), y + l.z(2.0), l.z(14.0), l.z(14.0)), 7.0 * l.k, mix(knob, ground, dim), 1.0, 4.0)
+}
+/// A box to tick, 16 points wide; `round`: one of several, of which one is on.
+pub fn Look.check(l: Look, mut cv: Canvas, r: Rect, on: f32, round: bool, s: Use) {
+    let t = l.t
+    let k = l.k
+    let rad = if round { r.w.to_f32() / 2.0 } else { 5.0 * k }
+    let power = if round { 2.0 } else { 4.0 }
+    let c = if s.off { mix(t.accent, t.bg, 0.5) } else { t.accent }
+    cv.round(r, rad, l.well(), 1.0, power)
+    if on > 0.0 { cv.round(r, rad, c, on, power) }
+    if on < 1.0 {
+        let edge = mix(mix(t.bg, t.fg, 0.24), t.muted, s.hot)
+        if round { cv.ring(r, k, edge) } else { cv.frame(r, rad, k, edge) }
+    }
+    if on > 0.0 {
+        if round {
+            let n = round_i(r.w.to_f32() * 0.38 * on)
+            cv.round(rect(r.x + (r.w - n) / 2, r.y + (r.h - n) / 2, n, n), n.to_f32() / 2.0, ON_ACCENT, 1.0, 2.0)
+        } else { cv.icon(r.cx(), r.cy(), icon("check"), 12.0 * k * on, ON_ACCENT, false) }
+    }
+    if s.focus { l.focus_ring(mut cv, r, if round { 8.0 } else { 5.0 }) }
+}
+/// `v`: 0 to 1. The knob is 16 points wide.
+pub fn Look.slider(l: Look, mut cv: Canvas, r: Rect, v: f32, s: Use, ground: u32) {
+    let t = l.t
+    let k = l.k
+    let mid = r.y + r.h / 2
+    let line = rect(r.x, mid - l.z(3.0), r.w, l.z(6.0))
+    cv.round(line, 3.0 * k, mix(ground, t.fg, 0.14), 1.0, 2.0)
+    let n = l.z(16.0)
+    let c = rect(r.x + round_i((r.w - n).to_f32() * std.f32.clamp(v, 0.0, 1.0)), mid - n / 2, n, n)
+    let ink = if s.off { mix(t.accent, ground, 0.5) } else { t.accent }
+    cv.round(rect(line.x, line.y, c.x + n / 2 - r.x, line.h), 3.0 * k, ink, 1.0, 2.0)
+    if s.focus { cv.round(c.inset(-l.z(3.0)), 11.0 * k, t.accent, 0.35, 2.0) }
+    cv.round(c, 8.0 * k, mix(ink, 0xffffff, 0.15 * s.hot), 1.0, 2.0)
+    cv.round(c.inset(l.z(2.0)), 6.0 * k, t.bg, 1.0, 2.0)
+}
+/// What one types in stands on this. `bad`: what is in it can't be used.
+pub fn Look.field_box(l: Look, mut cv: Canvas, r: Rect, s: Use, bad: bool) { entry(mut cv, r, l.t, l.k, 10.0, s.focus, s.hot, bad) }
+/// A list that drops down, closed.
+pub fn Look.select(l: Look, mut cv: Canvas, r: Rect, label: str, indent: i32, open: bool, s: Use) {
+    let t = l.t
+    let k = l.k
+    cv.round(r, 10.0 * k, if s.hot > 0.0 || open { t.hover } else { l.well() }, 1.0, 4.0)
+    if s.focus { l.focus_ring(mut cv, r, 10.0) }
+    cv.frame(r, 10.0 * k, k, mix(t.bg, t.fg, 0.11))
+    let x = r.x + l.z(11.0) + indent
+    cv.fit(x, r.y + r.h / 2 + l.z(5.0), r.x + r.w - l.z(29.0) - x, label, REGULAR, 14.0 * k, if s.off { t.dim } else { t.fg })
+    cv.icon((r.x + r.w).to_f32() - 14.0 * k, r.cy(), icon("caret-down"), 13.0 * k, t.muted, false)
+}
+/// What a menu, a list or a dialog stands on, above everything else.
+pub fn Look.sheet(l: Look, mut cv: Canvas, r: Rect, rad: f32) {
+    let k = l.k
+    cv.shadow(r, rad * k, 24.0 * k, l.z(8.0), 0.33)
+    cv.round(r, rad * k, mix(l.t.bg, l.t.fg, 0.05), 1.0, 4.0)
+    cv.frame(r, rad * k, k, l.t.border)
+}
+/// One line of a menu, 28 points tall.
+pub fn Look.menu_row(l: Look, mut cv: Canvas, r: Rect, glyph: str, label: str, keys: str, lit_: bool, bad: bool, off: bool) {
+    let t = l.t
+    let k = l.k
+    let ground = mix(t.bg, t.fg, 0.05)
+    let lit = lit_ && !off
+    if lit { cv.round(r, 10.0 * k, if bad { mix(ground, t.error, 0.14) } else { t.hover }, 1.0, 4.0) }
+    let c = if off { t.dim } else if bad && lit { t.error } else { t.fg }
+    if !glyph.is_empty() { cv.icon(r.x.to_f32() + 15.0 * k, r.cy(), icon(glyph), 14.0 * k, if bad && lit { t.error } else if lit { t.fg } else { t.muted }, false) }
+    let end = if keys.is_empty() { 0 } else { round_i(letters_in(keys).to_f32() * 6.6 * k) }
+    if end > 0 { cv.mono(r.x + r.w - l.z(8.0) - end, r.y + r.h / 2 + l.z(4.0), end + l.z(4.0), keys, 11.0 * k, t.dim) }
+    let x = r.x + l.z(if glyph.is_empty() { 10.0 } else { 30.0 })
+    cv.fit(x, r.y + r.h / 2 + l.z(4.4), r.x + r.w - l.z(8.0) - end - x, label, REGULAR, 12.5 * k, c)
+}
+pub fn letters_in(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in std.text.chars(s) { n += 1 }
+    n
+}
+/// The ground of things that belong together.
+pub fn Look.card(l: Look, mut cv: Canvas, r: Rect) {
+    cv.round(r, 16.0 * l.k, mix(l.t.bg, l.t.fg, 0.03), 1.0, 4.0)
+    cv.frame(r, 16.0 * l.k, l.k, l.t.line)
+}
+pub fn Look.badge_width(l: Look, mut cv: Canvas, label: str) -> i32 { cv.width(label, MEDIUM, 11.0 * l.k) + l.z(14.0) }
+pub fn Look.badge(l: Look, mut cv: Canvas, r: Rect, label: str, tone: Tone) {
+    let c = l.colour(tone)
+    cv.round(r, r.h.to_f32() / 2.0, c, 0.16, 2.0)
+    let w = cv.width(label, MEDIUM, 11.0 * l.k)
+    let _ = cv.text(r.x + (r.w - w) / 2, r.y + r.h / 2 + l.z(3.9), label, MEDIUM, 11.0 * l.k, c)
+}
+pub fn Look.progress(l: Look, mut cv: Canvas, r: Rect, v: f32, tone: Tone) {
+    let c = l.colour(if tone is .Plain { .Primary } else { tone })
+    let rad = r.h.to_f32() / 2.0
+    cv.round(r, rad, mix(l.t.bg, l.t.fg, 0.11), 1.0, 2.0)
+    let w = round_i(r.w.to_f32() * std.f32.clamp(v, 0.0, 1.0))
+    if w > 0 { cv.round(rect(r.x, r.y, hi(w, r.h), r.h), rad, c, 1.0, 2.0) }
+}
+/// A few words about what the mouse is on, under it if there is room.
+pub fn Look.tip(l: Look, mut cv: Canvas, about: Rect, text: str) {
+    let t = l.t
+    let k = l.k
+    let all = cv.whole()
+    let w = cv.width(text, REGULAR, 12.0 * k) + l.z(16.0)
+    let h = l.z(26.0)
+    let x = hi(lo(about.x + (about.w - w) / 2, all.w - w - l.z(4.0)), l.z(4.0))
+    let y = about.y + about.h + l.z(6.0)
+    if y + h > all.h { y = about.y - h - l.z(6.0) }
+    let r = rect(x, y, w, h)
+    cv.shadow(r, 8.0 * k, 12.0 * k, l.z(3.0), 0.25)
+    cv.round(r, 8.0 * k, t.surface, 1.0, 4.0)
+    cv.frame(r, 8.0 * k, k, t.border)
+    let _ = cv.text(x + l.z(8.0), y + l.z(17.2), text, REGULAR, 12.0 * k, t.fg)
+}
+/// Something is going on. `turn`: how far around, 0 to 1.
+pub fn spinner(mut cv: Canvas, r: Rect, turn: f32, c: u32) { cv.arc(r.cx(), r.cy(), r.w.to_f32() * 0.40, r.w.to_f32() * 0.085, turn, 0.80, c) }
+/// What one types in, everywhere: a quiet ground, an edge that shows more under the mouse, and with the keyboard in it an
+/// edge of the accent colour and a tint just inside. `points`: how round.
+pub fn entry(mut cv: Canvas, r: Rect, t: Theme, k: f32, points: f32, focus: bool, hot: f32, bad: bool) {
+    let ground = mix(t.bg, t.fg, 0.03)
+    let edge = if bad { t.error } else { t.accent }
+    let ring = if points < 12.0 { 2.0 } else { 3.0 }
+    let one = hi(round_i(k), 1)
+    let rad = std.f32.min(points, r.h.to_f32() / 2.0 / k) * k
+    cv.round(r, rad, ground, 1.0, 4.0)
+    if focus { cv.frame(r.inset(one), std.f32.max(rad - k, 0.0), ring * k, mix(ground, edge, 0.23)) }
+    cv.frame(r, rad, k, if focus || bad { edge } else { mix(mix(t.bg, t.fg, 0.14), mix(t.bg, t.fg, 0.24), hot) })
+}

@@ -1,0 +1,831 @@
+//! Tab groups inside a tab bar, locked terminals, tabs that float over the workspace, and where a dragged tab goes.
+namespace terminalvibe
+
+const COLOURS: [str; 7] = ["#89b4fa", "#a6e3a1", "#f38ba8", "#f9e2af", "#cba6f7", "#fab387", "#f5c2e7"]
+/// Sides of a floating window that are pulled; none: all of it moves.
+const NORTH: i32 = 1
+const SOUTH: i32 = 2
+const EAST: i32 = 4
+const WEST: i32 = 8
+/// Where in a pane a tab is dropped: a half of it.
+@derive(Copy, Eq)
+pub enum Half { Left, Right, Top, Bottom }
+@derive(Copy, Eq)
+pub enum Lane { Fold, Edit, Free, Shut }
+/// Where tabs begin in a bar, for what is dragged over it.
+pub struct Stops { pub group: str, pub at: Vec<(u64, i32)> }
+/// What is dragged, as it looked, and where it was taken.
+pub struct Ghost { pub pic: Pic, pub gx: i32, pub gy: i32, pub tab: bool }
+
+pub fn Tab.floats(t: Tab) -> bool { t.raw.get("float") is .Map(_) }
+pub fn Tab.lane(t: Tab) -> str { t.raw.str("tabGroupId") ?? "" }
+/// Its window, in parts of a hundred of the workspace: left, top, width, height.
+fn Tab.spot(t: Tab) -> [f64; 4] {
+    let f = t.raw.get("float")
+    let out: [f64; 4] = [0.0f64; 4]
+    for i in 0..4 { out[i] = std.num.max(0.0f64, std.num.min(f.num(["left", "top", "width", "height"][i], 40.0), 100.0f64)) }
+    out
+}
+pub fn Node.lanes(g: Node) -> Vec<Json> { g.raw.get("tabGroups").items() }
+pub fn Node.lane(g: Node, id: str) -> Option<Json> {
+    if id == "" { return .None }
+    for l in g.lanes() { if l.text("id") == id { return .Some(l.clone()) } }
+    .None
+}
+fn Node.change_lane(mut g: Node, id: str, k: str, v: Json) {
+    let l = g.lanes()
+    for i in 0..l.len() { if l[i].text("id") == id { l[i].set(k, v.clone()) } }
+    g.raw.set("tabGroups", .List(move l))
+}
+/// Whether the bar shows a tab: it doesn't float, and its group isn't folded.
+pub fn Node.on_bar(g: Node, t: Tab) -> bool {
+    if t.floats() { return false }
+    if g.lane(t.lane()) is .Some(l) { !l.yes("collapsed") } else { true }
+}
+/// Groups without tabs go, tabs forget groups that are gone, and a group's tabs stand together where its first one is.
+/// A bar's last tab doesn't float, and the one it shows doesn't either.
+pub fn Node.settle(mut g: Node) {
+    let first = ""
+    let shown = false
+    for t in g.tabs { if !t.floats() {
+        if first == "" { first = t.id.clone() }
+        if t.id == g.active { shown = true }
+    } }
+    if first == "" { for i in 0..g.tabs.len() { g.tabs[i].raw.drop("float") } } else if !shown { g.active = first }
+    let any = g.raw.has("tabGroups")
+    for t in g.tabs { if t.lane() != "" { any = true } }
+    if !any { return }
+    let lanes: Vec<Json> = []
+    for l in g.lanes() {
+        let id = l.text("id")
+        for t in g.tabs { if id != "" && t.lane() == id {
+            lanes.push(l.clone())
+            break
+        } }
+    }
+    for i in 0..g.tabs.len() {
+        let there = false
+        for l in lanes { if l.text("id") == g.tabs[i].lane() { there = true } }
+        if !there { g.tabs[i].raw.drop("tabGroupId") }
+    }
+    let out: Vec<Tab> = []
+    let done: Vec<str> = []
+    for t in g.tabs {
+        let l = t.lane()
+        if l == "" { out.push(t.clone()) } else if !done.contains(l) {
+            for x in g.tabs { if x.lane() == l { out.push(x.clone()) } }
+            done.push(l)
+        }
+    }
+    g.tabs = out
+    if lanes.len() == 0 { g.raw.drop("tabGroups") } else { g.raw.set("tabGroups", .List(move lanes)) }
+}
+/// Put a group's tabs before or after what another tab belongs to.
+fn Node.carry(mut g: Node, lane: str, by: str, after: bool) -> bool {
+    let to = ""
+    for t in g.tabs { if t.id == by { to = t.lane() } }
+    if to == lane { return false }
+    let out: Vec<Tab> = []
+    let mine: Vec<Tab> = []
+    for t in g.tabs { if t.lane() == lane { mine.push(t.clone()) } else { out.push(t.clone()) } }
+    let at = out.len()
+    for i in 0..out.len() { if out[i].id == by || to != "" && out[i].lane() == to { if after { at = i + 1 } else if at == out.len() { at = i } } }
+    let tabs: Vec<Tab> = []
+    for i in 0..out.len() + 1 {
+        if i == at { for t in mine { tabs.push(t.clone()) } }
+        if i < out.len() { tabs.push(out[i].clone()) }
+    }
+    g.tabs = tabs
+    true
+}
+pub fn lane_ink(l: Json) -> u32 { hex(l.text("color")) ?? 0x89b4fa }
+/// How wide a group's button in the bar is.
+pub fn chip_width(mut cv: Canvas, l: Json, n: u64, k: f32) -> i32 {
+    let name = l.text("name")
+    let w = round_i(34.0 * k)
+    if name != "" { w += round_i(6.0 * k) + lo(cv.width(name, MEDIUM, 12.0 * k), round_i(140.0 * k)) }
+    if l.yes("collapsed") { w += round_i(6.0 * k) + cv.width("${n}", REGULAR, 11.0 * k) }
+    w
+}
+/// That button, with the whole group's ground under it.
+pub fn chip(mut cv: Canvas, l: Json, n: u64, all: Rect, w: i32, hot: bool, ground: u32, k: f32, dim: u32) {
+    let c = lane_ink(l)
+    cv.fill(all, mix(ground, c, 0.09))
+    if hot { cv.fill(rect(all.x, all.y, w, all.h), mix(mix(ground, c, 0.09), c, 0.14)) }
+    let shut = l.yes("collapsed")
+    cv.icon((all.x + round_i(17.0 * k)).to_f32(), all.y.to_f32() + 15.5 * k, icon(if shut { "folder-simple" } else { "folder-open" }), 14.0 * k, c, false)
+    let x = all.x + round_i(30.0 * k)
+    let name = l.text("name")
+    if name != "" {
+        let nw = lo(cv.width(name, MEDIUM, 12.0 * k), round_i(140.0 * k))
+        cv.fit(x, all.y + round_i(19.8 * k), nw + 1, name, MEDIUM, 12.0 * k, c)
+        x += nw + round_i(6.0 * k)
+    }
+    if shut { let _ = cv.text(x, all.y + round_i(19.5 * k), "${n}", REGULAR, 11.0 * k, dim) }
+}
+/// What stands over the top of a locked terminal, until it is put away.
+pub fn paint_lock(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, area: Rect, tab: str) {
+    let t = a.theme
+    let k = a.scale
+    let r = rect(area.x, area.y, area.w, lo(a.z(30.0), area.h))
+    let ground = mix(t.bg, t.accent, 0.12)
+    cv.fill(r, mix(ground, t.accent, 0.45))
+    cv.fill(r.inset(hi(a.z(1.0), 1)), ground)
+    cv.icon((r.x + a.z(19.0)).to_f32(), r.y.to_f32() + 15.0 * k, icon("lock-simple"), 12.0 * k, t.accent, false)
+    cv.fit(r.x + a.z(33.0), r.y + a.z(19.3), r.w - a.z(70.0), "Terminal locked — typing is disabled", SEMIBOLD, 12.0 * k, t.accent)
+    let b = rect(r.right() - a.z(29.0), r.y + a.z(5.0), a.z(20.0), a.z(20.0))
+    let hit = Hit.LockShut(tab.clone())
+    cv.icon(b.cx(), r.y.to_f32() + 15.0 * k, CLOSE, 12.0 * k, if a.hover == hit { t.accent } else { mix(ground, t.accent, 0.8) }, false)
+    add(mut hits, b, hit)
+}
+/// A floating tab's window, without what is in it.
+pub fn paint_window(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, r: Rect, tab: str) {
+    let t = a.theme
+    let k = a.scale
+    cv.shadow(r, 16.0 * k, 80.0 * k, (32.0 * k).to_i32(), 0.4)
+    cv.shadow(r, 16.0 * k, 24.0 * k, (8.0 * k).to_i32(), 0.4)
+    add(mut hits, r, .Inside)
+    cv.round(r, 16.0 * k, t.bg, 1.0, 4.0)
+    cv.frame(r, 16.0 * k, std.f32.max(k, 1.0), mix(t.bg, t.fg, 0.14))
+    let hot = a.hover == Hit.Grip(tab.clone(), 0)
+    cv.fit(r.x + a.z(13.0), r.y + a.z(17.5), r.w / 2 - a.z(26.0), a.label_of(tab), MEDIUM, 12.0 * k, t.muted)
+    cv.icon(r.cx(), r.y.to_f32() + 13.0 * k, icon("dots-six"), 14.0 * k, if hot { t.fg } else { t.dim }, false)
+    add(mut hits, rect(r.x, r.y, r.w, a.z(25.0)), .Grip(tab.clone(), 0))
+    let e = a.z(6.0)
+    let c = a.z(12.0)
+    let right = r.right()
+    let low = r.bottom()
+    let sides: Vec<(Rect, i32)> = [(rect(r.x, r.y, r.w, a.z(3.0)), NORTH), (rect(r.x, low - e, r.w, e), SOUTH), (rect(right - e, r.y, e, r.h), EAST), (rect(r.x, r.y, e, r.h), WEST), (rect(right - c, r.y, c, c), NORTH | EAST), (rect(r.x, r.y, c, c), NORTH | WEST), (rect(right - c, low - c, c, c), SOUTH | EAST), (rect(r.x, low - c, c, c), SOUTH | WEST)]
+    for s in sides {
+        let (q, d) = s
+        add(mut hits, q, .Grip(tab.clone(), d))
+    }
+    for i in 0..2 {
+        if i == 1 && a.stays(tab) { continue }
+        let b = rect(right - a.z(47.0) + a.z(22.0) * i.to_i32(), r.y + a.z(3.0), a.z(20.0), a.z(20.0))
+        let hit = if i == 0 { Hit.Dock(tab.clone()) } else { Hit.TabClose(tab.clone()) }
+        let on = a.hover == hit
+        if on { cv.round(b, 6.0 * k, t.hover, 1.0, 4.0) }
+        cv.icon(b.cx(), b.cy(), if i == 0 { icon("arrow-square-in") } else { CLOSE }, 13.0 * k, if on { t.fg } else { t.muted }, false)
+        add(mut hits, b, hit)
+    }
+}
+
+// ── Floating ──
+pub fn App.can_float(a: App, tab: str) -> bool {
+    let w = a.model.now() ?? return false
+    for g in a.model.ws[w].groups() { if g.holds(tab) {
+        let me = false
+        let others = false
+        for t in g.tabs { if !t.floats() { if t.id == tab { me = true } else { others = true } } }
+        return me && others
+    } }
+    false
+}
+pub fn App.float(mut a: App, tab: str) {
+    if !a.can_float(tab) { return }
+    let w = a.model.now() ?? return
+    let n: f64 = 0.0
+    for t in a.model.ws[w].tabs() { if t.floats() { n += 1.0 } }
+    let o = Obj.new()
+    o.set("left", jn(std.num.max(50.0 - n * 3.0, 0.0f64)))
+    o.set("top", jn(std.num.min(8.0 + n * 3.0, 30.0f64)))
+    o.set("width", jn(45.0))
+    o.set("height", jn(60.0))
+    let recent = a.recent.clone()
+    let _ = a.model.ws[w].change(a.model.ws[w].holder(tab), { mut g =>
+        for i in 0..g.tabs.len() { if g.tabs[i].id == tab { g.tabs[i].raw.set("float", .Map(o.clone())) } }
+        if g.active == tab {
+            let to = ""
+            for t in g.tabs { if to == "" && !t.floats() { to = t.id.clone() } }
+            for r in recent { for t in g.tabs { if t.id == r && !t.floats() { to = r.clone() } } }
+            g.active = to
+        }
+    })
+    a.front.push(tab.clone())
+    a.model.ws[w].active = tab.clone()
+    a.changed()
+}
+pub fn App.dock_tab(mut a: App, tab: str) {
+    let w = a.model.now() ?? return
+    let _ = a.model.ws[w].change(a.model.ws[w].holder(tab), { mut g =>
+        for i in 0..g.tabs.len() { if g.tabs[i].id == tab { g.tabs[i].raw.drop("float") } }
+        g.active = tab.clone()
+    })
+    a.model.ws[w].active = tab.clone()
+    a.changed()
+}
+/// The windows that float over the workspace, the front one last.
+pub fn App.floating(a: App) -> Vec<Pane> {
+    let out: Vec<Pane> = []
+    let w = a.model.now() ?? return out
+    let full = a.full_rect()
+    let order: Vec<str> = []
+    let m = a.z(3.0)
+    for g in a.model.ws[w].groups() { for t in g.tabs { if t.floats() {
+        let s = t.spot()
+        let r = rect(full.x + share_of(s[0], full.w), full.y + share_of(s[1], full.h), hi(share_of(s[2], full.w), a.z(240.0)), hi(share_of(s[3], full.h), a.z(160.0)))
+        let p = Pane { group: g.id.clone(), tab: t.id.clone(), rect: r, area: rect(r.x + m, r.y + a.z(25.0), r.w - 2 * m, r.h - a.z(25.0) - m), float: true }
+        let at = out.len()
+        let mine = a.rank(t.id)
+        for i in 0..order.len() { if at == out.len() && a.rank(order[i]) > mine { at = i } }
+        out.insert(at, move p) catch { _ => {} }
+        order.insert(at, t.id.clone()) catch { _ => {} }
+    } } }
+    out
+}
+fn App.rank(a: App, tab: str) -> i32 {
+    for i in 0..a.front.len() { if a.front[i] == tab { return i.to_i32() } }
+    -1
+}
+fn share_of(v: f64, n: i32) -> i32 { std.f64.round(v * n.to_f64() / 100.0).to_i32() }
+pub fn App.grip(mut a: App, tab: str, sides: i32) {
+    a.to_front(tab)
+    a.focus(tab)
+    let w = a.model.now() ?? return
+    let t = a.model.ws[w].tab(tab) ?? return
+    if t.floats() { a.drag = .Grip(tab.clone(), sides, a.mx, a.my, t.spot()) }
+}
+pub fn App.to_front(mut a: App, tab: str) {
+    a.front.retain({ t => t != tab })
+    a.front.push(tab.clone())
+    a.layout()
+}
+pub fn App.pull_grip(mut a: App, tab: str, d: i32, fx: i32, fy: i32, b: [f64; 4]) {
+    let full = a.full_rect()
+    let fw = hi(full.w, 1).to_f64() / 100.0
+    let fh = hi(full.h, 1).to_f64() / 100.0
+    let dx = (a.mx - fx).to_f64() / fw
+    let dy = (a.my - fy).to_f64() / fh
+    let lw = a.z(240.0).to_f64() / fw
+    let lh = a.z(160.0).to_f64() / fh
+    let (l, t, w, h) = (b[0], b[1], b[2], b[3])
+    if d == 0 {
+        l = within(l + dx, 0.0, 100.0 - w)
+        t = within(t + dy, 0.0, 100.0 - h)
+    }
+    if d & EAST != 0 { w = within(w + dx, lw, 100.0 - l) }
+    if d & SOUTH != 0 { h = within(h + dy, lh, 100.0 - t) }
+    if d & WEST != 0 {
+        let r = l + w
+        l = within(l + dx, 0.0, r - lw)
+        w = r - l
+    }
+    if d & NORTH != 0 {
+        let low = t + h
+        t = within(t + dy, 0.0, low - lh)
+        h = low - t
+    }
+    let o = Obj.new()
+    o.set("left", jn(l))
+    o.set("top", jn(t))
+    o.set("width", jn(w))
+    o.set("height", jn(h))
+    a.change_tab(tab, { mut x => x.raw.set("float", .Map(o.clone())) })
+    a.layout()
+}
+fn within(v: f64, a: f64, b: f64) -> f64 { std.num.max(std.num.min(v, b), a) }
+
+// ── Groups in the bar ──
+/// A tab joins a group of its bar; "": a new one, which is named next.
+pub fn App.join(mut a: App, tab: str, to: str) needs { std.sys.Random } {
+    let w = a.model.now() ?? return
+    let bar = a.model.ws[w].holder(tab)
+    let id = if to == "" { "tg-${uuid()}" } else { to.clone() }
+    let _ = a.model.ws[w].change(bar, { mut g =>
+        if to == "" {
+            let l = g.lanes()
+            let free = COLOURS[0].clone()
+            let found = false
+            for c in COLOURS {
+                let used = false
+                for x in l { if x.text("color") == c { used = true } }
+                if !used && !found {
+                    free = c.clone()
+                    found = true
+                }
+            }
+            let o = Obj.new()
+            o.set("id", js(id))
+            o.set("name", js(""))
+            o.set("color", js(free))
+            o.set("collapsed", .Bool(false))
+            l.push(.Map(o))
+            g.raw.set("tabGroups", .List(move l))
+        }
+        for i in 0..g.tabs.len() { if g.tabs[i].id == tab { g.tabs[i].raw.set("tabGroupId", js(id)) } }
+        g.change_lane(id, "collapsed", .Bool(false))
+    })
+    a.changed()
+    if to == "" { a.name_lane(bar, id, "New group") }
+}
+/// Out of its group, from the group's end.
+pub fn App.part(mut a: App, tab: str) {
+    let w = a.model.now() ?? return
+    let _ = a.model.ws[w].change(a.model.ws[w].holder(tab), { mut g =>
+        let out: Vec<Tab> = []
+        let lane = ""
+        for t in g.tabs { if t.id == tab { lane = t.lane() } }
+        let me: Option<Tab> = .None
+        for t in g.tabs { if t.id == tab { me = .Some(t.clone()) } else { out.push(t.clone()) } }
+        if me is .Some(m) {
+            let x = m.clone()
+            x.raw.drop("tabGroupId")
+            let at = out.len()
+            for i in 0..out.len() { if out[i].lane() == lane { at = i + 1 } }
+            out.insert(at, x) catch { _ => {} }
+            g.tabs = out
+        }
+    })
+    a.changed()
+}
+fn App.bar(a: App, bar: str) -> Option<Node> {
+    let w = a.model.now() ?? return .None
+    for g in a.model.ws[w].groups() { if g.id == bar { return .Some(g.clone()) } }
+    .None
+}
+fn App.name_lane(mut a: App, bar: str, id: str, head: str) {
+    let g = a.bar(bar) ?? return
+    let l = g.lane(id) ?? return
+    let d = Dialog.line(head, l.text("name"), .LaneName(bar.clone(), id.clone()))
+    d.mark = icon("folder-open")
+    d.hold = "Group name"
+    d.color = .Some(l.text("color"))
+    a.ask(move d)
+}
+pub fn App.lane_named(mut a: App, bar: str, id: str, name: str, colour: str) {
+    let w = a.model.now() ?? return
+    let _ = a.model.ws[w].change(bar, { mut g =>
+        g.change_lane(id, "name", js(name))
+        if colour != "" { g.change_lane(id, "color", js(colour)) }
+    })
+}
+pub fn App.lane(mut a: App, bar: str, id: str, what: Lane, sure: bool) needs { std.sys.Random } {
+    let w = a.model.now() ?? return
+    let g = a.bar(bar) ?? return
+    let l = g.lane(id) ?? return
+    let ids: Vec<str> = []
+    for t in g.tabs { if t.lane() == id { ids.push(t.id.clone()) } }
+    match what {
+        .Fold => {
+            let shut = !l.yes("collapsed")
+            // Folding hides the tab in use: the nearest one outside takes over. There is none: it stays open.
+            if shut && ids.contains(g.active) {
+                let to = ""
+                let past = false
+                let before = ""
+                for t in g.tabs {
+                    if t.lane() == id { past = true } else if g.on_bar(t) { if past { if to == "" { to = t.id.clone() } } else { before = t.id.clone() } }
+                }
+                if to == "" { to = before }
+                if to == "" { return }
+                a.focus(to)
+            }
+            let _ = a.model.ws[w].change(bar, { mut x => x.change_lane(id, "collapsed", .Bool(shut)) })
+            a.all = true
+            a.touch()
+        }
+        .Edit => a.name_lane(bar, id, "Edit group"),
+        .Free => {
+            let _ = a.model.ws[w].change(bar, { mut x =>
+                for i in 0..x.tabs.len() { if x.tabs[i].lane() == id { x.tabs[i].raw.drop("tabGroupId") } }
+                x.settle()
+            })
+            a.all = true
+            a.touch()
+        }
+        .Shut => {
+            if sure {
+                a.act(.CloseMany(move ids), true)
+                a.lane(bar, id, .Free, true)
+                return
+            }
+            let n = a.spare(ids).len()
+            if n == 0 {
+                a.lane(bar, id, .Free, true)
+                return
+            }
+            let name = l.text("name")
+            a.ask(Dialog { title: "Delete group?", label: if n < ids.len() { "The group will go, and ${n} of its ${ids.len()} tabs will be closed: a workspace keeps at least one terminal or chat." } else { "${strong(if name == "" { "Unnamed group" } else { name })} and its ${n} tab${if n == 1 { "" } else { "s" }} will be closed." }, ok: "Delete group", danger: true, act: .Lane(bar.clone(), id.clone(), .Shut) })
+        }
+    }
+}
+pub fn App.lane_menu(a: App, bar: str, id: str) -> Vec<Item> {
+    let g = a.bar(bar) ?? return []
+    let l = g.lane(id) ?? return []
+    let shut = l.yes("collapsed")
+    let gone = item(TRASH, "Delete group", .Lane(bar.clone(), id.clone(), .Shut))
+    gone.danger = true
+    gone.sep = true
+    [item(icon(if shut { "folder-open" } else { "folder-simple" }), if shut { "Expand group" } else { "Collapse group" }, .Lane(bar.clone(), id.clone(), .Fold)),
+        item(icon("pencil-simple"), "Edit group", .Lane(bar.clone(), id.clone(), .Edit)), item(icon("folder-minus"), "Ungroup", .Lane(bar.clone(), id.clone(), .Free)), gone]
+}
+/// What a tab's menu says about groups.
+pub fn join_menu(bar: Node, tab: Tab) -> Vec<Item> {
+    let out: Vec<Item> = []
+    let sub: Vec<Item> = [item(icon("folder-plus"), "New group", .Join(tab.id.clone(), ""))]
+    for l in bar.lanes() { if l.text("id") != tab.lane() {
+        let n = l.text("name")
+        let i = item(icon("folder-simple"), if n == "" { "Unnamed group" } else { n }, .Join(tab.id.clone(), l.text("id")))
+        i.tint = .Some(lane_ink(l))
+        sub.push(move i)
+    } }
+    if sub.len() == 1 { out.push(item(icon("folder-plus"), "Add to new group", .Join(tab.id.clone(), ""))) } else {
+        let i = item(icon("folder-plus"), "Add to group", .Nothing)
+        i.sub = move sub
+        out.push(move i)
+    }
+    if tab.lane() != "" { out.push(item(icon("folder-minus"), "Remove from group", .Part(tab.id.clone()))) }
+    out
+}
+
+// ── Dropping ──
+struct Near { bar: str, tab: str, after: bool }
+/// The bar under the mouse, and the tab of it whose middle is nearest: whether the mouse is right of that.
+fn App.near(a: App) -> Option<Near> {
+    for p in a.panes {
+        if p.float || !rect(p.rect.x, p.rect.y, p.rect.w, a.z(HEAD)).has(a.mx, a.my) { continue }
+        let out = Near { bar: p.group.clone(), tab: "", after: false }
+        let far: i32 = 1 << 30
+        for h in a.hits { if h.hit is .Tab(t) { if h.r.y == p.rect.y && h.r.x >= p.rect.x && h.r.x < p.rect.right() && h.r.w > 0 {
+            let m = h.r.x + h.r.w / 2
+            if abs_i(m - a.mx) < far {
+                far = abs_i(m - a.mx)
+                out.tab = t.clone()
+                out.after = a.mx > m
+            }
+        } } }
+        return .Some(out)
+    }
+    .None
+}
+/// A dragged tab: into a bar at a place.
+pub fn App.drop_spot(a: App) -> Option<(str, u64)> {
+    let n = a.near() ?? return .None
+    // Where its left side is nearest to where one would come.
+    if a.ghost is .Some(g) { for b in a.stops { if b.group == n.bar && b.at.len() > 0 {
+        let x = a.mx - g.gx
+        let best: u64 = 0
+        let far: i32 = 1 << 30
+        for s in b.at {
+            let (i, at) = s
+            if abs_i(at - x) < far {
+                far = abs_i(at - x)
+                best = i
+            }
+        }
+        return .Some((n.bar.clone(), best))
+    } } }
+    let g = a.bar(n.bar) ?? return .None
+    let to = g.tabs.len()
+    for i in 0..g.tabs.len() { if g.tabs[i].id == n.tab { to = if n.after { i + 1 } else { i } } }
+    .Some((n.bar.clone(), to))
+}
+pub fn App.half_spot(a: App, tab: str) -> Option<(str, Half)> {
+    for p in a.panes { if p.float && p.rect.has(a.mx, a.my) { return .None } }
+    for p in a.panes { if !p.float && p.area.has(a.mx, a.my) {
+        // The only tab of a bar has nothing to stand beside there.
+        if a.bar(p.group) is .Some(g) { if g.tabs.len() == 1 && g.tabs[0].id == tab { return .None } }
+        let l = (a.mx - p.area.x).to_f32() / hi(p.area.w, 1).to_f32()
+        let t = (a.my - p.area.y).to_f32() / hi(p.area.h, 1).to_f32()
+        let best = Half.Left
+        let m = l
+        if 1.0 - l < m {
+            m = 1.0 - l
+            best = .Right
+        }
+        if t < m {
+            m = t
+            best = .Top
+        }
+        if 1.0 - t < m { best = .Bottom }
+        return .Some((p.group.clone(), best))
+    } }
+    .None
+}
+fn half_rect(a: Rect, h: Half) -> Rect {
+    let w = a.w / 2
+    let t = a.h / 2
+    match h { .Left => rect(a.x, a.y, w, a.h), .Right => rect(a.x + w, a.y, a.w - w, a.h), .Top => rect(a.x, a.y, a.w, t), .Bottom => rect(a.x, a.y + t, a.w, a.h - t) }
+}
+pub fn App.drop_here(mut a: App, t: str) needs { std.sys.Random } {
+    a.all = true
+    let w = a.model.now() ?? return
+    let by = if a.near() is .Some(n) { n.tab.clone() } else { "" }
+    let to = a.drop_at.clone()
+    let half = a.drop_half.clone()
+    a.drop_at = .None
+    a.drop_half = .None
+    let me = a.model.ws[w].tab(t) ?? return
+    let from = a.model.ws[w].holder(t)
+    if to is .None { if half is .Some(d) {
+        let (g, h) = d
+        let row = h is .Left | .Right
+        for p in a.panes { if p.group == g && !p.float && if row { p.rect.w } else { p.rect.h } < a.z(100.0) {
+            a.say("Not enough space")
+            return
+        } }
+        me.raw.drop("tabGroupId")
+        me.raw.drop("float")
+        a.take_out(w, from, t)
+        a.model.ws[w].max = ""
+        a.model.ws[w].active = t.clone()
+        if a.model.ws[w].layout is .Some(l) {
+            let n = l.clone()
+            n.divide(g, Node.group(me), row, h is .Left | .Top, "split-${uuid()}")
+            a.model.ws[w].layout = n.tidy()
+        }
+        a.changed()
+        return
+    } }
+    let (g, i) = to ?? return
+    let at: u64 = 0
+    if a.bar(from) is .Some(b) { for k in 0..b.tabs.len() { if b.tabs[k].id == t { at = k } } }
+    // Beside a tab of a group it joins that group.
+    if by != "" && by != t { if a.model.ws[w].tab(by) is .Some(x) { if x.lane() != "" { me.raw.set("tabGroupId", js(x.lane())) } else { me.raw.drop("tabGroupId") } } } else if from != g { me.raw.drop("tabGroupId") }
+    me.raw.drop("float")
+    a.take_out(w, from, t)
+    let j = if from == g && i > at { i - 1 } else { i }
+    let _ = a.model.ws[w].change(g, { mut x =>
+        x.tabs.insert(if j < x.tabs.len() { j } else { x.tabs.len() }, me.clone()) catch { _ => {} }
+        x.active = t.clone()
+    })
+    a.model.ws[w].active = t.clone()
+    if a.model.ws[w].layout is .Some(l) { a.model.ws[w].layout = l.tidy() }
+    a.changed()
+}
+/// A tab leaves its bar, which then shows the one before it.
+fn App.take_out(mut a: App, w: u64, from: str, t: str) {
+    let _ = a.model.ws[w].change(from, { mut g =>
+        let at: u64 = 0
+        for k in 0..g.tabs.len() { if g.tabs[k].id == t { at = k } }
+        g.tabs.retain({ x => x.id != t })
+        if g.active == t && g.tabs.len() > 0 { g.active = g.tabs[if at > 0 { at - 1 } else { 0 }].id.clone() }
+    })
+}
+/// A tab goes to another workspace, which stays where it is; an emptied one closes.
+pub fn App.away(mut a: App, tab: str, ws: str) needs { std.sys.Random } {
+    let i = a.model.of_tab(tab) ?? return
+    if a.model.ws[i].id == ws { return }
+    if a.stays(tab) { for t in a.model.ws[i].tabs() { if t.web() {
+        a.say(KEEPS)
+        return
+    } } }
+    let t = a.model.ws[i].tab(tab) ?? return
+    t.raw.drop("tabGroupId")
+    let id = a.model.ws[i].id.clone()
+    a.take_out(i, a.model.ws[i].holder(tab), tab)
+    if a.model.ws[i].layout is .Some(l) { a.model.ws[i].layout = l.tidy() }
+    a.model.ws[i].max = ""
+    if a.model.ws[i].active == tab { a.model.ws[i].active = if a.model.ws[i].focused() is .Some(g) { g.active.clone() } else { "" } }
+    let empty = a.model.ws[i].tab_count() == 0
+    if a.model.find(ws) is .Some(j) {
+        let at = if a.model.ws[j].focused() is .Some(g) { g.id.clone() } else { "" }
+        a.model.ws[j].active = tab.clone()
+        let put = a.model.ws[j].change(at, { mut g =>
+            g.active = tab.clone()
+            g.tabs.push(t.clone())
+        })
+        if !put { a.model.ws[j].layout = .Some(Node.group(t.clone())) }
+    }
+    if empty { a.drop_ws(id) }
+    a.changed()
+}
+pub struct LaneSpot { pub by: str, pub after: bool, pub r: Rect }
+struct Block { key: str, r: Rect }
+/// A dragged group: the line where it goes, in its own bar.
+pub fn App.lane_spot(a: App, bar: str, lane: str) -> Option<LaneSpot> {
+    let g = a.bar(bar) ?? return .None
+    let n = a.near() ?? return .None
+    if n.bar != bar { return .None }
+    let l: Vec<Block> = []
+    for h in a.hits {
+        if h.r.w == 0 { continue }
+        let key = match h.hit { .Tab(t) => if g.holds(t) { a.lane_or_tab(g, t) } else { "" }, .Lane(b, x) => if b == bar { x.clone() } else { "" }, _ => "" }
+        if key == "" { continue }
+        let found = false
+        for i in 0..l.len() { if l[i].key == key {
+            let x = lo(l[i].r.x, h.r.x)
+            l[i].r.w = hi(l[i].r.right(), h.r.right()) - x
+            l[i].r.x = x
+            found = true
+        } }
+        if !found { l.push(Block { key, r: h.r }) }
+    }
+    let best: Option<u64> = .None
+    let far: i32 = 1 << 30
+    for i in 0..l.len() { if abs_i(l[i].r.x + l[i].r.w / 2 - a.mx) < far {
+        far = abs_i(l[i].r.x + l[i].r.w / 2 - a.mx)
+        best = .Some(i)
+    } }
+    let b = best ?? return .None
+    if l[b].key == lane { return .None }
+    let r = l[b].r
+    let after = a.mx > r.x + r.w / 2
+    for t in g.tabs { if t.id == l[b].key || t.lane() == l[b].key { return .Some(LaneSpot { by: t.id.clone(), after, r: rect(if after { r.right() - a.z(1.0) } else { r.x }, r.y, a.z(2.0), r.h) }) } }
+    .None
+}
+fn App.lane_or_tab(a: App, g: Node, id: str) -> str {
+    for t in g.tabs { if t.id == id { return if t.lane() == "" { id.clone() } else { t.lane() } } }
+    ""
+}
+pub fn App.drop_lane(mut a: App, bar: str, lane: str) {
+    a.all = true
+    let s = a.lane_at.clone() ?? return
+    a.lane_at = .None
+    let w = a.model.now() ?? return
+    let _ = a.model.ws[w].change(bar, { mut g => { let _ = g.carry(lane, s.by, s.after) } })
+    a.touch()
+}
+
+// ── Dragging in the sidebar ──
+pub struct SideSpot { pub folder: bool, pub id: str, pub at: i32 }
+pub fn App.side_spot_at(a: App, folder: bool, id: str) -> Option<SideSpot> {
+    if !(a.side || a.peek) || a.mx >= a.z(a.side_w) || a.my < a.z(74.0) { return .None }
+    let best: Option<SideSpot> = .None
+    let r = rect(0, 0, 0, 1)
+    let far: i32 = 1 << 30
+    for h in a.hits {
+        let (f, i) = match h.hit { .Ws(x) => (false, x.clone()), .Folder(x) => (true, x.clone()), _ => continue }
+        let d = if h.r.has(a.mx, a.my) { -1 } else { abs_i(a.my - h.r.y - h.r.h / 2) }
+        if d < far {
+            far = d
+            r = h.r
+            best = .Some(SideSpot { folder: f, id: i, at: 0 })
+        }
+    }
+    let s = best ?? return .None
+    if s.id == id { return .None }
+    let p = (a.my - r.y).to_f32() / hi(r.h, 1).to_f32()
+    s.at = if p < 0.5 { -1 } else { 1 }
+    if folder {
+        // A folder goes beside what is at the top level.
+        if !s.folder { if a.model.find(s.id) is .Some(w) {
+            let f = a.model.ws[w].folder()
+            if f == id { return .None }
+            if f != "" { return .Some(SideSpot { folder: true, id: f, at: 1 }) }
+        } }
+        return .Some(move s)
+    }
+    if s.folder {
+        let open = if a.model.folder(s.id) is .Some(f) { !a.model.folders[f].yes("collapsed") } else { false }
+        let any = false
+        for w in a.model.ws { if w.folder() == s.id { any = true } }
+        s.at = if open && any { if p < 0.5 { -1 } else if p <= 1.05 { 0 } else { 1 } } else if p < 0.34 { -1 } else if p < 0.66 { 0 } else { 1 }
+    }
+    .Some(move s)
+}
+
+// ── What the button carries ──
+/// It was moved far enough to be carried.
+fn App.carried(a: App) -> bool { abs_i(a.mx - a.press_x) > a.z(5.0) || abs_i(a.my - a.press_y) > a.z(5.0) }
+pub fn App.carry_tab(mut a: App, t: str, on_: bool) {
+    let on = on_ || a.carried()
+    a.drag = .Tab(t.clone(), on)
+    if !on { return }
+    a.side_spot = .None
+    if (a.side || a.peek) && a.mx < a.z(a.side_w) { if a.at(a.mx, a.my) is .Ws(w) { if a.model.active != w { a.side_spot = .Some(SideSpot { folder: false, id: w.clone(), at: 0 }) } } }
+    a.drop_at = a.drop_spot()
+    a.drop_half = a.half_spot(t)
+    a.all = true
+}
+pub fn App.carry_lane(mut a: App, b: str, l: str, on_: bool) {
+    let on = on_ || abs_i(a.mx - a.press_x) > a.z(5.0)
+    a.drag = .Lane(b.clone(), l.clone(), on)
+    if on {
+        a.lane_at = a.lane_spot(b, l)
+        a.all = true
+    }
+}
+pub fn App.carry_side(mut a: App, folder: bool, id: str, on_: bool) {
+    let on = on_ || a.carried()
+    a.drag = .Side(folder, id.clone(), on)
+    if on {
+        a.side_spot = a.side_spot_at(folder, id)
+        a.all = true
+    }
+}
+pub fn App.let_go(mut a: App) needs { std.sys.Random } {
+    let d = a.drag.clone()
+    a.drag = .None
+    let spot = a.side_spot.clone()
+    match d {
+        .Tab(t, true) => if spot is .Some(s) {
+            a.side_spot = .None
+            let w = a.model.of_tab(t) ?? return
+            if a.model.ws[w].tab_count() == 1 { a.ask(Dialog { ready: true, label: "Move the last tab and close \"${a.model.ws[w].label()}\"?", act: .Away(t.clone(), s.id.clone()) }) } else { a.act(.Away(t.clone(), s.id.clone()), true) }
+        } else { a.drop_here(t) },
+        .Lane(b, l, on) => if on { a.drop_lane(b, l) } else { a.lane(b, l, .Fold, false) },
+        .Side(folder, id, on) => if on {
+            if spot is .Some(s) { if a.model.put(folder, id, s.folder, s.id, s.at) { a.touch() } }
+        } else if folder { if a.model.folder(id) is .Some(f) {
+            a.model.folders[f].set("collapsed", .Bool(!a.model.folders[f].yes("collapsed")))
+            a.touch()
+        } },
+        .Grip(_, _, _, _, _) => a.layout(),
+        _ => return,
+    }
+    a.ghost = .None
+    a.side_spot = .None
+    a.drop_at = .None
+    a.drop_half = .None
+    a.lane_at = .None
+    a.all = true
+}
+/// What is taken up, as it looks in the last picture.
+pub fn App.haunt(mut a: App, cv: Canvas) {
+    if a.ghost is .Some(_) { return }
+    let (want, tab) = match a.drag { .Tab(t, true) => (Hit.Tab(t.clone()), true), .Lane(b, l, true) => (Hit.Lane(b.clone(), l.clone()), true), .Side(f, id, true) => (if f { Hit.Folder(id.clone()) } else { Hit.Ws(id.clone()) }, false), _ => return }
+    for h in a.hits { if h.hit == want {
+        let r = h.r.cut(cv.whole())
+        if r.w <= 0 || r.h <= 0 || cv.w != a.w { return }
+        let px: Vec<u8> = []
+        for y in r.y..r.bottom() { for x in r.x..r.right() {
+            let c = cv.px[(y * cv.w + x).to_u64()]
+            px.push((c >> 16 & 255).to_u8())
+            px.push((c >> 8 & 255).to_u8())
+            px.push((c & 255).to_u8())
+            px.push(255)
+        } }
+        a.ghost = .Some(Ghost { pic: Pic { px: move px, w: r.w, h: r.h }, gx: held(a.press_x - r.x, 0, r.w), gy: held(a.press_y - r.y, 0, r.h), tab })
+        return
+    } }
+}
+/// The half a tab would take, and what is in the hand.
+pub fn paint_carried(a: App, mut cv: Canvas) {
+    let t = a.theme
+    let k = a.scale
+    if a.ghost is .Some(g) {
+        let r = rect(a.mx - g.gx, a.my - g.gy, g.pic.w, g.pic.h)
+        if a.drag is .Side(f, id, true) { for h in a.hits { if h.hit == (if f { Hit.Folder(id.clone()) } else { Hit.Ws(id.clone()) }) {
+            cv.shade(h.r, t.sidebar, 0.6)
+            break
+        } } }
+        if a.drop_half is .Some(d) { if a.drop_at is .None {
+            let (bar, h) = d
+            for p in a.panes { if p.group == bar && !p.float {
+                let q = half_rect(p.area, h).inset((6.0 * k).to_i32())
+                cv.round(q, 12.0 * k, t.accent, 0.16, 4.0)
+                cv.edge(q, 12.0 * k, 1.5 * k, t.accent, 0.85)
+            } }
+        } }
+        let bar = if a.drag is .Lane(b, _, _) { b.clone() } else if a.drop_at is .Some(d) {
+            let (b, _) = d
+            if g.tab { b.clone() } else { "" }
+        } else { "" }
+        for p in a.panes { if bar != "" && p.group == bar && !p.float { r.y = p.rect.y } }
+        let rad = if g.tab { 9.0 } else { 10.0 } * k
+        cv.shadow(r, rad, 14.0 * k, (5.0 * k).to_i32(), 0.42)
+        cv.picture(r, g.pic, rad, 4.0, 0.95)
+        cv.edge(r, rad, k, t.accent, 0.55)
+    }
+}
+
+fn bar_for(s: str) -> Node needs { std.sys.Random } {
+    // "a b1 c1 d2": a tab's name, and the group it is in.
+    let tabs: Vec<Tab> = []
+    for w in std.text.split(s, " ") {
+        let t = Tab.new("", w)
+        t.id = w[0..1].clone()
+        if w.len() > 1 {
+            let n = w[1..w.len()].clone()
+            t.raw.set("tabGroupId", js(n))
+        }
+        tabs.push(t)
+    }
+    let g = Node.group(tabs[0].clone())
+    g.tabs = tabs
+    g.raw.set("tabGroups", Json.parse("[{\"id\":\"1\"},{\"id\":\"2\"}]"))
+    g
+}
+fn told(g: Node) -> str {
+    let o = ""
+    for t in g.tabs { o.push("${if o == "" { "" } else { " " }}${t.id}${t.lane()}") }
+    o
+}
+test "groups in a bar" {
+    provide { std.sys.Host } {
+        let g = bar_for("a b1 c d1 e9")
+        g.settle()
+        assert told(g) == "a b1 d1 c e"
+        assert g.lanes().len() == 1
+        let h = bar_for("a1 b1 c d2 e2 f")
+        h.settle()
+        assert !h.carry("1", "b", true)
+        assert h.carry("1", "d", true)
+        assert told(h) == "c d2 e2 a1 b1 f"
+        assert h.carry("2", "f", true)
+        assert told(h) == "c a1 b1 f d2 e2"
+        assert h.carry("2", "b", false)
+        assert told(h) == "c d2 e2 a1 b1 f"
+        h.change_lane("1", "collapsed", .Bool(true))
+        assert !h.on_bar(h.tabs[3]) && h.on_bar(h.tabs[0])
+        for i in 0..h.tabs.len() { h.tabs[i].raw.set("float", Json.parse("{}")) }
+        h.settle()
+        for t in h.tabs { assert !t.floats() }
+        h.active = "c"
+        h.tabs[0].raw.set("float", Json.parse("{\"left\":1}"))
+        h.settle()
+        assert h.active == "d"
+    }
+}

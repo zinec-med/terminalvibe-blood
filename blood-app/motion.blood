@@ -1,0 +1,189 @@
+//! What moves: what opens and closes fades, and grows a little; the wheel glides; the sidebar slides.
+//! The window is painted as it will be, and only on its way to the screen is it mixed with what it was: so there is no more
+//! than one older picture, and only for that moment.
+namespace terminalvibe
+
+/// What stands over the window.
+@derive(Eq, Copy)
+pub struct Over { sheet: bool, ask: bool, menu: bool, tip: bool, toasts: u64 }
+/// `grow`: a window that opens (true) or closes.
+pub struct Fade { pub from: Vec<u32>, pub at: u64, pub ms: u64, pub grow: Option<(Rect, bool)>, pub turn: bool }
+/// A glide: how far it goes, how far it came, and its curve.
+pub struct Glide { pub what: u32, pub from: f64, pub to: f64, pub at: u64, pub long: f64, pub p1: f64, pub done: i32 }
+pub struct Slip { pub from: i32, pub to: i32, pub at: u64 }
+pub struct Motion { pub still: bool, pub was: Over, pub panel: Option<Rect>, pub fade: Option<Fade>, pub glide: Option<Glide>, pub slip: Option<Slip>, pub peep: Option<Slip>, pub soft: bool }
+pub fn Motion.new(still: bool) -> Motion { Motion { still, was: Over { sheet: false, ask: false, menu: false, tip: false, toasts: 0 }, panel: .None, fade: .None, glide: .None, slip: .None, peep: .None, soft: false } }
+
+/// The system was told to keep still: what GTK's programs go by.
+pub fn keeps_still() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let d = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "${std.sys.Env.var("HOME") ?? ""}/.config"
+    for v in ["gtk-4.0", "gtk-3.0"] {
+        for l in std.text.split(std.sys.Fs.read_text("${d}/${v}/settings.ini") catch { _ => "" }, "\n") {
+            let p = std.text.split(l, "=")
+            if p.len() == 2 && p[0].trim() == "gtk-enable-animations" { return p[1].trim() == "0" || std.text.ascii_lower_str(p[1].trim()) == "false" }
+        }
+    }
+    false
+}
+pub fn App.animates(a: App) -> bool { !a.motion.still && (a.set.at("animationsEnabled") is .None || a.set.yes("animationsEnabled")) }
+/// CSS's `cubic-bezier`: how far, for how much of the time, and how fast there.
+fn curve(x1: f64, y1: f64, x2: f64, y2: f64, t: f64) -> (f64, f64) {
+    let low: f64 = 0.0
+    let high: f64 = 1.0
+    for _ in 0..30 {
+        let m = (low + high) / 2.0
+        if third(x1, x2, m) < t { low = m } else { high = m }
+    }
+    let s = (low + high) / 2.0
+    (third(y1, y2, s), slope(y1, y2, s) / std.num.max(slope(x1, x2, s), 0.000000001f64))
+}
+fn third(a: f64, b: f64, s: f64) -> f64 { 3.0 * (1.0 - s) * (1.0 - s) * s * a + 3.0 * (1.0 - s) * s * s * b + s * s * s }
+fn slope(a: f64, b: f64, s: f64) -> f64 { 3.0 * (1.0 - s) * (1.0 - s) * a + 6.0 * (1.0 - s) * s * (b - a) + 3.0 * s * s * (1.0 - b) }
+fn eased(x1: f64, y1: f64, x2: f64, y2: f64, t: f64) -> f64 { if t <= 0.0 { 0.0 } else if t >= 1.0 { 1.0 } else { curve(x1, y1, x2, y2, t).0 } }
+fn swift(t: f64) -> f64 { eased(0.2, 0.8, 0.2, 1.0, t) }
+
+fn App.over_now(a: App) -> Over { Over { sheet: !(a.sheet is .None), ask: a.dialog is .Some(_), menu: a.menu is .Some(_), tip: a.tip is .Some(_), toasts: a.toasts.len() } }
+/// Before it is painted: the picture that is there, when something will fade.
+pub fn App.before_paint(mut a: App, cv: Canvas, fresh: bool) -> Option<Fade> {
+    let now = a.over_now()
+    let was = a.motion.was
+    a.motion.was = now
+    let soft = a.motion.soft
+    a.motion.soft = false
+    if fresh || !a.animates() {
+        a.motion.fade = .None
+        return .None
+    }
+    let ms: u64 = if was.sheet != now.sheet || was.ask != now.ask { 180 } else if was.menu != now.menu { 120 } else if was.toasts != now.toasts { 160 } else if was.tip != now.tip { 100 } else { 0 }
+    if ms == 0 && !soft { return .None }
+    let opens = now.sheet && !was.sheet || now.ask && !was.ask
+    let grow: Option<(Rect, bool)> = .None
+    if ms == 180 && !opens { if a.motion.panel is .Some(r) { grow = .Some((r, false)) } }
+    .Some(Fade { from: cv.px.clone(), at: a.now, ms: if ms == 0 { 150 } else { ms }, grow, turn: ms != 0 })
+}
+/// After it was painted.
+pub fn App.after_paint(mut a: App, cv: Canvas, move f: Option<Fade>) {
+    let over = a.motion.was
+    a.motion.panel = .None
+    if over.sheet || over.ask { for h in a.hits { if h.hit is .Sheet(0) | .Inside { a.motion.panel = .Some(h.r) } } }
+    let fade = f ?? return
+    if fade.turn {
+        if fade.ms == 180 && fade.grow is .None && (over.sheet || over.ask) { if a.motion.panel is .Some(r) { fade.grow = .Some((r, true)) } }
+        if fade.grow is .Some(g) { if g.0.w >= cv.w || g.0.h >= cv.h || g.0.w <= a.z(280.0) { fade.grow = .None } }
+    } else {
+        // What the mouse is on lights up at once and only fades out. Fading in, it would trail behind the mouse.
+        let tall = a.z(130.0)
+        for h in a.hits { if h.r.has(a.mx, a.my) && h.r.h <= tall && !(h.hit is .Bar(_) | .Pins | .None) {
+            let r = h.r.cut(rect(0, 0, cv.w, cv.h))
+            for y in r.y..r.y + hi(r.h, 0) { for x in r.x..r.x + hi(r.w, 0) { fade.from[(y * cv.w + x).to_u64()] = cv.px[(y * cv.w + x).to_u64()] } }
+        } }
+    }
+    a.motion.fade = .Some(move fade)
+}
+/// Puts the picture into the window, mixed with the old one while that fades.
+pub fn App.show(mut a: App, cv: Canvas) needs { FrameSys } {
+    let over = true
+    if a.motion.fade is .Some(f) {
+        let t = (a.now - f.at).to_f64() / f.ms.to_f64()
+        if t < 1.0 && f.from.len() == cv.px.len() {
+            over = false
+            let e = if f.turn { eased(0.0, 0.0, 0.58, 1.0, t) } else { eased(0.25, 0.1, 0.25, 1.0, t) }
+            let r = rect(0, 0, 0, 0)
+            let opens = false
+            if f.grow is .Some(g) {
+                r = g.0
+                opens = g.1
+            }
+            let s = if opens { 0.96 + 0.04 * swift(t) } else { 1.0 - 0.04 * swift(t) }
+            FrameSys.blend(f.from, cv.px, cv.w, cv.h, (e * 256.0).to_i32(), r.x, r.y, r.w, r.h, s.to_f32(), if opens { 1 } else { 0 })
+        }
+    }
+    if over {
+        a.motion.fade = .None
+        let _ = FrameSys.show(cv.px, cv.w, cv.h)
+    }
+}
+pub fn App.moving(a: App) -> bool { a.motion.fade is .Some(_) || a.motion.glide is .Some(_) || a.motion.slip is .Some(_) || a.motion.peep is .Some(_) }
+
+// ── The wheel ──
+fn long_of(d: f64) -> f64 { std.num.max(6.0f64, std.num.min(12.0 - (std.f64.abs(d) - 120.0) * 6.0 / 360.0, 12.0f64)) / 60.0 }
+fn Glide.part(g: Glide, now: u64) -> f64 { std.num.min((now - g.at).to_f64() / 1000.0 / g.long, 1.0f64) }
+fn Glide.place(g: Glide, now: u64) -> f64 {
+    let t = g.part(now)
+    if t >= 1.0 { g.to } else { g.from + (g.to - g.from) * curve(0.42, g.p1, 0.58, 1.0, t).0 }
+}
+/// A notch of the wheel: it starts softly and ends softly, and more notches carry on from the speed there is.
+/// `what`: 0 the sheet, 1 the sidebar, 2 a menu, 3 a question.
+pub fn App.glide(mut a: App, what: u32, by: f64) {
+    if !a.animates() { return a.glide_by(what, round_i((by * a.scale.to_f64()).to_f32())) }
+    if a.motion.glide is .Some(g) {
+        let here = g.place(a.now)
+        if g.what == what && (g.to - here) * by >= 0.0 {
+            let to = g.to + by
+            let far = to - here
+            let speed = curve(0.42, g.p1, 0.58, 1.0, g.part(a.now)).1 * (g.to - g.from) / g.long
+            let most = if std.f64.abs(speed) < 0.01 || far / speed < 0.0 { 1000.0 } else { far / speed * 2.5 }
+            let long = std.num.max(std.num.min(long_of(far), most), 0.001f64)
+            let s = if std.f64.abs(far) < 0.01 { 0.0 } else { speed * long / far }
+            a.motion.glide = .Some(Glide { what, from: here, to, at: a.now, long, p1: 0.42 * s, done: g.done })
+            return
+        }
+    }
+    a.motion.glide = .Some(Glide { what, from: 0.0, to: by, at: a.now, long: long_of(by), p1: 0.0, done: 0 })
+}
+fn App.glide_by(mut a: App, what: u32, by: i32) {
+    match what {
+        0 => a.sheet_wheel(by),
+        1 => a.side_top = held(a.side_top + by, 0, a.side_tall),
+        2 => a.menu_wheel(-by),
+        5 => a.shelf.top = held(a.shelf.top + by, 0, a.shelf.tall),
+        4 => if a.chat_at(a.rolled) is .Some(i) { a.chat_scroll(i, by) },
+        _ => a.ask_wheel(-by),
+    }
+    a.all = true
+}
+
+// ── The sidebar ──
+fn Slip.now(s: Slip, now: u64) -> i32 { s.from + round_i(((s.to - s.from).to_f64() * swift((now - s.at).to_f64() / 200.0)).to_f32()) }
+/// Its width on its way.
+pub fn App.slid_to(a: App) -> Option<i32> { if a.motion.slip is .Some(s) { .Some(s.now(a.now)) } else { .None } }
+pub fn App.peep_px(a: App) -> i32 { if a.motion.peep is .Some(s) { s.now(a.now) } else { a.z(a.side_w) } }
+pub fn App.slides(mut a: App, from: i32) {
+    a.motion.slip = .None
+    let to = a.side_px()
+    if a.animates() && from != to { a.motion.slip = .Some(Slip { from, to, at: a.now }) }
+}
+/// The sidebar comes over the rest, or goes: it grows from its strip.
+pub fn App.peeps(mut a: App, on: bool) {
+    let small = a.z(STRIP)
+    let whole = a.z(a.side_w)
+    let from = if a.motion.peep is .Some(s) { s.now(a.now) } else if on { small } else { whole }
+    a.peek = on
+    a.all = true
+    a.motion.peep = if a.animates() { .Some(Slip { from, to: if on { whole } else { small }, at: a.now }) } else { .None }
+}
+/// One step of all that moves.
+pub fn App.motion_tick(mut a: App) {
+    if a.motion.glide is .Some(g) {
+        let to = round_i((g.place(a.now) * a.scale.to_f64()).to_f32())
+        let by = to - g.done
+        let over = g.part(a.now) >= 1.0
+        let what = g.what
+        a.motion.glide = if over { .None } else { .Some(Glide { what, from: g.from, to: g.to, at: g.at, long: g.long, p1: g.p1, done: to }) }
+        if by != 0 { a.glide_by(what, by) }
+    }
+    if a.motion.slip is .Some(s) {
+        if a.now >= s.at + 200 { a.motion.slip = .None }
+        a.layout()
+        a.all = true
+    }
+    if a.motion.peep is .Some(s) {
+        if a.now >= s.at + 200 { a.motion.peep = .None }
+        a.all = true
+    }
+}
+test "curves" {
+    assert swift(0.0) == 0.0 && swift(1.0) == 1.0 && swift(0.5) > 0.9
+    let g = Glide { what: 0, from: 0.0, to: 120.0, at: 0, long: long_of(120.0), p1: 0.0, done: 0 }
+    assert std.f64.abs(g.place(0)) < 0.001 && std.f64.abs(g.place(100) - 60.0) < 0.01 && g.place(200) == 120.0
+}

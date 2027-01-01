@@ -1,2766 +1,314 @@
 namespace terminalvibe
 
-pub const PAGE_COUNT: u32 = 11
-pub const THEME_COUNT: u32 = 9
-
-pub const PAGES: [str; 11] = [
-    "Chat",
-    "Threads",
-    "Review",
-    "GitHub",
-    "Terminals",
-    "Processes",
-    "Browser",
-    "Usage",
-    "Privacy",
-    "Settings",
-    "Snippets",
-]
-
-const FACE_GEIST_REGULAR: u8 = 16u8
-const FACE_GEIST_MEDIUM: u8 = 17u8
-const FACE_GEIST_SEMIBOLD: u8 = 18u8
-const FACE_GEIST_MONO: u8 = 19u8
-pub const THEMES: [str; 9] = [
-    "Carbon",
-    "Graphite",
-    "Catppuccin Mocha",
-    "Dracula",
-    "Gruvbox",
-    "Tokyo Night",
-    "Nord",
-    "Solarized Dark",
-    "Monochrome",
-]
-pub enum Msg {
-    SelectWorkspace(u32)
-    SelectPage(u32)
-    SelectThread(u32)
-    ToggleTheme
-    ToggleThreads
-    ToggleSidebar
-    TogglePreview
-    ToggleDiff
-    ToggleSetting(u32)
-    ToggleFolder(u32)
-    SelectReviewFile(u32)
-    SelectGithubKind(u32)
-    OpenGithubItem(u32)
-    OpenBrowserTab(u32)
-    UpdateTerminalCommand(ui.FieldChange)
-    RunTerminalCommand
-    UpdateProcessFilter(ui.FieldChange)
-    RefreshProcesses
-    CycleTheme
-    RefreshThreads
-    RefreshWorkspaces
-    RefreshReview
-    RefreshGithub
-}
-
-test "workspace folder collapse toggles locally" {
-    let state = State {}
-    state.folders.push(FolderSummary { id: "folder-1", label: "Project Group", collapsed: false, pinned: false })
-    let collapsed = update_core(move state, Msg.ToggleFolder(0u32))
-    assert collapsed.folders.items[0u64].collapsed
-    let expanded = update_core(move collapsed, Msg.ToggleFolder(0u32))
-    assert !expanded.folders.items[0u64].collapsed
-}
-
-test "review status parsing keeps both Git status columns and spaced paths" {
-    let files = parse_review_files(" M src/main.blood\0A  new file.txt\0?? assets/preview.png\0R  new-name.txt\0old name.txt\0")
-    assert files.len() == 4u64
-    assert files.items[0u64].status == " M"
-    assert files.items[0u64].path == "src/main.blood"
-    assert files.items[1u64].status == "A "
-    assert files.items[1u64].path == "new file.txt"
-    assert files.items[2u64].status == "??"
-    assert files.items[3u64].status == "R "
-    assert files.items[3u64].path == "new-name.txt"
-}
-
-test "GitHub result parsing preserves pull request branches and issue numbers" {
-    provide { std.sys.SystemStdio } {
-        let pulls = parse_github_items("[{\"number\":84,\"title\":\"Yearly billing\",\"url\":\"https://github.com/example/app/pull/84\",\"headRefName\":\"feature/yearly\",\"baseRefName\":\"main\",\"isDraft\":true}]", true)
-        assert pulls.error == ""
-        assert pulls.items.len() == 1u64
-        assert pulls.items[0u64].number == "84"
-        assert pulls.items[0u64].detail == "Draft · feature/yearly → main"
-        assert pulls.items[0u64].url == "https://github.com/example/app/pull/84"
-        let issues = parse_github_items("[{\"number\":102,\"title\":\"Annual billing\",\"url\":\"https://github.com/example/app/issues/102\"}]", false)
-        assert issues.error == ""
-        assert issues.items[0u64].number == "102"
-        assert issues.items[0u64].title == "Annual billing"
-        let empty = parse_github_items("[]", false)
-        assert empty.error == ""
-        assert empty.items.len() == 0u64
-        let malformed = parse_github_items("{not json}", false)
-        assert malformed.items.len() == 0u64
-        assert malformed.error != ""
-    }
-}
-
-test "GitHub item links reject non-HTTPS URLs" {
-    provide { ui.desktop.Host.Memory, std.sys.SystemStdio } {
-        open_github_item("http://example.com")
-        assert ui.desktop.MemoryDesktopCtrl.opened_urls().len() == 0u64
-        open_github_item("https://github.com/example/app/issues/102")
-        assert ui.desktop.MemoryDesktopCtrl.opened_urls().len() == 1u64
-    }
-}
-
-test "Saved browser tabs open HTTP and HTTPS URLs" {
-    provide { ui.desktop.Host.Memory, std.sys.SystemStdio } {
-        open_browser_url("http://127.0.0.1:3000")
-        open_browser_url("https://example.com")
-        assert ui.desktop.MemoryDesktopCtrl.opened_urls().len() == 2u64
-    }
-}
-
-test "Linux process status parsing extracts identity and resident memory" {
-    let parsed = parse_process_status("Name:\tblood-app\nState:\tS (sleeping)\nPid:\t731\nPPid:\t42\nVmRSS:\t16384 kB\n")
-    let Some(process) = parsed else {
-        assert false
-        return
-    }
-    assert process.name == "blood-app"
-    assert process.pid == "731"
-    assert process.ppid == "42"
-    assert process.rss == "16384 kB"
-    assert process.rss_kb == 16384u64
-    assert parse_process_status("Name:\tno pid here\n") is .None
-}
-
-test "process filter matches name and process details without ASCII case sensitivity" {
-    let process = ProcessSummary { pid: "731", ppid: "42", name: "Blood-App", rss: "16384 kB", rss_kb: 16384u64 }
-    assert process_matches(process, "blood")
-    assert process_matches(process, "731")
-    assert process_matches(process, "42")
-    assert process_matches(process, "16384")
-    assert !process_matches(process, "missing")
-}
-
-test "terminal command runs in a PTY and displays output" {
-    provide { pty.PtySys, std.os.Libc, std.sys.SystemStdio } {
-        let state = State { terminal_command: ui.TextField { value: "printf 'PTY_OK\\n'" } }
-        let result = run_terminal_command(move state)
-        assert result.terminal_error == ""
-        assert result.terminal_output.contains("PTY_OK")
-    }
-}
-
-struct WorkspaceSummary {
-    id: str
-    label: str
-    folder_id: str
-    cwd: str
-    tab_count: u32
-    pinned: bool
-    source_index: u32
-}
-
-struct WorkspaceData {
-    items: std.Vec<WorkspaceSummary>
-    folders: std.Vec<FolderSummary>
-    terminal_tabs: std.Vec<TerminalSummary>
-    active_id: str
-}
-
-struct FolderSummary {
-    id: str
-    label: str
-    collapsed: bool
-    pinned: bool
-}
-
-struct TerminalSummary {
-    id: str
-    workspace_index: u32
-    label: str
-    cwd: str
-    url: str
-    kind: str
-}
-
-struct ThreadSummary {
-    id: str
-    title: str
-    project: str
-    cwd: str
-    created_at: u64
-}
-
-struct ThreadMessage {
-    role: str
-    text: str
-}
-
-struct ReviewFile {
-    path: str
-    status: str
-}
-
-struct CommandResult {
-    output: str
-    error: str
-}
-
-struct GithubItem {
-    number: str
-    title: str
-    detail: str
-    url: str
-}
-
-struct GithubLoad {
-    items: std.Vec<GithubItem>
-    error: str
-}
-
-struct ProcessSummary {
-    pid: str
-    ppid: str
-    name: str
-    rss: str
-    rss_kb: u64
-}
-
-struct ProcessLoad {
-    items: std.Vec<ProcessSummary>
-    error: str
-}
-
-pub struct State {
-    pub core: terminalvibe_core.AppState = terminalvibe_core.AppState {
-        workspace: 0,
-        page: 0,
-        dark: 1,
-        threads_open: 1,
-        thread: 0,
-    }
-    pub theme: u32 = 1
-    pub sidebar_open: bool = true
-    pub preview_open: bool = true
-    pub diff_split: bool = true
-    pub profile_name: str = "Local profile"
-    pub settings: [bool; 4] = [true, true, false, false]
-    pub workspaces: std.Vec<WorkspaceSummary> = std.Vec.new()
-    pub folders: std.Vec<FolderSummary> = std.Vec.new()
-    pub terminal_tabs: std.Vec<TerminalSummary> = std.Vec.new()
-    pub terminal_command: ui.TextField = ui.TextField { value: "pwd" }
-    pub terminal_output: str = ""
-    pub terminal_error: str = ""
-    pub process_filter: ui.TextField = ui.TextField {}
-    pub review_files: std.Vec<ReviewFile> = std.Vec.new()
-    pub review_error: str = ""
-    pub review_diff: str = ""
-    pub review_selected: u32 = 0u32
-    pub review_cwd: str = ""
-    pub github_items: std.Vec<GithubItem> = std.Vec.new()
-    pub github_error: str = ""
-    pub github_cwd: str = ""
-    pub github_kind: u32 = 0u32
-    pub processes: std.Vec<ProcessSummary> = std.Vec.new()
-    pub process_error: str = ""
-    pub selected_workspace_id: str = ""
-    pub threads: std.Vec<ThreadSummary> = std.Vec.new()
-    pub messages: std.Vec<ThreadMessage> = std.Vec.new()
-    pub selected_thread_id: str = ""
-}
-
-fn page_title(page: u32) -> str {
-    if page < PAGE_COUNT { PAGES[page] } else { PAGES[0] }
-}
-
-fn workspace_name(state: State, workspace: u32) -> str {
-    if workspace.to_u64() < state.workspaces.len() {
-        state.workspaces.items[workspace].label.clone()
-    } else {
-        "No workspace"
-    }
-}
-
-fn workspace_source_index(state: State) -> u32 {
-    if state.core.workspace.to_u64() < state.workspaces.len() {
-        state.workspaces.items[state.core.workspace].source_index
-    } else {
-        0u32
-    }
-}
-
-fn workspace_label(state: State, id: str) -> str {
-    for i in 0..state.workspaces.len() {
-        if state.workspaces.items[i].id == id {
-            return state.workspaces.items[i].label.clone()
-        }
-    }
-    id.clone()
-}
-
-fn folder_label(state: State, id: str) -> str {
-    for i in 0..state.folders.len() {
-        if state.folders.items[i].id == id {
-            return state.folders.items[i].label.clone()
-        }
-    }
-    "Folder"
-}
-
-fn folder_index(state: State, id: str) -> Option<u32> {
-    for i in 0..state.folders.len() {
-        if state.folders.items[i].id == id { return .Some(i.to_u32()) }
-    }
-    .None
-}
-
-fn selected_thread_title(state: State) -> str {
-    for i in 0..state.threads.len() {
-        if state.threads.items[i].id == state.selected_thread_id {
-            return state.threads.items[i].title.clone()
-        }
-    }
-    "No saved thread"
-}
-
-@derive(Copy)
-struct Palette {
-    bg: u32
-    surface: u32
-    border: u32
-    text: u32
-    muted: u32
-    subtle: u32
-    accent: u32
-}
-
-@derive(Copy, Eq)
-struct Appearance {
-    dark: u32
-    theme: u32
-}
-
-fn theme_palette(index: u32, dark: bool) -> Palette {
-    if dark {
-        match index {
-            0u32 => Palette { bg: 0x000000u32, surface: 0x161616u32, border: 0x2b2b2bu32, text: 0xeeeeeeu32, muted: 0xb0b0b0u32, subtle: 0x909090u32, accent: 0x70a9edu32 },
-            2u32 => Palette { bg: 0x1e1e2eu32, surface: 0x29293au32, border: 0x2a3240u32, text: 0xcdd6f4u32, muted: 0xa0a9bbu32, subtle: 0x707b90u32, accent: 0x89b4fau32 },
-            3u32 => Palette { bg: 0x282a36u32, surface: 0x343641u32, border: 0x2a3240u32, text: 0xf8f8f2u32, muted: 0xa0a9bbu32, subtle: 0x707b90u32, accent: 0xbd93f9u32 },
-            4u32 => Palette { bg: 0x282828u32, surface: 0x343330u32, border: 0x2a3240u32, text: 0xebdbb2u32, muted: 0xa0a9bbu32, subtle: 0x707b90u32, accent: 0x458588u32 },
-            5u32 => Palette { bg: 0x1a1b26u32, surface: 0x242632u32, border: 0x2a3240u32, text: 0xc0caf5u32, muted: 0xa0a9bbu32, subtle: 0x707b90u32, accent: 0x7aa2f7u32 },
-            6u32 => Palette { bg: 0x2e3440u32, surface: 0x383e4au32, border: 0x2a3240u32, text: 0xd8dee9u32, muted: 0xa0a9bbu32, subtle: 0x707b90u32, accent: 0x81a1c1u32 },
-            7u32 => Palette { bg: 0x002b36u32, surface: 0x08313cu32, border: 0x2a3240u32, text: 0x839496u32, muted: 0xa0a9bbu32, subtle: 0x707b90u32, accent: 0x268bd2u32 },
-            8u32 => Palette { bg: 0x000000u32, surface: 0x0f0f0fu32, border: 0x2a3240u32, text: 0xffffffu32, muted: 0xa0a9bbu32, subtle: 0x707b90u32, accent: 0xd0d0d0u32 },
-            _ => Palette { bg: 0x0d1017u32, surface: 0x1a1d24u32, border: 0x2a3240u32, text: 0xe8ecf4u32, muted: 0xa0a9bbu32, subtle: 0x707b90u32, accent: 0x8b9dffu32 },
-        }
-    } else {
-        match index {
-            0u32 => Palette { bg: 0xf7f8fbu32, surface: 0xeaebefu32, border: 0xd9dde6u32, text: 0x202432u32, muted: 0x505b70u32, subtle: 0x667085u32, accent: 0x5074a2u32 },
-            2u32 => Palette { bg: 0xf7f8fbu32, surface: 0xeaebefu32, border: 0xd9dde6u32, text: 0x202432u32, muted: 0x505b70u32, subtle: 0x667085u32, accent: 0x556c96u32 },
-            3u32 => Palette { bg: 0xf7f8fbu32, surface: 0xeaebefu32, border: 0xd9dde6u32, text: 0x202432u32, muted: 0x505b70u32, subtle: 0x667085u32, accent: 0x76619fu32 },
-            4u32 => Palette { bg: 0xf7f8fbu32, surface: 0xeaebefu32, border: 0xd9dde6u32, text: 0x202432u32, muted: 0x505b70u32, subtle: 0x667085u32, accent: 0x417b7fu32 },
-            5u32 => Palette { bg: 0xf7f8fbu32, surface: 0xeaebefu32, border: 0xd9dde6u32, text: 0x202432u32, muted: 0x505b70u32, subtle: 0x667085u32, accent: 0x5670a8u32 },
-            6u32 => Palette { bg: 0xf7f8fbu32, surface: 0xeaebefu32, border: 0xd9dde6u32, text: 0x202432u32, muted: 0x505b70u32, subtle: 0x667085u32, accent: 0x5a6f88u32 },
-            7u32 => Palette { bg: 0xf7f8fbu32, surface: 0xeaebefu32, border: 0xd9dde6u32, text: 0x202432u32, muted: 0x505b70u32, subtle: 0x667085u32, accent: 0x2576b2u32 },
-            8u32 => Palette { bg: 0xf7f8fbu32, surface: 0xeaebefu32, border: 0xd9dde6u32, text: 0x202432u32, muted: 0x505b70u32, subtle: 0x667085u32, accent: 0x6f7179u32 },
-            _ => Palette { bg: 0xf7f8fbu32, surface: 0xeaebefu32, border: 0xd9dde6u32, text: 0x202432u32, muted: 0x505b70u32, subtle: 0x667085u32, accent: 0x606dadu32 },
-        }
-    }
-}
-
-fn app_theme(dark: bool, index: u32) -> ui.Theme {
-    let p = theme_palette(index, dark)
-    ui.Theme {
-        bg: ui.Color.from_rgb(p.bg, 1.0),
-        surface: ui.Color.from_rgb(p.surface, 1.0),
-        border: ui.Color.from_rgb(p.border, 1.0),
-        text: ui.Color.from_rgb(p.text, 1.0),
-        muted: ui.Color.from_rgb(p.muted, 1.0),
-        subtle: ui.Color.from_rgb(p.subtle, 1.0),
-        accent: ui.Color.from_rgb(p.accent, 1.0),
-    }
-}
-
-fn update_core(move state: State, move msg: Msg) -> State {
-    match move msg {
-        Msg.SelectWorkspace(index) => {
-            if index.to_u64() < state.workspaces.len() {
-                state.core = terminalvibe_core.reduce(
-                    state.core,
-                    terminalvibe_core.ACTION_SELECT_WORKSPACE,
-                    index,
-                )
-                state.selected_workspace_id = state.workspaces.items[index].id.clone()
-            }
-        }
-        Msg.SelectPage(index) => {
-            state.core = terminalvibe_core.reduce(
-                state.core,
-                terminalvibe_core.ACTION_SELECT_PAGE,
-                index,
-            )
-        }
-        Msg.SelectThread(index) => {
-            if index.to_u64() < state.threads.len() {
-                state.core = terminalvibe_core.reduce(
-                    state.core,
-                    terminalvibe_core.ACTION_SELECT_THREAD,
-                    index,
-                )
-                state.selected_thread_id = state.threads.items[index].id.clone()
-            }
-        }
-        Msg.ToggleTheme => {
-            state.core = terminalvibe_core.reduce(
-                state.core,
-                terminalvibe_core.ACTION_TOGGLE_THEME,
-                0u32,
-            )
-        }
-        Msg.ToggleThreads => {
-            state.core = terminalvibe_core.reduce(
-                state.core,
-                terminalvibe_core.ACTION_TOGGLE_THREADS,
-                0u32,
-            )
-        }
-        Msg.ToggleSidebar => state.sidebar_open = !state.sidebar_open
-        Msg.TogglePreview => state.preview_open = !state.preview_open
-        Msg.ToggleDiff => state.diff_split = !state.diff_split
-        Msg.ToggleSetting(index) => {
-            if index < 4u32 { state.settings[index] = !state.settings[index] }
-        }
-        Msg.ToggleFolder(index) => {
-            if index.to_u64() < state.folders.len() {
-                state.folders.items[index].collapsed = !state.folders.items[index].collapsed
-            }
-        }
-        Msg.SelectReviewFile(_) => {}
-        Msg.SelectGithubKind(kind) => {
-            if kind < 2u32 { state.github_kind = kind }
-        }
-        Msg.OpenGithubItem(_) => {}
-        Msg.OpenBrowserTab(_) => {}
-        Msg.UpdateTerminalCommand(change) => {
-            let _ = state.terminal_command.apply_change(change)
-        }
-        Msg.RunTerminalCommand => {}
-        Msg.UpdateProcessFilter(change) => {
-            let _ = state.process_filter.apply_change(change)
-        }
-        Msg.RefreshProcesses => {}
-        Msg.CycleTheme => state.theme = if state.theme + 1u32 < THEME_COUNT { state.theme + 1u32 } else { 0u32 }
-        Msg.RefreshThreads => {}
-        Msg.RefreshWorkspaces => {}
-        Msg.RefreshReview => {}
-        Msg.RefreshGithub => {}
-    }
-    state
-}
-
-fn text_style(mut v: ui.View<Msg>, theme: ui.Theme, size: f32, face: u8, color: ui.Color) -> ui.StyleId {
-    v.style(ui.Style.plain().with_font(ui.Font.sized(size, face)).with_color(color))
-}
-
-fn surface_style(mut v: ui.View<Msg>, theme: ui.Theme, pad: f32, radius: f32) -> ui.StyleId {
-    v.style(
-        ui.Style.plain()
-            .with_bg(theme.surface)
-            .with_border(1.0, theme.border)
-            .with_radius(radius)
-            .with_corners(.Rounded)
-            .with_pad_all(pad),
-    )
-}
-
-fn draw(s: State, mut v: ui.View<Msg>) {
-    let theme = app_theme(s.core.dark != 0u32, s.theme)
-    let root = v.style(ui.Style.plain().with_bg(theme.bg).with_color(theme.text))
-    v.row("app", ui.Box { h: .Fill, style: root }) { mut v =>
-        if s.sidebar_open { draw_sidebar(s, mut v, theme) }
-        draw_main(s, mut v, theme)
-        if s.core.threads_open != 0u32 { draw_threads_panel(s, mut v, theme) }
-    }
-}
-
-fn draw_sidebar(s: State, mut v: ui.View<Msg>, t: ui.Theme) {
-    let side_style = v.style(
-        ui.Style.plain()
-            .with_bg(t.bg)
-            .with_border(1.0, t.border)
-            .with_pad_all(12.0),
-    )
-    let title = text_style(mut v, t, 14.0, FACE_GEIST_SEMIBOLD, t.text)
-    let muted = text_style(mut v, t, 11.5, FACE_GEIST_MEDIUM, t.muted)
-    let normal = text_style(mut v, t, 12.5, FACE_GEIST_REGULAR, t.text)
-    v.col("sidebar", ui.Box { w: .Fixed { pt: 200.0 }, h: .Fill, gap: 12.0, style: side_style }) { mut v =>
-        v.row("brand", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, gap: 9.0 }) { mut v =>
-            let mark = v.style(
-                ui.Style.plain()
-                    .with_bg(t.accent)
-                    .with_color(ui.Color.from_rgb(0xffffffu32, 1.0))
-                    .with_radius(7.0)
-                    .with_corners(.Rounded)
-                    .with_pad_all(5.0),
-            )
-            v.text("mark", ">_", mark)
-            v.text("title", "TerminalVibe", title)
-            v.space()
-            v.button("refresh-workspaces", "↻", Msg.RefreshWorkspaces)
-        }
-
-        v.row("workspace-heading", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
-            v.text("label", "WORKSPACES", muted)
-            v.button("refresh-workspaces", "↻", Msg.RefreshWorkspaces)
-        }
-        let last_folder = ""
-        for i in 0..s.workspaces.len() {
-            let index = i.to_u32()
-            let workspace = s.workspaces.items[i]
-            if workspace.folder_id != last_folder {
-                last_folder = workspace.folder_id.clone()
-                if last_folder != "" {
-                    let folder_id = folder_index(s, last_folder)
-                    let collapsed = match folder_id {
-                        .Some(folder_index) => s.folders.items[folder_index].collapsed
-                        .None => false
-                    }
-                    draw_workspace_folder(mut v, folder_label(s, last_folder), collapsed, folder_id, t)
-                }
-            }
-            if workspace.folder_id != "" {
-                let folder_id = folder_index(s, workspace.folder_id)
-                let collapsed = match folder_id {
-                    .Some(folder_index) => s.folders.items[folder_index].collapsed
-                    .None => false
-                }
-                if collapsed && workspace.id != s.selected_workspace_id { continue }
-            }
-            draw_workspace(mut v, index, s.core.workspace == index, workspace.label, workspace.cwd, workspace.tab_count, t)
-        }
-
-        v.text("tools-label", "TOOLS", muted)
-        for i in 0..PAGE_COUNT.to_u64() {
-            let index = i.to_u32()
-            draw_nav_item(mut v, index, s.core.page == index, t)
-        }
-
-        v.space()
-        v.row("account", ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, gap: 8.0, style: surface_style(mut v, t, 7.0, 7.0) }) { mut v =>
-            v.text("avatar", "A", text_style(mut v, t, 11.0, FACE_GEIST_SEMIBOLD, t.accent))
-            v.text("name", s.profile_name, normal)
-            v.space()
-            v.button("settings", "⚙", Msg.SelectPage(9u32))
-        }
-    }
-}
-
-fn draw_workspace_folder(mut v: ui.View<Msg>, label: str, collapsed: bool, index: Option<u32>, t: ui.Theme) {
-    v.row("workspace-folder", ui.Box { h: .Fixed { pt: 24.0 }, align: .Center }) { mut v =>
-        if index is .Some(i) {
-            v.button("folder-toggle", if collapsed { "›" } else { "⌄" }, Msg.ToggleFolder(i))
-        } else {
-            v.text("folder-icon", "⌄", text_style(mut v, t, 10.5, FACE_GEIST_MEDIUM, t.muted))
-        }
-        v.text("label", label, text_style(mut v, t, 10.5, FACE_GEIST_MEDIUM, t.muted))
-    }
-}
-
-fn draw_workspace(mut v: ui.View<Msg>, index: u32, selected: bool, label: str, cwd: str, tab_count: u32, t: ui.Theme) {
-    let bg = if selected { t.surface } else { t.bg }
-    let name_style = text_style(mut v, t, 12.0, if selected { FACE_GEIST_MEDIUM } else { FACE_GEIST_REGULAR }, if selected { t.text } else { t.muted })
-    let meta = text_style(mut v, t, 10.5, FACE_GEIST_REGULAR, t.subtle)
-    let st = v.style(
-        ui.Style.plain()
-            .with_bg(bg)
-            .with_radius(7.0)
-            .with_corners(.Rounded)
-            .with_pad_all(8.0)
-            .with_hover_bg(ui.Color.over_srgb(bg, t.text, 0.06)),
-    )
-    v.col_ix(index.to_u64(), ui.Box { h: .Hug, gap: 3.0, style: st }) { mut v =>
-        v.on_click(Msg.SelectWorkspace(index))
-        v.row("label", ui.Box { h: .Fixed { pt: 17.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
-            v.text("workspace", label, name_style)
-        }
-        v.text("detail", if cwd == "" { "${tab_count} saved tabs" } else { cwd }, meta)
-    }
-}
-
-fn draw_nav_item(mut v: ui.View<Msg>, index: u32, selected: bool, t: ui.Theme) {
-    let bg = if selected { t.surface } else { t.bg }
-    let fg = if selected { t.text } else { t.muted }
-    let st = v.style(
-        ui.Style.plain()
-            .with_bg(bg)
-            .with_radius(6.0)
-            .with_corners(.Rounded)
-            .with_pad(ui.Insets.xy(8.0, 5.0))
-            .with_hover_bg(ui.Color.over_srgb(bg, t.text, 0.06)),
-    )
-    let label = text_style(mut v, t, 12.0, if selected { FACE_GEIST_MEDIUM } else { FACE_GEIST_REGULAR }, fg)
-    v.row_ix(index.to_u64(), ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, gap: 9.0, style: st }) { mut v =>
-        v.on_click(Msg.SelectPage(index))
-        v.text("glyph", nav_glyph(index), text_style(mut v, t, 12.0, FACE_GEIST_MEDIUM, if selected { t.accent } else { t.subtle }))
-        v.text("label", PAGES[index], label)
-    }
-}
-
-fn nav_glyph(index: u32) -> str {
-    match index {
-        0u32 => "◉"
-        1u32 => "◷"
-        2u32 => "⌘"
-        3u32 => "⌂"
-        4u32 => "›_"
-        5u32 => "▤"
-        6u32 => "◎"
-        7u32 => "◴"
-        8u32 => "◇"
-        9u32 => "⚙"
-        _ => "✦"
-    }
-}
-
-fn draw_main(s: State, mut v: ui.View<Msg>, t: ui.Theme) {
-    let main = v.style(ui.Style.plain().with_bg(t.bg))
-    v.col("main", ui.Box { w: .Fill, h: .Fill, style: main }) { mut v =>
-        draw_topbar(s, mut v, t)
-        v.row("workspace-content", ui.Box { h: .Fill }) { mut v =>
-            v.col("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                draw_page_heading(s, mut v, t)
-                match s.core.page {
-                    0u32 => draw_chat(s, mut v, t)
-                    1u32 => draw_threads_page(s, mut v, t)
-                    2u32 => draw_review(s, mut v, t)
-                    3u32 => draw_github(s, mut v, t)
-                    4u32 => draw_terminals(s, mut v, t)
-                    5u32 => draw_processes(s, mut v, t)
-                    6u32 => draw_browser(s, mut v, t)
-                    7u32 => draw_usage(mut v, t)
-                    8u32 => draw_privacy(mut v, t)
-                    9u32 => draw_settings(s, mut v, t)
-                    _ => draw_snippets(mut v, t)
-                }
-            }
-        }
-    }
-}
-
-fn draw_topbar(s: State, mut v: ui.View<Msg>, t: ui.Theme) {
-    let bar = v.style(ui.Style.plain().with_bg(t.bg).with_border(1.0, t.border).with_pad(ui.Insets.xy(14.0, 8.0)))
-    let label = text_style(mut v, t, 12.5, FACE_GEIST_MEDIUM, t.text)
-    v.row("topbar", ui.Box { h: .Fixed { pt: 44.0 }, align: .Center, justify: .SpaceBetween, style: bar }) { mut v =>
-        v.row("breadcrumbs", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
-            v.button("toggle-sidebar", "☰", Msg.ToggleSidebar)
-            v.text("workspace", workspace_name(s, s.core.workspace), label)
-            v.text("separator", "/", text_style(mut v, t, 11.0, FACE_GEIST_REGULAR, t.subtle))
-            v.text("thread", selected_thread_title(s), label)
-            v.text("down", "⌄", text_style(mut v, t, 11.0, FACE_GEIST_REGULAR, t.muted))
-        }
-        v.row("top-actions", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
-            v.button("toggle-theme", if s.core.dark != 0u32 { "☼" } else { "◐" }, Msg.ToggleTheme)
-            v.button("toggle-threads", if s.core.threads_open != 0u32 { "Threads ▾" } else { "Threads" }, Msg.ToggleThreads)
-            v.button("new-chat", "+", Msg.SelectPage(0u32))
-        }
-    }
-}
-
-fn draw_page_heading(s: State, mut v: ui.View<Msg>, t: ui.Theme) {
-    let pad = ui.Style.plain().with_pad(ui.Insets.xy(18.0, 10.0))
-    let heading = text_style(mut v, t, 14.0, FACE_GEIST_SEMIBOLD, t.text)
-    let secondary = text_style(mut v, t, 10.5, FACE_GEIST_REGULAR, t.muted)
-    v.row("page-heading", ui.Box { h: .Fixed { pt: 56.0 }, align: .Center, justify: .SpaceBetween, style: v.style(pad) }) { mut v =>
-        v.col("heading-labels", ui.Box { gap: 2.0 }) { mut v =>
-            v.text("title", page_title(s.core.page), heading)
-            v.text("subtitle", workspace_name(s, s.core.workspace), secondary)
-        }
-        v.row("page-actions", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
-            v.text("workspace-state", "Saved workspace", text_style(mut v, t, 10.5, FACE_GEIST_MEDIUM, t.muted))
-            v.button("page-menu", "•••", Msg.TogglePreview)
-        }
-    }
-}
-
-fn draw_chat(s: State, mut v: ui.View<Msg>, t: ui.Theme) {
-    let area = ui.Style.plain().with_pad(ui.Insets.xy(14.0, 8.0))
-    v.row("chat-area", ui.Box { h: .Fill, gap: 10.0, style: v.style(area) }) { mut v =>
-        draw_conversation(s, mut v, t)
-        if s.preview_open { draw_preview(s, mut v, t) }
-    }
-}
-
-fn draw_conversation(s: State, mut v: ui.View<Msg>, t: ui.Theme) {
-    let card = surface_style(mut v, t, 12.0, 9.0)
-    let title = text_style(mut v, t, 12.5, FACE_GEIST_MEDIUM, t.text)
-    let meta = text_style(mut v, t, 10.5, FACE_GEIST_REGULAR, t.muted)
-    v.col("conversation", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: card }) { mut v =>
-        v.row("conversation-title", ui.Box { h: .Fixed { pt: 27.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
-            v.text("thread-title", selected_thread_title(s), title)
-            v.text("history-state", "Saved history", meta)
-        }
-        v.col("message-history", ui.Box { h: .Fill, gap: 11.0, justify: .End }) { mut v =>
-            if s.selected_thread_id == "" {
-                v.text("empty-history", "Choose a saved thread to view its history.", meta)
-            } else if s.messages.len() == 0u64 {
-                v.text("empty-history", "This saved thread has no readable messages.", meta)
-            } else {
-                for i in 0..s.messages.len() {
-                    let message = s.messages.items[i]
-                    draw_message(mut v, "message-${i}", message.text.clone(), message.role == "user", t)
-                }
-            }
-        }
-        v.row("chat-footer", ui.Box { h: .Fixed { pt: 22.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
-            v.text("read-only", "Read-only saved history; live agent chat is not connected yet.", meta)
-            v.button("refresh-threads", "Refresh", Msg.RefreshThreads)
-        }
-    }
-}
-
-fn draw_message(mut v: ui.View<Msg>, key: str, message: str, outgoing: bool, t: ui.Theme) {
-    let bg = if outgoing { ui.Color.over_srgb(t.surface, t.accent, 0.12) } else { t.surface }
-    let st = v.style(ui.Style.plain().with_bg(bg).with_radius(8.0).with_corners(.Rounded).with_pad_all(9.0))
-    v.row(key, ui.Box { justify: .End }) { mut v =>
-        v.col("bubble", ui.Box { w: .Fill, style: st }) { mut v =>
-            v.text("text", message, text_style(mut v, t, 12.0, FACE_GEIST_REGULAR, t.text))
-        }
-    }
-}
-
-fn draw_preview(s: State, mut v: ui.View<Msg>, t: ui.Theme) {
-    let card = surface_style(mut v, t, 11.0, 9.0)
-    let title = text_style(mut v, t, 12.0, FACE_GEIST_MEDIUM, t.text)
-    let muted = text_style(mut v, t, 10.5, FACE_GEIST_REGULAR, t.muted)
-    v.col("preview", ui.Box { w: .Fixed { pt: 320.0 }, h: .Fill, gap: 10.0, style: card }) { mut v =>
-        v.row("preview-header", ui.Box { h: .Fixed { pt: 26.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
-            v.text("title", workspace_name(s, s.core.workspace), title)
-            v.button("close-preview", "×", Msg.TogglePreview)
-        }
-        v.text("workspace-directory", if s.core.workspace.to_u64() < s.workspaces.len() && s.workspaces.items[s.core.workspace].cwd != "" { s.workspaces.items[s.core.workspace].cwd } else { "No saved workspace directory" }, muted)
-        v.text("saved-tab-count", "${if s.core.workspace.to_u64() < s.workspaces.len() { s.workspaces.items[s.core.workspace].tab_count } else { 0u32 }} saved tabs", title)
-        v.text("preview-read-only", "Workspace details are read-only. Live preview is not connected.", muted)
-        v.space()
-    }
-}
-
-fn draw_threads_panel(s: State, mut v: ui.View<Msg>, t: ui.Theme) {
-    let panel = v.style(ui.Style.plain().with_bg(t.bg).with_border(1.0, t.border).with_pad_all(12.0))
-    let title = text_style(mut v, t, 13.0, FACE_GEIST_SEMIBOLD, t.text)
-    let muted = text_style(mut v, t, 10.5, FACE_GEIST_REGULAR, t.muted)
-    v.col("threads-panel", ui.Box { w: .Fixed { pt: 278.0 }, h: .Fill, gap: 10.0, style: panel }) { mut v =>
-        v.row("threads-heading", ui.Box { h: .Fixed { pt: 27.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
-            v.text("title", "Threads", title)
-            v.text("count", "${s.threads.len()} saved", muted)
-        }
-        v.button("all-threads", "View all saved threads", Msg.SelectPage(1u32))
-        if s.threads.len() == 0u64 {
-            v.text("empty-threads", "No saved threads found.", muted)
-        } else {
-            let count = if s.threads.len() < 4u64 { s.threads.len() } else { 4u64 }
-            for i in 0..count {
-                let thread = s.threads.items[i]
-                draw_thread_card(mut v, i.to_u32(), s.core.thread == i.to_u32(), workspace_label(s, thread.project), thread.title, thread.cwd, t)
-            }
-        }
-        v.space()
-        v.row("thread-actions", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
-            v.button("refresh-threads", "↻ Refresh", Msg.RefreshThreads)
-            v.text("read-only", "Read-only", muted)
-        }
-    }
-}
-
-fn draw_thread_card(mut v: ui.View<Msg>, index: u32, selected: bool, project: str, title: str, cwd: str, t: ui.Theme) {
-    let bg = if selected { t.surface } else { t.bg }
-    let card = v.style(ui.Style.plain().with_bg(bg).with_border(1.0, t.border).with_radius(7.0).with_corners(.Rounded).with_pad_all(8.0).with_hover_bg(ui.Color.over_srgb(bg, t.text, 0.06)))
-    v.col_ix(index.to_u64(), ui.Box { h: .Hug, gap: 5.0, style: card }) { mut v =>
-        v.on_click(Msg.SelectThread(index))
-        v.row("workspace-and-age", ui.Box { h: .Fixed { pt: 15.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
-            v.text("project", if project == "" { "Saved thread" } else { project }, text_style(mut v, t, 10.0, FACE_GEIST_REGULAR, t.muted))
-            v.text("age", "Saved", text_style(mut v, t, 10.0, FACE_GEIST_REGULAR, t.subtle))
-        }
-        v.text("title", title, text_style(mut v, t, 11.5, FACE_GEIST_MEDIUM, t.text))
-        v.text("path", if cwd == "" { "No project directory" } else { cwd }, text_style(mut v, t, 10.0, FACE_GEIST_REGULAR, t.muted))
-    }
-}
-
-fn section_title(mut v: ui.View<Msg>, title: str, subtitle: str, t: ui.Theme) {
-    v.col("title-block", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
-        v.text("title", title, text_style(mut v, t, 18.0, FACE_GEIST_SEMIBOLD, t.text))
-        v.text("subtitle", subtitle, text_style(mut v, t, 11.5, FACE_GEIST_REGULAR, t.muted))
-    }
-}
-
-fn list_card(mut v: ui.View<Msg>, key: str, heading: str, detail: str, trailing: str, t: ui.Theme) {
-    let st = v.style(ui.Style.plain().with_bg(t.surface).with_border(1.0, t.border).with_radius(7.0).with_corners(.Rounded).with_pad_all(11.0))
-    v.row(key, ui.Box { h: .Hug, align: .Center, justify: .SpaceBetween, style: st }) { mut v =>
-        v.col("text", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
-            v.text("heading", heading, text_style(mut v, t, 12.0, FACE_GEIST_MEDIUM, t.text))
-            v.text("detail", detail, text_style(mut v, t, 10.5, FACE_GEIST_REGULAR, t.muted))
-        }
-        v.text("trailing", trailing, text_style(mut v, t, 10.5, FACE_GEIST_MEDIUM, t.accent))
-    }
-}
-
-fn draw_threads_page(s: State, mut v: ui.View<Msg>, t: ui.Theme) {
-    section_title(mut v, "Saved threads", "Conversations stored by TerminalVibe", t)
-    if s.threads.len() == 0u64 {
-        v.text("empty-threads", "No saved threads found.", text_style(mut v, t, 11.5, FACE_GEIST_REGULAR, t.muted))
-    } else {
-        for i in 0..s.threads.len() {
-            let thread = s.threads.items[i]
-            draw_thread_card(mut v, i.to_u32(), s.core.thread == i.to_u32(), workspace_label(s, thread.project), thread.title, thread.cwd, t)
-        }
-    }
-}
-
-fn draw_review(s: State, mut v: ui.View<Msg>, t: ui.Theme) {
-    section_title(mut v, "Changes", "${workspace_name(s, s.core.workspace)}  ·  uncommitted changes", t)
-    v.row("review-toolbar", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
-        v.text("changed-file-count", "${s.review_files.len()} changed files", text_style(mut v, t, 10.5, FACE_GEIST_MEDIUM, t.muted))
-        v.button("refresh-review", "Refresh", Msg.RefreshReview)
-    }
-    if s.review_error != "" {
-        v.text("review-error", s.review_error, text_style(mut v, t, 11.5, FACE_GEIST_REGULAR, t.muted))
-    } else if s.review_files.len() == 0u64 {
-        v.text("no-review-changes", "Everything is committed.", text_style(mut v, t, 11.5, FACE_GEIST_REGULAR, t.muted))
-    } else {
-        v.row("review-layout", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
-            v.col("file-list", ui.Box { w: .Fixed { pt: 250.0 }, h: .Fill, gap: 8.0, style: surface_style(mut v, t, 10.0, 8.0) }) { mut v =>
-                v.text("files-title", "Changed files", text_style(mut v, t, 12.0, FACE_GEIST_MEDIUM, t.text))
-                v.scroll("changed-files-scroll", ui.Box { h: .Fill, gap: 3.0 }) { mut v =>
-                    for i in 0..s.review_files.len() {
-                        let file = s.review_files.items[i]
-                        let selected = i.to_u32() == s.review_selected
-                        let label = "${file.status}  ${file.path}"
-                        let style = v.style(ui.Style.plain().with_bg(if selected { t.surface } else { t.bg }).with_radius(5.0).with_corners(.Rounded).with_pad(ui.Insets.xy(7.0, 4.0)))
-                        v.row_ix(i, ui.Box { h: .Fixed { pt: 26.0 }, style }) { mut v =>
-                            v.on_click(Msg.SelectReviewFile(i.to_u32()))
-                            v.text("file", label, text_style(mut v, t, 10.5, FACE_GEIST_MONO, if selected { t.text } else { t.muted }))
-                        }
-                    }
-                }
-            }
-            v.col("diff", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: surface_style(mut v, t, 11.0, 8.0) }) { mut v =>
-                if s.review_selected.to_u64() < s.review_files.len() {
-                    let file = s.review_files.items[s.review_selected]
-                    v.text("diff-path", file.path, text_style(mut v, t, 10.5, FACE_GEIST_MEDIUM, t.muted))
-                    v.scroll("diff-scroll", ui.Box { h: .Fill }) { mut v =>
-                        v.text("diff-content", s.review_diff, text_style(mut v, t, 10.5, FACE_GEIST_MONO, t.text))
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn workspace_command(cwd: str, program: str, args: std.Vec<str>, allow_exit_one: bool, timeout_ns: u64) -> CommandResult needs { std.sys.Process, std.sys.Stdio } {
-    let tool_name = if program == "gh" { "GitHub CLI (gh)" } else { "Git" }
-    let command = std.sys.command(program)
-    command.cwd = cwd.clone()
-    command.args = args.clone()
-    command.timeout_ns = timeout_ns
-    let output = std.sys.Process.run(command) catch {
-        std.sys.Nonzero { output } => {
-            let diff_exit = match output.status {
-                std.sys.Exit.Code { code } => allow_exit_one && code == 1u8 && output.stderr.len == 0u64
-                _ => false
-            }
-            if diff_exit { return CommandResult { output: output.stdout, error: "" } }
-            let detail = if output.stderr.len > 0u64 { std.text.trim(output.stderr) } else { "${tool_name} exited with a nonzero status." }
-            std.sys.Stdio.eprintln("[${program}] command failed in ${cwd}: ${detail}")
-            return CommandResult { output: "", error: detail }
-        }
-        std.sys.IoError { kind, path } => {
-            let detail = match kind {
-                std.sys.IoKind.NotFound => "${tool_name} was not found on PATH."
-                std.sys.IoKind.TimedOut => "${tool_name} timed out while reading this workspace."
-                _ => "${tool_name} could not be run for this workspace."
-            }
-            std.sys.Stdio.eprintln("[${program}] ${detail} Path: ${path}")
-            return CommandResult { output: "", error: detail }
-        }
-    }
-    CommandResult { output: output.stdout, error: "" }
-}
-
-fn run_terminal_command(move state: State) -> State needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
-    let command = state.terminal_command.value.clone()
-    state.terminal_output = ""
-    state.terminal_error = ""
-    if command == "" {
-        state.terminal_error = "Enter a command to run."
-        return state
-    }
-    if command.len > 4096u64 {
-        state.terminal_error = "Commands are limited to 4 KiB."
-        return state
-    }
-
-    let cwd = if state.core.workspace.to_u64() < state.workspaces.len() {
-        state.workspaces.items[state.core.workspace].cwd.clone()
-    } else {
-        ""
-    }
-    let options = pty.SpawnOptions {
-        cwd: cwd.clone(),
-        size: pty.WinSize.new(24u16, 100u16),
-        ..pty.SpawnOptions {}
-    }
-    let child = try {
-        if std.os.target() is .Windows {
-            pty.Pty.spawn("cmd.exe", ["/C", command.clone()], options)?
-        } else {
-            pty.Pty.spawn("/bin/sh", ["-lc", command.clone()], options)?
-        }
-    } catch {
-        error => {
-            state.terminal_error = "Could not start PTY command: ${error}"
-            std.sys.Stdio.eprintln("[terminal] could not start command in ${cwd}: ${error}")
-            return state
-        }
-    }
-
-    let output = std.bytes.Bytes.with_capacity(65536u64)
-    let finished = false
-    let truncated = false
-    let deadline = std.perf.now_ns() + 2_500_000_000u64
-    while !finished && !truncated && std.perf.now_ns() < deadline {
-        let chunk = std.bytes.Bytes.with_capacity(4096u64)
-        let count = try {
-            pty.Pty.read_within(mut child, mut chunk, std.time.millis(100i64))?
-        } catch {
-            std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. } => continue
-            error => {
-                state.terminal_error = "PTY output could not be read: ${error}"
-                std.sys.Stdio.eprintln("[terminal] PTY read failed: ${error}")
-                let _ = pty.Pty.kill_and_close(move child)
-                state.terminal_output = "${command}\n"
-                return state
-            }
-        }
-        if count == 0u64 {
-            finished = true
-            break
-        }
-        let room = 65536u64 - output.len()
-        let kept = if count < room { count } else { room }
-        if kept > 0u64 {
-            output.push_bytes(chunk.view_of()[0u64..kept])
-        }
-        if kept < count {
-            truncated = true
-            break
-        }
-    }
-
-    let exit = if finished && !truncated {
-        pty.Pty.close(move child)
-    } else {
-        pty.Pty.kill_and_close(move child)
-    }
-    let rendered = std.text.from_utf8_lossy(output.view_of())
-    state.terminal_output = "${command}\n${rendered}"
-    if truncated {
-        state.terminal_error = "Output exceeded 64 KiB; the command was stopped."
-    } else if !finished {
-        state.terminal_error = "Command exceeded the 2.5-second PTY read window; the process was stopped."
-    } else if !exit.is_success() {
-        state.terminal_error = "Command exited with ${exit}."
-    }
-    state
-}
-
-fn parse_review_files(status_output: str) -> std.Vec<ReviewFile> {
-    let files: std.Vec<ReviewFile> = std.Vec.new()
-    let entries = std.text.split(status_output, "\0")
-    let i = 0u64
-    while i < entries.len() {
-        let entry = entries.items[i]
-        if entry.len < 4u64 {
-            i += 1u64
-            continue
-        }
-        let status = entry[0u64..2u64].clone()
-        let path = entry[3u64..].clone()
-        if path != "" { files.push(ReviewFile { path, status: status.clone() }) }
-        let rename_or_copy = status.byte(0u64) == 'R' || status.byte(1u64) == 'R' || status.byte(0u64) == 'C' || status.byte(1u64) == 'C'
-        i += if rename_or_copy { 2u64 } else { 1u64 }
-    }
-    files
-}
-
-fn load_review_files(cwd: str) -> CommandResult needs { std.sys.Process, std.sys.Stdio } {
-    if cwd == "" {
-        return CommandResult { output: "", error: "This workspace has no saved directory." }
-    }
-    let args: std.Vec<str> = std.Vec.new()
-    args.push("status")
-    args.push("--short")
-    args.push("-z")
-    args.push("--untracked-files=all")
-    workspace_command(cwd, "git", args, false, 5_000_000_000u64)
-}
-
-fn load_review_diff(cwd: str, file: ReviewFile) -> str needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
-    if file.status.byte(0u64) == 'R' || file.status.byte(1u64) == 'R' || file.status.byte(0u64) == 'C' || file.status.byte(1u64) == 'C' {
-        return "Diff previews for renamed or copied files are not available yet."
-    }
-    let args: std.Vec<str> = std.Vec.new()
-    args.push("diff")
-    args.push("--no-ext-diff")
-    args.push("--no-color")
-    args.push("--unified=3")
-    let untracked = file.status == "??"
-    if untracked {
-        args.push("--no-index")
-        args.push("--")
-        args.push(if std.sys.host_is_windows() { "NUL" } else { "/dev/null" })
-        args.push(file.path.clone())
-    } else {
-        args.push("HEAD")
-        args.push("--")
-        args.push(":(literal)${file.path}")
-    }
-    let result = workspace_command(cwd, "git", args, untracked, 5_000_000_000u64)
-    if result.error != "" { return "Could not load this file's diff: ${result.error}" }
-    let lines = std.text.lines(result.output)
-    if lines.len() == 0u64 { return "No text diff is available for this file (it may be binary or unchanged from HEAD)." }
-    let preview: str = ""
-    let shown_lines = 0u64
-    for i in 0..lines.len() {
-        if shown_lines == 400u64 || preview.len + lines.items[i].len > 40000u64 { break }
-        preview.push("${lines.items[i]}\n")
-        shown_lines += 1u64
-    }
-    if lines.len() > shown_lines { preview.push("\nDiff preview truncated after 400 lines or 40 KB.") }
-    preview
-}
-
-fn refresh_review(move state: State) -> State needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
-    let cwd = if state.core.workspace.to_u64() < state.workspaces.len() {
-        state.workspaces.items[state.core.workspace].cwd.clone()
-    } else {
-        ""
-    }
-    state.review_cwd = cwd.clone()
-    state.review_files = std.Vec.new()
-    state.review_diff = ""
-    state.review_selected = 0u32
-    let result = load_review_files(cwd)
-    state.review_error = result.error
-    if state.review_error == "" {
-        state.review_files = parse_review_files(result.output)
-        if state.review_files.len() > 0u64 {
-            let first = state.review_files.items[0u64]
-            let file = ReviewFile { path: first.path.clone(), status: first.status.clone() }
-            state.review_diff = load_review_diff(state.review_cwd.clone(), file)
-        }
-    }
-    state
-}
-
-fn select_review_file(move state: State, index: u32) -> State needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
-    if index.to_u64() >= state.review_files.len() { return state }
-    state.review_selected = index
-    let selected = state.review_files.items[index]
-    let file = ReviewFile { path: selected.path.clone(), status: selected.status.clone() }
-    state.review_diff = load_review_diff(state.review_cwd.clone(), file)
-    state
-}
-
-fn parse_github_items(output: str, pull_requests: bool) -> GithubLoad needs { std.sys.Stdio } {
-    let bytes = std.bytes.of_str(output)
-    let cursor = std.json.Cursor.new(bytes.view_of())
-    let kind = cursor.kind() catch {
-        error => return GithubLoad { items: std.Vec.new(), error: "GitHub CLI returned invalid JSON: ${error}" }
-    }
-    if kind != .Array {
-        return GithubLoad { items: std.Vec.new(), error: "GitHub CLI returned an unexpected result." }
-    }
-    let items: std.Vec<GithubItem> = std.Vec.new()
-    loop {
-        let next = cursor.next_elem() catch {
-            error => {
-                std.sys.Stdio.eprintln("[github] invalid list response: ${error}")
-                return GithubLoad { items, error: "Could not read GitHub results." }
-            }
-        }
-        let Some(item) = next else { break }
-        let number = item.u64_or("number", 0u64) catch {
-            error => return GithubLoad { items, error: "GitHub result has an invalid number: ${error}" }
-        }
-        let title = item.str_or("title", "(untitled)") catch {
-            error => return GithubLoad { items, error: "GitHub result has an invalid title: ${error}" }
-        }
-        let url = item.str_or("url", "") catch {
-            error => return GithubLoad { items, error: "GitHub result has an invalid URL: ${error}" }
-        }
-        let detail = if pull_requests {
-            let head = item.str_or("headRefName", "") catch {
-                error => return GithubLoad { items, error: "GitHub pull request has invalid branch data: ${error}" }
-            }
-            let base = item.str_or("baseRefName", "") catch {
-                error => return GithubLoad { items, error: "GitHub pull request has invalid branch data: ${error}" }
-            }
-            let draft = item.bool_or("isDraft", false) catch {
-                error => return GithubLoad { items, error: "GitHub pull request has invalid draft data: ${error}" }
-            }
-            "${if draft { "Draft · " } else { "" }}${head} → ${base}"
-        } else {
-            "Open issue"
-        }
-        items.push(GithubItem { number: "${number}", title, detail, url })
-    }
-    GithubLoad { items, error: "" }
-}
-
-fn load_github_items(cwd: str, pull_requests: bool) -> GithubLoad needs { std.sys.Process, std.sys.Stdio } {
-    if cwd == "" {
-        return GithubLoad { items: std.Vec.new(), error: "This workspace has no saved directory." }
-    }
-    let args: std.Vec<str> = std.Vec.new()
-    if pull_requests {
-        args.push("pr")
-        args.push("list")
-        args.push("--state")
-        args.push("open")
-        args.push("--limit")
-        args.push("100")
-        args.push("--json")
-        args.push("number,title,url,headRefName,baseRefName,isDraft")
-    } else {
-        args.push("issue")
-        args.push("list")
-        args.push("--state")
-        args.push("open")
-        args.push("--limit")
-        args.push("100")
-        args.push("--json")
-        args.push("number,title,url")
-    }
-    let result = workspace_command(cwd, "gh", args, false, 15_000_000_000u64)
-    if result.error != "" { return GithubLoad { items: std.Vec.new(), error: result.error } }
-    parse_github_items(result.output, pull_requests)
-}
-
-fn refresh_github(move state: State) -> State needs { std.sys.Process, std.sys.Stdio } {
-    let cwd = if state.core.workspace.to_u64() < state.workspaces.len() {
-        state.workspaces.items[state.core.workspace].cwd.clone()
-    } else {
-        ""
-    }
-    state.github_cwd = cwd.clone()
-    let result = load_github_items(cwd, state.github_kind == 0u32)
-    state.github_items = result.items
-    state.github_error = result.error
-    state
-}
-
-fn parse_process_status(saved: str) -> Option<ProcessSummary> {
-    let pid = ""
-    let ppid = ""
-    let name = ""
-    let rss = "—"
-    let lines = std.text.lines(saved)
-    for i in 0..lines.len() {
-        let parts = std.text.split(lines.items[i], "\t")
-        if parts.len() < 2u64 { continue }
-        let key = parts.items[0u64]
-        let value = std.text.trim(parts.items[1u64])
-        if key == "Pid:" { pid = value }
-        else if key == "PPid:" { ppid = value }
-        else if key == "Name:" { name = value }
-        else if key == "VmRSS:" { rss = value }
-    }
-    if pid == "" || name == "" { .None }
-    else {
-        let rss_parts = std.text.split(rss, " ")
-        let rss_kb = if rss_parts.len() > 0u64 {
-            std.text.parse_u64(rss_parts.items[0u64]) catch {
-                std.Malformed { .. } => 0u64
-                std.Overflow {} => 0u64
-            }
-        } else { 0u64 }
-        .Some(ProcessSummary { pid, ppid, name, rss, rss_kb })
-    }
-}
-
-fn contains_ascii_case_insensitive(haystack: str, needle: str) -> bool {
-    if needle.len == 0u64 { return true }
-    if needle.len > haystack.len { return false }
-    for start in 0..(haystack.len - needle.len + 1u64) {
-        let equal = for offset in 0..needle.len {
-            if std.text.ascii_lower(haystack.byte(start + offset)) != std.text.ascii_lower(needle.byte(offset)) {
-                break false
-            }
-        } else { true }
-        if equal { return true }
-    }
-    false
-}
-
-fn process_matches(process: ProcessSummary, query: str) -> bool {
-    let trimmed = std.text.trim(query)
-    if trimmed == "" { return true }
-    contains_ascii_case_insensitive(process.name, trimmed)
-        || contains_ascii_case_insensitive(process.pid, trimmed)
-        || contains_ascii_case_insensitive(process.ppid, trimmed)
-        || contains_ascii_case_insensitive(process.rss, trimmed)
-}
-
-fn load_processes() -> ProcessLoad needs { std.sys.Fs, std.sys.Stdio } {
-    let entries = std.sys.Fs.list("/proc") catch {
-        error => {
-            std.sys.Stdio.eprintln("[processes] could not enumerate /proc: ${error}")
-            return ProcessLoad { items: std.Vec.new(), error: "Live process snapshots require a readable Linux /proc filesystem." }
-        }
-    }
-    let items: std.Vec<ProcessSummary> = std.Vec.new()
-    let read_error_logged = false
-    for i in 0..entries.len() {
-        if entries.items[i].kind != .Dir { continue }
-        let path = "/proc/${entries.items[i].name}/status"
-        let saved = std.sys.Fs.read_text(path) catch {
-            std.sys.IoError { kind, path } => {
-                if kind != std.sys.IoKind.NotFound && !read_error_logged {
-                    std.sys.Stdio.eprintln("[processes] could not read ${path}: ${kind}")
-                    read_error_logged = true
-                }
-                continue
-            }
-            std.Malformed { at } => {
-                if !read_error_logged {
-                    std.sys.Stdio.eprintln("[processes] malformed UTF-8 in ${path} at byte ${at}")
-                    read_error_logged = true
-                }
-                continue
-            }
-        }
-        let Some(process) = parse_process_status(saved) else { continue }
-        let duplicate = false
-        for j in 0..items.len() {
-            if items.items[j].pid == process.pid { duplicate = true }
-        }
-        if !duplicate { items.push(process) }
-        if items.len() >= 100u64 { break }
-    }
-    items.sort_by(|a, b| {
-        if a.rss_kb > b.rss_kb { .Less }
-        else if a.rss_kb < b.rss_kb { .Greater }
-        else { .Equal }
-    })
-    ProcessLoad { items, error: "" }
-}
-
-fn refresh_processes(move state: State) -> State needs { std.sys.Fs, std.sys.Stdio } {
-    let result = load_processes()
-    state.processes = result.items
-    state.process_error = result.error
-    state
-}
-
-fn open_github_item(url: str) needs { ui.desktop.Host, std.sys.Stdio } {
-    if !url.starts_with("https://") {
-        std.sys.Stdio.eprintln("[github] refused to open a non-HTTPS URL")
-        return
-    }
-    let _ = ui.desktop.open_url(url) catch {
-        error => std.sys.Stdio.eprintln("[github] could not open item URL: ${error}")
-    }
-}
-
-fn open_browser_url(url: str) needs { ui.desktop.Host, std.sys.Stdio } {
-    if url == "" {
-        std.sys.Stdio.eprintln("[browser] saved tab has no URL")
-        return
-    }
-    let _ = ui.desktop.open_url(url) catch {
-        error => std.sys.Stdio.eprintln("[browser] could not open saved URL: ${error}")
-    }
-}
-
-fn draw_github_item(mut v: ui.View<Msg>, index: u32, item: GithubItem, pull_requests: bool, t: ui.Theme) {
-    let card = v.style(ui.Style.plain().with_bg(t.surface).with_border(1.0, t.border).with_radius(7.0).with_corners(.Rounded).with_pad_all(11.0).with_hover_bg(ui.Color.over_srgb(t.surface, t.text, 0.06)))
-    v.col_ix(index.to_u64(), ui.Box { h: .Hug, gap: 5.0, style: card }) { mut v =>
-        v.on_click(Msg.OpenGithubItem(index))
-        v.row("heading", ui.Box { h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
-            v.text("title", "#${item.number}  ${item.title}", text_style(mut v, t, 12.0, FACE_GEIST_MEDIUM, t.text))
-            v.text("kind", if pull_requests { "Pull request" } else { "Issue" }, text_style(mut v, t, 10.5, FACE_GEIST_MEDIUM, t.accent))
-        }
-        v.text("detail", item.detail, text_style(mut v, t, 10.5, FACE_GEIST_REGULAR, t.muted))
-    }
-}
-
-fn draw_github(s: State, mut v: ui.View<Msg>, t: ui.Theme) {
-    section_title(mut v, "GitHub", "${workspace_name(s, s.core.workspace)}  ·  open ${if s.github_kind == 0u32 { "pull requests" } else { "issues" }}", t)
-    v.row("github-toolbar", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
-        v.row("github-kind", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-            v.button("pull-requests", if s.github_kind == 0u32 { "Pull requests •" } else { "Pull requests" }, Msg.SelectGithubKind(0u32))
-            v.button("issues", if s.github_kind == 1u32 { "Issues •" } else { "Issues" }, Msg.SelectGithubKind(1u32))
-        }
-        v.button("refresh-github", "Refresh", Msg.RefreshGithub)
-    }
-    if s.github_error != "" {
-        v.text("github-error", s.github_error, text_style(mut v, t, 11.5, FACE_GEIST_REGULAR, t.muted))
-    } else if s.github_items.len() == 0u64 {
-        v.text("empty-github", "No open ${if s.github_kind == 0u32 { "pull requests" } else { "issues" }} found.", text_style(mut v, t, 11.5, FACE_GEIST_REGULAR, t.muted))
-    } else {
-        v.scroll("github-results", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
-            for i in 0..s.github_items.len() {
-                let item = s.github_items.items[i]
-                draw_github_item(mut v, i.to_u32(), item, s.github_kind == 0u32, t)
-            }
-        }
-    }
-}
-
-fn draw_terminals(s: State, mut v: ui.View<Msg>, t: ui.Theme) {
-    let count = 0u32
-    let selected_workspace = workspace_source_index(s)
-    for i in 0..s.terminal_tabs.len() {
-        if s.terminal_tabs.items[i].workspace_index == selected_workspace { count += 1u32 }
-    }
-    section_title(mut v, "Terminals", "${workspace_name(s, s.core.workspace)}  ·  ${count} saved tabs", t)
-    v.row("terminal-command-toolbar", ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, gap: 8.0 }) { mut v =>
-        v.text_field("terminal-command", "Run a shell command", s.terminal_command, ui.FieldSpec {}, |move change| Msg.UpdateTerminalCommand(move change))
-        v.button("run-terminal-command", "Run", Msg.RunTerminalCommand)
-    }
-    if s.terminal_error != "" {
-        v.text("terminal-error", s.terminal_error, text_style(mut v, t, 11.0, FACE_GEIST_REGULAR, t.muted))
-    }
-    if s.terminal_output != "" {
-        let output_style = v.style(
-            ui.Style.plain()
-                .with_bg(t.surface)
-                .with_border(1.0, t.border)
-                .with_radius(6.0)
-                .with_corners(.Rounded)
-                .with_pad_all(10.0),
-        )
-        v.scroll("terminal-output", ui.Box { h: .Fixed { pt: 180.0 }, style: output_style }) { mut v =>
-            v.text("output", s.terminal_output, text_style(mut v, t, 11.0, FACE_GEIST_MONO, t.text))
-        }
-    }
-    if count == 0u32 {
-        v.text("empty-terminals", "No saved terminal tabs in this workspace.", text_style(mut v, t, 11.5, FACE_GEIST_REGULAR, t.muted))
-    } else {
-        for i in 0..s.terminal_tabs.len() {
-            let tab = s.terminal_tabs.items[i]
-            if tab.workspace_index != selected_workspace { continue }
-            let detail = if tab.cwd == "" { "Saved tab configuration" } else { tab.cwd.clone() }
-            list_card(mut v, "saved-terminal-${i}", tab.label, detail, tab.kind, t)
-        }
-    }
-    v.text("terminal-session-note", "Commands run in a fresh PTY in the selected workspace. Persistent interactive sessions and full terminal emulation are still being ported.", text_style(mut v, t, 10.5, FACE_GEIST_REGULAR, t.muted))
-}
-
-fn draw_processes(s: State, mut v: ui.View<Msg>, t: ui.Theme) {
-    section_title(mut v, "Processes", "Read-only Linux process snapshot  ·  up to 100 entries", t)
-    let matching = 0u32
-    for i in 0..s.processes.len() {
-        if process_matches(s.processes.items[i], s.process_filter.value) { matching += 1u32 }
-    }
-    v.row("process-toolbar", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
-        v.text_field("process-filter", "Filter by name, PID, parent or RSS", s.process_filter, ui.FieldSpec {}, |move change| Msg.UpdateProcessFilter(move change))
-        v.button("refresh-processes", "Refresh", Msg.RefreshProcesses)
-        v.text("process-count", "${matching}/${s.processes.len()} processes", text_style(mut v, t, 10.5, FACE_GEIST_REGULAR, t.muted))
-    }
-    if s.process_error != "" {
-        v.text("process-error", s.process_error, text_style(mut v, t, 11.5, FACE_GEIST_REGULAR, t.muted))
-    } else if s.processes.len() == 0u64 {
-        v.text("empty-processes", "No readable process entries were found.", text_style(mut v, t, 11.5, FACE_GEIST_REGULAR, t.muted))
-    } else if matching == 0u32 {
-        v.text("no-matching-processes", "No processes match this filter.", text_style(mut v, t, 11.5, FACE_GEIST_REGULAR, t.muted))
-    } else {
-        v.scroll("process-list", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
-            for i in 0..s.processes.len() {
-                let process = s.processes.items[i]
-                if !process_matches(process, s.process_filter.value) { continue }
-                list_card(mut v, "process-${i}", process.name, "PID ${process.pid}  ·  Parent ${process.ppid}", "RSS ${process.rss}", t)
-            }
-        }
-    }
-}
-
-fn draw_browser_item(mut v: ui.View<Msg>, index: u32, tab: TerminalSummary, t: ui.Theme) {
-    let card = v.style(ui.Style.plain().with_bg(t.surface).with_border(1.0, t.border).with_radius(7.0).with_corners(.Rounded).with_pad_all(11.0).with_hover_bg(ui.Color.over_srgb(t.surface, t.text, 0.06)))
-    v.col_ix(index.to_u64(), ui.Box { h: .Hug, gap: 5.0, style: card }) { mut v =>
-        v.on_click(Msg.OpenBrowserTab(index))
-        v.text("title", tab.label, text_style(mut v, t, 12.0, FACE_GEIST_MEDIUM, t.text))
-        v.text("url", if tab.url == "" { "No saved URL" } else { tab.url }, text_style(mut v, t, 10.5, FACE_GEIST_REGULAR, t.muted))
-    }
-}
-
-fn draw_browser(s: State, mut v: ui.View<Msg>, t: ui.Theme) {
-    section_title(mut v, "Browser", "${workspace_name(s, s.core.workspace)}  ·  saved browser tabs", t)
-    let count = 0u32
-    let selected_workspace = workspace_source_index(s)
-    for i in 0..s.terminal_tabs.len() {
-        let tab = s.terminal_tabs.items[i]
-        if tab.workspace_index == selected_workspace && tab.kind == "Browser" { count += 1u32 }
-    }
-    if count == 0u32 {
-        v.text("empty-browser", "No saved browser tabs in this workspace.", text_style(mut v, t, 11.5, FACE_GEIST_REGULAR, t.muted))
-    } else {
-        for i in 0..s.terminal_tabs.len() {
-            let tab = s.terminal_tabs.items[i]
-            if tab.workspace_index != selected_workspace || tab.kind != "Browser" { continue }
-            draw_browser_item(mut v, i.to_u32(), tab, t)
-        }
-    }
-    v.text("browser-read-only", "Saved URLs open in the system browser; embedded browsing is not connected.", text_style(mut v, t, 10.5, FACE_GEIST_REGULAR, t.muted))
-}
-
-fn draw_usage(mut v: ui.View<Msg>, t: ui.Theme) {
-    section_title(mut v, "Usage and limits", "Account usage data is not connected yet.", t)
-    v.text("usage-unavailable", "Usage totals and reset times will appear here when account integration is available.", text_style(mut v, t, 11.5, FACE_GEIST_REGULAR, t.muted))
-}
-
-fn draw_privacy(mut v: ui.View<Msg>, t: ui.Theme) {
-    section_title(mut v, "Privacy and secrets", "Privacy controls and secret scanning are not connected yet.", t)
-    v.text("privacy-unavailable", "No secret values or scanning status are available in this rewrite.", text_style(mut v, t, 11.5, FACE_GEIST_REGULAR, t.muted))
-}
-
-fn draw_settings(s: State, mut v: ui.View<Msg>, t: ui.Theme) {
-    section_title(mut v, "Settings", "Appearance, behavior, shortcuts, and profiles", t)
-    v.text("appearance-heading", "Appearance", text_style(mut v, t, 13.0, FACE_GEIST_SEMIBOLD, t.text))
-    setting_row(mut v, "scheme-setting", "Color scheme", if s.core.dark != 0u32 { "Dark" } else { "Light" }, Msg.ToggleTheme, t)
-    setting_row(mut v, "theme-setting", "Theme", theme_name(s.theme), Msg.CycleTheme, t)
-    setting_row(mut v, "threads-setting", "Show thread panel", if s.core.threads_open != 0u32 { "On" } else { "Off" }, Msg.ToggleThreads, t)
-    v.text("general-heading", "General", text_style(mut v, t, 13.0, FACE_GEIST_SEMIBOLD, t.text))
-    setting_row(mut v, "login-setting", "Launch at login", if s.settings[0] { "On" } else { "Off" }, Msg.ToggleSetting(0u32), t)
-    setting_row(mut v, "sound-setting", "Play sounds", if s.settings[1] { "On" } else { "Off" }, Msg.ToggleSetting(1u32), t)
-    setting_row(mut v, "motion-setting", "Reduce motion", if s.settings[2] { "On" } else { "Off" }, Msg.ToggleSetting(2u32), t)
-    setting_row(mut v, "menubar-setting", "Show in menu bar", if s.settings[3] { "On" } else { "Off" }, Msg.ToggleSetting(3u32), t)
-    v.text("profiles-heading", "Profiles", text_style(mut v, t, 13.0, FACE_GEIST_SEMIBOLD, t.text))
-    list_card(mut v, "profile", s.profile_name, "TerminalVibe profile", "Active", t)
-}
-
-fn setting_row(mut v: ui.View<Msg>, key: str, label: str, value: str, msg: Msg, t: ui.Theme) {
-    let card = v.style(ui.Style.plain().with_bg(t.surface).with_border(1.0, t.border).with_radius(7.0).with_corners(.Rounded).with_pad(ui.Insets.xy(11.0, 8.0)))
-    v.row(key, ui.Box { h: .Fixed { pt: 38.0 }, align: .Center, justify: .SpaceBetween, style: card }) { mut v =>
-        v.text("label", label, text_style(mut v, t, 11.5, FACE_GEIST_REGULAR, t.text))
-        v.button("value", value, msg.clone())
-    }
-}
-
-fn theme_name(index: u32) -> str {
-    if index < THEME_COUNT { THEMES[index] } else { THEMES[1] }
-}
-
-fn theme_index_text(index: u32) -> str {
-    match index {
-        0u32 => "0"
-        1u32 => "1"
-        2u32 => "2"
-        3u32 => "3"
-        4u32 => "4"
-        5u32 => "5"
-        6u32 => "6"
-        7u32 => "7"
-        8u32 => "8"
-        _ => "1"
-    }
-}
-
-fn parse_appearance(saved: str) -> Option<Appearance> {
-    let fields = std.text.split_whitespace(saved)
-    if fields.len() != 2u64 { return .None }
-    let dark = match fields[0] {
-        "dark" => 1u32
-        "light" => 0u32
-        _ => return .None
-    }
-    let theme = match fields[1] {
-        "0" => 0u32
-        "1" => 1u32
-        "2" => 2u32
-        "3" => 3u32
-        "4" => 4u32
-        "5" => 5u32
-        "6" => 6u32
-        "7" => 7u32
-        "8" => 8u32
-        _ => return .None
-    }
-    .Some(Appearance { dark, theme })
-}
-
-fn appearance_record(state: State) -> str {
-    let scheme = if state.core.dark != 0u32 { "dark" } else { "light" }
-    "${scheme} ${theme_index_text(state.theme)}\n"
-}
-
-fn appearance_path() -> Option<str> needs { std.sys.Env } {
-    match std.sys.home_dir() {
-        .Some(home) => .Some("${home}/.terminalvibe/blood-appearance")
-        .None => .None
-    }
-}
-
-fn load_appearance() -> State needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let Some(path) = appearance_path() else {
-        std.sys.Stdio.eprintln("[settings] home directory is unavailable; using default appearance")
-        return State {}
-    }
-    let exists = std.sys.Fs.exists(path) catch {
-        _ => {
-            std.sys.Stdio.eprintln("[settings] could not inspect saved appearance; using defaults")
-            return State {}
-        }
-    }
-    if !exists { return State {} }
-    let saved = std.sys.Fs.read_text(path) catch {
-        _ => {
-            std.sys.Stdio.eprintln("[settings] could not read saved appearance; using defaults")
-            return State {}
-        }
-    }
-    match parse_appearance(saved) {
-        .Some(appearance) => {
-            let state = State {}
-            state.core.dark = appearance.dark
-            state.theme = appearance.theme
-            state
-        }
-        .None => {
-            std.sys.Stdio.eprintln("[settings] saved appearance is invalid; using defaults")
-            State {}
-        }
-    }
-}
-
-fn save_appearance(state: State) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let Some(path) = appearance_path() else {
-        std.sys.Stdio.eprintln("[settings] home directory is unavailable; appearance was not saved")
-        return
-    }
-    let Some(home) = std.sys.home_dir() else { return }
-    let dir = "${home}/.terminalvibe"
-    let _ = std.sys.Fs.make_dir_all(dir) catch {
-        _ => {
-            std.sys.Stdio.eprintln("[settings] could not create appearance settings directory")
-            return
-        }
-    }
-    let bytes = std.bytes.Bytes.new()
-    bytes.push_str(appearance_record(state))
-    let _ = std.sys.Fs.write(path, bytes.into_vec()) catch {
-        _ => std.sys.Stdio.eprintln("[settings] could not save appearance")
-    }
-}
-
-fn workspace_fallback() -> WorkspaceData {
-    let items = std.Vec.new()
-    items.push(WorkspaceSummary { id: "", label: "Main", folder_id: "", cwd: "", tab_count: 0u32, pinned: false, source_index: 0u32 })
-    WorkspaceData { items, folders: std.Vec.new(), terminal_tabs: std.Vec.new(), active_id: "" }
-}
-
-fn safe_profile_id(id: str) -> bool {
-    if id.len() == 0u64 || id.len() > 128u64 { return false }
-    for i in 0..id.len() {
-        let byte = std.text.byte(id, i)
-        if !std.text.is_ascii_alnum(byte) && byte != 95u8 && byte != 45u8 {
-            return false
-        }
-    }
-    true
-}
-
-fn workspace_state_path() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let Some(home) = std.sys.home_dir() else {
-        std.sys.Stdio.eprintln("[workspaces] home directory is unavailable")
-        return .None
-    }
-    let root = "${home}/.terminalvibe"
-    let profiles = std.path.join(root, "profiles.json")
-    let profiles_exist = std.sys.Fs.exists(profiles) catch {
-        _ => {
-            std.sys.Stdio.eprintln("[workspaces] could not inspect profile settings")
-            false
-        }
-    }
-    if profiles_exist {
-        let stat = std.sys.Fs.stat(profiles) catch {
-            _ => {
-                std.sys.Stdio.eprintln("[workspaces] could not inspect profile settings")
-                return .Some(std.path.join(root, "state.json"))
-            }
-        }
-        if stat.kind == .File && stat.len <= 65536u64 {
-            let saved = std.sys.Fs.read_text(profiles) catch {
-                _ => {
-                    std.sys.Stdio.eprintln("[workspaces] could not read profile settings")
-                    return .Some(std.path.join(root, "state.json"))
-                }
-            }
-            let bytes = std.bytes.of_str(saved)
-            let cursor = std.json.Cursor.new(bytes.view_of())
-            let active = cursor.opt_str("active") catch {
-                _ => {
-                    std.sys.Stdio.eprintln("[workspaces] invalid profile settings")
-                    return .Some(std.path.join(root, "state.json"))
-                }
-            }
-            if active is .Some(id) {
-                if safe_profile_id(id) {
-                    let profile = std.path.join(std.path.join(root, "profiles"), "${id}.json")
-                    let exists = std.sys.Fs.exists(profile) catch {
-                        _ => {
-                            std.sys.Stdio.eprintln("[workspaces] could not inspect active profile")
-                            false
-                        }
-                    }
-                    if exists { return .Some(profile) }
-                } else {
-                    std.sys.Stdio.eprintln("[workspaces] active profile id is invalid")
-                }
-            }
-        } else {
-            std.sys.Stdio.eprintln("[workspaces] profile settings are not a regular bounded file")
-        }
-    }
-    let state = std.path.join(root, "state.json")
-    let exists = std.sys.Fs.exists(state) catch {
-        _ => {
-            std.sys.Stdio.eprintln("[workspaces] could not inspect saved workspace state")
-            false
-        }
-    }
-    if exists { .Some(state) } else { .None }
-}
-
-fn active_profile_name() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let Some(home) = std.sys.home_dir() else { return "Local profile" }
-    let path = std.path.join("${home}/.terminalvibe", "profiles.json")
-    let exists = std.sys.Fs.exists(path) catch {
-        _ => {
-            std.sys.Stdio.eprintln("[profiles] could not inspect profile settings")
-            return "Local profile"
-        }
-    }
-    if !exists { return "Local profile" }
-    let stat = std.sys.Fs.stat(path) catch {
-        _ => {
-            std.sys.Stdio.eprintln("[profiles] could not inspect profile settings")
-            return "Local profile"
-        }
-    }
-    if stat.kind != .File || stat.len > 65536u64 {
-        std.sys.Stdio.eprintln("[profiles] profile settings are not a regular bounded file")
-        return "Local profile"
-    }
-    let saved = std.sys.Fs.read_text(path) catch {
-        _ => {
-            std.sys.Stdio.eprintln("[profiles] could not read profile settings")
-            return "Local profile"
-        }
-    }
-    let bytes = std.bytes.of_str(saved)
-    let cursor = std.json.Cursor.new(bytes.view_of())
-    let active = cursor.opt_str("active") catch {
-        _ => {
-            std.sys.Stdio.eprintln("[profiles] invalid active profile settings")
-            return "Local profile"
-        }
-    }
-    let Some(id) = active else { return "Local profile" }
-    if !safe_profile_id(id) {
-        std.sys.Stdio.eprintln("[profiles] active profile id is invalid")
-        return "Local profile"
-    }
-    let Some(profiles) = cursor.get_field("profiles") catch {
-        _ => {
-            std.sys.Stdio.eprintln("[profiles] invalid profile list")
-            return id.clone()
-        }
-    } else {
-        return id.clone()
-    }
-    loop {
-        let next = profiles.next_elem() catch {
-            _ => {
-                std.sys.Stdio.eprintln("[profiles] invalid profile list")
-                return id.clone()
-            }
-        }
-        let Some(profile) = next else { break }
-        let profile_id = profile.opt_str("id") catch {
-            _ => {
-                std.sys.Stdio.eprintln("[profiles] invalid profile entry")
-                continue
-            }
-        }
-        let matches = match profile_id {
-            .Some(candidate) => candidate == id
-            .None => false
-        }
-        if !matches { continue }
-        let name = profile.str_or("name", id) catch {
-            _ => {
-                std.sys.Stdio.eprintln("[profiles] invalid profile name")
-                return id.clone()
-            }
-        }
-        return if name == "" { id.clone() } else { name }
-    }
-    id.clone()
-}
-
-fn append_workspace_tabs(layout: std.json.Cursor, workspace_index: u32, move tabs: std.Vec<TerminalSummary>) -> std.Vec<TerminalSummary> needs { std.sys.Stdio } {
-    let value_kind = layout.kind() catch {
-        error => {
-            std.sys.Stdio.eprintln("[workspaces] invalid saved workspace layout: ${error}")
-            return tabs
-        }
-    }
-    if value_kind == .Null { return tabs }
-    let kind = layout.str_or("type", "group") catch {
-        _ => {
-            std.sys.Stdio.eprintln("[workspaces] invalid saved workspace layout")
-            return tabs
-        }
-    }
-    if kind == "split" {
-        let Some(children) = layout.get_field("children") catch {
-            _ => {
-                std.sys.Stdio.eprintln("[workspaces] invalid saved workspace split")
-                return tabs
-            }
-        } else { return tabs }
-        loop {
-            let next = children.next_elem() catch {
-                _ => {
-                    std.sys.Stdio.eprintln("[workspaces] invalid saved workspace children")
-                    return tabs
-                }
-            }
-            let Some(child) = next else { break }
-            tabs = append_workspace_tabs(child, workspace_index, move tabs)
-        }
-        return tabs
-    }
-    let Some(terminals) = layout.get_field("terminals") catch {
-        _ => {
-            std.sys.Stdio.eprintln("[workspaces] invalid saved workspace tabs")
-            return tabs
-        }
-    } else { return tabs }
-    loop {
-        let next = terminals.next_elem() catch {
-            _ => {
-                std.sys.Stdio.eprintln("[workspaces] invalid saved workspace tabs")
-                return tabs
-            }
-        }
-        let Some(terminal) = next else { break }
-        let id = terminal.opt_str("id") catch {
-            _ => {
-                std.sys.Stdio.eprintln("[workspaces] invalid saved terminal id")
-                continue
-            }
-        }
-        let Some(id) = id else { continue }
-        let cwd = terminal.opt_str("cwd") catch {
-            _ => {
-                std.sys.Stdio.eprintln("[workspaces] invalid saved terminal directory")
-                continue
-            }
-        }
-        let cwd = match cwd { .Some(value) => value, .None => "" }
-        let label = terminal.str_or("label", "Terminal") catch {
-            _ => {
-                std.sys.Stdio.eprintln("[workspaces] invalid saved terminal label")
-                continue
-            }
-        }
-        let label = if label == "" {
-            if cwd == "" { "Terminal" } else { cwd.clone() }
-        } else {
-            label.clone()
-        }
-        let tab_type = terminal.opt_str("type") catch {
-            _ => {
-                std.sys.Stdio.eprintln("[workspaces] invalid saved terminal type")
-                continue
-            }
-        }
-        let chat = terminal.opt_bool("chat") catch {
-            _ => {
-                std.sys.Stdio.eprintln("[workspaces] invalid saved chat tab state")
-                continue
-            }
-        }
-        let url = terminal.opt_str("url") catch {
-            _ => {
-                std.sys.Stdio.eprintln("[workspaces] invalid saved browser URL")
-                continue
-            }
-        }
-        let kind = match tab_type {
-            .Some("browser") => "Browser"
-            .Some(_) => "Terminal"
-            .None => if chat == .Some(true) { "Chat" } else { "Terminal" }
-        }
-        tabs.push(TerminalSummary {
-            id,
-            workspace_index,
-            label,
-            cwd,
-            url: match url { .Some(value) => value, .None => "" },
-            kind,
-        })
-    }
-    tabs
-}
-
-fn parse_workspace_data(saved: str) -> WorkspaceData needs { std.sys.Stdio } {
-    let bytes = std.bytes.of_str(saved)
-    let cursor = std.json.Cursor.new(bytes.view_of())
-    let active_id = cursor.opt_str("activeWsId") catch {
-        _ => {
-            std.sys.Stdio.eprintln("[workspaces] invalid saved workspace state")
-            return workspace_fallback()
-        }
-    }
-    let Some(workspaces) = cursor.get_field("workspaces") catch {
-        _ => {
-            std.sys.Stdio.eprintln("[workspaces] invalid saved workspace list")
-            return workspace_fallback()
-        }
-    } else {
-        return workspace_fallback()
-    }
-    let items = std.Vec.new()
-    let terminal_tabs: std.Vec<TerminalSummary> = std.Vec.new()
-    loop {
-        let next = workspaces.next_elem() catch {
-            _ => {
-                std.sys.Stdio.eprintln("[workspaces] invalid saved workspace list")
-                return workspace_fallback()
-            }
-        }
-        let Some(item) = next else { break }
-        let id = item.opt_str("id") catch {
-            _ => {
-                std.sys.Stdio.eprintln("[workspaces] invalid saved workspace entry")
-                continue
-            }
-        }
-        let Some(id) = id else { continue }
+fn state_path(dir: str) -> str needs { std.sys.Fs } {
+    let t = std.sys.Fs.read_text("${dir}/profiles.json") catch { _ => "" }
+    let id = Json.parse(t).text("active")
+    if id == "" { "${dir}/state.json" } else { "${dir}/profiles/${id}.json" }
+}
+pub fn open_app(home: str) -> App needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let text = std.sys.Fs.read_text(state_path(home)) catch { _ => "{}" }
+    let v = Json.parse(text)
+    let set = v.obj()
+    let store_ = Json.parse(std.sys.Fs.read_text("${home}/ui-storage.json") catch { _ => "" }).obj()
+    let a = App {
+        zooms: [], motion: Motion.new(keeps_still()),
+        model: Model.read(v), set: set.clone(), state: set.clone(), theme: theme_of(home, set), themes: theme_list(), w: 1200, h: 684, scale: 1.0,
+        ty: Type { size: 14.0, w: 8, h: 19, base: 15, px: 1 }, mx: -1, my: -1, hover: .None, hits: [], panes: [], sashes: [], slid: [], screens: [], running: [], alerts: [],
+        side: !set.has("sidebarExpanded") || set.yes("sidebarExpanded"), side_w: std.num.max(160.0f32, std.num.min(480.0f32, set.num("sidebarWidth", 200.0).to_f32())), side_top: 0, side_tall: 0,
+        focused: true, maximized: false, blink_on: true, all: true, save_at: 0, home: home.clone(), now: 0, blink_at: 530, recent: [], ends: [], quit: false, drag: .None,
+        shift: false, ctrl: false, alt: false, to_clip: .None, from_clip: false, to_mark: .None, from_mark: false, typed_at: 0, wheel: 0.0, fds: [], fresh_type: true, veil: Veil.new(), askers: [], beneath: .None, keyboard: false, menu: .None, dialog: .None, find: .None, tip: .None, tip_at: 0, tip_warm: 0, toasts: [], toast_next: 0, toasts_open: false, logos: Logos.new(), shells: local_shells(), keyed: false, peek: false, front: [], unnoted: [], press_x: 0, press_y: 0, ghost: .None, stops: [], drop_at: .None, drop_half: .None, lane_at: .None, side_spot: .None, type_in: [], chores: [], logs: [],
+        picker: Picker.new(), shelf: Shelf.new(store_), hints: Hints.new(), closed: set.get("closedThreads").items(), faces: Fonts.none(), sheet: .None, pal: Palette.new(), profiles: Json.parse(std.sys.Fs.read_text("${home}/profiles.json") catch { _ => "" }), who_sel: 0, who_cols: 1, who_top: 0, who_tall: 0, store: store_.clone(), clips: [], picked: [], numbers: 0, gone: [], watched: [], again: [], sets: Sets.new(), clicks: 1, ssh_names: ssh_known(), errands: [], tasks: Tasks.new(), usage: Usage.new(), ending: "", turning: .None, poke: .None, tried: ("", ""),
+    }
+    if a.model.ws.len() == 0 { a.add_ws("", "Main") }
+    a
+}
+/// The shells of the terminals in sight: started, told their size, read and written. True when something changed.
+fn serve(mut a: App, mut shells: Vec<Shell>, hooks_: str, wayland: str) needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    for id in a.ends { for i in 0..shells.len() { if shells[i].id == id {
+        let s = shells.swap_remove(i) catch { _ => break }
+        s.end()
+        break
+    } } }
+    a.ends.clear()
+    for n in 0..a.panes.len() {
+        let id = a.panes[n].tab.clone()
         if id == "" { continue }
-        let label = item.str_or("label", "Workspace") catch {
-            _ => {
-                std.sys.Stdio.eprintln("[workspaces] invalid saved workspace label")
-                continue
-            }
+        let w = a.model.of_tab(id) ?? continue
+        let t = a.model.ws[w].tab(id) ?? continue
+        if !t.plain() && !a.cli.contains(id) { continue }
+        let (cols, rows) = a.grid(id, a.panes[n].area)
+        let at = a.screen(id) ?? {
+            let blink = !a.set.has("cursorBlink") || a.set.yes("cursorBlink")
+            let first: Vec<u8> = []
+            for p in a.again { if p.0 == id { first.push_str(p.1) } }
+            a.again.retain({ p => p.0 != id })
+            a.screens.push(Screen.new(id, cols, rows, a.theme, std.num.max(0.0f64, std.num.min(a.set.num("scrollback", 10000.0), 100000.0f64)).to_u64(), a.set.str("cursorStyle") ?? "block", blink))
+            if first.len() > 0 { a.screens[a.screens.len() - 1].vt.feed(first) }
+            if start(id, t.raw.str("cwd") ?? "", t.raw.str("shell") ?? a.set.str("defaultShell") ?? "", hooks_, wayland, cols, rows) is .Some(s) { shells.push(move s) }
+            a.screens.len() - 1
         }
-        let folder_id = item.opt_str("folderId") catch {
-            _ => {
-                std.sys.Stdio.eprintln("[workspaces] invalid saved workspace folder")
-                continue
-            }
+        if a.motion.slip is .None && (a.screens[at].cols() != cols.to_u64() || a.screens[at].rows() != rows.to_u64()) {
+            a.screens[at].resize(rows.to_u64(), cols.to_u64())
+            a.all = true
         }
-        let cwd = item.opt_str("cwd") catch {
-            _ => {
-                std.sys.Stdio.eprintln("[workspaces] invalid saved workspace directory")
-                continue
-            }
-        }
-        let layout = item.get_field("layout") catch {
-            _ => {
-                std.sys.Stdio.eprintln("[workspaces] invalid saved workspace layout")
-                continue
-            }
-        }
-        let pinned = item.opt_bool("pinned") catch {
-            _ => {
-                std.sys.Stdio.eprintln("[workspaces] invalid saved workspace pin state")
-                continue
-            }
-        }
-        let source_index = items.len().to_u32()
-        let workspace_tabs = match layout {
-            .Some(value) => append_workspace_tabs(value, source_index, move terminal_tabs)
-            .None => terminal_tabs
-        }
-        terminal_tabs = workspace_tabs
-        items.push(WorkspaceSummary {
-            id,
-            label,
-            folder_id: match folder_id { .Some(value) => value, .None => "" },
-            cwd: match cwd { .Some(value) => value, .None => "" },
-            pinned: match pinned { .Some(value) => value, .None => false },
-            tab_count: 0u32,
-            source_index,
-        })
+        if a.motion.slip is .None { for i in 0..shells.len() { if shells[i].id == id { shells[i].size(cols, rows) } } }
     }
-    if items.len() == 0u64 { return workspace_fallback() }
-    for i in 0..items.len() {
-        let count = 0u32
-        for j in 0..terminal_tabs.len() {
-            if terminal_tabs.items[j].workspace_index == items.items[i].source_index { count += 1u32 }
+    let gone: Vec<str> = []
+    let buf = std.bytes.Bytes.new()
+    a.fds.clear()
+    for i in 0..shells.len() {
+        let id = shells[i].id.clone()
+        let n = a.screen(id) ?? continue
+        buf.clear()
+        let lives = shells[i].read(mut buf)
+        if buf.len() > 0 {
+            a.screens[n].hears(buf.view_of())
+            a.screens[n].at = a.now
+            a.motion.soft = false
+            a.log(id, buf.view_of())
+            let pid = shells[i].pid
+            a.hear(n, pid)
+            a.all = true
         }
-        items.items[i].tab_count = count
-    }
-    let folders: std.Vec<FolderSummary> = std.Vec.new()
-    let folder_list = cursor.get_field("folders") catch {
-        _ => {
-            std.sys.Stdio.eprintln("[workspaces] invalid saved folders")
-            return workspace_fallback()
+        for x in a.type_in { if x.0 == id { a.screens[n].out.push_str(x.1) } }
+        a.type_in.retain({ x => x.0 != id })
+        if a.screens[n].out.len() > 0 {
+            shells[i].write(a.screens[n].out)
+            a.screens[n].out.clear()
         }
+        if lives { a.fds.push(shells[i].fd) } else { gone.push(id) }
     }
-    match move folder_list {
-        .Some(folder_entries) => {
-            loop {
-                let next = folder_entries.next_elem() catch {
-                    _ => {
-                        std.sys.Stdio.eprintln("[workspaces] invalid saved folders")
-                        break
-                    }
+    for id in gone { if a.cli.contains(id) { a.cli.retain({ t => t != id }); a.screens.retain({ s => s.id != id }) } else { a.drop_tab(id) } }
+}
+fn App.hear(mut a: App, n: u64, pid: u32) needs { std.sys.Fs } {
+    let l: Vec<vt.Event> = []
+    a.screens[n].vt.drain_events(mut l)
+    let id = a.screens[n].id.clone()
+    for e in l {
+        match e {
+            .Bell => if a.active() != id || !a.focused { if !a.alerts.contains(id) { a.alerts.push(id.clone()) } },
+            .Title(t) => a.screens[n].title = t.clone(),
+            .Cwd(_) => a.screens[n].cwd = folder_of(pid),
+            .PromptMark(.CommandEnd { exit_code }) => a.screens[n].code = exit_code ?? 0,
+            .PromptMark(.PromptStart) => {
+                if a.screens[n].began != 0 {
+                    a.screens[n].ran_for = a.now - a.screens[n].began
+                    a.screens[n].ran_code = a.screens[n].code
+                    a.screens[n].began = 0
+                    a.screens[n].code = 0
                 }
-                let Some(folder) = next else { break }
-                let id = folder.opt_str("id") catch {
-                    _ => {
-                        std.sys.Stdio.eprintln("[workspaces] invalid saved folder entry")
-                        continue
-                    }
-                }
-                let Some(id) = id else { continue }
-                let label = folder.str_or("label", "Folder") catch {
-                    _ => {
-                        std.sys.Stdio.eprintln("[workspaces] invalid saved folder label")
-                        continue
-                    }
-                }
-                let collapsed = folder.opt_bool("collapsed") catch {
-                    _ => {
-                        std.sys.Stdio.eprintln("[workspaces] invalid saved folder state")
-                        continue
-                    }
-                }
-                let pinned = folder.opt_bool("pinned") catch {
-                    _ => {
-                        std.sys.Stdio.eprintln("[workspaces] invalid saved folder pin state")
-                        continue
-                    }
-                }
-                folders.push(FolderSummary {
-                    id,
-                    label,
-                    collapsed: match collapsed { .Some(value) => value, .None => false },
-                    pinned: match pinned { .Some(value) => value, .None => false },
-                })
+                a.screens[n].cwd = folder_of(pid)
+                a.screens[n].title = a.screens[n].cwd.clone()
             }
+            .Reply(b) => a.send(id, b.view_of()),
+            _ => {}
         }
-        .None => {}
     }
-    let Some(side_order) = cursor.get_field("sideOrder") catch {
-        _ => {
-            std.sys.Stdio.eprintln("[workspaces] invalid saved workspace ordering")
-            return workspace_fallback()
-        }
-    } else {
-        let active = match active_id { .Some(id) => id, .None => "" }
-        for i in 0..items.len() {
-            if items.items[i].id == active {
-                return WorkspaceData { items, folders, terminal_tabs, active_id: active }
-            }
-        }
-        return WorkspaceData { active_id: items.items[0u64].id.clone(), items, folders, terminal_tabs }
+    if a.screens[n].title != "" {
+        let t = a.screens[n].title.clone()
+        let c = a.screens[n].cwd.clone()
+        a.screens[n].title = ""
+        a.name_tab(id, t, c)
     }
-    let ordered: std.Vec<WorkspaceSummary> = std.Vec.new()
+}
+fn look_around(mut a: App, shells: Vec<Shell>) needs { std.sys.Fs } {
+    let l: Vec<Runs> = []
+    for s in shells {
+        let p = in_front(s.pid)
+        if p != "" { l.push(Runs { tab: s.id.clone(), name: p }) }
+    }
+    let same = l.len() == a.running.len()
+    if same { for i in 0..l.len() { if l[i].tab != a.running[i].tab || l[i].name != a.running[i].name { same = false } } }
+    if !same {
+        a.running = move l
+        a.all = true
+    }
+}
+pub fn save(mut a: App) needs { std.sys.Fs, std.sys.Stdio } {
+    a.save_at = 0
+    std.sys.Fs.make_dir_all(a.home) catch { _ => return }
+    let v: Vec<u8> = []
+    v.push_str(a.written())
+    std.sys.Fs.write_atomic(state_path(a.home), v) catch { _ => std.sys.Stdio.eprintln("the state could not be saved") }
+}
+/// How long nothing has to be looked at, in milliseconds.
+fn App.idle_for(a: App, cv: Canvas, looked: u64) -> i32 {
+    let by = looked + 500
+    let chat = a.chats_due()
+    if chat < by { by = chat }
+    let times: Vec<u64> = [a.sets.prov.due, a.save_at, a.numbers, a.tip_at]
+    if a.blinks(typing_in(cv)) || !a.blink_on { times.push(a.blink_at) }
+    if a.turning is .Some(t) { if !t.shown { times.push(t.since + SOON) } }
+    if a.sheet is .Tasks { times.push(a.tasks.next) }
+    if cv.copied is .Some(c) { times.push(c.until) }
+    if !a.toasts_open { for t in a.toasts { times.push(a.now + t.left) } }
+    for t in times { if t != 0 && t < by { by = t } }
+    // The sidebar of threads: what turns in it, and who comes back.
+    if a.shelf_px() > 0 && a.shelf.busy && a.now + 66 < by { by = a.now + 66 }
+    if a.errands.len() > 0 && a.now + 100 < by { by = a.now + 100 }
+    if by > a.now { (by - a.now).to_i32() } else { 0 }
+}
+/// How many seconds the clock here is ahead of the one in Greenwich.
+fn ahead(ms: i64) -> i64 needs { FrameSys } {
+    let h = here(ms.to_f64())
+    let d = (h[3] * 3600 + h[4] * 60 + h[5]).to_i64() - ms / 1000 % 86400
+    if d > 50400 { d - 86400 } else if d < -43200 { d + 86400 } else { d }
+}
+fn typing_in(cv: Canvas) -> bool { if cv.spot is .Some(s) { !s.off } else { false } }
+fn run() needs { pty.PtySys, FrameSys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let wayland = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
+    // Another folder for what is kept, to try the app beside one that is used.
+    let a = open_app(std.sys.Env.var_non_empty("TERMINALVIBE_DIR") ?? "${std.sys.Env.var("HOME") ?? "/"}/.terminalvibe")
+    if FrameSys.make(1200, 684, 600, 400, mut a.w, mut a.h, mut a.scale) == 0 {
+        std.sys.Stdio.eprintln("there is no X server to show the window on (on Wayland it needs XWayland)")
+        return
+    }
+    show_icon()
+    let hooks_ = hooks()
+    let shells: Vec<Shell> = []
+    let cv = Canvas.new(a.w, a.h)
+    let said: Vec<u8> = Vec.filled(256, 0)
+    let looked: u64 = 0
+    let painted: u64 = 0
+    // Memory was given back since the last picture.
+    let rested = true
+    a.now = std.sys.Clock.now() / 1_000_000
+    a.typed_at = a.now
+    let last = a.now
+    a.layout()
+    a.wall = (std.sys.Clock.wall().ns / 1_000_000)
+    a.zone = ahead(a.wall)
+    let room: Vec<u8> = []
+    let before = Before { at: 0, cpu: [], idle: 0, all: 0 }
     loop {
-        let entry = side_order.next_elem() catch {
-            _ => {
-                std.sys.Stdio.eprintln("[workspaces] invalid saved workspace ordering")
-                break
+        a.now = std.sys.Clock.now() / 1_000_000
+        // The first change shows at once; more of them, as fast as a screen can.
+        let ms = if a.all || a.moving() { if a.now >= painted + 7 { 0 } else { (painted + 7 - a.now).to_i32() } } else { a.idle_for(cv, looked) }
+        if !rested && !a.all && a.now + ms.to_u64() > painted + 1000 { ms = if painted + 1000 > a.now { (painted + 1000 - a.now).to_i32() } else { 0 } }
+        FrameSys.wait(a.fds, ms)
+        a.now = std.sys.Clock.now() / 1_000_000
+        a.wall = (std.sys.Clock.wall().ns / 1_000_000)
+        // (The letters are lent to what is done: a click finds the one it is on.)
+        a.faces = std.mem.replace(mut cv.fonts, Fonts.none())
+        while next_of(mut said) is .Some(e) { a.take(e) }
+        cv.fonts = std.mem.replace(mut a.faces, Fonts.none())
+        if a.now >= a.blink_at { if a.blinks(typing_in(cv)) || !a.blink_on { a.blink() } }
+        a.motion_tick()
+        a.try_tint()
+        a.turn_tick()
+        if a.sheet is .Tasks && a.now >= a.tasks.next || a.ending != "" {
+            let heads: Vec<Root> = []
+            for s in shells { heads.push(Root { id: s.id.clone(), pid: s.pid.to_u64(), app: false }) }
+            if a.ending != "" {
+                a.tasks.note = end_task(a.ending, heads)
+                a.ending = ""
+                a.tasks.next = a.now + 400
+            } else { a.tasks_told(look_at_tasks(heads, mut before, a.now, std.os.cpu_count())) }
+            a.all = true
+        }
+        a.toasts_pass(a.now - last)
+        if a.numbers != 0 && a.now >= a.numbers {
+            a.numbers = 0
+            a.all = true
+        }
+        if cv.copied is .Some(c) { if c.until <= a.now { a.all = true } }
+        a.tips()
+        last = a.now
+        if a.quit { break }
+        a.do_chores()
+        serve(mut a, mut shells, hooks_, wayland)
+        a.chats_tick(mut room)
+        a.shelf_tick()
+        if a.now >= looked + 500 {
+            looked = a.now
+            a.zone = ahead(a.wall)
+            look_around(mut a, shells)
+            a.alerts_tick()
+            if a.now >= a.ticked + 1000 {
+                a.ticked = a.now
+                a.finishes(shells)
+                a.ask_look()
+            }
+            let big = FrameSys.maximized() == 1
+            if big != a.maximized {
+                a.maximized = big
+                a.all = true
             }
         }
-        let Some(entry) = entry else { break }
-        let kind = entry.str_or("t", "") catch {
-            _ => {
-                std.sys.Stdio.eprintln("[workspaces] invalid workspace order entry")
-                continue
-            }
+        a.errands_look()
+        a.makers_tick()
+        if a.save_at != 0 && a.now >= a.save_at { save(mut a) }
+        if a.fresh_type {
+            a.fresh_type = false
+            cv.fonts.set_terminal_font(a.val("fontFamily").words(), a.set.get("customFonts"))
+            a.ty = a.type_of(mut cv, a.set.num("fontSize", 14.0).to_f32())
+            for i in 0..a.zooms.len() { a.zooms[i].ty = a.type_of(mut cv, a.zooms[i].px.to_f32()) }
+            a.layout()
+            a.all = true
         }
-        let id = entry.opt_str("id") catch {
-            _ => {
-                std.sys.Stdio.eprintln("[workspaces] invalid workspace order entry")
-                continue
-            }
+        if a.to_clip.clone() is .Some(t) {
+            let t = a.veil.clean(t, false)
+            FrameSys.copy(std.bytes.of_str(t), 0)
+            a.copied(t)
         }
-        let Some(id) = id else { continue }
-        let folder_pinned = false
-        if kind == "folder" {
-            for i in 0..folders.len() {
-                if folders.items[i].id == id { folder_pinned = folders.items[i].pinned }
-            }
+        if a.to_mark.clone() is .Some(t) { FrameSys.copy(std.bytes.of_str(a.veil.clean(t, false)), 1) }
+        a.to_clip = .None
+        a.to_mark = .None
+        if a.from_clip || a.from_mark {
+            let t = clipboard(a.from_mark)
+            if t != "" { a.paste(a.veil.unveil(t)) }
+            a.from_clip = false
+            a.from_mark = false
         }
-        for i in 0..items.len() {
-            let workspace = items.items[i]
-            let matches = if kind == "folder" {
-                workspace.folder_id == id
-            } else {
-                kind == "ws" && workspace.id == id && workspace.folder_id == ""
+        if FrameSys.hidden() == 1 { continue }
+        if a.all && a.now >= painted + 7 {
+            a.all = false
+            let fade = a.before_paint(cv, cv.w != a.w || cv.h != a.h || painted == 0)
+            cv.begin(a.w, a.h, a.now)
+            a.veil_look()
+            if a.sheet is .Usage { a.use_times() }
+            cv.fonts.veil = a.veil.on
+            a.paint(mut cv)
+            if cv.pics.bring(a.home) {
+                cv.begin(a.w, a.h, a.now)
+                a.paint(mut cv)
             }
-            if !matches { continue }
-            let found = false
-            for j in 0..ordered.len() {
-                if ordered.items[j].id == workspace.id { found = true }
+            a.after_paint(cv, move fade)
+            a.show(cv)
+            painted = std.sys.Clock.now() / 1_000_000
+            rested = false
+            a.hovers()
+            if cv.fonts.find_missing() { a.all = true }
+            if a.sets.again {
+                a.sets.again = false
+                a.all = true
             }
-            if !found {
-                ordered.push(WorkspaceSummary {
-                    id: workspace.id.clone(),
-                    label: workspace.label.clone(),
-                    folder_id: workspace.folder_id.clone(),
-                    cwd: workspace.cwd.clone(),
-                    tab_count: workspace.tab_count,
-                    pinned: workspace.pinned || folder_pinned,
-                    source_index: workspace.source_index,
-                })
-            }
+        } else if FrameSys.stale() == 1 || a.motion.fade is .Some(_) && a.now >= painted + 7 {
+            a.show(cv)
+            painted = a.now
+            rested = false
+        }
+        FrameSys.cursor(a.pointed(cv))
+        if !rested && a.now >= painted + 1000 {
+            rested = true
+            FrameSys.rest()
         }
     }
-    for i in 0..items.len() {
-        let workspace = items.items[i]
-        let found = false
-        for j in 0..ordered.len() {
-            if ordered.items[j].id == workspace.id { found = true }
-        }
-        if !found {
-            ordered.push(WorkspaceSummary {
-                id: workspace.id.clone(),
-                label: workspace.label.clone(),
-                folder_id: workspace.folder_id.clone(),
-                cwd: workspace.cwd.clone(),
-                tab_count: workspace.tab_count,
-                pinned: workspace.pinned,
-                source_index: workspace.source_index,
-            })
-        }
-    }
-    ordered.sort_by(|a, b| {
-        if a.pinned && !b.pinned { .Less }
-        else if !a.pinned && b.pinned { .Greater }
-        else { .Equal }
-    })
-    let items = ordered
-    let active = match active_id { .Some(id) => id, .None => "" }
-    for i in 0..items.len() {
-        if items.items[i].id == active {
-            return WorkspaceData { items, folders, terminal_tabs, active_id: active }
-        }
-    }
-    WorkspaceData { active_id: items.items[0u64].id.clone(), items, folders, terminal_tabs }
+    save(mut a)
+    for s in move shells { s.end() }
+    if hooks_ != "" { std.sys.Fs.remove_tree(hooks_) catch { _ => {} } }
 }
-
-fn load_workspace_data() -> WorkspaceData needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let Some(path) = workspace_state_path() else { return workspace_fallback() }
-    let stat = std.sys.Fs.stat(path) catch {
-        _ => {
-            std.sys.Stdio.eprintln("[workspaces] could not inspect saved workspace state")
-            return workspace_fallback()
-        }
-    }
-    if stat.kind != .File || stat.len > 8388608u64 {
-        std.sys.Stdio.eprintln("[workspaces] saved workspace state is not a regular bounded file")
-        return workspace_fallback()
-    }
-    let saved = std.sys.Fs.read_text(path) catch {
-        _ => {
-            std.sys.Stdio.eprintln("[workspaces] could not read saved workspace state")
-            return workspace_fallback()
-        }
-    }
-    parse_workspace_data(saved)
-}
-
-fn thread_root() -> Option<str> needs { std.sys.Env } {
-    match std.sys.home_dir() {
-        .Some(home) => .Some("${home}/.terminalvibe/threads")
-        .None => .None
-    }
-}
-
-fn parse_thread_summary(move id: str, saved: str) -> Option<ThreadSummary> needs { std.sys.Stdio } {
-    let bytes = std.bytes.of_str(saved)
-    let cursor = std.json.Cursor.new(bytes.view_of())
-    let title = cursor.str_or("title", "New thread") catch {
-        error => {
-            std.sys.Stdio.eprintln("[threads] invalid metadata for ${id}: ${error}")
-            return .None
-        }
-    }
-    let project = cursor.opt_str("projectId") catch {
-        error => {
-            std.sys.Stdio.eprintln("[threads] invalid metadata for ${id}: ${error}")
-            return .None
-        }
-    }
-    let cwd = cursor.opt_str("cwd") catch {
-        error => {
-            std.sys.Stdio.eprintln("[threads] invalid metadata for ${id}: ${error}")
-            return .None
-        }
-    }
-    let created_at = cursor.opt_u64("createdAt") catch {
-        error => {
-            std.sys.Stdio.eprintln("[threads] invalid metadata for ${id}: ${error}")
-            return .None
-        }
-    }
-    .Some(ThreadSummary {
-        id,
-        title,
-        project: match project { .Some(value) => value, .None => "" },
-        cwd: match cwd { .Some(value) => value, .None => "" },
-        created_at: match created_at { .Some(value) => value, .None => 0u64 },
-    })
-}
-
-fn load_threads() -> std.Vec<ThreadSummary> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let out = std.Vec.new()
-    let Some(root) = thread_root() else {
-        std.sys.Stdio.eprintln("[threads] home directory is unavailable; saved threads cannot be listed")
-        return out
-    }
-    let exists = std.sys.Fs.exists(root) catch {
-        _ => {
-            std.sys.Stdio.eprintln("[threads] could not inspect the saved threads directory")
-            return out
-        }
-    }
-    if !exists { return out }
-    let entries = std.sys.Fs.list(root) catch {
-        _ => {
-            std.sys.Stdio.eprintln("[threads] could not list the saved threads directory")
-            return out
-        }
-    }
-    for i in 0..entries.len() {
-        let entry = entries.items[i]
-        if entry.kind != .Dir { continue }
-        let dir = std.path.join(root, entry.name)
-        let path = std.path.join(dir, "thread.json")
-        let file_exists = std.sys.Fs.exists(path) catch {
-            _ => {
-                std.sys.Stdio.eprintln("[threads] could not inspect saved thread metadata")
-                continue
-            }
-        }
-        if !file_exists { continue }
-        let stat = std.sys.Fs.stat(path) catch {
-            _ => {
-                std.sys.Stdio.eprintln("[threads] could not inspect saved thread metadata")
-                continue
-            }
-        }
-        if stat.kind != .File { continue }
-        if stat.len > 65536u64 {
-            std.sys.Stdio.eprintln("[threads] saved thread metadata exceeds the size limit; skipping entry")
-            continue
-        }
-        let saved = std.sys.Fs.read_text(path) catch {
-            _ => {
-                std.sys.Stdio.eprintln("[threads] could not read saved thread metadata")
-                continue
-            }
-        }
-        match parse_thread_summary(entry.name.clone(), saved) {
-            .Some(thread) => out.push(move thread)
-            .None => {}
-        }
-    }
-    out.sort_by(|a, b| {
-        if a.created_at > b.created_at { .Less }
-        else if a.created_at < b.created_at { .Greater }
-        else { .Equal }
-    })
-    out
-}
-
-fn append_thread_messages(mut segments: std.json.Cursor, source: str, move messages: std.Vec<ThreadMessage>) -> std.Vec<ThreadMessage> needs { std.sys.Stdio } {
-    loop {
-        let next = segments.next_elem() catch {
-            _ => {
-                std.sys.Stdio.eprintln("[threads] invalid saved history in ${source}")
-                return messages
-            }
-        }
-        let Some(segment) = next else { break }
-        let items = segment.get_field("items") catch {
-            _ => {
-                std.sys.Stdio.eprintln("[threads] invalid saved history in ${source}")
-                return messages
-            }
-        }
-        let Some(items) = items else { continue }
-        loop {
-            let next = items.next_elem() catch {
-                _ => {
-                    std.sys.Stdio.eprintln("[threads] invalid saved history items in ${source}")
-                    return messages
-                }
-            }
-            let Some(item) = next else { break }
-            let role = item.opt_str("role") catch {
-                error => {
-                    std.sys.Stdio.eprintln("[threads] invalid saved message role in ${source}: ${error}")
-                    continue
-                }
-            }
-            let Some(role) = role else { continue }
-            if role != "user" && role != "assistant" { continue }
-            let text = item.opt_str("text") catch {
-                _ => {
-                    std.sys.Stdio.eprintln("[threads] invalid saved message in ${source}")
-                    continue
-                }
-            }
-            let Some(text) = text else { continue }
-            if text == "" { continue }
-            messages.push(ThreadMessage { role, text })
-        }
-    }
-    if messages.len() > 100u64 {
-        let recent = std.Vec.new()
-        let start = messages.len() - 100u64
-        for i in start..messages.len() {
-            recent.push(messages.items[i].clone())
-        }
-        return recent
-    }
-    messages
-}
-
-fn load_thread_messages(id: str) -> std.Vec<ThreadMessage> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let messages = std.Vec.new()
-    if id == "" { return messages }
-    let Some(root) = thread_root() else {
-        std.sys.Stdio.eprintln("[threads] home directory is unavailable; saved history cannot be read")
-        return messages
-    }
-    let dir = std.path.join(root, id)
-    let history_path = std.path.join(dir, "history.json")
-    let exists = std.sys.Fs.exists(history_path) catch {
-        _ => {
-            std.sys.Stdio.eprintln("[threads] could not inspect saved thread history")
-            return messages
-        }
-    }
-    if !exists { return messages }
-    let stat = std.sys.Fs.stat(history_path) catch {
-        _ => {
-            std.sys.Stdio.eprintln("[threads] could not inspect saved thread history")
-            return messages
-        }
-    }
-    if stat.kind != .File {
-        std.sys.Stdio.eprintln("[threads] saved thread history is not a regular file")
-        return messages
-    }
-    let use_preview = stat.len > 131072u64
-    let path = if use_preview { std.path.join(dir, "preview.json") } else { history_path }
-    let exists = std.sys.Fs.exists(path) catch {
-        _ => {
-            std.sys.Stdio.eprintln("[threads] could not inspect saved thread preview")
-            return messages
-        }
-    }
-    if !exists {
-        std.sys.Stdio.eprintln("[threads] large saved history has no preview; refusing to load it unbounded")
-        return messages
-    }
-    let file = std.sys.Fs.stat(path) catch {
-        _ => {
-            std.sys.Stdio.eprintln("[threads] could not inspect saved thread history")
-            return messages
-        }
-    }
-    if file.kind != .File {
-        std.sys.Stdio.eprintln("[threads] saved history or preview is not a regular file")
-        return messages
-    }
-    if file.len > 1048576u64 {
-        std.sys.Stdio.eprintln("[threads] saved history preview exceeds the size limit")
-        return messages
-    }
-    let saved = std.sys.Fs.read_text(path) catch {
-        _ => {
-            std.sys.Stdio.eprintln("[threads] could not read saved thread history")
-            return messages
-        }
-    }
-    let bytes = std.bytes.of_str(saved)
-    let cursor = std.json.Cursor.new(bytes.view_of())
-    let key = if use_preview { "preview" } else { "segments" }
-    let segments = cursor.get_field(key) catch {
-        _ => {
-            std.sys.Stdio.eprintln("[threads] invalid saved thread history")
-            return messages
-        }
-    }
-    let Some(segments) = segments else {
-        std.sys.Stdio.eprintln("[threads] saved thread history has no ${key} data")
-        return messages
-    }
-    append_thread_messages(mut segments, path, move messages)
-}
-
-fn draw_snippets(mut v: ui.View<Msg>, t: ui.Theme) {
-    section_title(mut v, "Snippets", "Saved snippets and execution are not connected yet.", t)
-    v.text("snippets-unavailable", "Workspace snippets will appear here when snippet storage is available.", text_style(mut v, t, 11.5, FACE_GEIST_REGULAR, t.muted))
-}
-
-fn register_fonts(mut window: ui.Window, font_dir: str) needs { ui.WindowHost, std.sys.Stdio } {
-    if !window.font(FACE_GEIST_REGULAR, std.path.join(font_dir, "GeistSans.ttf"), 0u8) {
-        std.sys.Stdio.eprintln("[ui] could not load Geist Sans regular; using fallback font")
-    }
-    if !window.font(FACE_GEIST_MEDIUM, std.path.join(font_dir, "GeistSans-Medium.ttf"), 0u8) {
-        std.sys.Stdio.eprintln("[ui] could not load Geist Sans medium; using fallback font")
-    }
-    if !window.font(FACE_GEIST_SEMIBOLD, std.path.join(font_dir, "GeistSans-Semibold.ttf"), 0u8) {
-        std.sys.Stdio.eprintln("[ui] could not load Geist Sans semibold; using fallback font")
-    }
-    if !window.font(FACE_GEIST_MONO, std.path.join(font_dir, "GeistMono.ttf"), 0u8) {
-        std.sys.Stdio.eprintln("[ui] could not load Geist Mono; using fallback font")
-    }
-}
-
 pub fn main() -> u8 {
-    provide { ui.WindowHost, ui.desktop.Host.Live, ui.desktop.DesktopSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess, pty.PtySys, std.os.Libc } {
-        let initial = load_appearance()
-        let workspace_data = load_workspace_data()
-        initial.workspaces = workspace_data.items
-        initial.folders = workspace_data.folders
-        initial.terminal_tabs = workspace_data.terminal_tabs
-        initial.profile_name = active_profile_name()
-        initial.selected_workspace_id = workspace_data.active_id.clone()
-        for i in 0..initial.workspaces.len() {
-            if initial.workspaces.items[i].id == initial.selected_workspace_id {
-                initial.core.workspace = i.to_u32()
-            }
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, FrameSys } {
+        let args = std.os.args()
+        if args.len() > 1 && args[args.len() - 2] == "mcp-run" { return provide { std.sys.ProcSys } { run_mcp(args[args.len() - 1]) } }
+        if args.len() > 5 && args[args.len() - 6] == "usage-scan" {
+            let n = args.len()
+            usage_scan(args[n - 5], args[n - 4], args[n - 3], args[n - 2], args[n - 1])
+            return 0
         }
-        initial.threads = load_threads()
-        if initial.threads.len() > 0u64 {
-            let first_id = initial.threads.items[0u64].id.clone()
-            initial.selected_thread_id = first_id.clone()
-            initial.messages = load_thread_messages(first_id)
-        }
-        let native_theme = if initial.core.dark != 0u32 { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
-        let window = ui.Window.open(
-            1440.0,
-            900.0,
-            "TerminalVibe",
-            native_theme,
-            ui.SurfaceMode.Standard {
-                start_hidden: false,
-                unified_toolbar: false,
-                tabbed: false,
-                min_w_pt: 850.0,
-                min_h_pt: 520.0,
-            },
-        )
-        if !window.is_open() {
-            std.sys.Stdio.eprintln("[ui] could not open TerminalVibe window")
-            return 1u8
-        }
-        register_fonts(mut window, "assets/fonts")
-        let scene = ui.Scene.open(512u64, 1440.0, 900.0)
-        window.run_with(
-            mut scene,
-            mut initial,
-            16u64,
-            draw,
-            |mut state, move msg, move cmds| {
-                let old_dark = state.core.dark
-                let old_theme = state.theme
-                let old_page = state.core.page
-                let old_workspace = state.core.workspace
-                let old_github_kind = state.github_kind
-                let refresh_threads = match msg.clone() {
-                    Msg.RefreshThreads => true
-                    _ => false
-                }
-                let refresh_workspaces = match msg.clone() {
-                    Msg.RefreshWorkspaces => true
-                    _ => false
-                }
-                let clicked_thread: Option<u32> = match msg.clone() {
-                    Msg.SelectThread(index) => .Some(index)
-                    _ => .None
-                }
-                let clicked_review_file: Option<u32> = match msg.clone() {
-                    Msg.SelectReviewFile(index) => .Some(index)
-                    _ => .None
-                }
-                let clicked_github_item: Option<u32> = match msg.clone() {
-                    Msg.OpenGithubItem(index) => .Some(index)
-                    _ => .None
-                }
-                let clicked_browser_tab: Option<u32> = match msg.clone() {
-                    Msg.OpenBrowserTab(index) => .Some(index)
-                    _ => .None
-                }
-                let run_terminal_now = match msg.clone() {
-                    Msg.RunTerminalCommand => true
-                    _ => false
-                }
-                let refresh_review_now = match msg.clone() {
-                    Msg.RefreshReview => true
-                    _ => false
-                }
-                let refresh_github_now = match msg.clone() {
-                    Msg.RefreshGithub => true
-                    _ => false
-                }
-                let refresh_processes_now = match msg.clone() {
-                    Msg.RefreshProcesses => true
-                    _ => false
-                }
-                state = update_core(move state, move msg)
-                if run_terminal_now {
-                    state = run_terminal_command(move state)
-                }
-                if refresh_review_now || (
-                    state.core.page == 2u32
-                    && (old_page != state.core.page || old_workspace != state.core.workspace)
-                ) {
-                    state = refresh_review(move state)
-                }
-                if clicked_review_file is .Some(index) {
-                    state = select_review_file(move state, index)
-                }
-                if refresh_github_now || (
-                    state.core.page == 3u32
-                    && (old_page != state.core.page || old_workspace != state.core.workspace || old_github_kind != state.github_kind)
-                ) {
-                    state = refresh_github(move state)
-                }
-                if clicked_github_item is .Some(index) {
-                    if index.to_u64() < state.github_items.len() {
-                        open_github_item(state.github_items.items[index].url.clone())
-                    }
-                }
-                if clicked_browser_tab is .Some(index) {
-                    if index.to_u64() < state.terminal_tabs.len() {
-                        let tab = state.terminal_tabs.items[index]
-                        if tab.kind == "Browser" { open_browser_url(tab.url.clone()) }
-                    }
-                }
-                if refresh_processes_now || (old_page != state.core.page && state.core.page == 5u32) {
-                    state = refresh_processes(move state)
-                }
-                if refresh_threads || (old_page != state.core.page && state.core.page == 1u32) {
-                    let previous = state.selected_thread_id.clone()
-                    state.threads = load_threads()
-                    let kept = false
-                    for i in 0..state.threads.len() {
-                        if state.threads.items[i].id == previous {
-                            state.core.thread = i.to_u32()
-                            kept = true
-                        }
-                    }
-                    if !kept {
-                        state.core.thread = 0u32
-                        state.selected_thread_id = ""
-                        state.messages = std.Vec.new()
-                    }
-                }
-                if refresh_workspaces {
-                    let previous = state.selected_workspace_id.clone()
-                    let workspace_data = load_workspace_data()
-                    state.workspaces = workspace_data.items
-                    state.folders = workspace_data.folders
-                    state.terminal_tabs = workspace_data.terminal_tabs
-                    state.profile_name = active_profile_name()
-                    state.selected_workspace_id = workspace_data.active_id.clone()
-                    for i in 0..state.workspaces.len() {
-                        if state.workspaces.items[i].id == previous {
-                            state.selected_workspace_id = previous.clone()
-                            state.core.workspace = i.to_u32()
-                        }
-                    }
-                    if state.selected_workspace_id == workspace_data.active_id {
-                        for i in 0..state.workspaces.len() {
-                            if state.workspaces.items[i].id == state.selected_workspace_id {
-                                state.core.workspace = i.to_u32()
-                            }
-                        }
-                    }
-                }
-                if refresh_workspaces && state.core.page == 2u32 {
-                    state = refresh_review(move state)
-                }
-                if refresh_workspaces && state.core.page == 3u32 {
-                    state = refresh_github(move state)
-                }
-                if clicked_thread is .Some(index) {
-                    if index.to_u64() < state.threads.len() {
-                        let thread_id = state.threads.items[index].id.clone()
-                        state.selected_thread_id = thread_id.clone()
-                        state.messages = load_thread_messages(thread_id)
-                    }
-                }
-                if old_dark != state.core.dark || old_theme != state.theme {
-                    save_appearance(state)
-                }
-                move cmds
-            },
-        )
-        0u8
+        for i in 0..args.len() { if args[i] == "--proof" { prove(if i + 1 < args.len() && args[i + 1] == "2" { 2.0 } else { 1.0 }); return 0 } }
+        run()
     }
-}
-
-test "page and thread selections use Blood core navigation state" {
-    let initial = State {}
-    initial.threads.push(ThreadSummary {
-        id: "saved-1",
-        title: "Persisted thread",
-        project: "",
-        cwd: "",
-        created_at: 1u64,
-    })
-    let review = update_core(move initial, Msg.SelectPage(2u32))
-    assert review.core.page == 2u32
-    let thread = update_core(move review, Msg.SelectThread(0u32))
-    assert thread.core.thread == 0u32
-    assert thread.selected_thread_id == "saved-1"
-    assert thread.core.page == 0u32
-}
-
-test "workspace selection uses the runtime workspace list" {
-    let state = State {}
-    state.workspaces.push(WorkspaceSummary { id: "ws-0", label: "First", folder_id: "", cwd: "", tab_count: 0u32, pinned: false, source_index: 0u32 })
-    state.workspaces.push(WorkspaceSummary { id: "ws-1", label: "Second", folder_id: "", cwd: "", tab_count: 0u32, pinned: false, source_index: 1u32 })
-    state.workspaces.push(WorkspaceSummary { id: "ws-2", label: "Third", folder_id: "", cwd: "", tab_count: 0u32, pinned: false, source_index: 2u32 })
-    state.workspaces.push(WorkspaceSummary { id: "ws-3", label: "Fourth", folder_id: "", cwd: "", tab_count: 0u32, pinned: false, source_index: 3u32 })
-    let selected = update_core(move state, Msg.SelectWorkspace(3u32))
-    assert selected.core.workspace == 3u32
-    assert selected.selected_workspace_id == "ws-3"
-    let unchanged = update_core(move selected, Msg.SelectWorkspace(4u32))
-    assert unchanged.core.workspace == 3u32
-    assert workspace_name(unchanged, 3u32) == "Fourth"
-}
-
-test "saved workspace state loads labels and the active workspace" {
-    provide { std.sys.SystemStdio } {
-        let state = parse_workspace_data("{\"activeWsId\":\"ws-b\",\"workspaces\":[{\"id\":\"ws-a\",\"label\":\"Alpha\"},{\"id\":\"ws-b\",\"label\":\"Beta\"}]}")
-        assert state.items.len() == 2u64
-        assert state.items[0u64].label == "Alpha"
-        assert state.active_id == "ws-b"
-        let ordered = parse_workspace_data("{\"activeWsId\":\"ws-c\",\"folders\":[{\"id\":\"folder-1\",\"label\":\"Project Group\",\"collapsed\":true,\"pinned\":true}],\"sideOrder\":[{\"t\":\"ws\",\"id\":\"ws-b\"},{\"t\":\"folder\",\"id\":\"folder-1\"},{\"t\":\"ws\",\"id\":\"ws-a\"}],\"workspaces\":[{\"id\":\"ws-a\",\"label\":\"Alpha\"},{\"id\":\"ws-b\",\"label\":\"Beta\"},{\"id\":\"ws-c\",\"label\":\"Child\",\"folderId\":\"folder-1\"}]}")
-        assert ordered.items[0u64].id == "ws-c"
-        assert ordered.items[1u64].id == "ws-b"
-        assert ordered.items[2u64].id == "ws-a"
-        assert ordered.active_id == "ws-c"
-        assert ordered.folders.len() == 1u64
-        assert ordered.folders.items[0u64].collapsed
-        let folder_view = State {}
-        folder_view.folders = ordered.folders
-        assert folder_label(folder_view, "folder-1") == "Project Group"
-        let pinned = parse_workspace_data("{\"activeWsId\":\"ws-a\",\"sideOrder\":[{\"t\":\"ws\",\"id\":\"ws-a\"},{\"t\":\"ws\",\"id\":\"ws-b\"}],\"workspaces\":[{\"id\":\"ws-a\",\"label\":\"Alpha\"},{\"id\":\"ws-b\",\"label\":\"Pinned\",\"pinned\":true}]}")
-        assert pinned.items[0u64].id == "ws-b"
-        let layout = parse_workspace_data("{\"activeWsId\":\"ws-layout\",\"workspaces\":[{\"id\":\"ws-layout\",\"label\":\"With terminals\",\"cwd\":\"/work/demo\",\"layout\":{\"type\":\"split\",\"children\":[{\"type\":\"group\",\"terminals\":[{\"id\":\"term-1\"},{\"id\":\"term-2\"}]},{\"type\":\"group\",\"terminals\":[{\"id\":\"term-3\"},{\"id\":\"browser-1\",\"label\":\"Local app\",\"type\":\"browser\",\"url\":\"http://localhost:3000\"}]}]}}]}")
-        assert layout.items.items[0u64].cwd == "/work/demo"
-        assert layout.items.items[0u64].tab_count == 4u32
-        assert layout.terminal_tabs.len() == 4u64
-        assert layout.terminal_tabs.items[0u64].workspace_index == 0u32
-        assert layout.terminal_tabs.items[0u64].kind == "Terminal"
-        assert layout.terminal_tabs.items[3u64].kind == "Browser"
-        assert layout.terminal_tabs.items[3u64].url == "http://localhost:3000"
-        let fallback = parse_workspace_data("{\"activeWsId\":\"missing\",\"workspaces\":[{\"id\":\"ws-a\",\"label\":\"Alpha\"}]}")
-        assert fallback.active_id == "ws-a"
-        assert safe_profile_id("Profile_1-2")
-        assert !safe_profile_id("../state")
-    }
-}
-
-test "workspace loader honors the selected Rust profile without writing its state" {
-    provide { std.sys.MemFs(), std.sys.Env.Snapshot, std.sys.SystemStdio } {
-        let Some(home) = std.sys.home_dir() else {
-            assert false
-            return
-        }
-        let root = "${home}/.terminalvibe"
-        let profiles = std.path.join(root, "profiles")
-        let _ = std.sys.Fs.make_dir_all(profiles) catch { _ => assert false }
-        let state = std.bytes.Bytes.new()
-        state.push_str("{\"activeWsId\":\"legacy-ws\",\"workspaces\":[{\"id\":\"legacy-ws\",\"label\":\"Legacy\"}]}")
-        let _ = std.sys.Fs.write(std.path.join(root, "state.json"), state.into_vec()) catch { _ => assert false }
-        let legacy = load_workspace_data()
-        assert legacy.active_id == "legacy-ws"
-
-        let profile_state = std.bytes.Bytes.new()
-        profile_state.push_str("{\"activeWsId\":\"profile-ws\",\"workspaces\":[{\"id\":\"profile-ws\",\"label\":\"Profile workspace\"}]}")
-        let _ = std.sys.Fs.write(std.path.join(profiles, "work.json"), profile_state.into_vec()) catch { _ => assert false }
-        let profile_meta = std.bytes.Bytes.new()
-        profile_meta.push_str("{\"active\":\"work\",\"profiles\":[{\"id\":\"work\",\"name\":\"Blood Test\"}]}")
-        let _ = std.sys.Fs.write(std.path.join(root, "profiles.json"), profile_meta.into_vec()) catch { _ => assert false }
-        let selected = load_workspace_data()
-        assert selected.active_id == "profile-ws"
-        assert selected.items.items[0u64].label == "Profile workspace"
-        assert active_profile_name() == "Blood Test"
-        let unchanged = std.sys.Fs.read_text(std.path.join(profiles, "work.json")) catch {
-            _ => {
-                assert false
-                return
-            }
-        }
-        assert unchanged == "{\"activeWsId\":\"profile-ws\",\"workspaces\":[{\"id\":\"profile-ws\",\"label\":\"Profile workspace\"}]}"
-    }
-}
-
-test "theme and panel controls toggle independently" {
-    let initial = State {}
-    let light = update_core(move initial, Msg.ToggleTheme)
-    assert light.core.dark == 0u32
-    assert light.core.threads_open == 1u32
-    let closed = update_core(move light, Msg.ToggleThreads)
-    assert closed.core.dark == 0u32
-    assert closed.core.threads_open == 0u32
-}
-
-test "all Rust reference pages remain available" {
-    assert PAGES[0] == "Chat"
-    assert PAGES[1] == "Threads"
-    assert PAGES[2] == "Review"
-    assert PAGES[3] == "GitHub"
-    assert PAGES[4] == "Terminals"
-    assert PAGES[5] == "Processes"
-    assert PAGES[6] == "Browser"
-    assert PAGES[7] == "Usage"
-    assert PAGES[8] == "Privacy"
-    assert PAGES[9] == "Settings"
-    assert PAGES[10] == "Snippets"
-}
-
-test "built-in themes cycle independently from the color scheme" {
-    let initial = State {}
-    let last = update_core(move initial, Msg.CycleTheme)
-    assert last.theme == 2u32
-    assert last.core.dark == 1u32
-    let next = update_core(move last, Msg.ToggleTheme)
-    assert next.theme == 2u32
-    assert next.core.dark == 0u32
-    assert theme_name(0u32) == "Carbon"
-    assert theme_name(8u32) == "Monochrome"
-    assert theme_name(THEME_COUNT) == "Graphite"
-    let last_theme = State { theme: 8u32 }
-    let wrapped = update_core(move last_theme, Msg.CycleTheme)
-    assert wrapped.theme == 0u32
-}
-
-test "built-in palettes match the Rust graphite and carbon references" {
-    let graphite_dark = theme_palette(1u32, true)
-    assert graphite_dark.bg == 0x0d1017u32
-    assert graphite_dark.text == 0xe8ecf4u32
-    assert graphite_dark.accent == 0x8b9dffu32
-    let graphite_light = theme_palette(1u32, false)
-    assert graphite_light.bg == 0xf7f8fbu32
-    assert graphite_light.text == 0x202432u32
-    assert graphite_light.accent == 0x606dadu32
-    let carbon_dark = theme_palette(0u32, true)
-    assert carbon_dark.bg == 0x000000u32
-    assert carbon_dark.accent == 0x70a9edu32
-    let carbon_light = theme_palette(0u32, false)
-    assert carbon_light.border == 0xd9dde6u32
-    assert carbon_light.accent == 0x5074a2u32
-}
-
-test "every Rust built-in theme has a distinct dark accent" {
-    let accents: [u32; 9] = [
-        0x70a9edu32,
-        0x8b9dffu32,
-        0x89b4fau32,
-        0xbd93f9u32,
-        0x458588u32,
-        0x7aa2f7u32,
-        0x81a1c1u32,
-        0x268bd2u32,
-        0xd0d0d0u32,
-    ]
-    let light_accents: [u32; 9] = [
-        0x5074a2u32,
-        0x606dadu32,
-        0x556c96u32,
-        0x76619fu32,
-        0x417b7fu32,
-        0x5670a8u32,
-        0x5a6f88u32,
-        0x2576b2u32,
-        0x6f7179u32,
-    ]
-    for i in 0..THEME_COUNT.to_u64() {
-        let index = i.to_u32()
-        assert theme_name(index) != ""
-        assert theme_palette(index, true).accent == accents[index]
-        assert theme_palette(index, false).accent == light_accents[index]
-    }
-}
-
-test "appearance preferences round-trip and reject invalid state" {
-    let state = State {}
-    state.core.dark = 0u32
-    state.theme = 7u32
-    let saved = appearance_record(state)
-    assert saved == "light 7\n"
-    assert parse_appearance(saved) == .Some(Appearance { dark: 0u32, theme: 7u32 })
-    assert parse_appearance("dark 2\n") == .Some(Appearance { dark: 1u32, theme: 2u32 })
-    assert parse_appearance("dark 9") == .None
-    assert parse_appearance("system 1") == .None
-    assert parse_appearance("light 1 trailing") == .None
-}
-
-test "appearance survives a save and reload" {
-    provide { std.sys.MemFs(), std.sys.Env.Snapshot, std.sys.SystemStdio } {
-        let saved = State {}
-        saved.core.dark = 0u32
-        saved.theme = 8u32
-        save_appearance(saved)
-        let loaded = load_appearance()
-        assert loaded.core.dark == 0u32
-        assert loaded.theme == 8u32
-    }
-}
-
-test "saved Rust thread metadata and readable messages load in recent-first order" {
-    provide { std.sys.MemFs(), std.sys.Env.Snapshot, std.sys.SystemStdio } {
-        let Some(root) = thread_root() else {
-            assert false
-            return
-        }
-        let first_dir = std.path.join(root, "thread-a")
-        let second_dir = std.path.join(root, "thread-b")
-        let invalid_dir = std.path.join(root, "thread-c")
-        let _ = std.sys.Fs.make_dir_all(first_dir) catch { _ => assert false }
-        let _ = std.sys.Fs.make_dir_all(second_dir) catch { _ => assert false }
-        let _ = std.sys.Fs.make_dir_all(invalid_dir) catch { _ => assert false }
-        let first_meta = std.bytes.Bytes.new()
-        first_meta.push_str("{\"id\":\"thread-a\",\"title\":\"First saved chat\",\"projectId\":\"project-a\",\"cwd\":\"/work/a\",\"createdAt\":10}")
-        let _ = std.sys.Fs.write(std.path.join(first_dir, "thread.json"), first_meta.into_vec()) catch { _ => assert false }
-        let second_meta = std.bytes.Bytes.new()
-        second_meta.push_str("{\"id\":\"thread-b\",\"title\":\"Newest saved chat\",\"createdAt\":20}")
-        let _ = std.sys.Fs.write(std.path.join(second_dir, "thread.json"), second_meta.into_vec()) catch { _ => assert false }
-        let invalid_meta = std.bytes.Bytes.new()
-        invalid_meta.push_str("{broken")
-        let _ = std.sys.Fs.write(std.path.join(invalid_dir, "thread.json"), invalid_meta.into_vec()) catch { _ => assert false }
-        let history = std.bytes.Bytes.new()
-        history.push_str("{\"segments\":[{\"harness\":\"claude\",\"items\":[{\"role\":\"user\",\"text\":\"Fix this bug\"},{\"role\":\"tool\",\"text\":\"Read a file\"},{\"role\":\"assistant\",\"text\":\"The bug is fixed.\"}]}]}")
-        let _ = std.sys.Fs.write(std.path.join(first_dir, "history.json"), history.into_vec()) catch { _ => assert false }
-        let threads = load_threads()
-        assert threads.len() == 2u64
-        assert threads.items[0u64].id == "thread-b"
-        assert threads.items[1u64].title == "First saved chat"
-        assert threads.items[1u64].project == "project-a"
-        assert threads.items[1u64].cwd == "/work/a"
-        let messages = load_thread_messages("thread-a")
-        assert messages.len() == 2u64
-        assert messages.items[0u64].role == "user"
-        assert messages.items[0u64].text == "Fix this bug"
-        assert messages.items[1u64].role == "assistant"
-        assert messages.items[1u64].text == "The bug is fixed."
-    }
+    0
 }

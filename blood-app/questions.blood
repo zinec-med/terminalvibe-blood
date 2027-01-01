@@ -1,0 +1,334 @@
+//! An agent in a terminal asks something: read from its screen, heard wherever the user is.
+namespace terminalvibe
+
+/// A question on an agent's screen and the names of its choices.
+pub struct Question { pub text: str, pub labels: Vec<str> }
+/// `at`: when its screen was looked at last. `key`: what it asked then.
+pub struct Asker { pub tab: str, pub at: u64, pub key: str }
+struct Choice { key: str, label: str, more: bool, on: bool }
+const POINTERS: str = "❯›▸▶●>"
+
+fn is_one(c: u32, of: str) -> bool {
+    for x in std.text.chars(of) { if x == c { return true } }
+    false
+}
+fn past_blank(l: Vec<u32>, from: u64) -> u64 {
+    let i = from
+    while i < l.len() && blank(l[i]) { i += 1 }
+    i
+}
+fn cut_line(l: Vec<u32>) -> str { text_of_letters(l, 0, l.len()).trim().clone() }
+/// "❯ 1. Yes", "[2] No", with what it is called.
+fn choice(l: Vec<u32>) -> Option<Choice> {
+    let i = past_blank(l, 0)
+    let on = false
+    if i < l.len() && is_one(l[i], POINTERS) {
+        on = true
+        i = past_blank(l, i + 1)
+    }
+    if i + 2 >= l.len() { return .None }
+    let key = ""
+    if digit(l[i]) && (l[i + 1] == '.' || l[i + 1] == ')') {
+        key = text_of_letters(l, i, i + 1)
+        i += 2
+    } else if l[i] == '[' && digit(l[i + 1]) && l[i + 2] == ']' {
+        key = text_of_letters(l, i + 1, i + 2)
+        i += 3
+    } else { return .None }
+    let from = past_blank(l, i)
+    if from == i || from >= l.len() { return .None }
+    .Some(Choice { key, label: text_of_letters(l, from, l.len()).trim().clone(), more: false, on })
+}
+fn submits(l: Vec<u32>) -> Option<bool> {
+    let i = past_blank(l, 0)
+    let on = i < l.len() && is_one(l[i], POINTERS)
+    if on { i = past_blank(l, i + 1) }
+    if text_of_letters(l, i, l.len()) == "Submit" { .Some(on) } else { .None }
+}
+/// A line drawn across.
+fn ruled(t: str) -> bool {
+    let n: u64 = 0
+    for c in std.text.chars(t) {
+        if !is_one(c, "─━╌┄═-") { return false }
+        n += 1
+    }
+    n >= 8
+}
+fn framed(t: str) -> bool { t.starts_with("╭") || t.starts_with("╰") || t.starts_with("│") }
+/// It is there as words of its own.
+fn worded(t: str, w: str) -> bool {
+    let i: u64 = 0
+    while i + w.len() <= t.len() {
+        if t.byte(i) == w.byte(0) && std.text.is_char_boundary(t, i) && std.text.is_char_boundary(t, i + w.len()) { if t[i..i + w.len()] == w {
+            let before = i == 0 || !in_word(t.byte(i - 1))
+            let after = i + w.len() == t.len() || !in_word(t.byte(i + w.len()))
+            if before && after { return true }
+        } }
+        i += 1
+    }
+    false
+}
+fn in_word(b: u8) -> bool { b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_' || b >= 128 }
+fn helps(t: str) -> bool {
+    let l = std.text.lower(t)
+    for w in ["arrow key", "arrow keys", "up/down", "enter to select", "enter to confirm", "enter to submit", "esc to cancel", "escape to cancel", "space to select", "space to toggle"] { if worded(l, w) { return true } }
+    false
+}
+/// Here a list is over: what follows is about keys.
+fn about_keys(t: str) -> bool {
+    let l = spell(std.text.lower(t))
+    for w in ["esc", "press", "enter"] { if begins(l, 0, w) && (w.len() == l.len() || !wordish(l[w.len()])) { return true } }
+    for p in [("use", "arrow"), ("space", "to")] { if begins(l, 0, p.0) {
+        let i = past_blank(l, p.0.len())
+        if i > p.0.len() && begins(l, i, p.1) && (i + p.1.len() == l.len() || !wordish(l[i + p.1.len()])) { return true }
+    } }
+    false
+}
+fn wordish(c: u32) -> bool { letter(c) || digit(c) || c == '_' || c >= 0xc0 && !is_one(c, "↑↓←→─━│·…") }
+fn of_trust(t: str) -> bool {
+    let l = std.text.lower(t)
+    for w in ["trust this folder", "trust the files in this", "trust the contents in this", "do you trust", "update available", "update now", "new version available", "new version is available"] { if std.text.contains(l, w) { return true } }
+    false
+}
+/// A mark before a word: "❯ Yes", "● on", "○ off".
+fn marked_by(l: Vec<u32>, of: str) -> bool {
+    let i = past_blank(l, 0)
+    if i >= l.len() || !is_one(l[i], of) { return false }
+    let j = past_blank(l, i + 1)
+    j > i + 1 && j < l.len()
+}
+pub fn question(rows: Vec<str>, cols: u64) -> Option<Question> {
+    let lines: Vec<Vec<u32>> = []
+    for r in rows { lines.push(spell(std.text.trim_end(r))) }
+    let n = lines.len()
+    let first: Option<u64> = .None
+    for i in 0..n { if choice(lines[i]) is .Some(c) { if c.key == "1" && !(i > 0 && choice(lines[i - 1]) is .Some(_)) { first = .Some(i) } } }
+    if first is .None {
+        // Menus without numbers: numbered here.
+        let (ons, offs, hints) = (false, false, false)
+        for i in 0..n {
+            if i + 15 >= n {
+                if marked_by(lines[i], "●") { ons = true }
+                if marked_by(lines[i], "○◯") { offs = true }
+            }
+            let t = cut_line(lines[i])
+            if helps(t) || of_trust(t) { hints = true }
+        }
+        if hints || ons && offs {
+            let at: Option<u64> = .None
+            for i in 0..n { if marked_by(lines[i], "❯›▸▶●") { at = .Some(i) } }
+            if at is .Some(p) {
+                let radio = lines[p][past_blank(lines[p], 0)] == 0x25cf
+                let s = p
+                let e = p
+                while s > 0 && in_menu(lines[s - 1], radio) { s -= 1 }
+                while e + 1 < n && in_menu(lines[e + 1], radio) { e += 1 }
+                if e > s {
+                    for i in s..e + 1 {
+                        let l = lines[i].clone()
+                        let j = past_blank(l, 0)
+                        let t = text_of_letters(l, 0, j)
+                        if is_one(l[j], "❯›▸▶●") { t.push_scalar(l[j]) }
+                        if is_one(l[j], "❯›▸▶●○◯") { j = past_blank(l, j + 1) }
+                        t.push("${i - s + 1}. ${text_of_letters(l, j, l.len())}")
+                        lines[i] = spell(t)
+                    }
+                    first = .Some(s)
+                }
+            }
+        }
+    }
+    let from = first ?? return asked_inline(lines)
+    let o: Vec<Choice> = []
+    for i in from..n {
+        let t = cut_line(lines[i])
+        if choice_of(lines[i]) is .Some(c) {
+            o.push(c)
+            continue
+        }
+        if submits(lines[i]) is .Some(on) {
+            o.push(Choice { key: "", label: "Submit", more: false, on })
+            continue
+        }
+        if t == "" || ruled(t) { continue }
+        if about_keys(t) || helps(t) || !blank(lines[i][0]) { break }
+        if o.len() == 0 { return .None }
+        let k = o.len() - 1
+        if !o[k].more && lines[i - 1].len() + 20 >= cols { o[k].label.push(" ${t}") } else { o[k].more = true }
+    }
+    let keys_: u64 = 0
+    let some = false
+    let labels: Vec<str> = []
+    for c in o {
+        if c.key != "" { keys_ += 1 }
+        if c.on { some = true }
+        labels.push(unboxed(c.label))
+    }
+    if keys_ < 2 || !some { return .None }
+    // What is asked: the nearest line above that ends in "?", else the nearest one.
+    let q: Option<u64> = .None
+    let near_: Option<u64> = .None
+    let i = from
+    while i > 0 && i + 11 > from {
+        i -= 1
+        let t = cut_line(lines[i])
+        if ruled(t) || framed(t) { break }
+        if t.ends_with("?") {
+            q = .Some(i)
+            break
+        }
+        if near_ is .None && t != "" { near_ = .Some(i) }
+    }
+    if q is .None { q = near_ }
+    let top = if from > 20 { from - 20 } else { 0 }
+    let trust = false
+    for j in top..n { if of_trust(cut_line(lines[j])) { trust = true } }
+    if trust {
+        let body: Vec<str> = []
+        for j in top..from {
+            let t = cut_line(lines[j])
+            if t != "" && !ruled(t) && !framed(t) { body.push(t) }
+        }
+        if body.len() == 0 { return .None }
+        let b = body[0].clone()
+        for t in body { if std.text.contains(t, "?") || of_trust(t) {
+            b = t.clone()
+            break
+        } }
+        let parts = std.text.split(b, "?")
+        if parts.len() > 1 { b = "${parts[0]}?" }
+        return .Some(Question { text: b, labels })
+    }
+    let at = q ?? return .None
+    .Some(Question { text: cut_line(lines[at]), labels })
+}
+fn choice_of(l: Vec<u32>) -> Option<Choice> { choice(l) }
+fn in_menu(l: Vec<u32>, radio: bool) -> bool {
+    let t = cut_line(l)
+    if t == "" || ruled(t) || about_keys(t) || helps(t) || framed(t) { return false }
+    if radio { marked_by(l, "○◯●") } else { l.len() > 2 && blank(l[0]) && blank(l[1]) }
+}
+/// "[x] name": the name.
+fn unboxed(t: str) -> str {
+    let l = spell(t)
+    if l.len() > 2 && l[0] == '[' && l[2] == ']' && is_one(l[1], " x✔✓") { text_of_letters(l, past_blank(l, 3), l.len()) } else { t.clone() }
+}
+/// "Add it? (Y)es/(N)o [Yes]:" and "Go on? [y/N]", on the last line.
+fn asked_inline(lines: Vec<Vec<u32>>) -> Option<Question> {
+    let last: Option<u64> = .None
+    for i in 0..lines.len() { if cut_line(lines[i]) != "" { last = .Some(i) } }
+    let at = last ?? return .None
+    let t = cut_line(lines[at])
+    if t.ends_with(":") { t = t[0..t.len() - 1].trim().clone() }
+    let low = std.text.lower(t)
+    if low.ends_with("[y/n]") || low.ends_with("(y/n)") {
+        let q = t[0..t.len() - 5].trim().clone()
+        return if q.len() > 1 && q.ends_with("?") { .Some(Question { text: q, labels: ["Yes", "No"] }) } else { .None }
+    }
+    let l = spell(t)
+    // What it takes by itself, in brackets.
+    if l.len() > 0 && l[l.len() - 1] == ']' {
+        let i = l.len() - 1
+        while i > 0 && l[i] != '[' { i -= 1 }
+        if l[i] == '[' && i + 2 < l.len() { l.truncate(i) }
+    }
+    for i in 0..l.len() {
+        if !lettered(l, i) { continue }
+        let labels: Vec<str> = []
+        let good = true
+        for p in std.text.split(text_of_letters(l, i, l.len()), "/") {
+            let x = spell(p)
+            if !lettered(x, 0) || x.len() < 4 || std.text.contains(p, "[") || std.text.contains(p, "]") || std.text.contains(p, ":") {
+                good = false
+                break
+            }
+            labels.push("${text_of_letters(x, 1, 2)}${text_of_letters(x, 3, x.len())}".trim().clone())
+        }
+        if !good || labels.len() < 2 { continue }
+        let q = text_of_letters(l, 0, i).trim().clone()
+        let j = at
+        while q == "" && j > 0 && j + 6 > at {
+            j -= 1
+            let t = cut_line(lines[j])
+            if t != "" && !ruled(t) && !framed(t) { q = t }
+        }
+        return if q == "" { .None } else { .Some(Question { text: q, labels }) }
+    }
+    .None
+}
+fn lettered(l: Vec<u32>, i: u64) -> bool { i + 2 < l.len() && l[i] == '(' && letter(l[i + 1]) && l[i + 2] == ')' }
+
+/// A text's first words, without the marks of Markdown.
+fn opening(t: str) -> str {
+    let l: Vec<u32> = []
+    let space = true
+    let n: u64 = 0
+    for c in spell(t) {
+        if is_one(c, "`*_#>|") { continue }
+        if blank(c) {
+            space = true
+            continue
+        }
+        if space && l.len() > 0 { l.push(32) }
+        space = false
+        l.push(c)
+        n += 1
+    }
+    if l.len() > 140 { "${text_of_letters(l, 0, 139).trim()}…" } else { text_of_letters(l, 0, l.len()) }
+}
+fn an_agent(n: str) -> bool {
+    let l = std.text.lower(n.trim())
+    l == "claude-code" || agent_name(l) != ""
+}
+/// Looked at once a second: the terminals that have an agent.
+pub fn App.ask_look(mut a: App) needs { std.sys.Fs, std.sys.Process } {
+    let l: Vec<str> = []
+    for r in a.running { if an_agent(r.name) { l.push(r.tab.clone()) } }
+    a.askers.retain({ k => l.contains(k.tab) })
+    for t in l {
+        let i = a.screen(t) ?? continue
+        // (While it is scrolled away its end isn't read.)
+        if a.screens[i].vt.viewport_offset() != 0 { continue }
+        let at: Option<u64> = .None
+        for j in 0..a.askers.len() { if a.askers[j].tab == t { at = .Some(j) } }
+        let j = at ?? {
+            a.askers.push(Asker { tab: t.clone(), at: 0, key: "" })
+            a.askers.len() - 1
+        }
+        if a.askers[j].at == a.screens[i].at { continue }
+        a.askers[j].at = a.screens[i].at
+        let rows: Vec<str> = []
+        for r in 0..a.screens[i].rows() {
+            let x = a.screens[i].spelled(a.screens[i].top() + r).0
+            rows.push(text_of_letters(x, 0, x.len()))
+        }
+        let q = question(rows, a.screens[i].cols()) ?? {
+            a.askers[j].key = ""
+            continue
+        }
+        // Another line picked in the list is still the same question.
+        let key = q.text.clone()
+        for x in q.labels { key.push("\n${x}") }
+        let fresh = key != a.askers[j].key
+        a.askers[j].key = key
+        if fresh { a.asked(t, q.text) }
+    }
+}
+/// An agent asks something: heard wherever the user is.
+fn App.asked(mut a: App, tab: str, what: str) needs { std.sys.Fs, std.sys.Process } {
+    if a.set.at("notificationSound") is .None || a.set.yes("notificationSound") { a.play(.Ask) }
+    if !(a.set.at("notifyOnAsk") is .None) && !a.set.yes("notifyOnAsk") || a.unwanted(tab) { return }
+    let w = a.model.of_tab(tab) ?? return
+    let t = opening(what)
+    let title = a.label_of(tab)
+    let body = "Waits for your answer · ${a.model.ws[w].label()}${if t == "" { "" } else { "\n" }}${t}"
+    a.notify(tab, title, body)
+}
+fn asks(t: str) -> str { if question(std.text.split(t, "\n"), 80) is .Some(q) { "${q.text} ${q.labels.len()} ${q.labels[1]}" } else { "" } }
+test "questions on a screen" {
+    assert asks("  Allow this command?\n\n  ❯ Yes\n    No, tell it why\n\n  ↑/↓ to move, enter to select") == "Allow this command? 2 No, tell it why"
+    assert asks("1. one\n2. two") == ""
+    assert asks("Add it? (Y)es/(N)o [Yes]:") == "Add it? 2 No"
+    assert asks("Go on? [y/N]") == "Go on? 2 No"
+    assert asks("────────────\nDo you want to proceed?\n❯ 1. Yes\n  2. No, and say why\n\nEsc to cancel") == "Do you want to proceed? 2 No, and say why"
+}
