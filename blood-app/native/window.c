@@ -40,7 +40,7 @@ static uint32_t stamp; // of the last thing the user did
 static int press_button, press_count, press_x, press_y, root_x, root_y;
 static uint32_t press_time;
 static struct { xcb_atom_t protocols, delete, ping, state, max_v, max_h, hidden, active, moveresize, change, hints, pid, name, utf8, icon, clipboard, targets, incr, plain, text, got, attention, stamp, xrm,
-    dnd_aware, dnd_enter, dnd_position, dnd_status, dnd_leave, dnd_drop, dnd_finished, dnd_selection, dnd_copy, dnd_uris; } A;
+    dnd_aware, dnd_enter, dnd_position, dnd_status, dnd_leave, dnd_drop, dnd_finished, dnd_selection, dnd_copy, dnd_uris, png, jpeg, bmp; } A;
 
 static int64_t now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000ll + t.tv_nsec / 1000000; }
 static Event *push(int kind) {
@@ -248,13 +248,9 @@ static void message(const xcb_client_message_event_t *m) {
     }
 }
 static int hexed(char c) { return c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1; }
-// The list of files that were let go here: their paths, a line each.
-static void files(void) {
-    came_n = 0; came_parts = false;
-    if (take_part() || !came_n) { client("", A.dnd_finished, dnd_from, W, 0, 0, 0, 0); push(OVER); return; }
-    char *out = malloc(came_n + 2), *o = out;
-    if (!out) return;
-    for (char *l = strtok(came, "\r\n"); l; l = strtok(NULL, "\r\n")) {
+// The paths of a list of addresses, a line each; `out` has room for as much as came. Where they end.
+static char *paths(char *list, char *o) {
+    for (char *l = strtok(list, "\r\n"); l; l = strtok(NULL, "\r\n")) {
         if (strncmp(l, "file://", 7)) continue;
         l = strchr(l + 7, '/');
         if (!l) continue;
@@ -262,6 +258,15 @@ static void files(void) {
         *o++ = '\n';
     }
     *o = 0;
+    return o;
+}
+// The list of files that were let go here: their paths, a line each.
+static void files(void) {
+    came_n = 0; came_parts = false;
+    if (take_part() || !came_n) { client("", A.dnd_finished, dnd_from, W, 0, 0, 0, 0); push(OVER); return; }
+    char *out = malloc(came_n + 2);
+    if (!out) return;
+    paths(came, out);
     free(came); came = NULL; came_n = 0;
     client("", A.dnd_finished, dnd_from, W, 1, A.dnd_copy, 0, 0);
     push(OVER);
@@ -358,7 +363,7 @@ static void pump(void) {
 static void atoms(void) {
     static const char *const names[] = {"WM_PROTOCOLS", "WM_DELETE_WINDOW", "_NET_WM_PING", "_NET_WM_STATE", "_NET_WM_STATE_MAXIMIZED_VERT", "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_HIDDEN", "_NET_ACTIVE_WINDOW", "_NET_WM_MOVERESIZE",
         "WM_CHANGE_STATE", "_MOTIF_WM_HINTS", "_NET_WM_PID", "_NET_WM_NAME", "UTF8_STRING", "_NET_WM_ICON", "CLIPBOARD", "TARGETS", "INCR", "text/plain;charset=utf-8", "TEXT", "TV_CAME", "_NET_WM_STATE_DEMANDS_ATTENTION", "TIMESTAMP", "RESOURCE_MANAGER",
-        "XdndAware", "XdndEnter", "XdndPosition", "XdndStatus", "XdndLeave", "XdndDrop", "XdndFinished", "XdndSelection", "XdndActionCopy", "text/uri-list"};
+        "XdndAware", "XdndEnter", "XdndPosition", "XdndStatus", "XdndLeave", "XdndDrop", "XdndFinished", "XdndSelection", "XdndActionCopy", "text/uri-list", "image/png", "image/jpeg", "image/bmp"};
     enum { N = sizeof names / sizeof *names };
     _Static_assert(sizeof A == N * sizeof(xcb_atom_t), "a name for each");
     xcb_intern_atom_cookie_t c[N];
@@ -567,12 +572,10 @@ void tv_win_copy(const uint8_t *t, uint64_t n, int32_t marked) {
     xcb_set_selection_owner(C, W, selection(p), stamp);
     xcb_flush(C);
 }
-// How long the text is that was copied; then tv_win_pasted has it.
-uint64_t tv_win_paste(int32_t marked) {
-    int p = marked != 0;
+// What was copied, in one of its forms.
+static void fetch(int p, xcb_atom_t form) {
     free(came); came = NULL; came_n = 0; came_over = came_parts = false;
-    if (clips[p].own && clips[p].t) { came = malloc(clips[p].n + 1); if (came) { memcpy(came, clips[p].t, clips[p].n + 1); came_n = clips[p].n; } return came_n; }
-    xcb_convert_selection(C, W, selection(p), A.utf8, A.got, stamp);
+    xcb_convert_selection(C, W, selection(p), form, A.got, stamp);
     xcb_flush(C);
     int64_t end = now_ms() + 1500;
     while (!came_over) {
@@ -583,6 +586,29 @@ uint64_t tv_win_paste(int32_t marked) {
         poll(&f, 1, (int)left);
     }
     came_over = true;
+}
+// Which forms there are: files 1, PNG 2, JPEG 4, BMP 8.
+int32_t tv_win_holds(void) {
+    if (clips[0].own && clips[0].t) return 0;
+    fetch(0, A.targets);
+    int32_t on = 0;
+    for (size_t i = 0; i + 4 <= came_n; i += 4) {
+        xcb_atom_t a;
+        memcpy(&a, came + i, 4);
+        on |= a == A.dnd_uris ? 1 : a == A.png ? 2 : a == A.jpeg ? 4 : a == A.bmp ? 8 : 0;
+    }
+    free(came); came = NULL; came_n = 0;
+    return on;
+}
+// How long it is; then tv_win_pasted has it. 0: the text that was copied, 1: that is marked, 2: paths of files, 3, 4, 5: a picture.
+uint64_t tv_win_paste(int32_t kind) {
+    int p = kind == 1;
+    if (kind < 2 && clips[p].own && clips[p].t) { free(came); came_n = 0; came = malloc(clips[p].n + 1); if (came) { memcpy(came, clips[p].t, clips[p].n + 1); came_n = clips[p].n; } return came_n; }
+    fetch(p, kind == 2 ? A.dnd_uris : kind == 3 ? A.png : kind == 4 ? A.jpeg : kind == 5 ? A.bmp : A.utf8);
+    if (kind == 2 && came_n) {
+        char *out = malloc(came_n + 2);
+        if (out) { char *o = paths(came, out); free(came); came = out; came_n = (size_t)(o - out); }
+    }
     return came_n;
 }
 void tv_win_pasted(uint8_t *out, uint64_t n) { if (came && n <= came_n) memcpy(out, came, n); free(came); came = NULL; came_n = 0; }

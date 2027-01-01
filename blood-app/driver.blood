@@ -192,11 +192,15 @@ pub fn Kid.allow(mut k: Kid, access: str) {
     k.control(o)
     k.pick.access = access.clone()
 }
-pub fn Kid.tell(mut k: Kid, t: str, id: str, now: i64, steer: bool) {
-    if k.w.harness != "" { return k.wire_tell(t, id, now, steer) }
+pub fn Kid.tell(mut k: Kid, t: str, id: str, now: i64, steer: bool, shots: Vec<Json>) {
+    if k.w.harness != "" { return k.wire_tell(t, id, now, steer, shots) }
     let m = Obj.new()
     m.set("role", js("user"))
-    m.set("content", js(t))
+    if shots.len() == 0 { m.set("content", js(t)) } else {
+        let l: Vec<Json> = [ob([("type", js("text")), ("text", js(t))])]
+        for s in shots { l.push(ob([("type", js("image")), ("source", ob([("type", js("base64")), ("media_type", s.of("kind")), ("data", s.of("data"))]))])) }
+        m.set("content", .List(l))
+    }
     let o = Obj.new()
     o.set("type", js("user"))
     o.set("message", .Map(m))

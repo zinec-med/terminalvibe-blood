@@ -1,0 +1,521 @@
+//! What goes along with a message: files, pictures, links and quotes, each a chip in its text, and how it is told to the agent.
+namespace terminalvibe
+
+const AT_KEYS: [str; 7] = ["cite", "at", "thread", "url", "element", "skill", "reply"]
+fn named(f: Json) -> bool { f.text("mention") != "" }
+/// "1.2MB", beside a file's name.
+pub fn file_size(n: f64) -> str { if n < 1024.0 { "${n.to_i64()}B" } else if n < 1048576.0 { "${std.f64.round(n / 1024.0).to_i64()}KB" } else { "${decimals(n / 1048576.0, 1)}MB" } }
+/// What each thing in the text shows there.
+pub fn Chat.chips(mut c: Chat) {
+    let l: Vec<(str, str)> = []
+    for f in c.files {
+        if !named(f) { continue }
+        let show = if f.text("cite").trim() != "" { first_letters(flat_line(f.text("cite")), 400) } else if f.text("skill") != "" { let n = f.text("name"); if n.starts_with("$$") { n[1..n.len()].clone() } else { n } } else if f.num("size", 0.0) > 0.0 { "${f.text("name")}  ${file_size(f.num("size", 0.0))}" } else { f.text("name") }
+        l.push((f.text("mention"), show))
+    }
+    c.edit.chips = l
+}
+/// What has lost its place in the text went with it.
+pub fn Chat.tidy(mut c: Chat) {
+    let t = c.edit.text.clone()
+    c.files.retain({ f => f.yes("reply") || !named(f) || t.contains(f.text("mention")) })
+    c.chips()
+}
+/// "[File 2]": how a thing is called in the text.
+fn Chat.call_it(c: Chat, kind: str) -> str {
+    let n: i64 = 0
+    let head = "[${kind} "
+    for f in c.files {
+        let m = f.text("mention")
+        if m.starts_with(head) { n = std.num.max(n, sum_num(m[head.len()..m.len() - 1].clone())) }
+    }
+    "${head}${n + 1}]"
+}
+pub fn Chat.attach(mut c: Chat, f0: Json, now: u64) {
+    let f = f0.clone()
+    let m = c.call_it(if f.text("cite") != "" { "Citation" } else if f.text("thread") != "" { "Thread" } else if f.yes("image") { "Image" } else { "File" })
+    f.set("mention", js(m))
+    c.files.push(f)
+    c.chips()
+    let gap = c.edit.cur > 0 && !blank(c.edit.text.byte(c.edit.cur - 1).to_u32())
+    c.edit.put("${if gap { " " } else { "" }}${m} ", now)
+    c.stale = true
+}
+fn bar_path(c: u32) -> bool { blank(c) || one_in(c, "'\"`()<>[]{}|") }
+fn whole_path(t: str, i: u64) -> bool { i < t.len() && (t.byte(i) == '/' && i + 1 < t.len() && t.byte(i + 1) != '/' || t.byte(i) == '~' && i + 2 < t.len() && t.byte(i + 1) == '/') }
+fn has_ending(p: str) -> bool {
+    let n = end_of_path(p)
+    let i = n.len()
+    while i > 0 && n.byte(i - 1) != '.' {
+        if kind_of(n.byte(i - 1).to_u32()) != 1 { return false }
+        i -= 1
+    }
+    i > 0 && i < n.len()
+}
+/// A file's whole path at a place of a text: in quotes anywhere, bare when it has an ending. Itself, and how many letters it takes.
+pub fn path_at(t: str, i: u64) -> Option<(str, u64)> {
+    let c = t.byte(i)
+    if c == '"' || c == '\'' {
+        if !whole_path(t, i + 1) { return .None }
+        let e = i + 1
+        while e < t.len() && t.byte(e) != 10 && t.byte(e) != '"' && t.byte(e) != '\'' { e += 1 }
+        return if e < t.len() && t.byte(e) == c { .Some((t[i + 1..e].clone(), e + 1 - i)) } else { .None }
+    }
+    if !whole_path(t, i) { return .None }
+    if i > 0 {
+        let b = t.byte(i - 1)
+        if b >= 128 { return .None }
+        if kind_of(b.to_u32()) == 1 || one_in(b.to_u32(), "_.:/~\\-") { return .None }
+    }
+    let e = i
+    while e < t.len() && !bar_path(letter_from(t, e)) { e += letter_len(letter_from(t, e)) }
+    if has_ending(t[i..e]) { return .Some((t[i..e].clone(), e - i)) }
+    if e > i + 1 && one_in(t.byte(e - 1).to_u32(), ".,:;!?") && has_ending(t[i..e - 1]) { return .Some((t[i..e - 1].clone(), e - 1 - i)) }
+    .None
+}
+/// The pictures a message names, each once.
+pub fn pictures_in(t: str) -> Vec<str> {
+    let l: Vec<str> = []
+    let i: u64 = 0
+    while i < t.len() {
+        if path_at(t, i) is .Some(p) {
+            if picture_file(p.0) && !l.contains(p.0) { l.push(p.0.clone()) }
+            i += p.1
+        } else { i += letter_len(letter_from(t, i)) }
+    }
+    l
+}
+/// Web links of a text.
+fn links_in(t: str) -> Vec<str> {
+    let l: Vec<str> = []
+    let i: u64 = 0
+    while i < t.len() {
+        let r = t[i..t.len()]
+        if (r.starts_with("http://") || r.starts_with("https://")) && (i == 0 || kind_of(letter_to(t, i)) != 1) {
+            let e = i
+            while e < t.len() && !blank(letter_from(t, e)) && !one_in(letter_from(t, e), "<>\"'`") { e += letter_len(letter_from(t, e)) }
+            let n = e
+            while n > i && one_in(t.byte(n - 1).to_u32(), ".,;:!?)]") { n -= 1 }
+            if n > i + 8 && !l.contains(t[i..n]) { l.push(t[i..n].clone()) }
+            i = e
+        } else { i += letter_len(letter_from(t, i)) }
+    }
+    l
+}
+/// A pasted text: files it names and web links in it become chips.
+pub fn Chat.pasted(mut c: Chat, t: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < t.len() {
+        if path_at(t, i) is .Some(p) {
+            let m = ""
+            for f in c.files { if f.text("path") == p.0 && !f.yes("at") && f.text("cite") == "" { m = f.text("mention") } }
+            if m == "" {
+                let image = picture_file(p.0)
+                m = c.call_it(if image { "Image" } else { "File" })
+                c.files.push(ob([("path", js(p.0)), ("name", js(end_of_path(p.0))), ("image", .Bool(image)), ("mention", js(m))]))
+            }
+            out.push(m)
+            i += p.1
+        } else {
+            out.push_scalar(letter_from(t, i))
+            i += letter_len(letter_from(t, i))
+        }
+    }
+    for u in links_in(out) {
+        let here = false
+        for f in c.files { if f.text("mention") == u { here = true } }
+        if !here { c.files.push(ob([("at", .Bool(true)), ("url", js(u)), ("mention", js(u)), ("name", js(u))])) }
+    }
+    c.chips()
+    out
+}
+/// The ones that stand above the text, as tiles.
+pub fn tiled(files: Vec<Json>) -> Vec<u64> {
+    let l: Vec<u64> = []
+    for i in 0..files.len() {
+        if files[i].text("path") == "" { continue }
+        let other = false
+        for k in AT_KEYS { if !(files[i].of(k) is .Null) && files[i].text(k) != "" || files[i].yes(k) { other = true } }
+        if !other { l.push(i) }
+    }
+    l
+}
+/// How many tiles stand in a line, and how high at most two lines of them are.
+pub fn tile_shelf(n: u64, wide: i32, z: i32, gap: i32, more: i32) -> (u64, i32) {
+    let cols = hi((wide + gap) / (z + gap), 1).to_u64()
+    let rows = lo(((n + cols - 1) / cols).to_i32(), 2)
+    (cols, if rows == 0 { 0 } else { rows * (z + gap) + more })
+}
+fn word_path(p: str) -> str {
+    for c in std.text.chars(p) { let u: u32 = c; if blank(u) { return "\"${p}\"" } }
+    p.clone()
+}
+/// What the agent gets: the text with its attachments in their places.
+pub fn message_of(typed: str, files: Vec<Json>) -> str {
+    let body = typed.clone()
+    let quoted_: Vec<str> = []
+    let after_: Vec<str> = []
+    for f in files {
+        let m = f.text("mention")
+        let has = m != "" && body.contains(m)
+        if f.yes("at") { continue }
+        if f.text("cite") != "" {
+            let q = if f.yes("reply") { ">\n" } else { "" }
+            let l: Vec<str> = []
+            for s in std.text.split(f.text("cite"), "\n") { l.push("> ${s}") }
+            q.push(std.text.join(l, "\n"))
+            if has { body = std.text.replace(body, m, "\n${q}\n") } else { quoted_.push(q) }
+            continue
+        }
+        if f.text("path") == "" { continue }
+        let p = word_path(f.text("path"))
+        if !has {
+            after_.push(p)
+            continue
+        }
+        let out = ""
+        let parts = std.text.split(body, m)
+        for i in 0..parts.len() {
+            if i > 0 {
+                if out != "" && !blank(letter_to(out, out.len())) { out.push(" ") }
+                out.push(p)
+                if parts[i] != "" { if !blank(letter_from(parts[i], 0)) && !one_in(letter_from(parts[i], 0), ".,:;!?)]}") { out.push(" ") } }
+            }
+            out.push(parts[i])
+        }
+        body = out
+    }
+    let end = std.text.join(after_, " ")
+    if end != "" { body = if body == "" { end } else { "${body} ${end}" } }
+    if body != "" { quoted_.push(body) }
+    std.text.join(quoted_, "\n\n")
+}
+/// The pictures of a message, for the agent: of what kind, the bytes as text, and the file.
+pub fn shots_of(files: Vec<Json>) -> Result<Vec<Json>, str> needs { std.sys.Fs } {
+    let l: Vec<Json> = []
+    for f in files {
+        if !f.yes("image") || f.text("path") == "" { continue }
+        let none: Vec<u8> = []
+        let b = std.sys.Fs.read(f.text("path")) ?? none
+        let kind = if b.len() > 20971520 { "" } else { kind_of_pic(b) }
+        if kind == "" { return .Err("Could not attach image ${f.text("name")}") }
+        if kind != "image/bmp" { l.push(ob([("kind", js(kind)), ("data", js(base64(b))), ("path", js(f.text("path")))])) }
+    }
+    .Ok(l)
+}
+/// Where what is attached is kept: with the thread, so that it outlives the draft.
+fn App.goods_room(a: App, id: str) -> str {
+    let k = a.chat_of(id).text("storeId")
+    "${a.home}/threads/${if k == "" { id } else { k }}/attachments/terminalvibe-drop-${uuid_short(a.wall, a.now)}"
+}
+fn uuid_short(x: i64, y: u64) -> str {
+    let n = std.num.max(x, 0i64).to_u64() ^ (y << 20)
+    let out = ""
+    for _ in 0..8 {
+        let d = (n % 36).to_u8()
+        out.push_byte(if d < 10 { '0' + d } else { 'a' + d - 10 })
+        n = n / 36 + 7
+    }
+    out
+}
+/// A file of its own for these bytes, beside the thread.
+pub fn App.keep_bytes(a: App, id: str, name: str, b: Vec<u8>) -> str needs { std.sys.Fs } {
+    let d = a.goods_room(id)
+    std.sys.Fs.make_dir_all(d) catch { _ => return "" }
+    let p = "${d}/${name}"
+    std.sys.Fs.write(p, b) catch { _ => return "" }
+    p
+}
+fn folder_here(p: str) -> bool needs { std.sys.Fs } {
+    let _ = std.sys.Fs.list(p) catch { _ => return false }
+    true
+}
+pub fn weight_of_file(p: str) -> f64 needs { FrameSys } {
+    let b: Vec<u8> = Vec.filled(1, 0)
+    let whole: u64 = 0
+    let _ = FrameSys.part(std.bytes.of_str(p), 0, mut b, mut whole)
+    whole.to_f64()
+}
+/// Files for a message: a picture is kept with the thread, a folder is mentioned.
+pub fn App.attach_files(mut a: App, id: str, l: Vec<str>) needs { std.sys.Fs, FrameSys } {
+    let i = a.chat_at(id) ?? return
+    for p in l {
+        let n = end_of_path(p)
+        if folder_here(p) {
+            let m = if p.contains(" ") { "@\"${p}\"" } else { "@${p}" }
+            a.chats[i].files.push(ob([("at", .Bool(true)), ("dir", .Bool(true)), ("mention", js(m)), ("name", js(n)), ("path", js(p))]))
+            let gap = a.chats[i].edit.cur > 0 && !blank(a.chats[i].edit.text.byte(a.chats[i].edit.cur - 1).to_u32())
+            a.chats[i].edit.put("${if gap { " " } else { "" }}${m} ", a.now)
+            a.chats[i].chips()
+            continue
+        }
+        let none: Vec<u8> = []
+        let image = picture_file(p)
+        let at = p.clone()
+        let size: f64 = 0.0
+        let same = false
+        if image {
+            let b = std.sys.Fs.read(p) ?? none
+            size = b.len().to_f64()
+            for f in a.chats[i].files { if f.yes("image") && f.num("size", 0.0) == size { if (std.sys.Fs.read(f.text("path")) ?? none) == b { same = true } } }
+            if !same && b.len() > 0 {
+                let q = a.keep_bytes(id, n, b)
+                if q != "" { at = q }
+            }
+        } else {
+            size = weight_of_file(p)
+            for f in a.chats[i].files { if f.text("path") == p { same = true } }
+        }
+        if !same { a.chats[i].attach(ob([("name", js(n)), ("path", js(at)), ("image", .Bool(image)), ("size", .Num("${size.to_i64()}"))]), a.now) }
+    }
+    a.keep_draft(i)
+    a.caret()
+}
+/// A picture that was copied.
+pub fn App.attach_shot(mut a: App, id: str, b: Vec<u8>) needs { std.sys.Fs } {
+    let kind = kind_of_pic(b)
+    let p = a.keep_bytes(id, if kind == "image/jpeg" { "image.jpg" } else if kind == "image/bmp" { "image.bmp" } else { "image.png" }, b)
+    if p == "" { return a.say("The picture could not be kept") }
+    let i = a.chat_at(id) ?? return
+    for f in a.chats[i].files { if f.yes("image") && f.num("size", 0.0) == b.len().to_f64() {
+        let none: Vec<u8> = []
+        if (std.sys.Fs.read(f.text("path")) ?? none) == b { return }
+    } }
+    a.chats[i].attach(ob([("name", js(end_of_path(p))), ("path", js(p)), ("image", .Bool(true)), ("size", .Num("${b.len()}"))]), a.now)
+    a.keep_draft(i)
+    a.caret()
+}
+/// Words that were pasted in a chat. A long text becomes a file, not a flood.
+pub fn App.chat_paste(mut a: App, i: u64, t0: str) {
+    let t = std.text.replace(std.text.replace(t0, "\r\n", "\n"), "\r", "\n")
+    if letters_in(t) > 2000 || std.text.split(t, "\n").len() > 40 { return a.chores.push(("${a.chats[i].id}\n${t}", "long-paste")) }
+    let s = a.chats[i].pasted(t)
+    a.chat_text(i, s)
+}
+pub fn App.long_paste(mut a: App, v: str) needs { std.sys.Fs } {
+    let n = std.text.find(v, "\n") catch { _ => return }
+    let id = v[0..n].clone()
+    let t = v[n + 1..v.len()].clone()
+    let lines = std.text.split(t, "\n").len()
+    let name = "pasted-${lines}-lines.txt"
+    let p = a.keep_bytes(id, name, std.bytes.of_str(t))
+    let i = a.chat_at(id) ?? return
+    if p == "" { return a.chat_text(i, t) }
+    a.chats[i].attach(ob([("name", js(name)), ("path", js(p)), ("image", .Bool(false)), ("size", .Num("${t.len()}"))]), a.now)
+    a.keep_draft(i)
+    a.say("Pasted ${lines} lines attached")
+}
+/// Whether copied words name a file: then they go in as they are, not the picture that came with them.
+pub fn names_file(t: str) -> bool {
+    let i: u64 = 0
+    while i < t.len() {
+        let e = i
+        while e < t.len() && !bar_path(letter_from(t, e)) { e += letter_len(letter_from(t, e)) }
+        if e > i {
+            let w = t[i..e].clone()
+            if (w.byte(0) == '/' || w.byte(0) == '~') && end_of_path(w).contains(".") { return true }
+        }
+        i = if e < t.len() { e + letter_len(letter_from(t, e)) } else { e }
+    }
+    false
+}
+/// The chip under the mouse, by its place in the text.
+pub fn App.chip_under(a: App, c: Chat) -> Option<u64> {
+    if !c.input.has(a.mx, a.my) { return .None }
+    let m = c.edit.mark_near(a.faces, (a.mx - c.input.x).to_f32(), (a.my - c.input.y + c.edit.top).to_f32(), 21.7 * a.scale) ?? return .None
+    for i in 0..c.files.len() { if c.files[i].text("mention") == m { return .Some(i) } }
+    .None
+}
+pub fn App.chip_open(mut a: App, i: u64, n: u64) {
+    if n >= a.chats[i].files.len() { return }
+    let f = a.chats[i].files[n].clone()
+    let p = f.text("path")
+    if f.text("url") != "" { a.chores.push((f.text("url"), "open")) } else if p != "" && !f.yes("dir") && picture_file(p) {
+        let l: Vec<str> = []
+        for x in a.chats[i].files { if x.text("path") != "" && picture_file(x.text("path")) { l.push(x.text("path")) } }
+        a.view_pics(l, p)
+    } else if p != "" { a.chores.push((p, "open")) }
+}
+pub fn App.chip_remove(mut a: App, i: u64, n: u64) {
+    if n >= a.chats[i].files.len() { return }
+    let m = a.chats[i].files[n].text("mention")
+    let _ = a.chats[i].files.remove(n) catch { _ => Json.Null }
+    if m != "" {
+        let t = a.chats[i].edit.text.clone()
+        let cur = std.text.replace(t[0..a.chats[i].edit.cur].clone(), m, "").len()
+        a.chats[i].edit.set(std.text.replace(std.text.replace(t, "${m} ", ""), m, ""))
+        if cur <= a.chats[i].edit.text.len() {
+            a.chats[i].edit.cur = cur
+            a.chats[i].edit.from = cur
+        }
+    }
+    a.chats[i].tidy()
+    a.chats[i].stale = true
+    a.keep_draft(i)
+}
+/// What a chip looks like: its icon, the icon's colour and the words'.
+fn chip_look(f: Json, t: Theme) -> (str, u32, u32) {
+    let p = t.palette
+    if f.text("cite") != "" { return ("quotes", t.accent, t.accent) }
+    if f.text("url") != "" { return ("globe", t.muted, p[6]) }
+    if f.text("thread") != "" { return ("chats-circle", p[2], p[2]) }
+    if f.yes("image") { return ("image", t.accent, t.accent) }
+    if f.text("skill") != "" { return (if f.text("skill") == "command" { "terminal" } else { "lightning" }, p[3], p[3]) }
+    let (g, c) = file_look(if f.yes("dir") { "x/" } else { f.text("name") }, is_dark(t.bg))
+    (g, c, p[4])
+}
+pub fn App.paint_chip(a: App, mut cv: Canvas, c: Chat, m: Token, x: i32, y: i32, base: i32, lh: f32, size: f32, hot: bool) {
+    let k = a.scale
+    let f = Json.Null
+    for g in c.files { if g.text("mention") == c.edit.chips[m.n].0 { f = g.clone() } }
+    let (glyph, col, ink) = chip_look(f, a.theme)
+    let s = a.z(14.0)
+    let r = rect(x + a.z(1.0), y + round_i((lh - 14.0 * k) / 2.0), s, s)
+    if !(f.yes("image") && f.text("path") != "" && cv.shown(r, ob([("file", js(f.text("path")))]), 4.0 * k, 4.0)) { cv.icon(x.to_f32() + 8.0 * k, y.to_f32() + lh / 2.0, icon(glyph), 13.0 * k, col, false) }
+    let n = cv.text(x + a.z(18.0), base, m.show, REGULAR, size, ink)
+    if hot { cv.fill(rect(x + a.z(18.0), base + a.z(3.0), n, hi(a.z(1.0), 1)), ink) }
+}
+/// What was attached, above the text.
+pub fn App.paint_tiles(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, c: Chat, x: i32, y: i32, wide: i32) {
+    let t = a.theme
+    let k = a.scale
+    let id = c.id.clone()
+    let l = tiled(c.files)
+    let side = a.z(64.0)
+    let gap = a.z(6.0)
+    let (cols, _) = tile_shelf(l.len(), wide, side, gap, a.z(2.0))
+    for n in 0..l.len() {
+        if n >= cols * 2 { break }
+        let f = c.files[l[n]].clone()
+        let r = rect(x + (n % cols).to_i32() * (side + gap), y + (n / cols).to_i32() * (side + gap), side, side)
+        cv.round(r, 13.0 * k, t.hover, 1.0, 4.0)
+        if n + 1 == cols * 2 && l.len() > cols * 2 {
+            let s = "+${l.len() - n}"
+            let _ = cv.text(r.x + (side - cv.width(s, MEDIUM, 13.0 * k)) / 2, r.y + a.z(37.0), s, MEDIUM, 13.0 * k, t.muted)
+            continue
+        }
+        if !(f.yes("image") && cv.shown(r, ob([("file", js(f.text("path")))]), 13.0 * k, 4.0)) {
+            let (g, col) = if f.yes("image") { ("image", t.accent) } else { file_look(f.text("name"), is_dark(t.bg)) }
+            cv.icon(r.x.to_f32() + 32.0 * k, r.y.to_f32() + 24.0 * k, icon(g), 26.0 * k, col, false)
+            cv.fit(r.x + a.z(5.0), r.y + a.z(55.0), side - a.z(10.0), f.text("name"), REGULAR, 10.0 * k, t.fg)
+        }
+        add(mut hits, r, .Chat(id.clone(), .File(l[n])))
+        let q = rect(r.right() - a.z(20.0), r.y + a.z(2.0), a.z(18.0), a.z(18.0))
+        let hot = on_it(a, id, .Unfile(l[n]))
+        cv.round(q, 9.0 * k, if hot { mix(t.bg, t.fg, 0.18) } else { t.surface }, 1.0, 2.0)
+        cv.icon(q.x.to_f32() + 9.0 * k, q.y.to_f32() + 9.0 * k, icon("x"), 11.0 * k, if hot { t.fg } else { t.muted }, false)
+        add(mut hits, q, .Chat(id.clone(), .Unfile(l[n])))
+    }
+}
+// ── A message as it was sent ──
+pub const CITE_FROM: u32 = 0xe8f0
+pub const CITE_TO: u32 = 0xe8f1
+fn unquoted(l: Vec<str>) -> str {
+    let o: Vec<str> = []
+    for s in l { o.push(if s.starts_with("> ") { s[2..s.len()].clone() } else { s[1..s.len()].clone() }) }
+    std.text.join(o, "\n").trim().clone()
+}
+/// What it answers to, what it quotes, and its words with a sign where each quote stood.
+pub fn sent_parts(t: str) -> (Vec<str>, Vec<str>, str) {
+    let l = std.text.split(t, "\n")
+    let replies: Vec<str> = []
+    let cites: Vec<str> = []
+    let out = ""
+    let i: u64 = 0
+    let fence = false
+    let glued = true
+    let head = true
+    while i < l.len() {
+        let e = i
+        while e < l.len() && !fence && (l[e].starts_with("> ") || head && l[e].starts_with(">")) { e += 1 }
+        if e > i {
+            let q: Vec<str> = []
+            for j in i..e { q.push(l[j].clone()) }
+            if head && l[i].trim() == ">" { replies.push(unquoted(q)) } else {
+                out.push_scalar(CITE_FROM)
+                out.push("${cites.len()}")
+                out.push_scalar(CITE_TO)
+                cites.push(unquoted(q))
+                if head { out.push("\n") }
+            }
+            i = e
+            if head { while i < l.len() && l[i].trim() == "" { i += 1 } }
+            glued = true
+            continue
+        }
+        head = false
+        if l[i].trim_start().starts_with("```") { fence = !fence }
+        if !glued { out.push("\n") }
+        out.push(l[i])
+        glued = false
+        i += 1
+    }
+    (replies, cites, out.trim_end().clone())
+}
+/// The card of what a message answers to, at the top of its bubble.
+pub fn Lay.replied(mut l: Lay, f: Fonts, q: str, x: f32, w: f32) {
+    let k = l.k
+    let t = l.t.clone()
+    let y = std.f32.round(l.y)
+    let lines: Vec<str> = []
+    let all = flat_line(q)
+    let first = short_line(f, all, 12.0 * k, w - 20.0 * k)
+    lines.push(all[0..first].trim_end().clone())
+    if first < all.len() { lines.push(short_of(f, all[first..all.len()].trim_start(), REGULAR, 12.0 * k, w - 20.0 * k)) }
+    let r = rect(x.to_i32(), y.to_i32(), w.to_i32(), l.z(32.0 + 16.0 * lines.len().to_f32()))
+    l.p.ops.push(.Round(r, 13.0 * k, mix(t.bg, t.fg, 0.18)))
+    l.p.ops.push(.Round(rect(r.x + l.z(5.0), r.y + l.z(8.0), l.z(2.0), r.h - l.z(16.0)), k, t.muted))
+    l.icon(x + 12.0 * k, y + 14.0 * k, "reply", 14.0, t.muted)
+    let b = l.base(y + 6.0 * k, 16.0, 12.0, false)
+    let _ = l.say(f, x + 32.0 * k, b, "Reply", MEDIUM, 12.0, t.muted)
+    for i in 0..lines.len() {
+        let b = l.base(y + (24.0 + 16.0 * i.to_f32()) * k, 16.0, 12.0, false)
+        let _ = l.say(f, x + 12.0 * k, b, lines[i], REGULAR, 12.0, t.muted)
+    }
+    l.p.hits.push((r, .Link("reply:${q}")))
+    l.p.tips.push((r, q.clone()))
+    l.y = r.bottom().to_f32() + 4.0 * k
+}
+/// How much of a text stands in one line, word by word.
+fn short_line(f: Fonts, t: str, size: f32, w: f32) -> u64 {
+    let end: u64 = 0
+    let i: u64 = 0
+    while i < t.len() {
+        let e = i
+        while e < t.len() && t.byte(e) != 32 { e += 1 }
+        if f.measure(t[0..e], REGULAR, size) > w { return if end == 0 { e } else { end } }
+        end = if e < t.len() { e + 1 } else { e }
+        i = end
+    }
+    t.len()
+}
+
+test "what goes with a message" {
+    assert (path_at("\"/a b/c d\" x", 0) ?? ("", 0)) == ("/a b/c d", 10)
+    assert (path_at("/a/b.rs, and", 0) ?? ("", 0)) == ("/a/b.rs", 7)
+    assert path_at("/help me", 0) is .None
+    assert path_at("x/a/b.rs", 1) is .None
+    let c = Chat.new("a", "")
+    let t = c.pasted("see /tmp/cat.png and https://a.example/x.")
+    assert t == "see [Image 1] and https://a.example/x."
+    c.edit.set(t)
+    assert c.files.len() == 2
+    assert message_of(t, c.files) == "see /tmp/cat.png and https://a.example/x."
+    assert pictures_in(message_of(t, c.files)).len() == 1
+    c.attach(ob([("cite", js("one\ntwo"))]), 5)
+    assert message_of(c.edit.text, c.files).contains("> one\n> two")
+    let f = Fonts.new()
+    c.edit.set("[Image 1] ok")
+    c.tidy()
+    assert c.files.len() == 1
+    c.edit.lay(f, 400.0, 14.0)
+    c.edit.cur = 9
+    c.edit.from = 9
+    let _ = c.edit.press(f, Press { key: .Backspace, ctrl: false, shift: false, alt: false, meta: false }, 9)
+    assert c.edit.text == " ok"
+    let (r, q, b) = sent_parts(">\n> hi\n\n> a\n\nyes\n> b\nno")
+    assert r == ["hi"]
+    assert q == ["a", "b"]
+    assert b.contains("yes") && b.contains("no")
+}

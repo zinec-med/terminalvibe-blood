@@ -255,8 +255,7 @@ fn run() needs { pty.PtySys, FrameSys, std.os.Libc, std.sys.Env, std.sys.Fs, std
         a.to_clip = .None
         a.to_mark = .None
         if a.from_clip || a.from_mark {
-            let t = clipboard(a.from_mark)
-            if t != "" { a.paste(a.veil.unveil(t)) }
+            a.take_clip()
             a.from_clip = false
             a.from_mark = false
         }
@@ -297,6 +296,28 @@ fn run() needs { pty.PtySys, FrameSys, std.os.Libc, std.sys.Env, std.sys.Fs, std
     save(mut a)
     for s in move shells { s.end() }
     if hooks_ != "" { std.sys.Fs.remove_tree(hooks_) catch { _ => {} } }
+}
+/// What was copied goes where the keyboard is: files and pictures in a chat as such, in a terminal as a path.
+fn App.take_clip(mut a: App) needs { FrameSys, std.sys.Fs } {
+    let plain = a.from_mark || a.dialog is .Some(_) || a.find is .Some(_) || !(a.sheet is .None) || a.shelf.typing > 0
+    let kinds = if plain { 0 } else { clip_kinds() }
+    let chat = if a.chat_here() is .Some(i) { a.chats[i].id.clone() } else { "" }
+    if kinds & 1 != 0 && chat != "" {
+        let l = std.text.split(std.text.from_utf8_lossy(clip_bytes(2)), "\n")
+        l.retain({ p => p != "" })
+        if l.len() > 0 { return a.attach_files(chat, l) }
+    }
+    let t = a.veil.unveil(clipboard(a.from_mark))
+    if kinds > 1 && !names_file(t) {
+        let b = clip_bytes(if kinds & 2 != 0 { 3 } else if kinds & 4 != 0 { 4 } else { 5 })
+        if b.len() > 0 {
+            if chat != "" { return a.attach_shot(chat, b) }
+            let p = "/tmp/terminalvibe-${a.wall}.${if kinds & 2 != 0 { "png" } else if kinds & 4 != 0 { "jpg" } else { "bmp" }}"
+            std.sys.Fs.write(p, b) catch { _ => return }
+            return a.paste(p)
+        }
+    }
+    if t != "" { a.paste(t) }
 }
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, pty.PtySys, FrameSys } {

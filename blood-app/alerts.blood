@@ -209,6 +209,14 @@ pub fn App.do_chores(mut a: App) needs { FrameSys, std.sys.Fs, std.sys.Clock, st
             }
             "attach" => a.choose_file("attach", "chat:${tab}"),
             "hints" => a.hints_ask(tab),
+            "goods" => {
+                let l = std.text.split(tab, "\n")
+                let p: Vec<str> = []
+                for i in 1..l.len() { if l[i] != "" { p.push(l[i].clone()) } }
+                a.attach_files(l[0], p)
+            }
+            "view" => a.view_load(),
+            "long-paste" => a.long_paste(tab),
             "agents" => a.agents_look(false),
             "hub" => if tab == "" { a.hub_load() } else { a.hub_open(tab == "issues") },
             "sign-stop" => a.sign_stop(),

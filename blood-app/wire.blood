@@ -9,14 +9,14 @@ pub struct Wire {
     /// "": it is Claude Code, which has a protocol of its own.
     pub harness: str, cwd: str, resume: str, pub thread: str, turn: str,
     ready: bool, turning: bool, preparing: bool, replays: bool, pub probe: bool,
-    asked: Vec<(u32, str)>, hold: Vec<(str, str)>, last: str,
+    asked: Vec<(u32, str)>, hold: Vec<(str, str, Vec<Json>)>, last: str, last_shots: Vec<Json>, sees: bool,
     role: str, said: str, calls: Vec<Deed_>,
     /// The options of the session, and what they are set to.
     model_by: str, effort_by: str, mode_by: str, modes: Vec<str>, model: str, effort: str, mode: str, window: f64,
     /// Lines for the transcript that aren't in it yet.
     pub rows: str,
 }
-pub fn Wire.new(h: str) -> Wire { Wire { harness: h.clone(), cwd: "", resume: "", thread: "", turn: "", ready: false, turning: false, preparing: false, replays: false, probe: false, asked: [], hold: [], last: "", role: "", said: "", calls: [], model_by: "", effort_by: "", mode_by: "", modes: [], model: "", effort: "", mode: "", window: 0.0, rows: "" } }
+pub fn Wire.new(h: str) -> Wire { Wire { harness: h.clone(), cwd: "", resume: "", thread: "", turn: "", ready: false, turning: false, preparing: false, replays: false, probe: false, asked: [], hold: [], last: "", last_shots: [], sees: false, role: "", said: "", calls: [], model_by: "", effort_by: "", mode_by: "", modes: [], model: "", effort: "", mode: "", window: 0.0, rows: "" } }
 fn ob(l: Vec<(str, Json)>) -> Json {
     let o = Obj.new()
     for p in l { o.set(p.0, p.1.clone()) }
@@ -214,8 +214,8 @@ fn Kid.mode_for(k: Kid) -> str {
 }
 
 // ── Turns ──
-pub fn Kid.wire_tell(mut k: Kid, t: str, id: str, now: i64, steer: bool) {
-    k.w.hold.push((t.clone(), id.clone()))
+pub fn Kid.wire_tell(mut k: Kid, t: str, id: str, now: i64, steer: bool, shots: Vec<Json>) {
+    k.w.hold.push((t.clone(), id.clone(), shots.clone()))
     if !k.busy { k.since = now }
     k.busy = true
     // There is no steering in ACP: what runs is cancelled, and this follows with all that was done so far.
@@ -244,22 +244,26 @@ fn Kid.go_on(mut k: Kid, now: i64) {
         k.w.mode = m.clone()
         return k.set_option(k.w.mode_by.clone(), m, "set-mode")
     }
-    let (t, _) = k.w.hold.remove(0) catch { _ => return }
+    let (t, _, shots) = k.w.hold.remove(0) catch { _ => return }
     k.w.turning = true
     k.record([("role", js("user")), ("text", js(t))], now)
     if std.text.ascii_lower_str(t.trim()) == "/compact" { k.compacting = true }
-    let part = ob([("type", js("text")), ("text", js(t))])
-    k.request("session/prompt", ob([("sessionId", js(k.w.thread)), ("prompt", .List([part]))]), "prompt")
+    let parts: Vec<Json> = [ob([("type", js("text")), ("text", js(t))])]
+    if k.w.sees { for s in shots { parts.push(ob([("type", js("image")), ("mimeType", s.of("kind")), ("data", s.of("data"))])) } }
+    k.request("session/prompt", ob([("sessionId", js(k.w.thread)), ("prompt", .List(parts))]), "prompt")
 }
 fn Kid.codex_turn(mut k: Kid) {
     if k.w.turning && k.w.turn == "" { return }
-    let (t, _) = k.w.hold.remove(0) catch { _ => return }
+    let (t, _, shots) = k.w.hold.remove(0) catch { _ => return }
     k.w.last = t.clone()
+    k.w.last_shots = shots.clone()
     if std.text.ascii_lower_str(t.trim()) == "/compact" && !k.w.turning {
         k.w.turning = true
         return k.request("thread/compact/start", ob([("threadId", js(k.w.thread))]), "compact")
     }
-    let input: Json = .List([ob([("type", js("text")), ("text", js(t)), ("text_elements", .List([]))])])
+    let all: Vec<Json> = [ob([("type", js("text")), ("text", js(t)), ("text_elements", .List([]))])]
+    for s in shots { all.push(ob([("type", js("localImage")), ("path", s.of("path"))])) }
+    let input: Json = .List(all)
     if k.w.turning { return k.request("turn/steer", ob([("threadId", js(k.w.thread)), ("expectedTurnId", js(k.w.turn)), ("input", input)]), "steer") }
     k.w.turning = true
     let (policy, _, sandbox) = codex_access(k.pick.access)
@@ -363,6 +367,7 @@ fn Kid.wire_answer(mut k: Kid, what: str, r: Json, why: str, now: i64, mut out: 
         "init" => {
             if why != "" { return k.finish(why, now, mut out) }
             if k.w.harness == "codex" { k.notify("initialized", ob([])) }
+            k.w.sees = r.of("agentCapabilities").of("promptCapabilities").yes("image")
             k.open_talk()
         }
         "models" => {
@@ -402,7 +407,7 @@ fn Kid.wire_answer(mut k: Kid, what: str, r: Json, why: str, now: i64, mut out: 
         },
         // It ended meanwhile: a turn of its own.
         "steer" => if why != "" {
-            k.w.hold.insert(0, (k.w.last.clone(), "")) catch { _ => {} }
+            k.w.hold.insert(0, (k.w.last.clone(), "", k.w.last_shots.clone())) catch { _ => {} }
             if !k.w.turning { k.go_on(now) }
         } else { k.go_on(now) },
         "prompt" => {
@@ -608,6 +613,7 @@ pub fn Talk.kept_row(mut k: Talk, r: Json) {
         "usage" => {
             if r.num("max", 0.0) > 0.0 { k.max = r.num("max", 0.0) }
             let t = r.of("turn")
+            if t is .Map(_) { k.last = [t.num("input", 0.0), t.num("cacheRead", 0.0), t.num("cacheWrite", 0.0), t.num("output", 0.0)] }
             let sum = t.num("input", 0.0) + t.num("cacheRead", 0.0) + t.num("cacheWrite", 0.0) + t.num("output", 0.0)
             if r.num("used", 0.0) > 0.0 { k.used = r.num("used", 0.0) } else if k.used == 0.0 { k.used = sum }
         }
@@ -643,6 +649,10 @@ pub fn Talk.codex_row(mut k: Talk, r: Json) {
                 if l is .Map(_) {
                     k.used = if l.num("input_tokens", 0.0) > 0.0 { l.num("input_tokens", 0.0) } else { l.num("total_tokens", 0.0) }
                     k.max = i.num("model_context_window", 0.0)
+                    let c = l.num("cached_input_tokens", 0.0)
+                    k.last = if l.num("input_tokens", 0.0) > 0.0 { [std.num.max(l.num("input_tokens", 0.0) - c, 0.0f64), c, 0.0, l.num("output_tokens", 0.0)] } else { [] }
+                    let z = i.of("total_token_usage")
+                    if z is .Map(_) { k.session = [z.num("input_tokens", 0.0) + z.num("output_tokens", 0.0), -1.0] }
                 }
             } else if kind == "turn_aborted" && k.items.len() > 0 {
                 let n = k.items.len() - 1
@@ -731,7 +741,7 @@ test "agents that speak JSON-RPC" {
     k.w = Wire.new("opencode")
     k.request("initialize", ob([]), "init")
     let l: Vec<Heard> = []
-    k.wire_tell("hello", "m1", 5, false)
+    k.wire_tell("hello", "m1", 5, false, [])
     k.wire_line(Json.parse("{\"id\":1,\"result\":{}}"), 6, mut l)
     k.wire_line(Json.parse("{\"id\":2,\"result\":{\"sessionId\":\"s1\",\"configOptions\":[{\"id\":\"model\",\"category\":\"model\",\"currentValue\":\"x/y\",\"options\":[{\"value\":\"x/y\",\"name\":\"Y\"},{\"value\":\"a/b\",\"name\":\"B\"}]}]}}"), 6, mut l)
     assert k.sid == "s1"

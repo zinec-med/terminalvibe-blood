@@ -23,6 +23,8 @@ pub extern service FrameSys {
     fn copy(t: [u8], marked: i32) = "tv_win_copy"
     fn paste(marked: i32) -> u64 = "tv_win_paste"
     fn pasted(mut t: [u8]) = "tv_win_pasted"
+    /// What is copied: files 1, pictures as PNG 2, JPEG 4 and BMP 8.
+    fn holds() -> i32 = "tv_win_holds"
     fn maximized() -> i32 = "tv_frame_maximized"
     fn maximize() = "tv_frame_maximize"
     fn minimize() = "tv_frame_minimize"
@@ -90,6 +92,14 @@ pub fn next_of(mut room: Vec<u8>) -> Option<Happened> needs { FrameSys } {
         _ => .Over(w[3] == 1),
     }
     .Some(Happened { what, x: w[0], y: w[1], ctrl: w[2] & 1 != 0, shift: w[2] & 2 != 0, alt: w[2] & 4 != 0, meta: w[2] & 8 != 0 })
+}
+pub fn clip_kinds() -> i32 needs { FrameSys } { FrameSys.holds() }
+/// 2: paths of files, one a line; 3, 4, 5: a picture as PNG, JPEG, BMP.
+pub fn clip_bytes(kind: i32) -> Vec<u8> needs { FrameSys } {
+    let n = FrameSys.paste(kind)
+    let b: Vec<u8> = Vec.filled(n, 0)
+    FrameSys.pasted(mut b)
+    b
 }
 pub fn clipboard(marked: bool) -> str needs { FrameSys } {
     let n = FrameSys.paste(if marked { 1 } else { 0 })

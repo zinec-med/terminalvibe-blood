@@ -12,14 +12,16 @@ pub enum Op {
     Over(Rect, Vec<Op>, Vec<Op>),
     Links(Vec<Rect>, Vec<Op>),
     Box(Inner),
+    /// A picture, in a place with round corners.
+    Pic(Rect, f32, str),
 }
 /// A thing with its own scrolling. `end`: it starts at its end, and stays there.
 pub struct Inner { pub key: str, pub r: Rect, pub wide: i32, pub part: Sheaf, pub fade: bool, pub end: bool, pub from: u64, pub to: u64 }
-pub struct Sheaf { pub h: i32 = 0, pub ops: Vec<Op> = [], pub hits: Vec<(Rect, Deed)> = [], pub tips: Vec<(Rect, str)> = [], pub text: str = "", pub moves: bool = false }
+pub struct Sheaf { pub h: i32 = 0, pub ops: Vec<Op> = [], pub hits: Vec<(Rect, Deed)> = [], pub tips: Vec<(Rect, str)> = [], pub text: str = "", pub asked: u64 = 0, pub moves: bool = false }
 @derive(Copy)
 pub struct Style { pub size: f32, pub lh: f32, pub weight: u32, pub c: u32, pub sent: bool = false }
 struct Parked { part: Sheaf, y: f32 }
-pub struct Lay { pub t: Theme, pub k: f32, pub p: Sheaf, pub y: f32, spots: Vec<(Vec<Rect>, Vec<Op>)>, kept: Vec<Parked>, aside: Vec<Vec<Op>>, pub open: Vec<str> }
+pub struct Lay { pub t: Theme, pub k: f32, pub p: Sheaf, pub y: f32, spots: Vec<(Vec<Rect>, Vec<Op>)>, kept: Vec<Parked>, aside: Vec<Vec<Op>>, pub open: Vec<str>, pub heavy: Vec<(str, str)> = [] }
 pub fn Lay.new(t: Theme, k: f32, open: Vec<str>) -> Lay { Lay { t: t.clone(), k, p: Sheaf {}, y: 0.0, spots: [], kept: [], aside: [], open: open.clone() } }
 pub fn Lay.z(l: Lay, v: f32) -> i32 { round_i(v * l.k) }
 pub fn Lay.done(mut l: Lay) -> Sheaf {
@@ -131,6 +133,7 @@ fn moved_ops(mut ops: Vec<Op>, x: i32, y: i32, at: u64) -> Vec<Op> {
             let q = b.clone()
             Op.Over(r.by(x, y), moved_ops(mut p, x, y, at), moved_ops(mut q, x, y, at))
         },
+        .Pic(r, q, s) => Op.Pic(r.by(x, y), q, s.clone()),
         .Links(l, a) => {
             let m: Vec<Rect> = []
             for r in l { m.push(r.by(x, y)) }
@@ -272,14 +275,24 @@ pub fn Lay.rich(mut l: Lay, f: Fonts, bits: Vec<Bit>, x0: f32, w: f32, st: Style
         let tail = tail_of(f, bits, nth, st, size, k)
         if glued {
             let t = short_of(f, s.t, weight_of(s.d, st.weight), sz, fmin(280.0 * k, w - lead))
-            if t != s.t {
+            let heavy = ""
+            if s.d.chip == "image" { for h in l.heavy { if h.0 == s.d.link { heavy = h.1.clone() } } }
+            if t != s.t || heavy != "" {
                 let n = bit_width(f, t, s.d, st.weight, sz)
-                if x > 0.0 && x + lead + n + tail > w {
+                let more = if heavy == "" { 0.0 } else { 4.0 * k + f.measure(heavy, st.weight, size * 0.85) }
+                if x > 0.0 && x + lead + n + more + tail > w {
                     l.lined_up(f, mut runs, x0, st)
                     x = 0.0
                 }
                 runs.push(Spell { link, x: x + lead, w: n, t, whole: s.t.clone(), d: s.d.clone(), lead, a: true, b: true })
                 x += lead + n
+                if heavy != "" {
+                    let d = s.d.clone()
+                    d.small = true
+                    d.chip = ""
+                    runs.push(Spell { link, x: x + 4.0 * k, w: more - 4.0 * k, t: heavy, whole: "", d, lead: 0.0, a: true, b: true })
+                    x += more
+                }
                 continue
             }
         }
@@ -372,7 +385,10 @@ fn Lay.lined_up(mut l: Lay, f: Fonts, mut runs: Vec<Spell>, x0: f32, st: Style) 
         if r.d.mark { l.p.ops.push(.Round(rect(round_i(x), y.to_i32() + l.z(2.0), round_i(r.w), lh.to_i32() - l.z(4.0)), 4.0 * k, mix(t.bg, warning(t), 0.3))) }
         if r.lead > 0.0 {
             let (name, ink) = if r.d.chip != "" { (r.d.chip.clone(), if r.d.ink == 0 { chip_ink(to, t) } else { r.d.ink }) } else if web { ("globe", t.muted) } else { file_look(to, is_dark(t.bg)) }
+            let n = l.z(14.0)
             l.icon(x - r.lead, y + lh / 2.0, name, if r.d.chip != "" { 13.0 } else { 14.0 }, ink)
+            // Over its icon, as soon as it can be shown.
+            if name == "image" { l.p.ops.push(.Pic(rect(round_i(x - r.lead), round_i(y + (lh - n.to_f32()) / 2.0), n, n), 6.0 * k, to.clone())) }
         }
         let one = hi(round_i(k), 1)
         let under = rect(round_i(x), base, round_i(r.w), one)
@@ -805,6 +821,12 @@ fn draw_ops(ops: Vec<Op>, mut cv: Canvas, mut s: Glance, mut logos: Logos, t: Th
                 cv.fill(rect(px + a, b - (size * 1.15).to_i32(), cv.width(w[0..m.1], weight, size) - a, (size * 1.55).to_i32()), t.selection)
             }
             let _ = cv.text(px, b, w, weight, size, c)
+        },
+        .Pic(r0, rad, src) => {
+            let r = r0.by(ox, oy)
+            if r.bottom() < top || r.y > end { continue }
+            if r.h > 20 * k.to_i32() { cv.round(r, rad, mix(t.bg, t.fg, 0.06), 1.0, 4.0) }
+            let _ = cv.shown(r, ob([(if src.starts_with("data:") { "image" } else { "file" }, js(src))]), rad, 4.0)
         },
         .Mono(x, base, w, size, c, italic, bold, at) => {
             let b = base + oy

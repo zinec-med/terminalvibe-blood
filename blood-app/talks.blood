@@ -28,6 +28,8 @@ pub struct Talk {
     pub gone: u64, pub hidden: u64, pub most: u64,
     /// The context in use, and by which model.
     pub used: f64, pub model: str, pub max: f64 = 0.0,
+    /// Of the last answer: new, cached, newly cached and written. Of all: tokens, and what they cost (less than 0: unknown).
+    pub last: Vec<f64> = [], pub session: Vec<f64> = [],
     /// Whether all there was has been read.
     pub whole: bool,
     at: u64, rest: std.bytes.Bytes, calls: Vec<(str, u64)>, queued: Vec<str>, ended: Vec<str>, tick: u32,
@@ -333,7 +335,16 @@ fn Talk.row(mut k: Talk, r: Json) {
     }
     if kind == "system" && r.text("subtype") == "compact_boundary" && !side {
         let n = r.of("compactMetadata").num("postTokens", 0.0)
-        if n > 0.0 { k.used = n }
+        if n > 0.0 {
+            k.used = n
+            k.last = [n, 0.0, 0.0, 0.0]
+        }
+        return
+    }
+    if kind == "cost-state" {
+        let sum: f64 = 0.0
+        if r.of("modelUsage") is .Map(u) { for v in u.values { for f in ["inputTokens", "cacheReadInputTokens", "cacheCreationInputTokens", "outputTokens"] { sum += v.num(f, 0.0) } } }
+        k.session = [sum, r.num("totalCostUSD", -1.0)]
         return
     }
     let user = kind == "user"
@@ -344,6 +355,7 @@ fn Talk.row(mut k: Talk, r: Json) {
         if u is .Map(_) {
             k.used = u.num("input_tokens", 0.0) + u.num("cache_read_input_tokens", 0.0) + u.num("cache_creation_input_tokens", 0.0) + u.num("output_tokens", 0.0)
             k.model = m.text("model")
+            k.last = [u.num("input_tokens", 0.0), u.num("cache_read_input_tokens", 0.0), u.num("cache_creation_input_tokens", 0.0), u.num("output_tokens", 0.0)]
         }
     }
     let c = m.of("content")
@@ -374,7 +386,7 @@ fn Talk.row(mut k: Talk, r: Json) {
     }
 }
 /// Whether a row can matter, before it is read.
-fn worth(l: str) -> bool { l.contains("\"user\"") || l.contains("\"assistant\"") || l.contains("\"queued_command\"") || l.contains("\"compact_boundary\"") }
+fn worth(l: str) -> bool { l.contains("\"user\"") || l.contains("\"assistant\"") || l.contains("\"queued_command\"") || l.contains("\"compact_boundary\"") || l.contains("\"cost-state\"") }
 /// What no message shows is let go.
 fn Talk.trim(mut k: Talk) {
     if k.most == 0 { return }

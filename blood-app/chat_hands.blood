@@ -75,6 +75,7 @@ pub fn App.chat_press(mut a: App, id: str, on: On, button: Button) needs { std.s
         }
         .Input => {
             let at = a.input_place(a.chats[i])
+            a.chats[i].chip = if n == 1 && !a.shift { a.chip_under(a.chats[i]) } else { Option<u64>.None }
             a.chats[i].edit.take(at, n, a.shift && n == 1)
             a.drag = .Chat(id.clone(), 1)
         }
@@ -94,6 +95,8 @@ pub fn App.chat_press(mut a: App, id: str, on: On, button: Button) needs { std.s
             } }
         }
         .Btn(b) => a.chat_button(i, b),
+        .File(n) => a.chip_open(i, n),
+        .Unfile(n) => a.chip_remove(i, n),
     }
 }
 pub fn App.chat_pull(mut a: App, id: str, what: i32) {
@@ -154,7 +157,12 @@ fn App.chat_does(mut a: App, i: u64, d: Deed) needs { std.sys.Random, FrameSys }
             a.chats[i].stick = false
             a.chats[i].stale = true
         }
-        .Link(l) | .Pic(l) => if !l.starts_with("skill:") {
+        .Pic(s) => {
+            let l: Vec<str> = []
+            for x in a.chats[i].slabs { for h in x.part.hits { if h.1 is .Pic(q) { if !l.contains(q) { l.push(q.clone()) } } } }
+            a.view_pics(l, s)
+        }
+        .Link(l) => if l.starts_with("cite:") { a.chat_jump(i, l[5..l.len()], false) } else if l.starts_with("reply:") { a.chat_jump(i, l[6..l.len()], true) } else if !l.starts_with("skill:") && !l.starts_with("cite:") {
             let p = if l.contains("://") || l.starts_with("/") || l.starts_with("mailto:") { l.clone() } else if l.starts_with("~/") { l.clone() } else { "${a.chat_cwd(id)}/${l}" }
             a.chores.push((p, "open"))
         },
@@ -163,10 +171,10 @@ fn App.chat_does(mut a: App, i: u64, d: Deed) needs { std.sys.Random, FrameSys }
             a.type_in.push((a.active(), t.trim_end().clone()))
         }
         .Diff(_) => a.later("The diff view"),
+        .Fork(s, at) => a.chat_fork(i, s, at.to_i64()),
         .Reply(t) => {
-            let q = ""
-            for s in std.text.split(first_letters(t, 400).trim(), "\n") { q.push("> ${s}\n") }
-            a.chats[i].edit.put("${q}\n", a.now)
+            a.chats[i].files.retain({ f => !f.yes("reply") })
+            a.chats[i].files.push(ob([("cite", js(t.trim().clone())), ("reply", .Bool(true)), ("agent", js(a.maker(a.pick_of(id).harness).name))]))
             a.keep_draft(i)
         }
         .Say(t) => {
@@ -194,10 +202,14 @@ fn App.chat_word(mut a: App, i: u64, what: str, v: str) {
         _ => {
             let text = ""
             let at: i64 = 0
+            let with_ = Json.Null
+            let typed = ""
             let l: Vec<Json> = []
             for m in a.chat_of(id).of("queuedMessages").items() { if m.text("id") == v {
                 text = m.text("text")
                 at = m.num("at", 0.0).to_i64()
+                with_ = m.of("files")
+                typed = if m.text("typed") == "" { text.clone() } else { m.text("typed") }
             } else { l.push(m.clone()) } }
             if what == "queue-copy" {
                 a.to_clip = .Some(text)
@@ -205,10 +217,10 @@ fn App.chat_word(mut a: App, i: u64, what: str, v: str) {
             }
             if what == "queue-edit" {
                 a.chats[i].editing = v.clone()
-                return a.chats[i].edit.set(text)
+                return a.chats[i].take_back(typed, with_)
             }
             a.chat_set(id, { mut o => o.set("queuedMessages", .List(l.clone())) })
-            if what == "queue-send" { a.chats[i].todo.push(Note { id: v.clone(), text, at, steer: a.chats[i].work() is .Some(_) }) }
+            if what == "queue-send" { a.chats[i].todo.push(Note { id: v.clone(), text, at, steer: a.chats[i].work() is .Some(_), files: with_.items() }) }
         }
     }
 }
@@ -219,7 +231,7 @@ fn App.chat_button(mut a: App, i: u64, b: str) needs { std.sys.Random, FrameSys 
         "end" => a.chats[i].stick = true,
         "unedit" => {
             a.chats[i].editing = ""
-            a.chats[i].edit.set(a.chat_of(id).text("draft"))
+            a.chats[i].take_back(a.chat_of(id).text("draft"), a.chat_of(id).of("draftFiles"))
         }
         "model" => a.pick_open(id),
         "mode" => {
@@ -234,6 +246,14 @@ fn App.chat_button(mut a: App, i: u64, b: str) needs { std.sys.Random, FrameSys 
             a.open_over(id, "mode", l)
         }
         "attach" => a.chores.push((id, "attach")),
+        "ctx" => {
+            a.weigh = id
+            a.sheet = .Weigh
+        }
+        "unreply" => {
+            a.chats[i].files.retain({ f => !f.yes("reply") })
+            a.keep_draft(i)
+        }
         "mic" => a.later("Dictation"),
         "genui" => a.later("Interactive UI"),
         "sum" => a.later("The view of uncommitted changes"),
@@ -451,7 +471,7 @@ pub fn App.chat_key(mut a: App, i: u64, k: Press) needs { std.sys.Random } {
         .Escape => {
             if a.chats[i].sel is .Some(_) { a.chats[i].sel = .None } else if a.chats[i].editing != "" {
                 a.chats[i].editing = ""
-                a.chats[i].edit.set(a.chat_of(id).text("draft"))
+                a.chats[i].take_back(a.chat_of(id).text("draft"), a.chat_of(id).of("draftFiles"))
             } else if a.chats[i].idea != "" && a.chats[i].edit.text == "" { a.chats[i].idea = "" } else if !a.chats[i].input_there() && a.chats[i].work() is .Some(_) { a.chat_stop(id) }
             return
         }
@@ -492,6 +512,8 @@ pub fn App.chat_tip(a: App, id: str, on: On) -> str {
     let i = a.chat_at(id) ?? return ""
     let v = a.chat_of(id)
     match on {
+        .Unfile(_) => "Remove",
+        .File(n) => if n < a.chats[i].files.len() { a.chats[i].files[n].text("name") } else { "" },
         .Btn(b) => match b {
             "attach" => "Attach files (or drop / paste them)",
             "model" => a.with_key("Agent, model and reasoning", "pickModel"),
@@ -521,10 +543,10 @@ pub fn App.chat_tip(a: App, id: str, on: On) -> str {
 pub fn App.chat_cursor(a: App, id: str, on: On) -> i32 {
     let i = a.chat_at(id) ?? return 0
     match on {
-        .Input => if a.chats[i].input.has(a.mx, a.my) { 2 } else { 0 },
+        .Input => if a.chip_under(a.chats[i]) is .Some(_) { 1 } else if a.chats[i].input.has(a.mx, a.my) { 2 } else { 0 },
         .Bar | .Tray => 0,
         .Btn(b) => if b == "where" || b == "send" && !a.chats[i].input_there() && a.chats[i].work() is .None { 0 } else { 1 },
-        .Tick(_) | .Hint(_) => 1,
+        .Tick(_) | .Hint(_) | .File(_) | .Unfile(_) => 1,
         .Body | .Zone(_) => if On.spot(a.chats[i], a.mx, a.my) is .Some(_) { 1 } else if a.chats[i].slabs.len() > 0 && a.mx >= a.chats[i].col.0 && a.mx < a.chats[i].col.0 + a.chats[i].laid.0 { 2 } else { 0 },
     }
 }
@@ -605,11 +627,5 @@ pub fn App.cwd_came(mut a: App, id: str, dir: str) {
     a.chats[i].sums_at = 0
     a.chats[i].sums = .None
 }
-/// Files for the message: named in it, which the agent reads.
-pub fn App.files_came(mut a: App, id: str, l: Vec<str>) {
-    let i = a.chat_at(id) ?? return
-    let t = if a.chats[i].edit.cur > 0 && !a.chats[i].edit.text[0..a.chats[i].edit.cur].ends_with(" ") { " " } else { "" }
-    for p in l { t.push(if p.contains(" ") { "@\"${p}\" " } else { "@${p} " }) }
-    a.chats[i].edit.put(t, a.now)
-    a.keep_draft(i)
-}
+/// Files for the message.
+pub fn App.files_came(mut a: App, id: str, l: Vec<str>) { a.chores.push(("${id}\n${std.text.join(l, "\n")}", "goods")) }

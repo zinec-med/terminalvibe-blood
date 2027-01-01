@@ -259,6 +259,18 @@ pub fn App.hint_take(mut a: App, i: u64, n: u64) {
     }
     let t = a.chats[i].edit.text.clone()
     if e > t.len() { return }
+    if put.len() > 1 && put != "/skills" {
+        let c = put.byte(0)
+        let f = Json.Null
+        if c == '@' {
+            let p = std.text.replace(put[1..put.len()].clone(), "\"", "")
+            f = ob([("at", .Bool(true)), ("dir", .Bool(p.ends_with("/"))), ("mention", js(put)), ("name", js(end_of_path(p))), ("path", js(if p.starts_with("/") || p.starts_with("~") { p.clone() } else { "${a.chat_cwd(a.chats[i].id)}/${p}" }))])
+        } else if c == '$' || c == '/' { f = ob([("at", .Bool(true)), ("skill", js(if c == '$' { "skill" } else { "command" })), ("mention", js(put)), ("name", js(put))]) } else if put.starts_with("http") { f = ob([("at", .Bool(true)), ("url", js(put)), ("mention", js(put)), ("name", js(put))]) }
+        if !(f is .Null) {
+            a.chats[i].files.push(f)
+            a.chats[i].chips()
+        }
+    }
     // Skills have a list of their own.
     let all = put == "/skills" && t.trim() == t[s..e]
     let after = if e < t.len() { t.byte(e) } else { 0 }

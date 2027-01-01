@@ -1,0 +1,350 @@
+//! Pictures of a chat, big: zoom, move, turn, flip, and go from one to the next. And the card that says how full the context is.
+namespace terminalvibe
+
+const V_PIC: u32 = 2
+const V_OUT: u32 = 10
+const V_IN: u32 = 11
+const V_FIT: u32 = 12
+const V_LEFT: u32 = 13
+const V_RIGHT: u32 = 14
+const V_FLIP: u32 = 15
+const V_PREV: u32 = 17
+const V_NEXT: u32 = 18
+const V_SHUT: u32 = 19
+/// `s`: how big it is next to how it fits; `x`, `y`: how far from the middle; `turn`: quarters to the right.
+pub struct Viewer { list: Vec<str>, at: u64, pic: Option<Pic>, small: Option<Pic>, bad: bool, s: f32, x: f32, y: f32, turn: u32, flip: bool, from: (f32, f32), room: (f32, f32) }
+pub fn Viewer.new() -> Viewer { Viewer { list: [], at: 0, pic: .None, small: .None, bad: false, s: 1.0, x: 0.0, y: 0.0, turn: 0, flip: false, from: (0.0, 0.0), room: (1.0, 1.0) } }
+pub fn App.view_pics(mut a: App, l: Vec<str>, p: str) {
+    a.viewer = Viewer.new()
+    a.viewer.list = l.clone()
+    if l.len() == 0 { a.viewer.list.push(p.clone()) }
+    for i in 0..l.len() { if l[i] == p { a.viewer.at = i } }
+    a.sheet = .View
+    a.all = true
+    a.chores.push(("", "view"))
+}
+pub fn App.view_load(mut a: App) needs { std.sys.Fs } {
+    if !(a.sheet is .View) { return }
+    let p = a.viewer.list[a.viewer.at].clone()
+    if p.starts_with("~/") { p = "${std.text.split(a.home, "/.terminalvibe")[0]}${p[1..p.len()]}" }
+    let none: Vec<u8> = []
+    a.viewer.pic = if p.starts_with("data:") { decode_pic(data_bytes(p)) } else { decode_pic(std.sys.Fs.read(p) ?? none) }
+    a.viewer.bad = a.viewer.pic is .None
+    a.viewer.small = .None
+    a.viewer.turn = 0
+    a.viewer.flip = false
+    a.viewer.fit()
+    a.all = true
+}
+fn Viewer.fit(mut v: Viewer) {
+    v.s = 1.0
+    v.x = 0.0
+    v.y = 0.0
+}
+/// How wide and high it is, as it is turned.
+fn Viewer.extent(v: Viewer) -> (i32, i32) { if v.pic is .Some(p) { if v.turn % 2 == 1 { (p.h, p.w) } else { (p.w, p.h) } } else { (1, 1) } }
+fn Viewer.base(v: Viewer, k: f32) -> f32 {
+    let (w, h) = v.extent()
+    std.f32.min(std.f32.min(v.room.0 / w.to_f32(), v.room.1 / h.to_f32()), k)
+}
+fn Viewer.zoom(mut v: Viewer, s0: f32, px: f32, py: f32) {
+    let s = std.f32.clamp(s0, 0.1, 20.0)
+    let r = s / v.s
+    v.x = px - r * (px - v.x)
+    v.y = py - r * (py - v.y)
+    v.s = s
+}
+/// It anew, turned by a quarter to the right so often, and turned over after.
+pub fn Pic.turned(p: Pic, turn: u32, flip: bool) -> Pic {
+    let (w, h) = if turn % 2 == 1 { (p.h, p.w) } else { (p.w, p.h) }
+    let px: Vec<u8> = Vec.filled((w * h * 4).to_u64(), 0)
+    for y in 0..h { for x in 0..w {
+        let c = if flip { w - 1 - x } else { x }
+        let (sx, sy) = match turn % 4 { 1 => (y, p.h - 1 - c), 2 => (p.w - 1 - c, p.h - 1 - y), 3 => (p.w - 1 - y, c), _ => (c, y) }
+        let i = ((sy * p.w + sx) * 4).to_u64()
+        let o = ((y * w + x) * 4).to_u64()
+        for n in 0..4u64 { px[o + n] = p.px[i + n] }
+    } }
+    Pic { px, w, h }
+}
+/// A part of it, made bigger: `x`, `y`: where its corner is from the part's.
+fn Pic.window(p: Pic, f: f32, x: i32, y: i32, w: i32, h: i32) -> Pic {
+    let px: Vec<u8> = Vec.filled((w * h * 4).to_u64(), 0)
+    for r in 0..h { for c in 0..w {
+        let sx = held(((c - x).to_f32() / f).to_i32(), 0, p.w - 1)
+        let sy = held(((r - y).to_f32() / f).to_i32(), 0, p.h - 1)
+        let i = ((sy * p.w + sx) * 4).to_u64()
+        let o = ((r * w + c) * 4).to_u64()
+        for n in 0..4u64 { px[o + n] = p.px[i + n] }
+    } }
+    Pic { px, w, h }
+}
+fn App.view_from_middle(a: App) -> (f32, f32) { (a.mx.to_f32() - a.w.to_f32() / 2.0, a.my.to_f32() - a.h.to_f32() / 2.0) }
+fn App.view_does(mut a: App, part: u32) {
+    a.all = true
+    let s = a.viewer.s
+    match part {
+        V_OUT => a.viewer.zoom(s / 1.25, 0.0, 0.0),
+        V_IN => a.viewer.zoom(s * 1.25, 0.0, 0.0),
+        V_FIT => a.viewer.fit(),
+        V_LEFT | V_RIGHT | V_FLIP => {
+            if a.viewer.pic.clone() is .Some(p) { a.viewer.pic = .Some(p.turned(if part == V_LEFT { 3 } else if part == V_RIGHT { 1 } else { 0 }, part == V_FLIP)) }
+            a.viewer.small = .None
+            if part != V_FLIP { a.viewer.fit() }
+        }
+        V_PREV | V_NEXT => {
+            let n = a.viewer.list.len()
+            a.viewer.at = (a.viewer.at + if part == V_NEXT { 1 } else { n - 1 }) % n
+            a.chores.push(("", "view"))
+        }
+        V_SHUT => a.view_shut(),
+        _ => {}
+    }
+}
+pub fn App.view_shut(mut a: App) {
+    a.sheet = .None
+    a.viewer = Viewer.new()
+    a.all = true
+}
+pub fn App.view_click(mut a: App, part: u32) {
+    if part != V_PIC { return a.view_does(part) }
+    let (x, y) = a.view_from_middle()
+    if a.clicks % 2 == 0 { if a.viewer.s > 1.01 { a.viewer.fit() } else { a.viewer.zoom(2.0, x, y) } } else {
+        a.viewer.from = (a.mx.to_f32() - a.viewer.x, a.my.to_f32() - a.viewer.y)
+        a.drag = .Sheet(V_PIC)
+    }
+    a.all = true
+}
+pub fn App.view_drag(mut a: App) {
+    a.viewer.x = a.mx.to_f32() - a.viewer.from.0
+    a.viewer.y = a.my.to_f32() - a.viewer.from.1
+    a.all = true
+}
+pub fn App.view_wheel(mut a: App, by: i32) {
+    let (x, y) = a.view_from_middle()
+    a.viewer.zoom(a.viewer.s * std.f32.exp(-by.to_f32() / a.scale * 0.0025), x, y)
+}
+pub fn App.view_key(mut a: App, k: Press) {
+    match k.key {
+        .Escape => a.view_shut(),
+        .Left => if a.viewer.list.len() > 1 { a.view_does(V_PREV) },
+        .Right => if a.viewer.list.len() > 1 { a.view_does(V_NEXT) },
+        _ => {}
+    }
+}
+pub fn App.view_text(mut a: App, t: str) { a.view_does(match t { "+" | "=" => V_IN, "-" => V_OUT, "0" => V_FIT, "r" => V_RIGHT, "R" => V_LEFT, "f" | "F" => V_FLIP, _ => 0 }) }
+pub fn view_tip(p: u32) -> str {
+    match p { V_OUT => "Zoom out (−)", V_IN => "Zoom in (+)", V_FIT => "Fit to screen (0)", V_LEFT => "Rotate left (Shift+R)", V_RIGHT => "Rotate right (R)", V_FLIP => "Flip (F)", V_PREV => "Previous image (←)", V_NEXT => "Next image (→)", V_SHUT => "Close (Esc)", _ => "" }
+}
+pub fn paint_view(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>) {
+    let t = a.theme.clone()
+    let k = a.scale
+    let on = if a.hover is .Sheet(n) { n.to_i64() } else { -1 }
+    cv.shade(rect(0, 0, a.w, a.h), mix(0, t.bg, 0.2), 0.84)
+    add(mut hits, rect(0, 0, a.w, a.h), .Outside)
+    a.viewer.room = (a.w.to_f32() * 0.92, a.h.to_f32() * 0.84)
+    let room = rect((a.w - a.viewer.room.0.to_i32()) / 2, (a.h - a.viewer.room.1.to_i32()) / 2, a.viewer.room.0.to_i32(), a.viewer.room.1.to_i32())
+    if a.viewer.pic is .Some(_) {
+        let f = a.viewer.base(k) * a.viewer.s
+        let (pw, ph) = a.viewer.extent()
+        let w = hi(round_i(pw.to_f32() * f), 1)
+        let h = hi(round_i(ph.to_f32() * f), 1)
+        let r = rect(round_i(a.w.to_f32() / 2.0 + a.viewer.x - w.to_f32() / 2.0), round_i(a.h.to_f32() / 2.0 + a.viewer.y - h.to_f32() / 2.0), w, h)
+        let see = r.cut(room)
+        if see.w > 0 && see.h > 0 {
+            if see.w == r.w && see.h == r.h { cv.shadow(r, 16.0 * k, 24.0 * k, a.z(8.0), 0.5) }
+            // Made smaller once, with all its dots in it; made bigger only where it shows.
+            if f < 1.0 {
+                let same = if a.viewer.small is .Some(s) { s.w == w && s.h == h } else { false }
+                if !same { if a.viewer.pic is .Some(p) { a.viewer.small = .Some(p.sized(w, h, false)) } }
+                if a.viewer.small is .Some(s) { cv.picture(see, s.window(1.0, r.x - see.x, r.y - see.y, see.w, see.h), 16.0 * k, 4.0, 1.0) }
+            } else if a.viewer.pic is .Some(p) { cv.picture(see, p.window(f, r.x - see.x, r.y - see.y, see.w, see.h), 16.0 * k, 4.0, 1.0) }
+            add(mut hits, see, .Sheet(V_PIC))
+        }
+    } else if a.viewer.bad {
+        let l = "Preview unavailable"
+        let _ = cv.text((a.w - cv.width(l, REGULAR, 13.0 * k)) / 2, a.h / 2, l, REGULAR, 13.0 * k, 0xdddddd)
+    }
+    // The buttons, in groups.
+    let pct = "${std.f32.round(a.viewer.s * 100.0).to_i64()}%"
+    let groups: Vec<Vec<(u32, str)>> = [[(V_OUT, "magnifying-glass-minus"), (0, pct), (V_IN, "magnifying-glass-plus"), (V_FIT, "corners-in")], [(V_LEFT, "arrow-counter-clockwise"), (V_RIGHT, "arrow-clockwise"), (V_FLIP, "flip-horizontal")]]
+    if a.viewer.list.len() > 1 { groups.push([(V_PREV, "caret-left"), (0, "${a.viewer.at + 1}/${a.viewer.list.len()}"), (V_NEXT, "caret-right")]) }
+    groups.push([(V_SHUT, "x")])
+    let b = a.z(28.0)
+    let word_ = a.z(44.0)
+    let w = a.z(4.0) + a.z(4.0) * groups.len().to_i32()
+    for g in groups {
+        for x in g { w += (if x.0 == 0 { word_ } else { b }) + a.z(2.0) }
+        w += a.z(2.0)
+    }
+    let r = rect((a.w - w) / 2, a.h - a.z(58.0), w, a.z(42.0))
+    cv.shadow(r, 16.0 * k, 24.0 * k, a.z(8.0), 0.33)
+    cv.round(r, 16.0 * k, t.bg, 1.0, 4.0)
+    cv.frame(r, 16.0 * k, k, t.border)
+    add(mut hits, r, .Inside)
+    let x = r.x + a.z(4.0)
+    for g in groups {
+        let gw = a.z(2.0)
+        for y in g { gw += (if y.0 == 0 { word_ } else { b }) + a.z(2.0) }
+        let q = rect(x, r.y + a.z(5.0), gw, a.z(32.0))
+        cv.round(q, 11.0 * k, mix(t.bg, t.fg, 0.06), 1.0, 4.0)
+        let bx = x + a.z(2.0)
+        for y in g {
+            if y.0 == 0 {
+                let tw = round_i(letters_in(y.1).to_f32() * 6.6 * k)
+                cv.mono(bx + (word_ - tw) / 2, q.y + a.z(19.8), tw + 4, y.1, 11.0 * k, t.muted)
+                bx += word_ + a.z(2.0)
+                continue
+            }
+            let c = rect(bx, q.y + a.z(2.0), b, b)
+            let hot = on == y.0.to_i64()
+            if hot { cv.round(c, 10.0 * k, t.hover, 1.0, 4.0) }
+            cv.icon(c.cx(), c.cy(), icon(y.1), 15.0 * k, if hot { t.fg } else { t.muted }, false)
+            add(mut hits, c, .Sheet(y.0))
+            bx += b + a.z(2.0)
+        }
+        x += gw + a.z(4.0)
+    }
+}
+
+// ── How full the context is, above its button ──
+fn meter(mut cv: Canvas, r: Rect, parts: Vec<(f64, u32)>, back: u32) {
+    cv.round(r, r.h.to_f32() / 2.0, back, 1.0, 2.0)
+    let was = cv.clip
+    let x = r.x
+    let end: f64 = 0.0
+    for p in parts { end += p.0 }
+    let stop = r.x + (r.w.to_f64() * std.num.min(end, 1.0)).to_i32()
+    for p in parts {
+        if p.0 <= 0.0 { continue }
+        let n = hi((r.w.to_f64() * p.0).to_i32(), 1)
+        cv.clip = rect(x, r.y, n, r.h).cut(was)
+        cv.round(rect(r.x, r.y, hi(stop - r.x, r.h), r.h), r.h.to_f32() / 2.0, p.1, 1.0, 2.0)
+        x += n
+    }
+    cv.clip = was
+}
+fn App.talk_of(a: App, id: str) -> Option<(Talk, f64)> {
+    let i = a.chat_at(id) ?? return .None
+    let n = a.chats[i].talks.len()
+    while n > 0 {
+        n -= 1
+        if a.chats[i].talks[n].items.len() > 0 && a.chats[i].talks[n].used > 0.0 {
+            let t = Talk.new("", 0)
+            t.used = a.chats[i].talks[n].used
+            t.last = a.chats[i].talks[n].last.clone()
+            t.session = a.chats[i].talks[n].session.clone()
+            t.model = a.chats[i].talks[n].model.clone()
+            return .Some((t, a.chats[i].talks[n].room()))
+        }
+    }
+    .None
+}
+pub fn paint_weigh(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>) {
+    let t = a.theme.clone()
+    let k = a.scale
+    let id = a.weigh.clone()
+    let pick = a.pick_of(id)
+    let on = if a.hover is .Sheet(n) { n } else { 0 }
+    let talk = a.talk_of(id)
+    let chip = rect(a.w / 2, a.h - a.z(60.0), 0, 0)
+    for h in hits { if h.hit is .Chat(i, .Btn(x)) { if i == id && x == "ctx" { chip = h.r } } }
+    add(mut hits, rect(0, 0, a.w, a.h), .Outside)
+    let last = false
+    let ses = false
+    let model = ""
+    if talk is .Some(q) {
+        last = q.0.last.len() == 4
+        ses = q.0.session.len() > 0
+        model = end_of_path(q.0.model.trim())
+    }
+    let here = talk is .Some(_)
+    let compact = here && (pick.harness == "claude" || pick.harness == "codex" || pick.harness == "opencode" || pick.harness == "antigravity")
+    let meta: i32 = (if ses { 1 } else { 0 }) + if model != "" { 1 } else { 0 }
+    let lh = if here { 78 + (if last { 4 } else { 2 }) * 20 + (if meta > 0 { 19 + meta * 20 } else { 0 }) + if compact { 36 } else { 0 } } else { 98 }
+    let one = hi(a.z(1.0), 1)
+    let w = a.z(264.0) + 2 * one
+    let h = a.z(lh.to_f32()) + 2 * one
+    let y0 = chip.y - a.z(8.0) - h
+    let r = rect(hi(lo(chip.x + chip.w / 2 - w / 2, a.w - w - a.z(8.0)), a.z(8.0)), if y0 < a.z(8.0) { chip.bottom() + a.z(8.0) } else { y0 }, w, h)
+    let g = t.surface
+    cv.shadow(r, 16.0 * k, 32.0 * k, a.z(12.0), 0.4)
+    cv.round(r, 16.0 * k, g, 1.0, 4.0)
+    add(mut hits, r, .Inside)
+    let x = r.x + one + a.z(16.0)
+    let y = r.y + one + a.z(14.0)
+    let wide = a.z(232.0)
+    let _ = cv.text(x, y + a.z(14.6), "Context window", SEMIBOLD, 13.0 * k, t.fg)
+    let back = mix(g, t.fg, 0.12)
+    if talk is .Some(q) {
+        let used = q.0.used
+        let max = q.1
+        let s = "${short_count(used)} / ${short_count(max)}"
+        let _ = cv.text(x + wide - cv.width(s, REGULAR, 12.0 * k), y + a.z(14.4), s, REGULAR, 12.0 * k, t.muted)
+        y += a.z(30.0)
+        let cc = mix(g, t.fg, 0.9)
+        let oc = t.palette[5]
+        let all = std.num.min(used / max, 1.0f64)
+        let parts: Vec<(f64, u32)> = [(all, cc)]
+        let rows: Vec<(u32, str, f64)> = [(cc, "Used", used)]
+        if last {
+            let l = q.0.last.clone()
+            let new = std.num.min((l[0] + l[2]) / max, all)
+            let out = std.num.min(l[3] / max, all - new)
+            parts = [(all - new - out, cc), (new, t.accent), (out, oc)]
+            rows = [(cc, "Cached", l[1]), (t.accent, "New", l[0] + l[2]), (oc, "Output", l[3])]
+        }
+        rows.push((back, "Free", std.num.max(max - used, 0.0f64)))
+        meter(mut cv, rect(x, y + a.z(1.0), wide, a.z(5.0)), parts, back)
+        y += a.z(18.0)
+        for e in rows {
+            cv.round(rect(x, y + a.z(6.0), a.z(8.0), a.z(8.0)), 2.0 * k, e.0, 1.0, 2.0)
+            let _ = cv.text(x + a.z(16.0), y + a.z(14.2), e.1, REGULAR, 12.0 * k, t.muted)
+            let s = short_count(e.2)
+            let _ = cv.text(x + wide - cv.width(s, REGULAR, 12.0 * k), y + a.z(14.2), s, REGULAR, 12.0 * k, t.fg)
+            y += a.z(20.0)
+        }
+        if meta > 0 {
+            y += a.z(10.0)
+            cv.fill(rect(x, y, wide, one), mix(g, t.fg, 0.09))
+            y += a.z(9.0)
+            if ses {
+                let l = q.0.session.clone()
+                let s = "${short_count(l[0])} tokens${if l[1] >= 0.0 { " · $$${decimals(l[1], 2)}" } else { "" }}"
+                let _ = cv.text(x, y + a.z(14.2), "Session", REGULAR, 12.0 * k, t.muted)
+                let _ = cv.text(x + wide - cv.width(s, REGULAR, 12.0 * k), y + a.z(14.2), s, REGULAR, 12.0 * k, t.fg)
+                y += a.z(20.0)
+            }
+            if model != "" {
+                let _ = cv.text(x, y + a.z(14.2), "Model", REGULAR, 12.0 * k, t.muted)
+                let n = lo(ceil_i(letters_in(model).to_f32() * 6.9 * k), a.z(180.0))
+                cv.mono(x + wide - n, y + a.z(14.2), n + 2, model, 11.5 * k, t.fg)
+                y += a.z(20.0)
+            }
+        }
+        if compact {
+            y += a.z(12.0)
+            let b = rect(x, y, wide, a.z(24.0))
+            if on == 1 { cv.round(b, 10.0 * k, mix(g, t.fg, 0.07), 1.0, 4.0) }
+            cv.frame(b, 10.0 * k, k, t.border)
+            let _ = cv.text(b.x + (b.w - cv.width("Compact context", MEDIUM, 13.0 * k)) / 2, b.y + a.z(16.6), "Compact context", MEDIUM, 13.0 * k, t.fg)
+            add(mut hits, b, .Sheet(1))
+        }
+    } else {
+        y += a.z(30.0)
+        meter(mut cv, rect(x, y + a.z(1.0), wide, a.z(5.0)), [], back)
+        let _ = cv.text(x, y + a.z(32.2), "Counted at the agent's next reply", REGULAR, 12.0 * k, t.muted)
+    }
+    cv.frame(r, 16.0 * k, k, t.border)
+}
+
+test "a picture is turned and made bigger" {
+    let p = Pic { w: 2, h: 1, px: [1, 1, 1, 255, 2, 2, 2, 255] }
+    let q = p.turned(1, false)
+    assert q.w == 1 && q.h == 2 && q.px[0] == 1 && q.px[4] == 2
+    assert p.turned(2, false).px[0] == 2
+    assert p.turned(0, true).px[0] == 2
+    let w = p.window(2.0, 0, 0, 4, 2)
+    assert w.w == 4 && w.px[0] == 1 && w.px[12] == 2
+    assert short_count(12300.0) == "12.3k" && short_count(1000000.0) == "1M"
+}

@@ -14,9 +14,9 @@ pub struct Slab { pub key: str, pub sig: u64, pub part: Sheaf, pub y: i32, pub a
 /// Everything the page shows.
 pub struct Scene {
     pub talks: Vec<Talk>, pub parts: Vec<Stint>, pub pending: Vec<Pending>, pub faults: Vec<Fault>, pub stops: Vec<Fault>, pub doing: Option<Doing>,
-    pub awaiting: bool, pub alive: bool, pub born: i64, pub deep: u32, pub open: Vec<str>, pub cwd: str, pub high: i32, pub now: i64, pub zone: i64,
+    pub awaiting: bool, pub alive: bool, pub born: i64, pub deep: u32, pub open: Vec<str>, pub cwd: str, pub high: i32, pub now: i64, pub zone: i64, pub heavy: Vec<(str, str)>,
 }
-struct Page { t: Theme, k: f32, w: f32, last: str, deep: u32, open: Vec<str>, high: i32, alive: bool, born: i64, cwd: str, zone: i64, harness: str }
+struct Page { t: Theme, k: f32, w: f32, last: str, deep: u32, open: Vec<str>, high: i32, alive: bool, born: i64, cwd: str, zone: i64, harness: str, heavy: Vec<(str, str)> }
 
 pub fn in_secs(s: i64) -> str { if s < 60 { "${s}s" } else { "${s / 60}m ${s % 60}s" } }
 fn two_signs(n: i64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
@@ -79,7 +79,7 @@ pub fn tidy_output(t: str) -> str {
     std.text.from_utf8_lossy(out).trim_end().clone()
 }
 /// A message as the user wrote it: files and skills in it as chips.
-fn sent_bits(l: Vec<Bit>, mut slash: bool, dark: bool) -> Vec<Bit> {
+fn sent_bits(l: Vec<Bit>, mut slash: bool, dark: bool, cites: Vec<str>) -> Vec<Bit> {
     let out: Vec<Bit> = []
     for s in l {
         if s.d.code || s.d.link != "" || s.d.math {
@@ -91,6 +91,40 @@ fn sent_bits(l: Vec<Bit>, mut slash: bool, dark: bool) -> Vec<Bit> {
         let i: u64 = 0
         while i < s.t.len() {
             let c = letter_from(s.t, i)
+            if c == CITE_FROM {
+                let e = i + letter_len(c)
+                let n: u64 = 0
+                while e < s.t.len() && letter_from(s.t, e) != CITE_TO {
+                    n = n * 10 + (s.t.byte(e) - '0').to_u64()
+                    e += 1
+                }
+                if plain != "" { out.push(Bit { t: plain, d: s.d.clone() }) }
+                plain = ""
+                if n < cites.len() {
+                    let b = bit(first_letters(flat_line(cites[n]), 400))
+                    b.d.link = "cite:${cites[n]}"
+                    b.d.chip = "quotes"
+                    out.push(b)
+                }
+                i = std.num.min(e + letter_len(CITE_TO), s.t.len())
+                continue
+            }
+            // A file by its whole path: in quotes anywhere, bare when it has an ending.
+            let skip: u64 = if c == '@' && (i == 0 || blank(letter_to(s.t, i))) && i + 1 < s.t.len() { 1 } else { 0 }
+            if path_at(if skip == 1 { s.t[i + 1..s.t.len()] } else { s.t }, if skip == 1 { 0 } else { i }) is .Some(p) {
+                let n = end_of_path(p.0)
+                let (g, ink) = file_look(n, dark)
+                let b = bit(n)
+                b.d.link = p.0.clone()
+                b.d.chip = if picture_file(p.0) { "image" } else { g }
+                b.d.ink = if picture_file(p.0) { 0 } else { ink }
+                if plain != "" { out.push(Bit { t: plain, d: s.d.clone() }) }
+                plain = ""
+                out.push(b)
+                i += skip + p.1
+                slash = false
+                continue
+            }
             let start = i == 0 || blank(letter_to(s.t, i)) || letter_to(s.t, i) == '('
             if start && (c == '@' || c == '/' || c == '$' || c == '~') {
                 let e = i
@@ -131,24 +165,24 @@ fn sent_bits(l: Vec<Bit>, mut slash: bool, dark: bool) -> Vec<Bit> {
     }
     out
 }
-fn sent_blocks(t: str, dark: bool) -> Vec<Piece> {
+fn sent_blocks(t: str, dark: bool, cites: Vec<str>) -> Vec<Piece> {
     let slash = t.trim_start().starts_with("/")
     let out: Vec<Piece> = []
     for p in blocks_of(t) { out.push(match p {
         .Text(l) => {
             let m: Vec<Vec<Bit>> = []
-            for x in l { m.push(sent_bits(x, mut slash, dark)) }
+            for x in l { m.push(sent_bits(x, mut slash, dark, cites)) }
             Piece.Text(m)
         },
         .Quote(l) => {
             let m: Vec<Vec<Bit>> = []
-            for x in l { m.push(sent_bits(x, mut slash, dark)) }
+            for x in l { m.push(sent_bits(x, mut slash, dark, cites)) }
             Piece.Quote(m)
         },
-        .Head(n, l) => Piece.Head(n, sent_bits(l, mut slash, dark)),
+        .Head(n, l) => Piece.Head(n, sent_bits(l, mut slash, dark, cites)),
         .Points(l) => {
             let m: Vec<Point> = []
-            for x in l { m.push(Point { depth: x.depth, num: x.num, text: sent_bits(x.text, mut slash, dark) }) }
+            for x in l { m.push(Point { depth: x.depth, num: x.num, text: sent_bits(x.text, mut slash, dark, cites) }) }
             Piece.Points(m)
         },
         x => x.clone(),
@@ -229,7 +263,7 @@ fn Page.status(p: Page, mut l: Lay, f: Fonts, glyph: str, c: u32, title: str, mo
     l.y = y + 24.8 * k
 }
 /// The buttons and the time under a message, while the mouse is on it.
-fn Page.actions(p: Page, mut l: Lay, f: Fonts, zone: Rect, left: bool, at: i64, copy: str) {
+fn Page.actions(p: Page, mut l: Lay, f: Fonts, zone: Rect, left: bool, at: i64, copy: str, seg: u64) {
     let k = p.k
     l.y += 4.0 * k
     let y = l.y.to_i32()
@@ -241,6 +275,8 @@ fn Page.actions(p: Page, mut l: Lay, f: Fonts, zone: Rect, left: bool, at: i64, 
     l.tool(zone, rect(x, y, n, n), "copy", 13.0, "Copy message", .Copy(copy.clone()))
     x += n
     if left {
+        l.tool(zone, rect(x, y, n, n), "git-fork", 13.0, "Fork from here", .Fork(seg, std.num.max(at, 0i64).to_u64()))
+        x += n
         l.tool(zone, rect(x, y, n, n), "reply", 13.0, "Reply", .Reply(copy.clone()))
         x += n
     }
@@ -258,9 +294,28 @@ fn Page.prompt(p: Page, mut l: Lay, f: Fonts, text: str, pics: u32, kind: str, a
         let _ = l.say(f, p.w - w, b, kind, REGULAR, 11.0, t.dim)
         l.y += 19.4 * k
     }
-    let body = text.clone()
-    if pics > 0 { body = "${if pics == 1 { "[Image]" } else { "[${pics} images]" }}${if text == "" { "" } else { " " }}${text}" }
-    if body != "" {
+    let (replies, cites, body) = sent_parts(text)
+    let shots = pictures_in(text)
+    if shots.len() > 0 {
+        let n = l.z(64.0)
+        let gap = l.z(6.0)
+        let per = hi(((p.w * 0.85).to_i32() + gap) / (n + gap), 1).to_u64()
+        let i: u64 = 0
+        while i < shots.len() {
+            let e = std.num.min(i + per, shots.len())
+            let x = p.w.to_i32() - (e - i).to_i32() * (n + gap) + gap
+            for j in i..e {
+                let r = rect(x, l.y.to_i32(), n, n)
+                l.p.ops.push(.Pic(r, 26.0 * k, shots[j].clone()))
+                l.p.hits.push((r, .Pic(shots[j].clone())))
+                x += n + gap
+            }
+            l.y += (n + gap).to_f32()
+            i = e
+        }
+        l.y += 4.0 * k - gap.to_f32()
+    } else if pics > 0 { body = "${if pics == 1 { "[Image]" } else { "[${pics} images]" }}${if body == "" { "" } else { " " }}${body}" }
+    if body != "" || replies.len() > 0 {
         let y = l.y
         let room = p.w * 0.85 - 28.0 * k
         let look = p.style(t.fg)
@@ -268,18 +323,24 @@ fn Page.prompt(p: Page, mut l: Lay, f: Fonts, text: str, pics: u32, kind: str, a
         let back = l.p.ops.len()
         l.p.ops.push(.Fill(rect(0, 0, 0, 0), 0))
         l.begin()
-        l.blocks(f, sent_blocks(body, is_dark(t.bg)), 0.0, room, look, "m${at}")
+        l.heavy = p.heavy.clone()
+        l.blocks(f, sent_blocks(body, is_dark(t.bg), cites), 0.0, room, look, "m${at}")
         let part = l.end()
-        let wide = ceil_i(fmin(wide_ops(f, part.ops, k), room)).to_f32()
+        let least: f32 = 0.0
+        for q in replies { least = fmax(least, 21.0 * k + fmax(f.measure(first_letters(flat_line(q), 400), REGULAR, 12.0 * k), 20.0 * k + f.measure("Reply", MEDIUM, 12.0 * k))) }
+        let wide = ceil_i(fmin(fmax(wide_ops(f, part.ops, k), least), room)).to_f32()
         let x = p.w - wide - 14.0 * k
-        let r = rect((x - 14.0 * k).to_i32(), y.to_i32(), ceil_i(wide + 28.0 * k), part.h + l.z(20.0))
-        l.p.ops[back] = .Round(r, 26.0 * k, mix(t.bg, t.fg, 0.09))
         l.y = y + 10.0 * k
+        for q in replies { l.replied(f, q, x, wide) }
+        let high = part.h + (l.y - y - 10.0 * k).to_i32()
+        let r = rect((x - 14.0 * k).to_i32(), y.to_i32(), ceil_i(wide + 28.0 * k), high + l.z(20.0))
+        l.p.ops[back] = .Round(r, 26.0 * k, mix(t.bg, t.fg, 0.09))
         l.put(move part, x.to_i32())
         l.y = r.bottom().to_f32()
     }
     let zone = rect(0, y0.to_i32(), p.w.to_i32(), (l.y - y0 + 28.0 * k).to_i32())
-    p.actions(mut l, f, zone, false, at, text)
+    l.p.asked = l.p.text.len()
+    p.actions(mut l, f, zone, false, at, text, 0)
 }
 fn Page.reply(p: Page, mut l: Lay, f: Fonts, text0: str, key: str, bad: bool, w: f32) {
     let k = p.k
@@ -734,7 +795,7 @@ fn take_old(mut old: Vec<Slab>, key: str, sig: u64) -> Option<Sheaf> {
 }
 /// Lays out what changed since the last time; the rest is kept.
 pub fn lay_thread(v: Scene, heads: Vec<str>, mut old: Vec<Slab>, f: Fonts, t: Theme, k: f32, w: i32) -> Vec<Slab> {
-    let p = Page { t: t.clone(), k, w: w.to_f32(), last: "", deep: v.deep, open: v.open.clone(), high: v.high, alive: v.alive, born: v.born, cwd: v.cwd.clone(), zone: v.zone, harness: "" }
+    let p = Page { t: t.clone(), k, w: w.to_f32(), last: "", deep: v.deep, open: v.open.clone(), high: v.high, alive: v.alive, born: v.born, cwd: v.cwd.clone(), zone: v.zone, harness: "", heavy: v.heavy.clone() }
     let out: Vec<Slab> = []
     let ground = sig_add(sig_add(sig_add(sig_add(w.to_u64(), v.high.to_u64()), (k * 100.0).to_u64()), t.bg.to_u64() * 7 + t.fg.to_u64()), v.deep.to_u64() + t.accent.to_u64())
     for o in v.open { ground = sig_str(ground, o) }
@@ -955,7 +1016,7 @@ fn Page.turn(p: Page, mut l: Lay, f: Fonts, v: Scene, i: u64, u: u64, e: u64, ba
         p.reply(mut l, f, m.text, "${i}:${rest[fin.to_u64()].0}", trouble_in(m.text), p.w)
         p.changes(mut l, f, files, "chg:${base}")
         let zone = rect(0, y0.to_i32(), p.w.to_i32(), (l.y - y0 + 28.0 * k).to_i32())
-        p.actions(mut l, f, zone, true, m.at, m.text)
+        p.actions(mut l, f, zone, true, m.at, m.text, i)
     } else { p.changes(mut l, f, files, "chg:${base}") }
     let why = first.broke.clone()
     for m in rest { if m.1.broke != "" { why = m.1.broke.clone() } }
@@ -973,7 +1034,7 @@ test "a thread is laid out" {
     talk.items.push(Said { who: .User, text: "do /x/y.txt", at: 1000, ver: 1 })
     talk.items.push(Said { who: .Tool, name: "Bash", sum: "ls", detail: "ls", at: 2000, ver: 2, out: .Some("a") })
     talk.items.push(Said { who: .Agent, text: "**Done**", at: 5000, ver: 3 })
-    let v = Scene { talks: [talk], parts: [Stint { harness: "claude", model: "opus", effort: "", since: 0, handoff: false }], pending: [], faults: [], stops: [], doing: .None, awaiting: false, alive: false, born: 0, deep: 0, open: [], cwd: "", high: 600, now: 9000, zone: 0 }
+    let v = Scene { talks: [talk], parts: [Stint { harness: "claude", model: "opus", effort: "", since: 0, handoff: false }], pending: [], heavy: [], faults: [], stops: [], doing: .None, awaiting: false, alive: false, born: 0, deep: 0, open: [], cwd: "", high: 600, now: 9000, zone: 0 }
     let none: Vec<Slab> = []
     let l = lay_thread(v, ["Claude Code|Opus 5.6|Medium|claude"], mut none, f, t, 1.0, 700)
     assert l.len() == 2

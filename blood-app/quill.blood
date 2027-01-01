@@ -4,11 +4,13 @@ namespace terminalvibe
 /// A line as it shows: from where to where of the text.
 @derive(Copy)
 pub struct Strip { pub a: u64, pub b: u64 }
-pub struct Quill { pub text: str, pub cur: u64, pub from: u64, pub top: i32, pub rows: Vec<Strip>, old: Vec<Undo>, new: Vec<Undo>, kind: u32, last: u64, goal: f32, size: f32, wide: f32, pub seen: u64 }
+/// A thing in the text that shows as a chip: from where to where, which one, how wide, and what it says.
+pub struct Token { pub a: u64, pub b: u64, pub n: u64, pub w: f32, pub show: str }
+pub struct Quill { pub chips: Vec<(str, str)>, pub marks: Vec<Token>, pub text: str, pub cur: u64, pub from: u64, pub top: i32, pub rows: Vec<Strip>, old: Vec<Undo>, new: Vec<Undo>, kind: u32, last: u64, goal: f32, size: f32, wide: f32, pub seen: u64 }
 /// What a key asks of the one that holds it.
 pub enum Asks { Nothing, Changed, Moved, Copy(str), Paste, Not }
 pub const UNSEEN: u64 = 0xffffffffffff
-pub fn Quill.new() -> Quill { Quill { text: "", cur: 0, from: 0, top: 0, rows: [Strip { a: 0, b: 0 }], old: [], new: [], kind: 0, last: 0, goal: -1.0, size: 14.0, wide: 1000.0, seen: UNSEEN } }
+pub fn Quill.new() -> Quill { Quill { chips: [], marks: [], text: "", cur: 0, from: 0, top: 0, rows: [Strip { a: 0, b: 0 }], old: [], new: [], kind: 0, last: 0, goal: -1.0, size: 14.0, wide: 1000.0, seen: UNSEEN } }
 pub fn Quill.span(q: Quill) -> (u64, u64) { if q.from < q.cur { (q.from, q.cur) } else { (q.cur, q.from) } }
 /// To undo to. Letters typed in a row go together.
 fn Quill.note(mut q: Quill, kind: u32, now: u64) {
@@ -42,7 +44,65 @@ pub fn Quill.put(mut q: Quill, t0: str, now: u64) {
     let kind: u32 = if a == b && t != "\n" && letters_in(t) == 1 { 1 } else { 0 }
     q.swap(a, b, t, kind, now)
 }
-fn Quill.go(mut q: Quill, to: u64, keep: bool) {
+/// Never inside a chip: to the end of it on the way, or its nearer one.
+fn Quill.settle(q: Quill, i: u64, on: i32) -> u64 {
+    for c in q.chips {
+        let at: u64 = 0
+        while find_at(q.text, c.0, at) is .Some(a) {
+            let b = a + c.0.len()
+            if a < i && i < b { return if on > 0 || on == 0 && i - a > b - i { b } else { a } }
+            if a >= i { break }
+            at = b
+        }
+    }
+    i
+}
+/// How wide a part of the text is.
+pub fn Quill.run(q: Quill, f: Fonts, a: u64, b: u64) -> f32 {
+    let x: f32 = 0.0
+    let i = a
+    for m in q.marks {
+        if m.b <= i { continue }
+        if m.a >= b { break }
+        if m.a > i { x += f.measure(q.text[i..m.a], REGULAR, q.size) }
+        if m.b > b { return x }
+        x += m.w
+        i = m.b
+    }
+    if i < b { x + f.measure(q.text[i..b], REGULAR, q.size) } else { x }
+}
+pub fn Quill.mark_at(q: Quill, i: u64) -> Option<u64> {
+    for n in 0..q.marks.len() { if q.marks[n].a == i { return .Some(n) } }
+    .None
+}
+/// What the chip at a point stands for.
+pub fn Quill.mark_near(q: Quill, f: Fonts, x: f32, y: f32, lh: f32) -> Option<str> {
+    if y < 0.0 || q.marks.len() == 0 { return .None }
+    let r = (y / lh).to_u64()
+    if r >= q.rows.len() { return .None }
+    for m in q.marks { if m.a >= q.rows[r].a && m.b <= q.rows[r].b {
+        let p = q.run(f, q.rows[r].a, m.a)
+        if x >= p && x < p + m.w { return .Some(q.chips[m.n].0.clone()) }
+    } }
+    .None
+}
+fn Quill.find_marks(mut q: Quill, f: Fonts, w: f32) {
+    q.marks.clear()
+    if q.chips.len() == 0 { return }
+    let i: u64 = 0
+    while i < q.text.len() {
+        let best: Option<u64> = .None
+        for n in 0..q.chips.len() { if q.chips[n].0 != "" && q.text[i..q.text.len()].starts_with(q.chips[n].0) { if (if best is .Some(b) { q.chips[b].0.len() } else { 0 }) < q.chips[n].0.len() { best = .Some(n) } } }
+        if best is .Some(n) {
+            let e = i + q.chips[n].0.len()
+            let show = short_of(f, q.chips[n].1, REGULAR, q.size, std.f32.min(q.size / 14.0 * 280.0, w - q.size * 1.35))
+            q.marks.push(Token { a: i, b: e, n, w: f.measure(show, REGULAR, q.size) + q.size * 1.35, show })
+            i = e
+        } else { i += letter_len(letter_from(q.text, i)) }
+    }
+}
+fn Quill.go(mut q: Quill, to0: u64, keep: bool) {
+    let to = q.settle(to0, if to0 > q.cur { 1 } else if to0 < q.cur { -1 } else { 0 })
     q.cur = to
     if !keep { q.from = to }
     q.kind = 0
@@ -82,12 +142,12 @@ pub fn Quill.press(mut q: Quill, f: Fonts, k: Press, now: u64) -> Asks {
     if k.key is .Up | .Down | .Home | .End { q.lay(f, q.wide, q.size) }
     match k.key {
         .Backspace => {
-            let from = if a < b { a } else if ctrl { q.word_from(q.cur, true) } else { before(q.text, q.cur) }
+            let from = if a < b { a } else { q.settle(if ctrl { q.word_from(q.cur, true) } else { before(q.text, q.cur) }, -1) }
             if from < b { q.swap(from, b, "", if ctrl { 0 } else { 2 }, now) }
             return .Changed
         }
         .Delete => {
-            let to = if a < b { b } else if ctrl { q.word_from(q.cur, false) } else { after(q.text, q.cur) }
+            let to = if a < b { b } else { q.settle(if ctrl { q.word_from(q.cur, false) } else { after(q.text, q.cur) }, 1) }
             if a < to { q.swap(a, to, "", if ctrl { 0 } else { 3 }, now) }
             return .Changed
         }
@@ -166,15 +226,29 @@ pub fn Quill.lay(mut q: Quill, f: Fonts, w: f32, size: f32) {
     q.size = size
     q.wide = w
     q.rows.clear()
+    q.find_marks(f, w)
     let from: u64 = 0
     let x: f32 = 0.0
     let i: u64 = 0
     let n = q.text.len()
+    let m0: u64 = 0
     while i < n {
+        while m0 < q.marks.len() && q.marks[m0].a < i { m0 += 1 }
+        let stop = if m0 < q.marks.len() { q.marks[m0].a } else { n }
+        if stop == i && m0 < q.marks.len() {
+            if x > 0.0 && x + q.marks[m0].w > w {
+                q.rows.push(Strip { a: from, b: i })
+                from = i
+                x = 0.0
+            }
+            x += q.marks[m0].w
+            i = q.marks[m0].b
+            continue
+        }
         // A word and the space or the new line after it.
         let e = i
-        while e < n && q.text.byte(e) != 32 && q.text.byte(e) != 10 { e += 1 }
-        let to = if e < n { e + 1 } else { e }
+        while e < stop && q.text.byte(e) != 32 && q.text.byte(e) != 10 { e += 1 }
+        let to = if e < stop { e + 1 } else { e }
         let bare = f.measure(q.text[i..e], REGULAR, size)
         if x > 0.0 && e > i && x + bare > w {
             q.rows.push(Strip { a: from, b: i })
@@ -195,7 +269,7 @@ pub fn Quill.lay(mut q: Quill, f: Fonts, w: f32, size: f32) {
                 j = m
             }
         } else { x += bare }
-        if e < n { if q.text.byte(e) == 10 {
+        if e < stop { if q.text.byte(e) == 10 {
             q.rows.push(Strip { a: from, b: to })
             from = to
             x = 0.0
@@ -210,7 +284,7 @@ pub fn Quill.spot(q: Quill, f: Fonts, i: u64) -> (u64, f32) {
     while row > 0 && q.rows[row].a > i { row -= 1 }
     let a = q.rows[row].a
     let e = if i < a { a } else if i > q.text.len() { q.text.len() } else { i }
-    (row, f.measure(q.text[a..e], REGULAR, q.size))
+    (row, q.run(f, a, e))
 }
 fn Quill.on_row(q: Quill, f: Fonts, row: u64, x: f32) -> u64 {
     let i = q.rows[row].a
@@ -218,7 +292,11 @@ fn Quill.on_row(q: Quill, f: Fonts, row: u64, x: f32) -> u64 {
     let px: f32 = 0.0
     while i < end {
         let n = after(q.text, i)
-        let c = f.measure(q.text[i..n], REGULAR, q.size)
+        let c: f32 = 0.0
+        if q.mark_at(i) is .Some(m) {
+            n = q.marks[m].b
+            c = q.marks[m].w
+        } else { c = f.measure(q.text[i..n], REGULAR, q.size) }
         if x < px + c / 2.0 { return i }
         px += c
         i = n
@@ -240,8 +318,8 @@ pub fn Quill.take(mut q: Quill, i: u64, clicks: u32, more: bool) {
         q.from = i
     } else if clicks == 2 {
         let (a, b) = word(q.text, i)
-        q.from = a
-        q.cur = b
+        q.from = q.settle(a, -1)
+        q.cur = q.settle(b, 1)
     } else {
         let a = i
         while a > 0 && q.text.byte(a - 1) != 10 { a -= 1 }
