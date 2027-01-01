@@ -1,0 +1,2 @@
+#!/bin/sh
+exec clang-19 -DUI_LINUX_HAS_WGPU=1 -I/workspaces/terminalvibe-blood/.tmp-wgpu-native/include -L/workspaces/terminalvibe-blood/.tmp-wgpu-native/lib -Wl,-rpath,/workspaces/terminalvibe-blood/.tmp-wgpu-native/lib "$@"

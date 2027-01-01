@@ -1,0 +1,79 @@
+namespace terminalvibe_core
+
+pub const PAGE_COUNT: u32 = 11
+
+pub const ACTION_SELECT_WORKSPACE: u32 = 0
+pub const ACTION_SELECT_PAGE: u32 = 1
+pub const ACTION_TOGGLE_THEME: u32 = 2
+pub const ACTION_TOGGLE_THREADS: u32 = 3
+pub const ACTION_SELECT_THREAD: u32 = 4
+
+@derive(Copy)
+pub struct AppState {
+    pub workspace: u32
+    pub page: u32
+    pub dark: u32
+    pub threads_open: u32
+    pub thread: u32
+}
+
+pub fn reduce(state: AppState, action: u32, value: u32) -> AppState {
+    let next = state
+    match action {
+        ACTION_SELECT_WORKSPACE => {
+            next.workspace = value
+        }
+        ACTION_SELECT_PAGE => {
+            if value < PAGE_COUNT { next.page = value }
+        }
+        ACTION_SELECT_THREAD => {
+            next.thread = value
+            next.page = 0
+        }
+        ACTION_TOGGLE_THEME => next.dark = if next.dark == 0 { 1 } else { 0 }
+        ACTION_TOGGLE_THREADS => next.threads_open = if next.threads_open == 0 { 1 } else { 0 }
+        _ => {}
+    }
+    next
+}
+
+test "selects valid workspace and page" {
+    let initial = AppState { workspace: 0, page: 0, dark: 1, threads_open: 1, thread: 0 }
+    let on_second_workspace = reduce(initial, ACTION_SELECT_WORKSPACE, 1)
+    assert on_second_workspace.workspace == 1
+    assert on_second_workspace.page == 0
+    let on_settings = reduce(on_second_workspace, ACTION_SELECT_PAGE, 6)
+    assert on_settings.page == 6
+}
+
+test "accepts runtime workspace indexes while guarding pages and preserving workspace" {
+    let initial = AppState { workspace: 1, page: 2, dark: 1, threads_open: 0, thread: 0 }
+    let after_workspace = reduce(initial, ACTION_SELECT_WORKSPACE, 5)
+    let after_page = reduce(after_workspace, ACTION_SELECT_PAGE, PAGE_COUNT)
+    assert after_page.workspace == 5
+    assert after_page.page == 2
+    let last_page = reduce(after_page, ACTION_SELECT_PAGE, PAGE_COUNT - 1)
+    assert last_page.page == 10
+    let selected_thread = reduce(last_page, ACTION_SELECT_THREAD, 11)
+    assert selected_thread.thread == 11
+    assert selected_thread.workspace == 5
+    assert selected_thread.page == 0
+}
+
+test "toggles theme and threads independently" {
+    let initial = AppState { workspace: 0, page: 0, dark: 1, threads_open: 0, thread: 0 }
+    let light = reduce(initial, ACTION_TOGGLE_THEME, 0)
+    let threads = reduce(light, ACTION_TOGGLE_THREADS, 0)
+    assert light.dark == 0
+    assert light.threads_open == 0
+    assert threads.dark == 0
+    assert threads.threads_open == 1
+}
+
+test "selects a saved thread without changing workspace" {
+    let initial = AppState { workspace: 0, page: 2, dark: 1, threads_open: 1, thread: 0 }
+    let selected = reduce(initial, ACTION_SELECT_THREAD, 1)
+    assert selected.thread == 1
+    assert selected.workspace == 0
+    assert selected.page == 0
+}
