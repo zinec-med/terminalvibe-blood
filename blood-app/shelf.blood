@@ -292,8 +292,8 @@ pub fn App.shelf_press(mut a: App, on: Rack, button: Button) needs { std.sys.Ran
         .New => a.palette(.Projects),
         .Edge => a.drag = .Rack,
         .Usage => a.open_usage(),
-        .Pulls => a.later("The list of pull requests"),
-        .Issues => a.later("The list of issues"),
+        .Pulls => a.chores.push(("pulls", "hub")),
+        .Issues => a.chores.push(("issues", "hub")),
         .More => a.shelf.shown += 25,
         .Sec(s) => {
             let was = a.folded(s)

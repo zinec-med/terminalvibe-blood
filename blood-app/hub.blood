@@ -1,0 +1,477 @@
+//! The open pull requests and issues of every GitHub project the chats work in, and signing in to GitHub.
+namespace terminalvibe
+
+const ORDERS: [(str, str, str); 3] = [("updated", "clock-counter-clockwise", "Recently updated"), ("newest", "sort-descending", "Newest"), ("oldest", "sort-ascending", "Oldest")]
+const OF_PULLS: [(str, str, str); 5] = [("all", "git-pull-request", "All open"), ("mine", "user", "Created by me"), ("review", "eye", "Review requested"), ("ready", "check-circle", "Ready for review"), ("drafts", "note-pencil", "Drafts")]
+const OF_ISSUES: [(str, str, str); 3] = [("all", "circle-dot", "All open"), ("mine", "user", "Created by me"), ("assigned", "user-circle", "Assigned to me")]
+const HUB_SORT: u32 = 2
+const HUB_FILTER: u32 = 3
+const HUB_REPO: u32 = 4
+const HUB_AGAIN: u32 = 5
+const HUB_CLOSE: u32 = 6
+const HUB_FIND: u32 = 7
+const HUB_ROW: u32 = 100
+
+struct Ticket { repo: str, number: str, title: str, url: str, author: str, made: i64, at: i64, branch: str, draft: bool, verdict: str, labels: Vec<str>, asked: Vec<str> }
+/// What stays chosen when the page is opened again.
+pub struct Hub { pub issues: bool, pub busy: bool, known: bool, error: str, me: str, repos: Vec<str>, errors: Vec<str>, all: Vec<Ticket>, list: Vec<u64>, pub find: Field, sort: str, filter: str, repo: str, top: i32, tall: i32, room: i32, sel: Option<u64>,
+    /// Signing in: the code to enter, why it failed, and what to open after.
+    code: str, why: str, over: bool,
+}
+pub fn Hub.new() -> Hub { Hub { issues: false, busy: false, known: false, error: "", me: "", repos: [], errors: [], all: [], list: [], find: Field.new("", false), sort: "updated", filter: "all", repo: "", top: 0, tall: 0, room: 0, sel: .None, code: "", why: "", over: true } }
+fn Hub.noun(h: Hub) -> str { if h.issues { "issues" } else { "pull requests" } }
+fn Hub.filters(h: Hub) -> Vec<(str, str, str)> { if h.issues { OF_ISSUES.to_vec() } else { OF_PULLS.to_vec() } }
+
+// $1 what to ask for, then the folders. One line for who asks, and for each project what it answers.
+const ASK_HUB: str = "k=$$1; shift; l=$$(for d in \"$$@\"; do git -C \"$$d\" remote get-url origin 2>/dev/null & done | sed -nE 's#^.*github\\.com[:/]([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/?$$#\\1/\\2#p' | sed 's/\\.git$$//' | sort -u); [ -n \"$$l\" ] || { echo none; exit; }; command -v gh >/dev/null || { echo 'error	Install the GitHub CLI (gh) to use pull requests.'; exit; }; t=$$(mktemp -d) || exit; trap 'rm -rf \"$$t\"' EXIT; if m=$$(timeout 15 gh api user --jq .login 2>\"$$t/e\"); then echo \"me	$$m\"; elif grep -q 'gh auth login' \"$$t/e\"; then echo auth; exit; else echo \"error	$$(grep -m1 . \"$$t/e\" || echo 'The GitHub request failed.')\"; exit; fi; if [ $$k = issues ]; then c=issue; f=number,title,url,author,createdAt,updatedAt,labels,assignees; else c=pr; f=number,title,url,author,isDraft,createdAt,updatedAt,headRefName,labels,reviewDecision,reviewRequests; fi; n=0; for r in $$l; do n=$$((n+1)); { if timeout 15 gh $$c list --repo \"$$r\" --state open --limit 100 --json $$f >\"$$t/$$n.o\" 2>\"$$t/$$n.e\"; then printf 'repo\\t%s\\t' \"$$r\"; tr -d '\\n' <\"$$t/$$n.o\"; echo; else printf 'fail\\t%s\\t%s\\n' \"$$r\" \"$$(grep -m1 . \"$$t/$$n.e\" || echo 'The GitHub request timed out.')\"; fi; } >\"$$t/$$n.l\" & done; wait; i=0; while [ $$i -lt $$n ]; do i=$$((i+1)); cat \"$$t/$$i.l\"; done"
+// Signing in without a terminal prints a code, then waits until it is entered on GitHub: it goes on beside, and writes to a file.
+const SIGN_START: str = "command -v gh >/dev/null || { echo 'error	Install the GitHub CLI (gh) to sign in.'; exit; }; f=\"$$1/gh-login\"; p=$$(cat \"$$f.pid\" 2>/dev/null); [ -n \"$$p\" ] && grep -q 'gh auth login' \"/proc/$$p/cmdline\" 2>/dev/null && kill -- \"-$$p\" 2>/dev/null; : >\"$$f\"; : >\"$$f.end\"; (setsid sh -c 'echo $$$$ >\"$$1.pid\"; timeout --foreground 900 gh auth login --web --hostname github.com >\"$$1\" 2>&1; echo \"end $$?\" >\"$$1.end\"' sh \"$$f\" </dev/null >/dev/null 2>&1 &); i=0; while [ $$i -lt 150 ]; do c=$$(grep -oE '\\b[A-Z0-9]{4}-[A-Z0-9]{4}\\b' \"$$f\" | head -n 1); [ -n \"$$c\" ] && { echo \"code	$$c\"; exit; }; [ -s \"$$f.end\" ] && break; i=$$((i+1)); sleep 0.1; done; echo \"error	$$(grep . \"$$f\" | tail -n 1)\""
+const SIGN_WAIT: str = "f=\"$$1/gh-login\"; i=0; while [ ! -s \"$$f.end\" ] && [ $$i -lt 1800 ]; do i=$$((i+1)); sleep 0.5; done; if grep -q 'end 0' \"$$f.end\"; then echo ok; else echo \"error	$$(grep . \"$$f\" | tail -n 1)\"; fi"
+const SIGN_STOP: str = "f=\"$$1/gh-login\"; p=$$(cat \"$$f.pid\" 2>/dev/null); [ -n \"$$p\" ] && grep -q 'gh auth login' \"/proc/$$p/cmdline\" 2>/dev/null && kill -- \"-$$p\" 2>/dev/null; : >\"$$f.pid\""
+
+fn logins(v: Json) -> Vec<str> {
+    let l: Vec<str> = []
+    for x in v.items() { l.push(x.text("login")) }
+    l
+}
+fn tickets(repo: str, t: str) -> Vec<Ticket> {
+    let l: Vec<Ticket> = []
+    for p in Json.parse(t).items() {
+        if !std.text.ascii_lower_str(p.text("url")).starts_with("https://") { continue }
+        let names: Vec<str> = []
+        for x in p.of("labels").items() { names.push(x.text("name")) }
+        l.push(Ticket { repo: repo.clone(), number: "${p.num("number", 0.0).to_i64()}", title: p.text("title"), url: p.text("url"), author: p.of("author").text("login"), made: when_at(p.text("createdAt")), at: when_at(p.text("updatedAt")), branch: p.text("headRefName"), draft: p.yes("isDraft"), verdict: p.text("reviewDecision"), labels: names, asked: logins(if p.of("assignees") is .Null { p.of("reviewRequests") } else { p.of("assignees") }) })
+    }
+    l
+}
+fn when_at(t: str) -> i64 { if when_of(t) is .Some(n) { n.to_i64() } else { 0 } }
+/// Words over the title, project, number, author and branch, and `label:`, `author:`, `repo:`, `is:draft`.
+fn Ticket.fits(p: Ticket, q: str) -> bool {
+    let who = std.text.ascii_lower_str(p.author)
+    for w in std.text.split(std.text.ascii_lower_str(q), " ") {
+        if w == "" { continue }
+        let c: u64 = 0
+        while c < w.len() && w.byte(c) != ':' { c += 1 }
+        let (k, v) = if c + 1 < w.len() { (w[0..c].clone(), w[c + 1..w.len()].clone()) } else { ("", "") }
+        let ok = match k {
+            "label" => std.text.ascii_lower_str(std.text.join(p.labels, "\n")).contains(v),
+            "author" => who.contains(v),
+            "repo" => std.text.ascii_lower_str(p.repo).contains(v),
+            "is" => if v == "draft" { p.draft } else if v == "ready" { !p.draft } else { true },
+            _ => std.text.ascii_lower_str("${p.title} ${p.repo} #${p.number} ${who} ${p.branch}").contains(w),
+        }
+        if !ok { return false }
+    }
+    true
+}
+fn Hub.look(mut h: Hub) {
+    let l: Vec<u64> = []
+    for i in 0..h.all.len() {
+        let p = h.all[i].clone()
+        if h.repo != "" && p.repo != h.repo || !p.fits(h.find.text) { continue }
+        let ok = match h.filter { "mine" => p.author == h.me, "review" | "assigned" => p.asked.contains(h.me), "ready" => !p.draft, "drafts" => p.draft, _ => true }
+        if ok { l.push(i) }
+    }
+    let all = h.all.clone()
+    let sort = h.sort.clone()
+    l.sort_by({ p, q => {
+        let (x, y) = if sort == "updated" { (all[p].at, all[q].at) } else { (all[p].made, all[q].made) }
+        if sort == "oldest" { x.cmp(y) } else { y.cmp(x) }
+    } })
+    h.list = l
+    h.top = 0
+    h.sel = .None
+}
+pub fn App.hub_open(mut a: App, issues: bool) needs { std.sys.Process } {
+    if a.hub.issues != issues {
+        a.hub = Hub.new()
+        a.hub.issues = issues
+    }
+    a.hub.find.all = false
+    a.hub.find.cur = a.hub.find.text.len()
+    a.sheet = .Hub
+    a.hub.look()
+    a.hub_load()
+    a.all = true
+}
+pub fn App.hub_load(mut a: App) needs { std.sys.Process } {
+    if a.hub.busy { return }
+    a.hub.busy = true
+    let l: Vec<str> = [if a.hub.issues { "issues" } else { "pulls" }]
+    for e in a.every_chat() { if e.cwd != "" && !l.contains(e.cwd) { l.push(e.cwd.clone()) } }
+    a.errand("hub", l[0], ASK_HUB, l)
+}
+pub fn App.hub_told(mut a: App, what: str, about: str, t: str) needs { std.sys.Process } {
+    a.all = true
+    let (kind, rest) = first_part(t.trim())
+    match what {
+        "hub" => {
+            if (about == "issues") != a.hub.issues { return }
+            a.hub.busy = false
+            if kind == "auth" { return if a.sheet is .Hub { a.sign_in() } }
+            let (top, h) = (a.hub.top, std.mem.replace(mut a.hub, Hub.new()))
+            h.known = true
+            h.error = if kind == "error" { rest.clone() } else if t.trim() == "" { "Could not load ${h.noun()}." } else { "" }
+            h.all = []
+            h.repos = []
+            h.errors = []
+            for l in std.text.split(t, "\n") {
+                let (k, r) = first_part(l)
+                let (repo, v) = first_part(r)
+                match k {
+                    "me" => h.me = r.trim().clone(),
+                    "repo" => {
+                        h.repos.push(repo.clone())
+                        for x in tickets(repo, v) { h.all.push(x.clone()) }
+                    }
+                    "fail" => {
+                        h.repos.push(repo.clone())
+                        h.errors.push("${repo}: ${v}")
+                    }
+                    _ => {}
+                }
+            }
+            if h.repo != "" && !h.repos.contains(h.repo) { h.repo = "" }
+            h.look()
+            h.top = top
+            a.hub = move h
+        }
+        "sign" => {
+            if !(a.sheet is .SignIn) { return }
+            if kind == "code" {
+                a.hub.code = rest.trim().clone()
+                a.errand("signed", "", SIGN_WAIT, [a.home.clone()])
+            } else {
+                a.hub.why = if rest.trim() == "" { "Sign-in was cancelled." } else { rest.trim().clone() }
+                a.hub.over = true
+            }
+        }
+        _ => {
+            if !(a.sheet is .SignIn) { return }
+            a.hub.over = true
+            if kind == "ok" {
+                a.say("Signed in to GitHub")
+                a.hub_open(a.hub.issues)
+            } else { a.hub.why = if rest.trim() == "" { "Sign-in failed" } else { rest.trim().clone() } }
+        }
+    }
+}
+/// What stands before the first tab, and after it.
+fn first_part(t: str) -> (str, str) {
+    for i in 0..t.len() { if t.byte(i) == 9 { return (t[0..i].clone(), t[i + 1..t.len()].clone()) } }
+    (t.clone(), "")
+}
+pub fn App.sign_in(mut a: App) needs { std.sys.Process } {
+    a.sheet = .SignIn
+    a.hub.code = ""
+    a.hub.why = ""
+    a.hub.over = false
+    a.errand("sign", "", SIGN_START, [a.home.clone()])
+}
+fn App.hub_shut(mut a: App) {
+    if a.sheet is .SignIn && !a.hub.over { a.chores.push(("", "sign-stop")) }
+    a.hub.over = true
+    a.sheet = .None
+}
+pub fn App.sign_stop(mut a: App) needs { std.sys.Process } { a.errand("sign-stop", "", SIGN_STOP, [a.home.clone()]) }
+fn App.hub_go(mut a: App, n: u64) {
+    if n >= a.hub.list.len() { return }
+    a.chores.push((a.hub.all[a.hub.list[n]].url.clone(), "open"))
+}
+
+// ── Hands ──
+pub fn App.hub_click(mut a: App, part: u32) {
+    if part == 0 { return }
+    if part == HUB_FIND { return a.poke_here() }
+    if a.sheet is .SignIn {
+        if part == 3 { return a.hub_shut() }
+        if a.hub.code == "" { return }
+        a.to_clip = .Some(a.hub.code.clone())
+        if part == 1 { a.say("Code copied") } else { a.chores.push(("https://github.com/login/device", "open")) }
+        return
+    }
+    match part {
+        HUB_CLOSE => a.hub_shut(),
+        HUB_AGAIN => a.chores.push(("", "hub")),
+        HUB_SORT | HUB_FILTER | HUB_REPO => {
+            let l: Vec<Item> = []
+            let add_to: Vec<(str, str, str, bool)> = []
+            if part == HUB_SORT { for s in ORDERS { add_to.push(("sort:${s.0}", s.1.clone(), s.2.clone(), a.hub.sort == s.0)) } } else if part == HUB_FILTER { for s in a.hub.filters() { add_to.push(("filter:${s.0}", s.1.clone(), s.2.clone(), a.hub.filter == s.0)) } } else {
+                add_to.push(("repo:", "stack", "All repos", a.hub.repo == ""))
+                for r in a.hub.repos { add_to.push(("repo:${r}", "git-fork", r.clone(), a.hub.repo == r)) }
+            }
+            for x in add_to {
+                let m = item(icon(x.1), x.2, .Setup("hub", x.0.clone()))
+                m.on = x.3
+                l.push(move m)
+            }
+            a.open_right(part, l)
+        }
+        _ => if part >= HUB_ROW { a.hub_go((part - HUB_ROW).to_u64()) },
+    }
+}
+/// A menu under a button of a page, its right edge at the button's.
+pub fn App.open_right(mut a: App, part: u32, move l: Vec<Item>) {
+    a.open_items(l)
+    if a.menu.clone() is .Some(m) {
+        for h in a.hits { if h.hit is .Sheet(n) { if n == part {
+            m.x = h.r.right()
+            m.y = h.r.bottom() + a.z(6.0)
+        } } }
+        m.right = true
+        a.menu = .Some(m)
+    }
+}
+pub fn App.hub_did(mut a: App, v: str) {
+    if v.starts_with("sort:") { a.hub.sort = v[5..v.len()].clone() } else if v.starts_with("filter:") { a.hub.filter = v[7..v.len()].clone() } else if v.starts_with("repo:") { a.hub.repo = v[5..v.len()].clone() }
+    a.hub.look()
+    a.all = true
+}
+pub fn App.hub_text(mut a: App, t: str) { if a.sheet is .Hub {
+    a.hub.find.put(t)
+    a.hub.look()
+} }
+pub fn App.hub_wheel(mut a: App, by: i32) { a.hub.top = held(a.hub.top + by, 0, a.hub.tall) }
+pub fn App.hub_tip(a: App, p: u32) -> str { if a.sheet is .SignIn { "" } else if p == HUB_AGAIN { "Refresh" } else if p == HUB_CLOSE { "Close (Esc)" } else { "" } }
+pub fn App.hub_key(mut a: App, k: Press) {
+    if k.key is .Escape { return a.hub_shut() }
+    if a.sheet is .SignIn { return if k.key is .Enter { a.hub_click(2) } }
+    let n = a.hub.list.len()
+    match k.key {
+        .Down | .Up => if n > 0 {
+            let down_ = k.key is .Down
+            let i = if a.hub.sel is .Some(i) { if down_ { std.num.min(i + 1, n - 1) } else if i > 0 { i - 1 } else { 0 } } else if down_ { 0 } else { n - 1 }
+            a.hub.sel = .Some(i)
+            let (h, y) = (a.z(60.0), i.to_i32() * a.z(60.0))
+            a.hub.top = held(a.hub.top, hi(y + h + a.z(16.0) - a.hub.room, 0), hi(y, 0))
+        },
+        .Enter => if a.hub.sel is .Some(i) { a.hub_go(i) },
+        _ => {
+            let was = a.hub.find.text.clone()
+            let w = a.hub.find.press(k)
+            a.wants(w)
+            if was != a.hub.find.text { a.hub.look() }
+        }
+    }
+}
+
+// ── How it looks ──
+fn hub_button(mut cv: Canvas, p: Ink, b: Rect, glyph: str, hot: bool) {
+    if hot { cv.round(b, 10.0 * p.k, p.t.hover, 1.0, 4.0) }
+    cv.icon(b.cx(), b.cy(), icon(glyph), 15.0 * p.k, if hot { p.t.fg } else { p.t.muted }, false)
+}
+pub fn paint_hub(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>) {
+    let p = Ink { t: a.theme.clone(), k: a.scale, l: Look { t: a.theme.clone(), k: a.scale }, on: if a.hover is .Sheet(n) { n.to_i64() } else { -1 } }
+    let k = p.k
+    let t = p.t
+    let one = p.l.one()
+    let turn = (a.now % 900).to_f32() / 900.0
+    if a.hub.busy { a.all = true }
+    cv.frost(0.5)
+    let room = a.h - p.z(40.0) - p.z(24.0)
+    let (w, h) = (hi(lo(p.z(1440.0), a.w - 2 * p.z(24.0)), 1), hi(lo(p.z(720.0), room), 1))
+    let r = rect((a.w - w) / 2, p.z(40.0) + (room - h) / 2, w, h)
+    add(mut hits, rect(0, 0, a.w, a.h), .Outside)
+    add(mut hits, r, .Sheet(0))
+    cv.round(r, 19.0 * k, t.bg, 1.0, 4.0)
+    let clip = cv.clip
+    let mid = r.y + p.z(24.5)
+    let n = cv.text(r.x + p.z(21.0), mid + p.z(4.6), if a.hub.issues { "Issues" } else { "Pull requests" }, MEDIUM, 13.0 * k, t.fg)
+    if a.hub.known && a.hub.error == "" { let _ = cv.text(r.x + p.z(29.0) + n, mid + p.z(4.4), "${a.hub.list.len()}", REGULAR, 12.0 * k, t.dim) }
+    let shut = rect(r.right() - p.z(41.0), mid - p.z(15.0), p.z(30.0), p.z(30.0))
+    hub_button(mut cv, p, shut, "x", p.on == HUB_CLOSE.to_i64())
+    add(mut hits, shut, .Sheet(HUB_CLOSE))
+    cv.fill(rect(r.x + one, r.y + p.z(48.0), r.w - 2 * one, one), t.line)
+    // What is shown, and in which order.
+    let y = r.y + p.z(61.0)
+    let x = r.right() - p.z(47.0)
+    let b = rect(x, y + p.z(1.0), p.z(30.0), p.z(30.0))
+    if a.hub.busy { spinner(mut cv, rect(b.x + p.z(7.0), b.y + p.z(7.0), p.z(16.0), p.z(16.0)), turn, t.muted) } else {
+        hub_button(mut cv, p, b, "arrows-clockwise", p.on == HUB_AGAIN.to_i64())
+        add(mut hits, b, .Sheet(HUB_AGAIN))
+    }
+    let tight = r.w < p.z(640.0)
+    let names = ("", "")
+    for s in ORDERS { if s.0 == a.hub.sort { names = (names.0.clone(), s.2.clone()) } }
+    for s in a.hub.filters() { if s.0 == a.hub.filter { names = (s.2.clone(), names.1.clone()) } }
+    for q in [(HUB_REPO, "git-fork", if a.hub.repo == "" { "All repos" } else { a.hub.repo.clone() }), (HUB_FILTER, "funnel-simple", names.0.clone()), (HUB_SORT, "arrows-down-up", names.1.clone())] {
+        let more = if q.0 == HUB_REPO { p.z(20.0) } else { 0 }
+        let lw = if tight { 0 } else { lo(cv.width(q.2, MEDIUM, 13.0 * k), p.z(158.0) - more) }
+        let w = lw + p.z(if tight { 36.0 } else { 42.0 }) + if tight { 0 } else { more }
+        x -= w + p.z(8.0)
+        let b = rect(x, y, w, p.z(32.0))
+        if p.on == q.0.to_i64() { cv.round(b, 16.0 * k, t.hover, 1.0, 4.0) }
+        cv.frame(b, 16.0 * k, k, t.border)
+        cv.icon(b.x.to_f32() + 18.0 * k, b.y.to_f32() + 16.0 * k, icon(q.1), 14.0 * k, t.muted, false)
+        if !tight {
+            cv.fit(b.x + p.z(31.0), b.y + p.z(20.6), lw + 1, q.2, MEDIUM, 13.0 * k, t.fg)
+            if more > 0 { cv.icon(b.right().to_f32() - 18.0 * k, b.y.to_f32() + 16.0 * k, icon("caret-down"), 14.0 * k, t.muted, false) }
+        }
+        add(mut hits, b, .Sheet(q.0))
+    }
+    let f = rect(r.x + p.z(17.0), y, x - p.z(8.0) - r.x - p.z(17.0), p.z(32.0))
+    entry(mut cv, f, t, k, 16.0, true, 0.0, false)
+    cv.icon(f.x.to_f32() + 18.0 * k, f.y.to_f32() + 16.0 * k, SEARCH, 14.0 * k, t.muted, false)
+    let (fx, fw) = (f.x + p.z(33.0), f.w - p.z(45.0))
+    if a.hub.find.text == "" { cv.fit(fx, f.y + p.z(20.6), fw, "Search ${a.hub.noun()}, or label:bug", REGULAR, 13.0 * k, t.dim) }
+    a.hub.find.paint(mut cv, fx, f.y + p.z(20.6), fw, 13.0 * k, t, k)
+    add(mut hits, f, .Sheet(HUB_FIND))
+    cv.fill(rect(r.x + one, r.y + p.z(105.0), r.w - 2 * one, one), t.line)
+    // The list.
+    let body = rect(r.x + one, r.y + p.z(106.0), r.w - 2 * one, r.h - p.z(107.0))
+    a.hub.room = body.h
+    add(mut hits, body, .Sheet(0))
+    cv.clip = body.cut(clip)
+    let y0 = body.y + p.z(8.0) - a.hub.top
+    let y = y0
+    if !a.hub.known { hub_empty(mut cv, p, body, "", "Loading ${a.hub.noun()}…", y, turn) } else if a.hub.error != "" { hub_empty(mut cv, p, body, "warning-circle", a.hub.error, y, turn) } else if a.hub.repos.len() == 0 { hub_empty(mut cv, p, body, "git-pull-request", "None of your threads use a GitHub repo yet.", y, turn) } else {
+        if a.hub.errors.len() > 0 {
+            cv.icon((body.x + p.z(16.0)).to_f32() + 7.0 * k, y.to_f32() + 13.0 * k, icon("warning-circle"), 14.0 * k, t.error, false)
+            let l = wrap(mut cv, std.text.join(a.hub.errors, " · "), body.w - p.z(54.0), 12.0 * k)
+            for i in 0..l.len() { let _ = cv.text(body.x + p.z(38.0), y + p.z(17.0 + 18.0 * i.to_f32()), line_of(l[i]), REGULAR, 12.0 * k, t.error) }
+            y += l.len().to_i32() * p.z(18.0) + p.z(12.0)
+        }
+        if a.hub.list.len() == 0 { hub_empty(mut cv, p, body, "funnel-simple", "No ${a.hub.noun()} match.", y, turn) }
+        let good = success(t)
+        let sel: i64 = if a.hub.sel is .Some(i) { i.to_i64() } else { -1 }
+        for n in 0..a.hub.list.len() {
+            let b = rect(body.x + p.z(8.0), y, body.w - p.z(16.0), p.z(60.0))
+            y += p.z(60.0)
+            if b.bottom() < body.y || b.y > body.bottom() { continue }
+            let i = n.to_i64()
+            let lit = p.on == HUB_ROW.to_i64() + i || sel == i
+            let before = n > 0 && (p.on == HUB_ROW.to_i64() + i - 1 || sel == i - 1)
+            let v = a.hub.all[a.hub.list[n]].clone()
+            if lit { cv.round(b, 10.0 * k, t.hover, 1.0, 4.0) } else if n > 0 && !before { cv.fill(rect(b.x + p.z(3.0), b.y - one, b.w - p.z(6.0), one), t.line) }
+            let ground = if lit { t.hover } else { t.bg }
+            cv.icon(b.x.to_f32() + 20.0 * k, b.y.to_f32() + 20.0 * k, icon(if a.hub.issues { "circle-dot" } else { "git-pull-request" }), 16.0 * k, if v.draft { t.dim } else { good }, false)
+            let e = b.right() - p.z(12.0)
+            if !tight {
+                if v.verdict == "APPROVED" || v.verdict == "CHANGES_REQUESTED" {
+                    let yes = v.verdict == "APPROVED"
+                    e -= p.z(16.0)
+                    cv.icon(e.to_f32() + 8.0 * k, b.y.to_f32() + 20.0 * k, icon(if yes { "check-circle" } else { "warning-circle" }), 16.0 * k, if yes { good } else { t.error }, false)
+                    e -= p.z(6.0)
+                }
+                let m = std.num.min(v.labels.len(), 3u64)
+                while m > 0 {
+                    m -= 1
+                    let w = cv.width(v.labels[m], MEDIUM, 11.0 * k)
+                    e -= w + p.z(12.0)
+                    cv.round(rect(e, b.y + p.z(11.0), w + p.z(12.0), p.z(18.0)), 6.0 * k, mix(ground, t.fg, 0.1), 1.0, 4.0)
+                    let _ = cv.text(e + p.z(6.0), b.y + p.z(23.8), v.labels[m], MEDIUM, 11.0 * k, t.dim)
+                    e -= p.z(6.0)
+                }
+            }
+            let x = b.x + p.z(40.0)
+            cv.fit(x, b.y + p.z(24.6), e - p.z(6.0) - x, v.title, MEDIUM, 13.0 * k, t.fg)
+            let base = b.y + p.z(45.2)
+            let s = "${v.repo}#${v.number}"
+            let cw = 6.9 * k
+            cv.mono(x, base, b.w, s, 11.5 * k, t.muted)
+            let m = x + round_i(letters_in(s).to_f32() * cw) + p.z(12.0)
+            m += cv.text(m, base, v.author, REGULAR, 12.0 * k, t.muted) + p.z(12.0)
+            let g = past_time(v.at, a.wall, a.zone)
+            m += cv.text(m, base, "updated ${g}${if g == "now" || g.contains(" ") { "" } else { " ago" }}", REGULAR, 12.0 * k, t.muted) + p.z(12.0)
+            if v.branch != "" {
+                cv.icon(m.to_f32() + 6.0 * k, b.y.to_f32() + 41.0 * k, icon("git-branch"), 12.0 * k, t.dim, false)
+                let room = hi(lo(b.right() - p.z(12.0) - m - p.z(16.0), p.z(244.0)), 0)
+                cv.mono(m + p.z(16.0), base, room, cut_end(v.branch, (room.to_f32() / cw).to_u64()), 11.5 * k, t.dim)
+            }
+            add(mut hits, b.cut(cv.clip), .Sheet(HUB_ROW + n.to_u32()))
+        }
+    }
+    a.hub.tall = hi(y - y0 + p.z(16.0) - body.h, 0)
+    if a.hub.top > a.hub.tall {
+        a.hub.top = a.hub.tall
+        a.all = true
+    }
+    cv.clip = clip
+    cv.fades(body, a.hub.top, a.hub.tall, p.z(20.0), t.bg)
+    cv.bar(body, a.hub.top, a.hub.tall, k, t.fg)
+    cv.frame(r, 19.0 * k, k, mix(t.bg, t.fg, 0.14))
+}
+fn cut_end(t: str, n: u64) -> str { if letters_in(t) <= n { t.clone() } else if n < 2 { "" } else { "${first_letters(t, n - 1)}…" } }
+fn line_of(l: Vec<Word>) -> str {
+    let s = ""
+    for w in l { s.push(w.t) }
+    s
+}
+fn hub_empty(mut cv: Canvas, p: Ink, body: Rect, glyph: str, l: str, y: i32, turn: f32) {
+    let k = p.k
+    let w = lo(cv.width(l, REGULAR, 13.0 * k), body.w - p.z(60.0))
+    let x = body.x + (body.w - w - p.z(24.0)) / 2
+    if glyph == "" { spinner(mut cv, rect(x, y + p.z(72.0), p.z(16.0), p.z(16.0)), turn, p.t.muted) } else { cv.icon(x.to_f32() + 8.0 * k, y.to_f32() + 80.0 * k, icon(glyph), 16.0 * k, p.t.muted, false) }
+    cv.fit(x + p.z(24.0), y + p.z(84.6), w + 2, l, REGULAR, 13.0 * k, p.t.muted)
+}
+/// GitHub's sign-in, with a code to enter on its page.
+pub fn paint_sign(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos) {
+    let p = Ink { t: a.theme.clone(), k: a.scale, l: Look { t: a.theme.clone(), k: a.scale }, on: if a.hover is .Sheet(n) { n.to_i64() } else { -1 } }
+    let k = p.k
+    let t = p.t
+    let one = p.l.one()
+    let turn = (a.now % 900).to_f32() / 900.0
+    if a.hub.why == "" { a.all = true }
+    let text = wrap(mut cv, "Pull requests need a GitHub sign-in. Copy the code, then paste it on GitHub.", lo(p.z(358.0), a.w - p.z(74.0)), 13.0 * k)
+    let more = (text.len().to_i32() - 1) * p.z(20.0)
+    let why: Vec<Vec<Word>> = []
+    if a.hub.why != "" { why = wrap(mut cv, a.hub.why, p.z(330.0), 12.0 * k) }
+    let h = p.z(282.0) + more + hi(why.len().to_i32() - 1, 0) * p.z(18.0)
+    cv.frost(0.5)
+    let (w, h) = (lo(p.z(400.0), a.w - 2 * p.z(16.0)), lo(h, a.h - 2 * p.z(16.0)))
+    let r = rect((a.w - w) / 2, (a.h - h) / 2, w, h)
+    add(mut hits, rect(0, 0, a.w, a.h), .Outside)
+    add(mut hits, r, .Sheet(0))
+    cv.round(r, 19.0 * k, t.bg, 1.0, 4.0)
+    let x = r.x + p.z(21.0)
+    let g = rect(x, r.y + p.z(21.0), p.z(36.0), p.z(36.0))
+    cv.round(g, 18.0 * k, t.hover, 1.0, 2.0)
+    if !logos.put(mut cv, "@github", g.x + p.z(8.0), g.y + p.z(8.0), p.z(20.0), t.fg) { cv.icon(g.cx(), g.cy(), icon("git-fork"), 20.0 * k, t.fg, false) }
+    let _ = cv.text(x, r.y + p.z(89.2), "Sign in to GitHub", SEMIBOLD, 15.0 * k, t.fg)
+    for i in 0..text.len() { let _ = cv.text(x, r.y + p.z(115.6 + 20.0 * i.to_f32()), line_of(text[i]), REGULAR, 13.0 * k, t.muted) }
+    let b = rect(x, r.y + p.z(137.0) + more, r.w - p.z(42.0), p.z(48.0))
+    cv.frame(b, 16.0 * k, k, t.border)
+    let ready = a.hub.code != ""
+    cv.mono(b.x + p.z(17.0), b.y + p.z(31.0), b.w - p.z(60.0), if ready { a.hub.code.clone() } else { "····-····" }, 20.0 * k, if ready { t.fg } else { t.dim })
+    let c = rect(b.right() - p.z(37.0), b.y + p.z(10.0), p.z(28.0), p.z(28.0))
+    if ready {
+        hub_button(mut cv, p, c, "copy", p.on == 1)
+        add(mut hits, c, .Sheet(1))
+    } else { cv.icon(c.cx(), c.cy(), icon("copy"), 15.0 * k, mix(t.bg, t.muted, 0.4), false) }
+    let y = b.bottom() + p.z(12.0)
+    if a.hub.why == "" {
+        spinner(mut cv, rect(x, y + p.z(3.0), p.z(14.0), p.z(14.0)), turn, t.muted)
+        let _ = cv.text(x + p.z(22.0), y + p.z(14.2), if ready { "Waiting for you to authorize on GitHub…" } else { "Getting a sign-in code…" }, REGULAR, 12.0 * k, t.muted)
+    } else {
+        cv.icon(x.to_f32() + 7.0 * k, y.to_f32() + 10.0 * k, icon("warning-circle"), 14.0 * k, t.error, false)
+        for i in 0..why.len() { let _ = cv.text(x + p.z(22.0), y + p.z(14.2 + 18.0 * i.to_f32()), line_of(why[i]), REGULAR, 12.0 * k, t.error) }
+    }
+    let f = rect(r.x, r.bottom() - p.z(45.0), r.w, p.z(45.0))
+    let was = cv.clip
+    let foot = mix(t.bg, t.fg, 0.04)
+    cv.clip = f.cut(was)
+    cv.round(r, 19.0 * k, foot, 1.0, 4.0)
+    cv.fill(rect(f.x, f.y, f.w, one), t.line)
+    let l = "Copy code and open GitHub"
+    let w = cv.width(l, MEDIUM, 13.0 * k) + p.z(22.0)
+    let o = rect(r.right() - p.z(13.0) - w, f.y + p.z(10.5), w, p.z(24.0))
+    if ready { cv.frame(o.inset(-p.z(4.0)), 14.0 * k, 2.0 * k, mix(t.bg, t.accent, 0.6)) }
+    let c0 = if ready && p.on == 2 { mix(t.accent, 0xffffff, 0.15) } else { t.accent }
+    cv.round(o, 10.0 * k, if ready { c0 } else { mix(foot, c0, 0.5) }, 1.0, 4.0)
+    let _ = cv.text(o.x + p.z(11.0), o.y + p.z(16.6), l, MEDIUM, 13.0 * k, ON_ACCENT)
+    add(mut hits, o, .Sheet(2))
+    let w = cv.width("Cancel", MEDIUM, 13.0 * k) + p.z(22.0)
+    let c = rect(o.x - p.z(8.0) - w, o.y, w, p.z(24.0))
+    if p.on == 3 { cv.round(c, 10.0 * k, t.hover, 1.0, 4.0) }
+    cv.frame(c, 10.0 * k, k, t.border)
+    let _ = cv.text(c.x + p.z(11.0), c.y + p.z(16.6), "Cancel", MEDIUM, 13.0 * k, t.fg)
+    add(mut hits, c, .Sheet(3))
+    cv.clip = was
+    cv.frame(r, 19.0 * k, k, mix(t.bg, t.fg, 0.14))
+}
+test "pull requests are found" {
+    let l = tickets("acme/site", "[{\"title\":\"Fix the total\",\"number\":41,\"url\":\"https://github.com/acme/site/pull/41\",\"author\":{\"login\":\"Ana\"},\"isDraft\":true,\"labels\":[{\"name\":\"Bug\"}],\"headRefName\":\"fix/total\",\"updatedAt\":\"2026-12-23T12:34:56Z\"}]")
+    assert l.len() == 1 && l[0].at == 1798029296000
+    for q in ["", "fix total", "#41 label:bug", "author:an repo:acme is:draft"] { assert l[0].fits(q) }
+    for q in ["is:ready", "label:slow", "nothing"] { assert !l[0].fits(q) }
+}

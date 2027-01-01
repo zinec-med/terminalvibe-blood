@@ -35,6 +35,8 @@ fn App.errand_done(mut a: App, what: str, about: str, t: str) needs { std.sys.Fs
         "switch" => a.switched(about, t),
         "project" => if t.starts_with("/") { a.chores.push((t.trim().clone(), "chat-in")) } else { a.toast(.Bad, "Could not make the project", t.trim(), "") },
         "rollout" => a.rollout_came(about, t),
+        "hub" | "sign" | "signed" => a.hub_told(what, about, t),
+        "sign-stop" => {}
         "prov" | "agents" | "prov-login" | "prov-usage" | "acp" | "acp-ready" => a.maker_told(what, about, t),
         "as-chat" => a.became_chat(about, t),
         "title" => a.titled(about, t),

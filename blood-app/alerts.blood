@@ -210,6 +210,8 @@ pub fn App.do_chores(mut a: App) needs { FrameSys, std.sys.Fs, std.sys.Clock, st
             "attach" => a.choose_file("attach", "chat:${tab}"),
             "hints" => a.hints_ask(tab),
             "agents" => a.agents_look(false),
+            "hub" => if tab == "" { a.hub_load() } else { a.hub_open(tab == "issues") },
+            "sign-stop" => a.sign_stop(),
             "models" => a.models_ask(tab),
             "rollout" => a.errand("rollout", tab, "find \"$${CODEX_HOME:-$$HOME/.codex}/sessions\" -name \"rollout-*$$1.jsonl\" | head -n 1", [tab.clone()]),
             "branches" => a.errand("branches", tab, "cd \"$$1\" && git for-each-ref --sort=-committerdate '--format=%(refname:short)' refs/heads", [a.chat_cwd(tab)]),

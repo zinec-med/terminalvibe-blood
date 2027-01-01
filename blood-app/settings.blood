@@ -1308,6 +1308,7 @@ pub fn App.set_sure(mut a: App, what: str, v: str, said: str, color: str) {
         return a.chores.push(("${v}\t${n}", "project"))
     }
     if what.starts_with("thread-") { return a.thread_sure(what, v, said) }
+    if what == "hub" { return a.hub_did(v) }
     match what {
         "restore" => for k in a.altered(a.sets.bits[a.sets.cat].clone()) {
             a.put(k, standard(k))

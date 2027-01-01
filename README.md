@@ -15,12 +15,13 @@ The rewrite is not finished: see [what is missing](#what-is-missing).
 - In a chat: streaming answers, tools, questions, steering and queueing, stopping, models, effort and access,
   handing over to another agent, `@` files, `$` skills, `/` commands, `#` pull requests, stashed prompts, branch switching
 - The Threads sidebar: search, filters, pin, rename, snooze, settle, delete, reopen
+- The open pull requests and issues of every project, and signing in to GitHub (needs `gh`)
 - Settings, themes, fonts, profiles, usage, processes, scheduled tasks, MCP servers, snippets, SSH, the command palette
 
 ## What is missing
 
 - Chats with Cursor, Copilot, Amp, Qwen Code, Aider and ZCode: these run in a terminal tab
-- The GitHub pull request and issue pages, the view of uncommitted changes, the browser tab
+- The view of uncommitted changes, the browser tab
 - Panels beside or under a chat, worktrees, Move to project, dictation, the phone page
 - Attachments as chips, content search in threads, mermaid and maths in answers
 - The control server with its command line, and updates from inside the app
