@@ -2,5 +2,6 @@ Package {
     name: "terminalvibe"
     version: "0.1.0"
     entry: "terminalvibe.main"
+    ffi: Ffi {}
     deps: [Dep { name: "terminalvibe_core", source: .Path { path: "../blood-core" } }, Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }, Dep { name: "ui.tokens", source: .Blood }, Dep { name: "pty", source: .Blood, allow_ffi: true }]
 }

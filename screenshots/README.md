@@ -43,5 +43,6 @@ or data is included.
 | Untracked file diff | [blood-progress-untracked.png](./blood-progress-untracked.png) |
 | GitHub CLI sign-in required | [blood-progress-github.png](./blood-progress-github.png) |
 | Saved terminal tabs | [blood-progress-terminals.png](./blood-progress-terminals.png) |
+| PTY command output | [blood-progress-terminal-pty.png](./blood-progress-terminal-pty.png) |
 | Live Linux process snapshot | [blood-progress-processes.png](./blood-progress-processes.png) |
 | Saved browser URLs | [blood-progress-browser.png](./blood-progress-browser.png) |

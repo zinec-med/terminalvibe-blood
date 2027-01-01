@@ -32,7 +32,6 @@ pub const THEMES: [str; 9] = [
     "Solarized Dark",
     "Monochrome",
 ]
-@derive(Copy, Eq)
 pub enum Msg {
     SelectWorkspace(u32)
     SelectPage(u32)
@@ -48,6 +47,9 @@ pub enum Msg {
     SelectGithubKind(u32)
     OpenGithubItem(u32)
     OpenBrowserTab(u32)
+    UpdateTerminalCommand(ui.FieldChange)
+    RunTerminalCommand
+    UpdateProcessFilter(ui.FieldChange)
     RefreshProcesses
     CycleTheme
     RefreshThreads
@@ -127,6 +129,24 @@ test "Linux process status parsing extracts identity and resident memory" {
     assert process.rss == "16384 kB"
     assert process.rss_kb == 16384u64
     assert parse_process_status("Name:\tno pid here\n") is .None
+}
+
+test "process filter matches name and process details without ASCII case sensitivity" {
+    let process = ProcessSummary { pid: "731", ppid: "42", name: "Blood-App", rss: "16384 kB", rss_kb: 16384u64 }
+    assert process_matches(process, "blood")
+    assert process_matches(process, "731")
+    assert process_matches(process, "42")
+    assert process_matches(process, "16384")
+    assert !process_matches(process, "missing")
+}
+
+test "terminal command runs in a PTY and displays output" {
+    provide { pty.PtySys, std.os.Libc, std.sys.SystemStdio } {
+        let state = State { terminal_command: ui.TextField { value: "printf 'PTY_OK\\n'" } }
+        let result = run_terminal_command(move state)
+        assert result.terminal_error == ""
+        assert result.terminal_output.contains("PTY_OK")
+    }
 }
 
 struct WorkspaceSummary {
@@ -227,6 +247,10 @@ pub struct State {
     pub workspaces: std.Vec<WorkspaceSummary> = std.Vec.new()
     pub folders: std.Vec<FolderSummary> = std.Vec.new()
     pub terminal_tabs: std.Vec<TerminalSummary> = std.Vec.new()
+    pub terminal_command: ui.TextField = ui.TextField { value: "pwd" }
+    pub terminal_output: str = ""
+    pub terminal_error: str = ""
+    pub process_filter: ui.TextField = ui.TextField {}
     pub review_files: std.Vec<ReviewFile> = std.Vec.new()
     pub review_error: str = ""
     pub review_diff: str = ""
@@ -416,6 +440,13 @@ fn update_core(move state: State, move msg: Msg) -> State {
         }
         Msg.OpenGithubItem(_) => {}
         Msg.OpenBrowserTab(_) => {}
+        Msg.UpdateTerminalCommand(change) => {
+            let _ = state.terminal_command.apply_change(change)
+        }
+        Msg.RunTerminalCommand => {}
+        Msg.UpdateProcessFilter(change) => {
+            let _ = state.process_filter.apply_change(change)
+        }
         Msg.RefreshProcesses => {}
         Msg.CycleTheme => state.theme = if state.theme + 1u32 < THEME_COUNT { state.theme + 1u32 } else { 0u32 }
         Msg.RefreshThreads => {}
@@ -853,6 +884,93 @@ fn workspace_command(cwd: str, program: str, args: std.Vec<str>, allow_exit_one:
     CommandResult { output: output.stdout, error: "" }
 }
 
+fn run_terminal_command(move state: State) -> State needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
+    let command = state.terminal_command.value.clone()
+    state.terminal_output = ""
+    state.terminal_error = ""
+    if command == "" {
+        state.terminal_error = "Enter a command to run."
+        return state
+    }
+    if command.len > 4096u64 {
+        state.terminal_error = "Commands are limited to 4 KiB."
+        return state
+    }
+
+    let cwd = if state.core.workspace.to_u64() < state.workspaces.len() {
+        state.workspaces.items[state.core.workspace].cwd.clone()
+    } else {
+        ""
+    }
+    let options = pty.SpawnOptions {
+        cwd: cwd.clone(),
+        size: pty.WinSize.new(24u16, 100u16),
+        ..pty.SpawnOptions {}
+    }
+    let child = try {
+        if std.os.target() is .Windows {
+            pty.Pty.spawn("cmd.exe", ["/C", command.clone()], options)?
+        } else {
+            pty.Pty.spawn("/bin/sh", ["-lc", command.clone()], options)?
+        }
+    } catch {
+        error => {
+            state.terminal_error = "Could not start PTY command: ${error}"
+            std.sys.Stdio.eprintln("[terminal] could not start command in ${cwd}: ${error}")
+            return state
+        }
+    }
+
+    let output = std.bytes.Bytes.with_capacity(65536u64)
+    let finished = false
+    let truncated = false
+    let deadline = std.perf.now_ns() + 2_500_000_000u64
+    while !finished && !truncated && std.perf.now_ns() < deadline {
+        let chunk = std.bytes.Bytes.with_capacity(4096u64)
+        let count = try {
+            pty.Pty.read_within(mut child, mut chunk, std.time.millis(100i64))?
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.TimedOut, .. } => continue
+            error => {
+                state.terminal_error = "PTY output could not be read: ${error}"
+                std.sys.Stdio.eprintln("[terminal] PTY read failed: ${error}")
+                let _ = pty.Pty.kill_and_close(move child)
+                state.terminal_output = "${command}\n"
+                return state
+            }
+        }
+        if count == 0u64 {
+            finished = true
+            break
+        }
+        let room = 65536u64 - output.len()
+        let kept = if count < room { count } else { room }
+        if kept > 0u64 {
+            output.push_bytes(chunk.view_of()[0u64..kept])
+        }
+        if kept < count {
+            truncated = true
+            break
+        }
+    }
+
+    let exit = if finished && !truncated {
+        pty.Pty.close(move child)
+    } else {
+        pty.Pty.kill_and_close(move child)
+    }
+    let rendered = std.text.from_utf8_lossy(output.view_of())
+    state.terminal_output = "${command}\n${rendered}"
+    if truncated {
+        state.terminal_error = "Output exceeded 64 KiB; the command was stopped."
+    } else if !finished {
+        state.terminal_error = "Command exceeded the 2.5-second PTY read window; the process was stopped."
+    } else if !exit.is_success() {
+        state.terminal_error = "Command exited with ${exit}."
+    }
+    state
+}
+
 fn parse_review_files(status_output: str) -> std.Vec<ReviewFile> {
     let files: std.Vec<ReviewFile> = std.Vec.new()
     let entries = std.text.split(status_output, "\0")
@@ -1068,6 +1186,29 @@ fn parse_process_status(saved: str) -> Option<ProcessSummary> {
     }
 }
 
+fn contains_ascii_case_insensitive(haystack: str, needle: str) -> bool {
+    if needle.len == 0u64 { return true }
+    if needle.len > haystack.len { return false }
+    for start in 0..(haystack.len - needle.len + 1u64) {
+        let equal = for offset in 0..needle.len {
+            if std.text.ascii_lower(haystack.byte(start + offset)) != std.text.ascii_lower(needle.byte(offset)) {
+                break false
+            }
+        } else { true }
+        if equal { return true }
+    }
+    false
+}
+
+fn process_matches(process: ProcessSummary, query: str) -> bool {
+    let trimmed = std.text.trim(query)
+    if trimmed == "" { return true }
+    contains_ascii_case_insensitive(process.name, trimmed)
+        || contains_ascii_case_insensitive(process.pid, trimmed)
+        || contains_ascii_case_insensitive(process.ppid, trimmed)
+        || contains_ascii_case_insensitive(process.rss, trimmed)
+}
+
 fn load_processes() -> ProcessLoad needs { std.sys.Fs, std.sys.Stdio } {
     let entries = std.sys.Fs.list("/proc") catch {
         error => {
@@ -1181,6 +1322,26 @@ fn draw_terminals(s: State, mut v: ui.View<Msg>, t: ui.Theme) {
         if s.terminal_tabs.items[i].workspace_index == selected_workspace { count += 1u32 }
     }
     section_title(mut v, "Terminals", "${workspace_name(s, s.core.workspace)}  ·  ${count} saved tabs", t)
+    v.row("terminal-command-toolbar", ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, gap: 8.0 }) { mut v =>
+        v.text_field("terminal-command", "Run a shell command", s.terminal_command, ui.FieldSpec {}, |move change| Msg.UpdateTerminalCommand(move change))
+        v.button("run-terminal-command", "Run", Msg.RunTerminalCommand)
+    }
+    if s.terminal_error != "" {
+        v.text("terminal-error", s.terminal_error, text_style(mut v, t, 11.0, FACE_GEIST_REGULAR, t.muted))
+    }
+    if s.terminal_output != "" {
+        let output_style = v.style(
+            ui.Style.plain()
+                .with_bg(t.surface)
+                .with_border(1.0, t.border)
+                .with_radius(6.0)
+                .with_corners(.Rounded)
+                .with_pad_all(10.0),
+        )
+        v.scroll("terminal-output", ui.Box { h: .Fixed { pt: 180.0 }, style: output_style }) { mut v =>
+            v.text("output", s.terminal_output, text_style(mut v, t, 11.0, FACE_GEIST_MONO, t.text))
+        }
+    }
     if count == 0u32 {
         v.text("empty-terminals", "No saved terminal tabs in this workspace.", text_style(mut v, t, 11.5, FACE_GEIST_REGULAR, t.muted))
     } else {
@@ -1191,23 +1352,31 @@ fn draw_terminals(s: State, mut v: ui.View<Msg>, t: ui.Theme) {
             list_card(mut v, "saved-terminal-${i}", tab.label, detail, tab.kind, t)
         }
     }
-    v.text("terminal-read-only", "Saved terminal tabs are listed read-only; live PTY output is not connected.", text_style(mut v, t, 10.5, FACE_GEIST_REGULAR, t.muted))
+    v.text("terminal-session-note", "Commands run in a fresh PTY in the selected workspace. Persistent interactive sessions and full terminal emulation are still being ported.", text_style(mut v, t, 10.5, FACE_GEIST_REGULAR, t.muted))
 }
 
 fn draw_processes(s: State, mut v: ui.View<Msg>, t: ui.Theme) {
     section_title(mut v, "Processes", "Read-only Linux process snapshot  ·  up to 100 entries", t)
+    let matching = 0u32
+    for i in 0..s.processes.len() {
+        if process_matches(s.processes.items[i], s.process_filter.value) { matching += 1u32 }
+    }
     v.row("process-toolbar", ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, justify: .SpaceBetween }) { mut v =>
+        v.text_field("process-filter", "Filter by name, PID, parent or RSS", s.process_filter, ui.FieldSpec {}, |move change| Msg.UpdateProcessFilter(move change))
         v.button("refresh-processes", "Refresh", Msg.RefreshProcesses)
-        v.text("process-count", "${s.processes.len()} processes", text_style(mut v, t, 10.5, FACE_GEIST_REGULAR, t.muted))
+        v.text("process-count", "${matching}/${s.processes.len()} processes", text_style(mut v, t, 10.5, FACE_GEIST_REGULAR, t.muted))
     }
     if s.process_error != "" {
         v.text("process-error", s.process_error, text_style(mut v, t, 11.5, FACE_GEIST_REGULAR, t.muted))
     } else if s.processes.len() == 0u64 {
         v.text("empty-processes", "No readable process entries were found.", text_style(mut v, t, 11.5, FACE_GEIST_REGULAR, t.muted))
+    } else if matching == 0u32 {
+        v.text("no-matching-processes", "No processes match this filter.", text_style(mut v, t, 11.5, FACE_GEIST_REGULAR, t.muted))
     } else {
         v.scroll("process-list", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
             for i in 0..s.processes.len() {
                 let process = s.processes.items[i]
+                if !process_matches(process, s.process_filter.value) { continue }
                 list_card(mut v, "process-${i}", process.name, "PID ${process.pid}  ·  Parent ${process.ppid}", "RSS ${process.rss}", t)
             }
         }
@@ -1272,7 +1441,7 @@ fn setting_row(mut v: ui.View<Msg>, key: str, label: str, value: str, msg: Msg, 
     let card = v.style(ui.Style.plain().with_bg(t.surface).with_border(1.0, t.border).with_radius(7.0).with_corners(.Rounded).with_pad(ui.Insets.xy(11.0, 8.0)))
     v.row(key, ui.Box { h: .Fixed { pt: 38.0 }, align: .Center, justify: .SpaceBetween, style: card }) { mut v =>
         v.text("label", label, text_style(mut v, t, 11.5, FACE_GEIST_REGULAR, t.text))
-        v.button("value", value, msg)
+        v.button("value", value, msg.clone())
     }
 }
 
@@ -2161,7 +2330,7 @@ fn register_fonts(mut window: ui.Window, font_dir: str) needs { ui.WindowHost, s
 }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, ui.desktop.Host.Live, ui.desktop.DesktopSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess } {
+    provide { ui.WindowHost, ui.desktop.Host.Live, ui.desktop.DesktopSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess, pty.PtySys, std.os.Libc } {
         let initial = load_appearance()
         let workspace_data = load_workspace_data()
         initial.workspaces = workspace_data.items
@@ -2211,28 +2380,50 @@ pub fn main() -> u8 {
                 let old_page = state.core.page
                 let old_workspace = state.core.workspace
                 let old_github_kind = state.github_kind
-                let refresh_threads = msg == Msg.RefreshThreads
-                let refresh_workspaces = msg == Msg.RefreshWorkspaces
-                let clicked_thread: Option<u32> = match msg {
+                let refresh_threads = match msg.clone() {
+                    Msg.RefreshThreads => true
+                    _ => false
+                }
+                let refresh_workspaces = match msg.clone() {
+                    Msg.RefreshWorkspaces => true
+                    _ => false
+                }
+                let clicked_thread: Option<u32> = match msg.clone() {
                     Msg.SelectThread(index) => .Some(index)
                     _ => .None
                 }
-                let clicked_review_file: Option<u32> = match msg {
+                let clicked_review_file: Option<u32> = match msg.clone() {
                     Msg.SelectReviewFile(index) => .Some(index)
                     _ => .None
                 }
-                let clicked_github_item: Option<u32> = match msg {
+                let clicked_github_item: Option<u32> = match msg.clone() {
                     Msg.OpenGithubItem(index) => .Some(index)
                     _ => .None
                 }
-                let clicked_browser_tab: Option<u32> = match msg {
+                let clicked_browser_tab: Option<u32> = match msg.clone() {
                     Msg.OpenBrowserTab(index) => .Some(index)
                     _ => .None
                 }
-                let refresh_review_now = msg == Msg.RefreshReview
-                let refresh_github_now = msg == Msg.RefreshGithub
-                let refresh_processes_now = msg == Msg.RefreshProcesses
+                let run_terminal_now = match msg.clone() {
+                    Msg.RunTerminalCommand => true
+                    _ => false
+                }
+                let refresh_review_now = match msg.clone() {
+                    Msg.RefreshReview => true
+                    _ => false
+                }
+                let refresh_github_now = match msg.clone() {
+                    Msg.RefreshGithub => true
+                    _ => false
+                }
+                let refresh_processes_now = match msg.clone() {
+                    Msg.RefreshProcesses => true
+                    _ => false
+                }
                 state = update_core(move state, move msg)
+                if run_terminal_now {
+                    state = run_terminal_command(move state)
+                }
                 if refresh_review_now || (
                     state.core.page == 2u32
                     && (old_page != state.core.page || old_workspace != state.core.workspace)

@@ -12,10 +12,15 @@ read-only loading of the active Rust profile's workspace order, folder grouping,
 working directories, saved terminal tab metadata, and saved thread
 metadata/recent messages. Thread files are read from `~/.terminalvibe/threads`;
 workspace state is read from the active profile or `state.json` and is never
-written by Blood. Folder collapse currently lasts only for the running app;
-terminal tabs do not yet have live PTY input/output. Unimplemented agent
-review, usage, privacy, and snippet integrations are identified as unavailable
-instead of showing fabricated sample data. The Review page read-only loads
+written by Blood. Folder collapse currently lasts only for the running app.
+The Terminals page runs user-entered commands in a fresh PTY rooted at the
+selected workspace, captures at most 64 KiB of output, and stops commands that
+exceed its 2.5-second read window. Saved tabs remain read-only metadata;
+persistent interactive sessions, stdin forwarding to long-running processes,
+terminal resize, and full VT emulation are not implemented yet. Unimplemented
+agent review, usage, privacy,
+and snippet integrations are identified as unavailable instead of showing
+fabricated sample data. The Review page read-only loads
 Git's uncommitted file status and tracked/untracked diff previews from the
 selected workspace. The GitHub page read-only loads open pull requests and
 issues from the selected repository through the installed `gh` CLI; GitHub
