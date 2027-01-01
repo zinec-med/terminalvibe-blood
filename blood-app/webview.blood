@@ -434,7 +434,7 @@ pub fn App.web_do(mut a: App, tab: str, what: str) needs { std.sys.Random } {
         "get" => a.chores.push(("", "web-get")),
         "halt" => a.chores.push(("", "web-halt")),
         "ask" => a.later("Asking the browser"),
-        "pick" => a.later("Picking an element"),
+        "pick" => a.el_pick(tab),
         _ => {}
     }
 }

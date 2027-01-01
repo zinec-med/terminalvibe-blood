@@ -207,7 +207,7 @@ fn App.pull(mut a: App) needs { FrameSys } {
     match a.drag.clone() {
         .None => {}
         .Ask(p) => a.ask_drag(p),
-        .Sheet(p) => if a.sheet is .View { a.view_drag() } else { a.set_drag(p) },
+        .Sheet(p) => if a.sheet is .View { a.view_drag() } else if a.sheet is .Pick { a.el_drag() } else { a.set_drag(p) },
         .Chat(t, n) => a.chat_pull(t, n),
         .Rack => a.shelf_drag(),
         .Tools(t) => a.web_pull(t),

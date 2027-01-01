@@ -1,0 +1,411 @@
+//! An element picked in a web page: the window that asks what should change about it, its chip in a chat, and the card over that.
+namespace terminalvibe
+
+const EL_SHUT: u32 = 1
+const EL_SHOT: u32 = 2
+const EL_TEXT: u32 = 3
+const EL_COPY: u32 = 4
+const EL_ADD: u32 = 5
+const EL_VIEW: u32 = 6
+/// `chat`: the one it is for, if the page belongs to one. `last`: the one that was copied last, as text and itself: pasted into a chat, it becomes a chip.
+pub struct Picks { chat: str = "", el: Json = Json.Null, edit: Quill = Quill.new(), room: Rect = rect(0, 0, 0, 0), at: Rect = rect(0, 0, 0, 0), ring: bool = false, last: str = "", was: Json = Json.Null, pub on: str = "" }
+
+pub fn el_tag(e: Json) -> str {
+    let h = e.text("html")
+    let n: u64 = 1
+    while n < h.len() && (letter_ok(h.byte(n)) || h.byte(n) == '-' || h.byte(n) == '_') { n += 1 }
+    if h.starts_with("<") && n > 1 { h[1..n].clone() } else { "element" }
+}
+/// The element as an agent gets it, with what should change before it.
+pub fn el_told(e: Json) -> str {
+    let l: Vec<str> = []
+    if e.text("ask").trim() != "" { l.push(e.text("ask").trim().clone()) }
+    l.push("Element on ${e.text("url")}")
+    l.push("Selector: ${e.text("selector")}")
+    if e.text("text") != "" { l.push("Text: \"${e.text("text")}\"") }
+    l.push("```html\n${e.text("html")}\n```")
+    std.text.join(l, "\n\n")
+}
+/// A chip for it, with a number that is free.
+fn el_chip(e: Json, files: Vec<Json>, t: str) -> (Json, str) {
+    let n: i64 = 0
+    let names: Vec<str> = []
+    for f in files { names.push(f.text("mention")) }
+    names.push(t.clone())
+    for s in names {
+        let at: u64 = 0
+        while find_at(s, "[Element ", at) is .Some(i) {
+            at = i + 9
+            let j = at
+            while j < s.len() && s.byte(j) >= '0' && s.byte(j) <= '9' { j += 1 }
+            if j > at && j < s.len() && s.byte(j) == ']' { n = std.num.max(n, sum_num(s[at..j].clone())) }
+        }
+    }
+    let m = "[Element ${n + 1}]"
+    let name = std.text.join(in_words(e.text("ask")), " ")
+    if name == "" { name = "<${el_tag(e)}> ${if e.text("text") != "" { e.text("text") } else { e.text("selector") }}" }
+    if letters_in(name) > 40 { name = "${first_letters(name, 39)}…" }
+    let o = Obj.new()
+    for k in ["url", "selector", "text", "html", "ask", "shot"] { o.set(k, js(e.text(k))) }
+    (ob([("at", .Bool(true)), ("element", .Map(o)), ("mention", js(m)), ("name", js(name))]), m)
+}
+/// The chat whose panel a tab is in; "" when it is in none.
+pub fn App.host_of(a: App, tab: str) -> str { "" }
+/// The chat a page belongs to: the one it is open beside.
+pub fn App.chat_of_page(a: App, page: str) -> str {
+    let h = a.host_of(page)
+    if h != "" && a.chat_at(h) is .Some(_) { h } else { "" }
+}
+/// Lets the user pick one in a page, or stops that.
+pub fn App.el_pick(mut a: App, tab: str) {
+    let i = a.web_at(tab) ?? return
+    let l = a.web.pages[i].line.clone()
+    if a.picks.on == tab {
+        a.picks.on = ""
+        return a.web.go(l, "Runtime.evaluate", run_js("window.__tvPickCancel?.()"))
+    }
+    if l == "" || is_blank(a.web.pages[i].url) || a.web.pages[i].fault != 0 { return }
+    a.picks.on = tab.clone()
+    a.web_unedit()
+    a.web.typing = tab.clone()
+    a.web.ask(l, "Runtime.evaluate", run_js("(${PICK_JS})('#${hex6(a.theme.accent)}')"), "el-pick", tab, "")
+}
+fn hex6(c: u32) -> str {
+    let h = "0123456789abcdef"
+    let t = ""
+    for i in 0u32..6 { t.push_byte(h.byte(((c >> ((5 - i) * 4)) & 15).to_u64())) }
+    t
+}
+/// One was picked, or nothing.
+pub fn App.el_picked(mut a: App, tab: str, v: Json) {
+    a.picks.on = ""
+    a.all = true
+    if !(v is .Map(_)) { return }
+    let i = a.web_at(tab) ?? return
+    let r = v.of("rect")
+    let (w, h) = (r.num("width", 0.0), r.num("height", 0.0))
+    a.picks.el = v.clone()
+    a.picks.chat = a.chat_of_page(tab)
+    if w < 1.0 || h < 1.0 { return a.el_open() }
+    let clip = ob([("x", .Num("${r.num("x", 0.0)}")), ("y", .Num("${r.num("y", 0.0)}")), ("width", .Num("${w}")), ("height", .Num("${h}")), ("scale", .Num("${std.num.min(1.0f64, 640.0 / w)}"))])
+    a.web.ask(a.web.pages[i].line.clone(), "Page.captureScreenshot", ob([("format", js("jpeg")), ("quality", .Num("85")), ("clip", clip)]), "el-shot", tab, "")
+}
+pub fn App.el_shot(mut a: App, data: str) needs { std.sys.Fs } {
+    if data != "" {
+        let d = "${a.home}/elements"
+        std.sys.Fs.make_dir_all(d) catch { _ => {} }
+        let p = "${d}/${a.wall}.jpg"
+        let ok = true
+        std.sys.Fs.write(p, data_bytes("data:image/jpeg;base64,${data}")) catch { _ => ok = false }
+        if ok { a.picks.el.set("shot", js(p)) }
+    }
+    a.el_open()
+}
+fn App.el_open(mut a: App) {
+    a.picks.edit = Quill.new()
+    a.menu = .None
+    a.sheet = .Pick
+    a.caret()
+    a.all = true
+}
+fn App.el_done(a: App) -> Json {
+    let e = a.picks.el.clone()
+    e.set("ask", js(a.picks.edit.text.trim()))
+    e
+}
+fn App.el_copy(mut a: App) {
+    let e = a.el_done()
+    let t = el_told(e)
+    a.picks.last = t.clone()
+    a.picks.was = e
+    a.to_clip = .Some(t)
+    a.sheet = .None
+    a.say("Copied: paste it into an agent or the chat")
+}
+fn App.el_add(mut a: App) {
+    let id = a.picks.chat.clone()
+    if id == "" || a.chat_at(id) is .None { return a.el_copy() }
+    let e = a.el_done()
+    a.sheet = .None
+    a.go_to(id)
+    let i = a.chat_at(id) ?? return
+    let (f, m) = el_chip(e, a.chats[i].files, a.chats[i].edit.text)
+    let t = a.chats[i].edit.text.trim_end().clone()
+    a.chats[i].files.push(f)
+    a.chats[i].edit.set(if t == "" { "${m} " } else { "${t} ${m} " })
+    a.chats[i].chips()
+    a.keep_draft(i)
+    a.caret()
+}
+/// What is pasted is the last copied element: its chip goes in instead.
+pub fn App.el_pasted(mut a: App, i: u64, t: str) -> bool {
+    if a.picks.last == "" || t.trim() != a.picks.last.trim() { return false }
+    let (f, m) = el_chip(a.picks.was, a.chats[i].files, a.chats[i].edit.text)
+    let (p, _) = a.chats[i].edit.span()
+    let gap = p > 0 && !blank(a.chats[i].edit.text.byte(p - 1).to_u32())
+    a.chats[i].files.push(f)
+    a.chats[i].edit.put("${if gap { " " } else { "" }}${m} ", a.now)
+    a.chats[i].chips()
+    a.chats[i].stale = true
+    a.keep_draft(i)
+    a.caret()
+    true
+}
+/// The card of a chip.
+pub fn App.el_card(mut a: App, id: str, e: Json) {
+    a.picks.chat = id.clone()
+    a.picks.el = e.clone()
+    a.picks.at = rect(a.mx, a.my, 0, 0)
+    a.picks.ring = false
+    a.menu = .None
+    a.untip()
+    a.sheet = .Element
+    a.all = true
+}
+fn App.el_spot(a: App) -> u64 { a.picks.edit.place(a.faces, (a.mx - a.picks.room.x).to_f32(), (a.my - a.picks.room.y + a.picks.edit.top).to_f32(), 20.0 * a.scale) }
+pub fn App.el_click(mut a: App, p: u32) {
+    match p {
+        EL_SHUT => a.sheet = .None,
+        EL_COPY => a.el_copy(),
+        EL_ADD => a.el_add(),
+        EL_SHOT => if a.picks.el.text("shot") != "" { a.view_pics([a.picks.el.text("shot")], a.picks.el.text("shot")) },
+        EL_TEXT => {
+            a.picks.edit.take(a.el_spot(), a.clicks, a.shift)
+            a.drag = .Sheet(EL_TEXT)
+            a.caret()
+        }
+        EL_VIEW => {
+            a.sheet = .None
+            a.chores.push((a.picks.el.text("url"), "open"))
+        }
+        _ => {}
+    }
+}
+pub fn App.el_drag(mut a: App) { if a.sheet is .Pick {
+    a.picks.edit.cur = a.el_spot()
+    a.all = true
+} }
+pub fn App.el_key(mut a: App, k: Press) {
+    if k.key is .Escape { return a.sheet = .None }
+    if a.sheet is .Element {
+        match k.key {
+            .Tab => a.picks.ring = true,
+            .Enter | .Space => a.el_click(EL_VIEW),
+            _ => {}
+        }
+        return
+    }
+    if k.key is .Tab { return }
+    if k.key is .Enter { if k.ctrl || k.meta { return a.el_add() } }
+    match a.picks.edit.press(a.faces, k, a.now) {
+        .Copy(t) => a.to_clip = .Some(t),
+        .Paste => a.from_clip = true,
+        _ => {}
+    }
+    a.caret()
+}
+pub fn App.el_text(mut a: App, t: str) { if a.sheet is .Pick { a.picks.edit.put(t, a.now) } }
+pub fn App.el_tip(a: App, p: u32) -> str {
+    if a.sheet is .Element { return "" }
+    match p {
+        EL_SHUT => "Close (Esc)", EL_COPY => if a.picks.chat != "" { "Copy prompt" } else { "Copy prompt (Ctrl+Enter)" }, EL_ADD => "Add to chat (Ctrl+Enter)", EL_SHOT => "Open the picture", _ => "",
+    }
+}
+/// What is written, line by line, with what is selected and the cursor.
+pub fn paint_quill(mut cv: Canvas, mut q: Quill, r: Rect, lead: f32, size: f32, t: Theme, bg: u32, blink: bool, one: i32) {
+    let k = lead / 20.0
+    let all = ceil_i(q.rows.len().to_f32() * lead)
+    let (row, cx) = q.spot(cv.fonts, q.cur)
+    if q.seen != q.cur {
+        q.seen = q.cur
+        let y = round_i(row.to_f32() * lead)
+        if y < q.top { q.top = y }
+        if y + ceil_i(lead) > q.top + r.h { q.top = y + ceil_i(lead) - r.h }
+    }
+    q.top = held(q.top, 0, hi(all - r.h, 0))
+    let was = cv.clip
+    cv.clip = r.inset(-one * 2).cut(was)
+    let up = floor_i((lead - 1.14 * size) / 2.0) + round_i(0.92 * size)
+    let (sa, sb) = q.span()
+    for i in 0..q.rows.len() {
+        let l = q.rows[i]
+        let y = r.y + round_i(i.to_f32() * lead) - q.top
+        if y + ceil_i(lead) <= r.y || y >= r.bottom() { continue }
+        if sa < sb && sa <= l.b && sb > l.a {
+            let (_, p) = q.spot(cv.fonts, sa)
+            let (_, e) = q.spot(cv.fonts, sb)
+            let x0 = if sa <= l.a { 0.0 } else { p }
+            let x1 = if sb >= l.b && i + 1 < q.rows.len() { q.run(cv.fonts, l.a, l.b) + 4.0 * k } else { e }
+            if x1 > x0 { cv.fill(rect(r.x + x0.to_i32(), y, ceil_i(x1 - x0), ceil_i(lead)), mix(bg, t.accent, 0.35)) }
+        }
+        let _ = cv.text(r.x, y + up, std.text.replace(q.text[l.a..l.b].clone(), "\n", ""), REGULAR, size, t.fg)
+    }
+    if blink { cv.fill(rect(r.x + round_i(cx), r.y + round_i(row.to_f32() * lead) - q.top + round_i(2.0 * k), one, round_i(16.0 * k)), t.fg) }
+    cv.clip = was
+}
+/// The end of a long word, after "…".
+fn mono_tail(t: str, w: i32, size: f32) -> str {
+    let fits = hi(floor_i(w.to_f32() / (0.6 * size)), 1).to_u64()
+    let n = letters_in(t)
+    if n <= fits { return t.clone() }
+    let skip = n + 1 - fits
+    "…${t[first_letters(t, skip).len()..t.len()]}"
+}
+fn small_button(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, b: Rect, glyph: str, part: u32) {
+    let hot = a.hover is .Sheet(n) && n == part
+    if hot { cv.round(b, 10.0 * a.scale, a.theme.hover, 1.0, 4.0) }
+    cv.icon(b.cx(), b.cy(), icon(glyph), 15.0 * a.scale, if hot { a.theme.fg } else { a.theme.muted }, false)
+    add(mut hits, b, .Sheet(part))
+}
+pub fn paint_pick(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>) {
+    let t = a.theme.clone()
+    let k = a.scale
+    let one = hi(a.z(1.0), 1)
+    let on: i64 = if a.hover is .Sheet(n) { n.to_i64() } else { -1 }
+    let e = a.picks.el.clone()
+    let w0 = lo(a.z(520.0), a.w - a.z(48.0))
+    let iw = w0 - 2 * (a.z(20.0) + one) - a.z(24.0) - 2 * one
+    a.picks.edit.lay(cv.fonts, iw.to_f32(), 13.0 * k)
+    let th = held(ceil_i(a.picks.edit.rows.len().to_f32() * 20.0 * k), a.z(60.0), a.z(240.0))
+    cv.frost(0.5)
+    let room = a.h - 2 * a.z(24.0)
+    let high = hi(lo(th + a.z(214.0), room), 1)
+    let r = rect((a.w - w0) / 2, a.z(24.0) + (room - high) / 2, w0, high)
+    add(mut hits, rect(0, 0, a.w, a.h), .Outside)
+    add(mut hits, r, .Sheet(0))
+    let g = t.surface
+    cv.round(r, 19.0 * k, g, 1.0, 4.0)
+    cv.frame(r, 19.0 * k, k, t.border)
+    let x = r.x + one + a.z(20.0)
+    let w = r.w - 2 * (one + a.z(20.0))
+    let y = r.y + one + a.z(16.0)
+    let _ = cv.text(x, y + a.z(19.2), "Edit element", SEMIBOLD, 15.0 * k, t.fg)
+    small_button(a, mut cv, mut hits, rect(x + w - a.z(22.0), y, a.z(28.0), a.z(28.0)), "x", EL_SHUT)
+    y += a.z(42.0)
+    let q = rect(x, y + a.z(2.0), a.z(56.0), a.z(56.0))
+    let shot = e.text("shot")
+    if shot != "" && cv.shown(q, ob([("file", js(shot))]), 16.0 * k, 4.0) {
+        cv.frame(q, 16.0 * k, k, if on == EL_SHOT.to_i64() { t.muted } else { t.line })
+        add(mut hits, q, .Sheet(EL_SHOT))
+    } else {
+        cv.round(q, 16.0 * k, t.hover, 1.0, 4.0)
+        cv.icon(q.cx(), q.cy(), icon("selection-all"), 20.0 * k, t.dim, false)
+    }
+    let ix = q.right() + a.z(14.0)
+    let right = x + w
+    let name = el_tag(e)
+    cv.fit(ix, y + a.z(14.6), right - ix, if e.text("text") == "" { "${name} element" } else { e.text("text") }, MEDIUM, 13.0 * k, t.fg)
+    y += a.z(23.0)
+    let n = ceil_i(letters_in(name).to_f32() * 6.6 * k) + a.z(10.0)
+    cv.round(rect(ix, y, n, a.z(18.0)), 6.0 * k, t.hover, 1.0, 4.0)
+    cv.mono(ix + a.z(5.0), y + a.z(12.8), n, name, 11.0 * k, t.fg)
+    let site = site_of(e.text("url"))
+    cv.fit(ix + n + a.z(6.0), y + a.z(13.2), right - ix - n - a.z(6.0), if site == "" { e.text("url") } else { site }, REGULAR, 12.0 * k, t.muted)
+    y += a.z(21.0)
+    cv.mono(ix, y + a.z(11.8), right - ix, mono_tail(e.text("selector"), right - ix, 11.0 * k), 11.0 * k, t.dim)
+    y += a.z(32.0)
+    // What is written, like in a chat.
+    let c = rect(x, y, w, th + a.z(56.0) + 2 * one)
+    let bg = mix(t.bg, t.fg, 0.05)
+    cv.frame(c.inset(-a.z(3.0)), 29.0 * k, 3.0 * k, mix(g, t.accent, 0.22))
+    cv.round(c, 26.0 * k, bg, 1.0, 4.0)
+    cv.frame(c, 26.0 * k, k, t.accent)
+    let i = rect(c.x + one + a.z(12.0), c.y + one + a.z(10.0), iw, th)
+    a.picks.room = i
+    add(mut hits, rect(c.x, c.y, c.w, th + a.z(16.0)), .Sheet(EL_TEXT))
+    if a.picks.edit.text == "" { let _ = cv.text(i.x, i.y + a.z(14.6), "Describe the change (optional)", REGULAR, 13.0 * k, t.dim) }
+    let blink = a.blink_on
+    paint_quill(mut cv, mut a.picks.edit, i, 20.0 * k, 13.0 * k, t, bg, blink, one)
+    let by = i.bottom() + a.z(6.0)
+    let hx = c.x + one + a.z(12.0)
+    for s in ["Ctrl", "Enter"] {
+        let n = hi(ceil_i(s.len().to_f32() * 6.3 * k) + a.z(8.0), a.z(18.0)) + 2 * one
+        let q = rect(hx, by + a.z(7.0), n, a.z(18.0))
+        cv.round(q, 6.0 * k, t.bg, 1.0, 4.0)
+        cv.frame(q, 6.0 * k, k, t.border)
+        cv.mono(q.x + one + a.z(4.0), q.y + a.z(12.6), n, s, 10.5 * k, t.muted)
+        hx += n + a.z(3.0)
+    }
+    let chat = a.picks.chat != ""
+    let _ = cv.text(hx + a.z(3.0), by + a.z(19.8), if chat { "to add to chat" } else { "to copy" }, REGULAR, 11.0 * k, t.dim)
+    let m = rect(c.right() - one - a.z(40.0), by, a.z(32.0), a.z(32.0))
+    let main = if chat { EL_ADD } else { EL_COPY }
+    cv.round(m, 16.0 * k, if on == main.to_i64() { mix(bg, t.fg, 0.85) } else { t.fg }, 1.0, 2.0)
+    cv.icon(m.cx(), m.cy(), icon(if chat { "chat-circle-plus" } else { "copy" }), 16.0 * k, t.bg, false)
+    add(mut hits, m, .Sheet(main))
+    if chat { small_button(a, mut cv, mut hits, rect(m.x - a.z(34.0), by + a.z(2.0), a.z(28.0), a.z(28.0)), "copy", EL_COPY) }
+}
+/// The card over a chip.
+pub fn paint_element(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>) {
+    let t = a.theme.clone()
+    let k = a.scale
+    let one = hi(a.z(1.0), 1)
+    let on: i64 = if a.hover is .Sheet(n) { n.to_i64() } else { -1 }
+    let e = a.picks.el.clone()
+    add(mut hits, rect(0, 0, a.w, a.h), .Outside)
+    let pad = one + a.z(16.0)
+    let w = lo(a.z(380.0), a.w - a.z(16.0))
+    let tw = w - 2 * pad
+    let lh = a.z(20.0)
+    let shot = e.text("shot")
+    let asks: Vec<str> = []
+    if e.text("ask") != "" { for m in std.text.split(e.text("ask"), "\n") {
+        let l = voice_lines(mut cv, m, tw, 13.0 * k)
+        if l.len() == 0 { asks.push("") }
+        for s in l { if asks.len() < 12 { asks.push(s.clone()) } }
+    } }
+    let iw = tw - if shot != "" { a.z(76.0) } else { 0 }
+    let said = voice_lines(mut cv, e.text("text"), iw, 12.0 * k)
+    if said.len() > 2 { said = [said[0].clone(), "${said[1]}…"] }
+    let info = lh + if said.len() == 0 { 0 } else { a.z(6.0) + said.len().to_i32() * a.z(18.0) }
+    let mid = if shot != "" { hi(info, a.z(64.0)) } else { info }
+    let h = 2 * pad + lh + (if asks.len() == 0 { 0 } else { a.z(8.0) + asks.len().to_i32() * lh }) + a.z(12.0) + mid + a.z(48.0)
+    let up = a.picks.at.y - a.z(8.0) - h
+    let r = rect(hi(lo(a.picks.at.x - w / 2, a.w - w - a.z(8.0)), a.z(8.0)), if up < a.z(8.0) { a.picks.at.y + a.z(16.0) } else { up }, w, h)
+    cv.shadow(r, 16.0 * k, 32.0 * k, a.z(12.0), 0.4)
+    cv.round(r, 16.0 * k, t.surface, 1.0, 4.0)
+    cv.frame(r, 16.0 * k, k, t.border)
+    add(mut hits, r, .Sheet(0))
+    let x = r.x + pad
+    let y = r.y + pad
+    let _ = cv.text(x, y + a.z(15.0), "Edit element", SEMIBOLD, 14.0 * k, t.fg)
+    y += lh
+    if asks.len() > 0 {
+        y += a.z(8.0)
+        for s in asks {
+            let _ = cv.text(x, y + a.z(14.6), s, REGULAR, 13.0 * k, mix(t.bg, t.fg, 0.86))
+            y += lh
+        }
+    }
+    y += a.z(12.0)
+    let ix = x
+    if shot != "" {
+        let q = rect(x, y, a.z(64.0), a.z(64.0))
+        let _ = cv.shown(q, if shot.starts_with("data:") { ob([("data", js(shot))]) } else { ob([("file", js(shot))]) }, 13.0 * k, 4.0)
+        cv.frame(q, 13.0 * k, k, if on == EL_SHOT.to_i64() { t.muted } else { t.border })
+        add(mut hits, q, .Sheet(EL_SHOT))
+        ix += a.z(76.0)
+    }
+    let n = "<${el_tag(e)}>"
+    let nw = ceil_i(letters_in(n).to_f32() * 6.9 * k) + a.z(12.0)
+    cv.round(rect(ix, y, nw, lh), 6.0 * k, t.hover, 1.0, 4.0)
+    cv.mono(ix + a.z(6.0), y + a.z(14.0), nw, n, 11.5 * k, t.fg)
+    cv.mono(ix + nw + a.z(8.0), y + a.z(14.2), iw - nw, mono_tail(e.text("selector"), iw - nw - a.z(8.0), 12.0 * k), 12.0 * k, t.muted)
+    for i in 0..said.len() { let _ = cv.text(ix, y + lh + a.z(6.0) + i.to_i32() * a.z(18.0) + a.z(13.2), said[i], REGULAR, 12.0 * k, t.muted) }
+    y += mid + a.z(16.0)
+    let b = rect(x, y, cv.width("Open page", MEDIUM, 13.0 * k) + a.z(24.0) + 2 * one, a.z(32.0))
+    let hot = on == EL_VIEW.to_i64()
+    if hot { cv.round(b, 10.0 * k, t.hover, 1.0, 4.0) }
+    cv.frame(b, 10.0 * k, k, if hot { t.muted } else { t.border })
+    if a.picks.ring { cv.hoop(b.inset(-a.z(3.0)), 13.0 * k, 2.0 * k, t.accent, 0.6, 4.0) }
+    let _ = cv.text(b.x + one + a.z(12.0), b.y + a.z(20.6), "Open page", MEDIUM, 13.0 * k, t.fg)
+    add(mut hits, b, .Sheet(EL_VIEW))
+}
+test "an element's chip and words" {
+    let e = ob([("url", js("http://a.b/c")), ("selector", js("#x > p")), ("text", js("Hi")), ("html", js("<my-el class=\"a\">Hi</my-el>")), ("ask", js("Make it\nred"))])
+    assert el_tag(e) == "my-el"
+    assert el_told(e) == "Make it\nred\n\nElement on http://a.b/c\n\nSelector: #x > p\n\nText: \"Hi\"\n\n```html\n<my-el class=\"a\">Hi</my-el>\n```"
+    let (f, m) = el_chip(e, [ob([("mention", js("[Element 4]"))])], "see [Element 7]")
+    assert m == "[Element 8]" && f.text("name") == "Make it red"
+    assert message_of("so [Element 8] ok", [f]) == "so \n\n${el_told(e)}\n\n ok"
+}

@@ -159,6 +159,10 @@ pub fn message_of(typed: str, files: Vec<Json>) -> str {
     for f in files {
         let m = f.text("mention")
         let has = m != "" && body.contains(m)
+        if f.of("element") is .Map(_) {
+            if has { body = std.text.replace(body, m, "\n\n${el_told(f.of("element"))}\n\n") } else { after_.push(el_told(f.of("element"))) }
+            continue
+        }
         if f.yes("at") { continue }
         if f.text("cite") != "" {
             let q = if f.yes("reply") { ">\n" } else { "" }
@@ -288,6 +292,7 @@ pub fn App.attach_shot(mut a: App, id: str, b: Vec<u8>) needs { std.sys.Fs } {
 }
 /// Words that were pasted in a chat. A long text becomes a file, not a flood.
 pub fn App.chat_paste(mut a: App, i: u64, t0: str) {
+    if a.el_pasted(i, t0) { return }
     let t = std.text.replace(std.text.replace(t0, "\r\n", "\n"), "\r", "\n")
     if letters_in(t) > 2000 || std.text.split(t, "\n").len() > 40 { return a.chores.push(("${a.chats[i].id}\n${t}", "long-paste")) }
     let s = a.chats[i].pasted(t)
@@ -331,6 +336,7 @@ pub fn App.chip_open(mut a: App, i: u64, n: u64) {
     if n >= a.chats[i].files.len() { return }
     let f = a.chats[i].files[n].clone()
     let p = f.text("path")
+    if f.of("element") is .Map(_) { return a.el_card(a.chats[i].id.clone(), f.of("element")) }
     if f.text("url") != "" { a.chores.push((f.text("url"), "open")) } else if p != "" && !f.yes("dir") && picture_file(p) {
         let l: Vec<str> = []
         for x in a.chats[i].files { if x.text("path") != "" && picture_file(x.text("path")) { l.push(x.text("path")) } }
@@ -359,6 +365,7 @@ fn chip_look(f: Json, t: Theme) -> (str, u32) {
     if f.text("cite") != "" { return ("quotes", chip_ink("cite:", t, 0)) }
     if f.text("url") != "" { return ("globe", chip_ink(f.text("url"), t, 0)) }
     if f.text("thread") != "" { return ("chats-circle", chip_ink("thread:", t, 0)) }
+    if f.of("element") is .Map(_) { return ("cursor-click", chip_ink("skill:$$", t, 0)) }
     if f.yes("image") { return ("image", chip_ink("a.png", t, 0)) }
     if f.text("skill") != "" { return if f.text("skill") == "command" { ("terminal", chip_ink("skill:/", t, 0)) } else { ("lightning", chip_ink("skill:$$", t, 0)) } }
     file_look(if f.yes("dir") { "x/" } else { f.text("name") }, is_dark(t.bg))

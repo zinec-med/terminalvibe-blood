@@ -646,6 +646,8 @@ fn App.web_answer(mut a: App, w: WebWait, v: Json) needs { FrameSys, std.sys.Ran
         }
         "set" => if a.web_at(id) is .Some(i) { a.web.ask(a.web.pages[i].line.clone(), "Page.navigate", ob([("url", js(w.more))]), "went", id, w.more) },
         "window" => a.web_window(id, r),
+        "el-pick" => a.el_picked(id, r.of("result").of("value")),
+        "el-shot" => a.el_shot(r.text("data")),
         "icon" => {
             let s = r.of("resource")
             let i = a.web_at(id) ?? return

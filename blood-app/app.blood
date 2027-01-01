@@ -181,7 +181,7 @@ pub struct App {
     /// What the composer of a chat suggests.
     pub hints: Hints,
     /// The agents that are installed, each with its program; none until they were looked for. Their models, while they are shown.
-    pub hub: Hub, pub web: Web, pub blocks: Blocks, pub mic: Mic, pub refer: Option<Refer>, pub refer_at: (u64, u64),
+    pub hub: Hub, pub web: Web, pub blocks: Blocks, pub mic: Mic, pub picks: Picks, pub refer: Option<Refer>, pub refer_at: (u64, u64),
     pub agents: Option<Vec<(str, str)>>, pub agents_at: u64, pub looked: u32, pub mods: Vec<(str, Vec<Mod>)>, pub probe: Option<Kid>, pub probing: str, pub sorry: str, pub menu_group: str, pub asked_files: Vec<str>, pub probed: Vec<str>,
     /// Programs that were told to end.
     pub dying: Vec<i32> = [],
