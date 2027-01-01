@@ -1,8 +1,21 @@
 //! A chat's agent in its terminal: a chat turns to the agent's own program and back, and a terminal an agent runs in becomes a chat.
 namespace terminalvibe
 
+/// The agent whose own program runs in a tab; "" when it is none.
+pub fn App.agent_in(a: App, id: str) -> str {
+    let n = a.program(id)
+    if n == "" { return "" }
+    if n == "claude-code" { return "claude" }
+    for m in makers(.Null) { if m.bin == n { return m.id.clone() } }
+    ""
+}
+/// Whose mark a tab wears.
+pub fn App.agent_of(a: App, id: str) -> str {
+    let h = a.agent_in(id)
+    if h != "" { h } else { a.pick_of(id).harness }
+}
 pub fn App.agent_lives(a: App, id: str) -> bool {
-    if !a.is_chat(id) { return a.program(id) == "claude" }
+    if !a.is_chat(id) { return a.agent_in(id) != "" }
     let i = a.chat_at(id) ?? return false
     a.chats[i].work() is .Some(_)
 }
@@ -11,7 +24,7 @@ pub fn App.chat_asks(a: App, id: str) -> bool {
     if a.chats[i].live is .Some(k0) { k0.ask is .Some(_) } else { false }
 }
 /// What the switch in a tab bar does for a tab: 1 to the terminal, 2 to the chat, 0 there is none.
-pub fn App.flips(a: App, id: str) -> i32 { if a.is_chat(id) { 1 } else if a.cli.contains(id) || a.program(id) == "claude" { 2 } else { 0 } }
+pub fn App.flips(a: App, id: str) -> i32 { if a.is_chat(id) { 1 } else if a.cli.contains(id) || a.agent_in(id) != "" { 2 } else { 0 } }
 pub fn App.flip(mut a: App, id: str) needs { std.sys.Random, FrameSys } {
     a.all = true
     if a.cli.contains(id) {
@@ -21,10 +34,12 @@ pub fn App.flip(mut a: App, id: str) needs { std.sys.Random, FrameSys } {
     }
     if !a.is_chat(id) {
         let s = a.screen(id) ?? return
-        return a.chores.push(("${id}\t${a.screens[s].cwd}", "as-chat"))
+        return a.chores.push(("${id}\t${a.screens[s].cwd}\t${a.agent_in(id)}", "as-chat"))
     }
     let i = a.chat_at(id) ?? return
-    if a.chats[i].work() is .Some(_) { return a.say("Claude Code is working, switch once it finishes") }
+    if a.chats[i].work() is .Some(_) { return a.say("${a.maker(a.pick_of(id).harness).name} is working, switch once it finishes") }
+    let h = a.pick_of(id).harness
+    if h != "claude" && h != "codex" && h != "opencode" && h != "antigravity" { return a.say("Session resume is not supported for ${a.maker(h).name} yet.") }
     a.cli.push(id.clone())
     // It runs there already.
     if a.screen(id) is .Some(_) { return a.focus(id) }
@@ -32,6 +47,11 @@ pub fn App.flip(mut a: App, id: str) needs { std.sys.Random, FrameSys } {
     let v = a.chat_of(id)
     let l = v.of("segments").items()
     let sid = if l.len() > 0 { l[l.len() - 1].text("sessionId") } else { "" }
+    if p.harness != "claude" {
+        if l.len() > 0 { if l[l.len() - 1].text("harness") != p.harness { sid = "" } }
+        a.type_in.push((id.clone(), "${own_line(p, sid)}\r"))
+        return a.focus(id)
+    }
     let w = "claude"
     if p.model != "default" { w.push(" --model ${quoted(p.model)}") }
     if p.effort != "default" { w.push(" --effort ${quoted(p.effort)}") }
@@ -54,13 +74,39 @@ pub fn App.flip(mut a: App, id: str) needs { std.sys.Random, FrameSys } {
     a.type_in.push((id.clone(), "${w}\r"))
     a.focus(id)
 }
+/// How an agent other than Claude Code is started in a terminal.
+fn own_line(p: Pick, sid: str) -> str {
+    let w = p.harness.clone()
+    let model = if p.model == "default" { "" } else { quoted(p.model) }
+    match p.harness {
+        "codex" => {
+            if sid != "" { w.push(" resume ${sid}") }
+            if model != "" { w.push(" -m ${model}") }
+            if p.effort != "default" { w.push(" -c ${quoted("model_reasoning_effort=\"${p.effort}\"")}") }
+            w.push(if p.access == "full" { " --dangerously-bypass-approvals-and-sandbox" } else if p.access == "workspace-write" { " -a on-request -s workspace-write" } else { " -a on-request -s read-only" })
+        }
+        "antigravity" => {
+            w = "agy"
+            if model != "" { w.push(" --model ${model}") }
+            if p.access == "full" { w.push(" --dangerously-skip-permissions") } else if p.access != "default" { w.push(" --mode ${p.access}") }
+            if sid != "" { w.push(" --conversation ${sid}") }
+        }
+        _ => {
+            if model != "" { w.push(" --model ${model}") }
+            if p.access == "auto" || p.access == "full" { w.push(" --auto") } else if p.access == "plan" { w.push(" --agent plan") }
+            if sid != "" { w.push(" --session ${sid}") }
+        }
+    }
+    w
+}
 /// The conversation that was found for a terminal: the last one written in its folder.
 pub fn App.became_chat(mut a: App, id: str, t: str) {
     let l = std.text.split(t.trim(), "\n")
     if l.len() < 2 || l[0] == "" { return a.say("No conversation was found for this terminal yet") }
-    let (sid, cwd) = (l[0].clone(), l[1].clone())
+    let (sid, cwd) = (if l[0] == "-" { "" } else { l[0].clone() }, l[1].clone())
+    let h = if l.len() > 2 && l[2] != "" { l[2].clone() } else { "claude" }
     let s = Obj.new()
-    s.set("harness", js("claude"))
+    s.set("harness", js(h))
     s.set("sessionId", js(sid))
     s.set("cwd", js(cwd))
     s.set("since", .Num("0"))
@@ -68,6 +114,7 @@ pub fn App.became_chat(mut a: App, id: str, t: str) {
     c.set("createdAt", .Num("${a.wall}"))
     c.set("cwd", js(cwd))
     c.set("segments", .List([.Map(s)]))
+    if h != "claude" { c.set("opts", a.first_pick(h).json()) }
     a.change_tab(id, { mut x => {
         x.raw.set("threadHistory", .Bool(true))
         x.raw.set("chat", .Map(c.clone()))

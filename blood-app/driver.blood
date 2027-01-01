@@ -2,7 +2,7 @@
 namespace terminalvibe
 
 @derive(Eq)
-pub struct Pick { pub harness: str, pub model: str, pub effort: str, pub access: str, pub fast: bool, pub ultra: bool }
+pub struct Pick { pub harness: str, pub model: str, pub effort: str, pub access: str, pub fast: bool, pub ultra: bool, pub title: str = "", pub tier: str = "" }
 /// What the agent may do: its name for it, what the button says, the button's icon.
 pub const ACCESS: [(str, str, str); 5] = [("default", "Ask first", "shield"), ("auto", "Auto", "magic-wand"), ("acceptEdits", "Accept edits", "pencil-simple"), ("plan", "Plan only", "list-checks"), ("bypassPermissions", "Full access", "shield-slash")]
 const LATEST: [str; 4] = ["opus", "sonnet", "haiku", "fable"]
@@ -20,9 +20,10 @@ pub fn efforts_of(model: str) -> (Vec<str>, str) {
     for m in LATEST { if m == model { return (["low", "medium", "high", "xhigh", "max"], "medium") } }
     (["default", "low", "medium", "high", "xhigh", "max"], "default")
 }
-pub fn effort_name(e: str) -> str { match e { "low" => "Low", "medium" => "Medium", "high" => "High", "xhigh" => "Extra High", "max" => "Max", "none" => "None", _ => "Default" } }
+pub fn effort_name(e: str) -> str { match e { "low" => "Low", "medium" => "Medium", "high" => "High", "xhigh" => "Extra High", "max" => "Max", "ultra" => "Ultra", "minimal" => "Minimal", "none" => "None", _ => "Default" } }
 /// The level as shown: the model's own when none was picked.
 pub fn effort_shown(p: Pick) -> str {
+    if p.harness != "claude" { return if p.effort == "" || p.effort == "default" { "" } else { effort_name(p.effort) } }
     let e = if p.effort == "" || p.effort == "default" { efforts_of(p.model).1 } else { p.effort.clone() }
     if e == "default" { "" } else { effort_name(e) }
 }
@@ -38,7 +39,22 @@ pub fn model_title(id: str, short: bool) -> str {
     }
     "Claude Code"
 }
+/// What a pick's model is called.
+pub fn pick_title(p: Pick, short: bool) -> str {
+    if p.harness == "claude" { return model_title(p.model, short) }
+    if p.model == "" || p.model == "default" { return maker_name(p.harness) }
+    let t = if p.title == "" { p.model.clone() } else { p.title.clone() }
+    if short { end_of_path(t) } else { t }
+}
 fn pick_from(o: Json) -> Pick {
+    let h = o.text("harness")
+    if h != "" && h != "claude" {
+        let p = Pick { harness: h.clone(), model: if o.text("model") == "" { "default" } else { o.text("model") }, effort: if o.text("effort") == "" { "default" } else { o.text("effort") }, access: o.text("access"), fast: o.yes("fast"), ultra: false, title: o.text("title"), tier: o.text("tier") }
+        let may = false
+        for x in access_of(h) { if x.0 == p.access { may = true } }
+        if !may { p.access = "full" }
+        return p
+    }
     let p = Pick { harness: "claude", model: o.text("model"), effort: o.text("effort"), access: o.text("access"), fast: o.yes("fast"), ultra: o.yes("ultra") }
     let there = false
     for m in claude_models() { if m.0 == p.model { there = true } }
@@ -59,6 +75,8 @@ pub fn Pick.json(p: Pick) -> Json {
     o.set("access", js(p.access))
     o.set("fast", .Bool(p.fast))
     o.set("ultra", .Bool(p.ultra))
+    if p.title != "" { o.set("title", js(p.title)) }
+    if p.tier != "" { o.set("tier", js(p.tier)) }
     .Map(o)
 }
 /// What a chat is, as it is kept with its tab.
@@ -94,13 +112,16 @@ pub fn App.pick_set(mut a: App, id: str, p: Pick) {
 // ── A running Claude Code ──
 pub struct Answer { pub label: str, pub desc: str, pub on: Option<bool> }
 /// What the agent wants to know before it goes on.
-pub struct Query { pub req: str, pub tool: str, pub head: str, pub q: str, pub detail: str, pub choices: Vec<Answer>, pub multi: bool, pub own: bool, input: Json, sugg: Json, qs: Vec<Json>, at: u64, answers: Obj }
-pub enum Heard { Error(str), Over(str), Idea(str), Session(str), Steered }
+pub struct Query { pub req: str, pub tool: str, pub head: str, pub q: str, pub detail: str, pub choices: Vec<Answer>, pub multi: bool, pub own: bool, input: Json, sugg: Json, qs: Vec<Json>, at: u64, answers: Obj, id: Json = Json.Null, replies: Vec<Json> = [], other: Json = Json.Null }
+pub enum Heard { Error(str), Over(str), Idea(str), Session(str), Steered, Models(Vec<Mod>, str), File(str) }
 pub struct Kid {
     pub pid: i32, to: i32, pub from: i32, out: std.bytes.Bytes, gone: u64, rest: std.bytes.Bytes, pub sid: str, pub pick: Pick, n: u32,
-    pub busy: bool, pub compacting: bool, pub ask: Option<Query>, waits: Vec<Json>, pub born: i64, pub since: i64, pub idle_at: i64, pub steers: u32, pub stopping: i64, pub err: str, pub heard: bool,
+    pub busy: bool, pub compacting: bool, pub ask: Option<Query>, waits: Vec<Json>, pub born: i64, pub since: i64, pub idle_at: i64, pub steers: u32, pub stopping: i64, pub err: str, pub heard: bool, pub w: Wire,
 }
-pub const START: str = "unset KITTY_WINDOW_ID KITTY_PID KONSOLE_VERSION ITERM_SESSION_ID WEZTERM_PANE COLUMNS LINES CLAUDECODE CLAUDE_CODE_CHILD_SESSION CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_SESSION_ID CLAUDE_CODE_SESSION_ATTENDED CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_PID CLAUDE_AGENT_SDK_VERSION CODEX_SANDBOX CODEX_SANDBOX_NETWORK_DISABLED T3CODE_THREAD_ID TERMINALVIBE_DIR\n[ -s \"$$1/shell-path\" ] && PATH=$$(cat \"$$1/shell-path\"):$$PATH\nPATH=$$PATH:$$HOME/.local/bin:$$HOME/.bun/bin:$$HOME/.npm-global/bin:/usr/local/bin; export PATH\n. \"$$2\"\ncase \"$$2\" in \"$$1\"/env-*) unlink \"$$2\" ;; esac\nexec 2>\"$$3\"\ncd \"$$4\" || exit 1\nb=$$5; shift 5\ncase $$b in '~/'*) b=$$HOME/$${b#??};; esac\nexec \"$$b\" \"$$@\""
+fn Kid.new(pid: i32, to: i32, from: i32, sid: str, p: Pick, now: i64, err: str) -> Kid {
+    Kid { pid, to, from, out: std.bytes.Bytes.new(), gone: 0, rest: std.bytes.Bytes.new(), sid: sid.clone(), pick: p.clone(), n: 0, busy: false, compacting: false, ask: .None, waits: [], born: now, since: now, idle_at: 0, steers: 0, stopping: 0, err: err.clone(), heard: false, w: Wire.new("") }
+}
+pub const START: str = "unset KITTY_WINDOW_ID KITTY_PID KONSOLE_VERSION ITERM_SESSION_ID WEZTERM_PANE COLUMNS LINES CLAUDECODE CLAUDE_CODE_CHILD_SESSION CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_SESSION_ID CLAUDE_CODE_SESSION_ATTENDED CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_PID CLAUDE_AGENT_SDK_VERSION CODEX_SANDBOX CODEX_SANDBOX_NETWORK_DISABLED T3CODE_THREAD_ID TERMINALVIBE_DIR\n[ -s \"$$1/shell-path\" ] && PATH=$$(cat \"$$1/shell-path\"):$$PATH\nPATH=$$PATH:$$HOME/.local/bin:$$HOME/.bun/bin:$$HOME/.npm-global/bin:/usr/local/bin; export PATH\n. \"$$2\"\ncase \"$$2\" in \"$$1\"/env-*) unlink \"$$2\" ;; esac\nexec 2>\"$$3\"\ncd \"$$4\" || exit 1\nb=$$5; shift 5\ncase $$b in '~/'*) b=$$HOME/$${b#??};; esac\ncase $$b in */*) PATH=$$PATH:$${b%/*};; esac\nexec \"$$b\" \"$$@\""
 /// Where Claude Code writes what was said.
 pub fn transcript_of(dir: str, cwd: str, sid: str) -> str {
     let n = ""
@@ -110,7 +131,7 @@ pub fn transcript_of(dir: str, cwd: str, sid: str) -> str {
     }
     "${dir}/projects/${n}/${sid}.jsonl"
 }
-pub fn start_kid(home: str, env: str, bin: str, cwd: str, sid: str, resume: bool, p: Pick, now: i64) -> Option<Kid> needs { FrameSys } {
+pub fn start_kid(home: str, env: str, bin: str, more: Vec<str>, cwd: str, sid: str, resume: bool, p: Pick, now: i64) -> Option<Kid> needs { FrameSys } {
     let err = "${home}/chat-${sid}.err"
     let l: Vec<str> = ["/bin/sh", "-c", START.clone(), "sh", home.clone(), env.clone(), err.clone(), cwd.clone(), if bin == "" { "claude" } else { bin.clone() },
         "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--replay-user-messages", "--permission-prompt-tool", "stdio", "--allow-dangerously-skip-permissions", "--model", p.model.clone()]
@@ -130,6 +151,7 @@ pub fn start_kid(home: str, env: str, bin: str, cwd: str, sid: str, resume: bool
     }
     l.push(if resume { "--resume" } else { "--session-id" })
     l.push(sid.clone())
+    for x in more { l.push(x.clone()) }
     let words: Vec<u8> = []
     for x in l {
         words.push_str(x)
@@ -139,7 +161,7 @@ pub fn start_kid(home: str, env: str, bin: str, cwd: str, sid: str, resume: bool
     let from: i32 = -1
     let pid = FrameSys.kid(words, mut to, mut from)
     if pid <= 0 { return .None }
-    let k = Kid { pid, to, from, out: std.bytes.Bytes.new(), gone: 0, rest: std.bytes.Bytes.new(), sid: sid.clone(), pick: p.clone(), n: 0, busy: false, compacting: false, ask: .None, waits: [], born: now, since: now, idle_at: 0, steers: 0, stopping: 0, err, heard: false }
+    let k = Kid.new(pid, to, from, sid, p, now, err)
     let o = Obj.new()
     o.set("subtype", js("initialize"))
     o.set("promptSuggestions", .Bool(true))
@@ -160,6 +182,10 @@ pub fn Kid.control(mut k: Kid, move r: Obj) {
 }
 /// What may be done from now on.
 pub fn Kid.allow(mut k: Kid, access: str) {
+    if k.w.harness != "" {
+        k.pick.access = access.clone()
+        return
+    }
     let o = Obj.new()
     o.set("subtype", js("set_permission_mode"))
     o.set("mode", js(if access == "default" { "manual" } else { access }))
@@ -167,6 +193,7 @@ pub fn Kid.allow(mut k: Kid, access: str) {
     k.pick.access = access.clone()
 }
 pub fn Kid.tell(mut k: Kid, t: str, id: str, now: i64, steer: bool) {
+    if k.w.harness != "" { return k.wire_tell(t, id, now, steer) }
     let m = Obj.new()
     m.set("role", js("user"))
     m.set("content", js(t))
@@ -201,6 +228,7 @@ fn Kid.deny(mut k: Kid, req: str, stop: bool) {
 }
 /// Stops what it does; the process stays for the next message.
 pub fn Kid.interrupt(mut k: Kid, now: i64) {
+    if k.w.harness != "" { return k.wire_stop(now) }
     if k.ask.clone() is .Some(q) { k.deny(q.req, true) }
     for w in k.waits.clone() { k.deny(w.text("request_id"), true) }
     k.ask = .None
@@ -246,11 +274,12 @@ fn Kid.next_ask(mut k: Kid) {
     k.ask = .None
     if k.waits.len() > 0 {
         let r = k.waits.remove(0) catch { _ => return }
-        k.ask = .Some(asked_by(r))
+        k.ask = .Some(if k.w.harness == "" { asked_by(r) } else { wire_ask(r, k.w.harness) })
     }
 }
 /// The user picked one, or said it in words (`own`).
 pub fn Kid.answer(mut k: Kid, i: u64, own: str) {
+    if k.w.harness != "" { return k.wire_picked(i, own) }
     let q = k.ask.clone() ?? return
     if q.qs.len() > 0 {
         if q.multi && own == "" && i < q.choices.len() {
@@ -294,6 +323,7 @@ pub fn Kid.answer(mut k: Kid, i: u64, own: str) {
     k.next_ask()
 }
 fn Kid.line(mut k: Kid, r: Json, now: i64, mut out: Vec<Heard>) {
+    if k.w.harness != "" { return k.wire_line(r, now, mut out) }
     k.heard = true
     match r.text("type") {
         "assistant" => if !k.busy {
@@ -389,10 +419,10 @@ pub fn Kid.close(mut k: Kid, hard: bool) needs { FrameSys } {
     FrameSys.kid_end(0, k.from, 0)
 }
 /// The last words of why it ended.
-pub fn why_ended(t: str, code: i32) -> str {
+pub fn why_ended(t: str, code: i32, who: str) -> str {
     let l: Vec<str> = []
     for s in std.text.split(t, "\n") { if s.trim() != "" { l.push(s.trim().clone()) } }
-    if code == 127 { return "Claude Code isn't installed, or its program was not found" }
+    if code == 127 { return "${who} isn't installed, or its program was not found" }
     if l.len() == 0 { return if code > 0 { "It ended with exit code ${code}" } else { "It ended" } }
     let out = ""
     for i in (if l.len() > 4 { l.len() - 4 } else { 0 })..l.len() { out = if out == "" { l[i].clone() } else { "${out}\n${l[i]}" } }
@@ -406,7 +436,7 @@ test "picks and answers" {
     assert model_title("opus", true) == "Opus 5.6"
     assert model_title("claude-opus-4-5-20251101", true) == "Opus 4.5"
     assert transcript_of("/h", "/a/b.c", "s") == "/h/projects/-a-b-c/s.jsonl"
-    let k = Kid { pid: 0, to: -1, from: -1, out: std.bytes.Bytes.new(), gone: 0, rest: std.bytes.Bytes.new(), sid: "s", pick: p, n: 0, busy: false, compacting: false, ask: .None, waits: [], born: 0, since: 0, idle_at: 0, steers: 0, stopping: 0, err: "", heard: false }
+    let k = Kid.new(0, -1, -1, "s", p, 0, "")
     let l: Vec<Heard> = []
     k.line(Json.parse("{\"type\":\"control_request\",\"request_id\":\"r1\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Bash\",\"input\":{\"command\":\"ls\"}}}"), 5, mut l)
     assert k.ask is .Some(_)

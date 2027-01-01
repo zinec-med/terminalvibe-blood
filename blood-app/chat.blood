@@ -55,7 +55,11 @@ pub fn App.chat_in(mut a: App, cwd: str) needs { std.sys.Random } {
     if cwd == "" { o.set("scratch", .Bool(true)) } else { o.set("cwd", js(cwd)) }
     a.add_chat("", o, cwd)
 }
-pub fn App.new_chat(mut a: App, group: str) needs { std.sys.Random } {
+pub fn App.new_chat(mut a: App, group0: str) needs { std.sys.Random } {
+    let p = std.text.split(group0, "|")
+    let group = p[0].clone()
+    let h = if p.len() > 1 { p[1].clone() } else { "" }
+    if h != "" { if !talks_here(a.maker(h)) { return a.run_agent(h) } }
     let o = Obj.new()
     o.set("createdAt", .Num("${a.wall}"))
     o.set("segments", .List([]))
@@ -66,6 +70,7 @@ pub fn App.new_chat(mut a: App, group: str) needs { std.sys.Random } {
         if cwd == "" { cwd = if a.is_chat(act) { a.chat_cwd(act) } else if a.screen(act) is .Some(s) { a.screens[s].cwd.clone() } else { "" } }
     } }
     if cwd == "" || cwd.contains("/scratch/") { o.set("scratch", .Bool(true)) } else { o.set("cwd", js(cwd)) }
+    if h != "" { o.set("opts", a.first_pick(h).json()) }
     a.add_chat(group, o, cwd)
 }
 fn App.add_chat(mut a: App, group: str, move chat: Obj, cwd: str) needs { std.sys.Random } {
@@ -99,9 +104,9 @@ pub fn Chat.work(c: Chat) -> Option<Doing> {
         if since == 0 { since = k.since }
         if k.ask is .Some(_) { return .Some(Doing { label: "Waiting for your answer", since, wait: true }) }
         if c.going is .None && !k.busy { return .None }
-        return .Some(Doing { label: if k.compacting { "Compacting context" } else if !k.heard { "Starting Claude Code" } else { "Thinking" }, since, wait: false })
+        return .Some(Doing { label: if k.compacting { "Compacting context" } else if !k.heard { "Starting ${maker_name(k.pick.harness)}" } else { "Thinking" }, since, wait: false })
     }
-    if c.going is .None { .None } else { .Some(Doing { label: "Starting Claude Code", since, wait: false }) }
+    if c.going is .None { .None } else { .Some(Doing { label: "Starting", since, wait: false }) }
 }
 fn has_queue(v: Json) -> bool { v.of("queuedMessages").items().len() > 0 }
 /// What the round button does now, and its icon.
@@ -235,6 +240,7 @@ pub fn App.chats_tick(mut a: App, mut room: Vec<u8>) needs { FrameSys, std.sys.F
     let gone: Vec<i32> = []
     for p in a.dying { if FrameSys.kid_over(p) < 0 { gone.push(p) } }
     a.dying = gone
+    a.agents_tick()
     if a.chats.len() == 0 { return }
     let l = std.mem.replace(mut a.chats, [])
     for c0 in move l {
@@ -249,7 +255,7 @@ pub fn App.chats_tick(mut a: App, mut room: Vec<u8>) needs { FrameSys, std.sys.F
         let v = a.chat_of(c.id)
         if busy && c.work() is .None && !here_ {
             a.chat_set(c.id, { mut o => o.set("unseenCompletion", .Bool(true)) })
-            if a.pane(c.id) is .None { a.toast(.Good, "${if v.text("title") == "" { "Claude Code" } else { v.text("title") }} is done", "", c.id) }
+            if a.pane(c.id) is .None { a.toast(.Good, "${if v.text("title") == "" { maker_name(a.pick_of(c.id).harness) } else { v.text("title") }} is done", "", c.id) }
             a.touch()
         } else if here_ && (v.yes("unseenCompletion") || v.yes("unseenError") || v.yes("unread")) { a.chat_set(c.id, { mut o => for k in ["unseenCompletion", "unseenError", "unread"] { o.drop(k) } }) }
         // Out of sight for a minute, with nobody behind it: what it held is read again when it is looked at.
@@ -293,6 +299,11 @@ fn App.chat_round(mut a: App, mut c: Chat, mut room: Vec<u8>) needs { FrameSys, 
         let l: Vec<Heard> = []
         let was = k.ask is .Some(_)
         let alive = k.pump(now, mut l)
+        if k.w.rows != "" && k.w.thread != "" {
+            keep_rows(a.home, k.w.thread, k.w.rows)
+            k.w.rows = ""
+            c.next = 0
+        }
         for h in l { match h {
             .Error(t) => a.chat_wrong(mut c, t),
             .Session(s) => {
@@ -306,6 +317,12 @@ fn App.chat_round(mut a: App, mut c: Chat, mut room: Vec<u8>) needs { FrameSys, 
             }
             .Steered => {}
             .Idea(t) => c.idea = t.clone(),
+            .Models(m, _) => a.models_came(k.pick.harness, m),
+            .File(f) => a.chat_set(c.id, { mut o => {
+                let g = o.get("segments").items()
+                if g.len() > 0 { g[g.len() - 1].set("file", js(f)) }
+                o.set("segments", .List(g))
+            } }),
             .Over(t) => {
                 if t != "" { a.chat_wrong(mut c, t) }
                 if !k.busy { c.going = .None }
@@ -328,7 +345,7 @@ fn App.chat_round(mut a: App, mut c: Chat, mut room: Vec<u8>) needs { FrameSys, 
         let stuck = k.stopping > 0 && now > k.stopping + 8000
         if !alive || stuck {
             let code = FrameSys.kid_over(k.pid)
-            if c.going is .Some(_) && !stuck { a.chat_wrong(mut c, why_ended(std.sys.Fs.read_text(k.err) catch { _ => "" }, code)) }
+            if c.going is .Some(_) && !stuck { a.chat_wrong(mut c, why_ended(std.sys.Fs.read_text(k.err) catch { _ => "" }, code, a.maker(a.pick_of(c.id).harness).name)) }
             std.sys.Fs.remove(k.err) catch { _ => {} }
             k.close(stuck)
             a.dying.push(k.pid)
@@ -411,12 +428,13 @@ fn sum_num(t: str) -> i64 {
 }
 fn App.chat_wrong(mut a: App, mut c: Chat, t: str) {
     let at = a.wall
+    let who = a.maker(a.pick_of(c.id).harness).name
     c.stale = true
     a.chat_set(c.id, { mut o => {
         let l = o.get("errors").items()
         let m = Obj.new()
         m.set("at", .Num("${at}"))
-        m.set("message", js("Claude Code: ${t}"))
+        m.set("message", js("${who}: ${t}"))
         l.push(.Map(m))
         if l.len() > 50 { let _ = l.remove(0) catch { _ => Json.Null } }
         o.set("errors", .List(l))
@@ -443,11 +461,18 @@ fn App.deliver(mut a: App, mut c: Chat, n: Note) needs { FrameSys, std.sys.Proce
         o.drop("stopped")
     } })
     // Another model or level: the same talk goes on with a new program.
-    if c.live.clone() is .Some(k) { if !n.steer && (k.pick.model != p.model || k.pick.effort != p.effort || k.pick.fast != p.fast || k.pick.ultra != p.ultra) { a.let_kid_go(mut c) } else if k.pick.access != p.access {
+    if c.live.clone() is .Some(k) { if k.pick.harness != p.harness || !n.steer && p.harness != "claude" && k.w.fixed(k.pick, p) { a.let_kid_go(mut c) } else if p.harness != "claude" {
+        k.pick = p.clone()
+        c.live = .Some(k)
+    } else if !n.steer && (k.pick.model != p.model || k.pick.effort != p.effort || k.pick.fast != p.fast || k.pick.ultra != p.ultra) { a.let_kid_go(mut c) } else if k.pick.access != p.access {
         k.allow(p.access)
         c.live = .Some(k)
     } }
-    let head = "Claude Code|${p.model}|${effort_shown(p)}|claude"
+    let used = ""
+    let gone = v.of("segments").items()
+    if gone.len() > 0 && gone.len() <= c.talks.len() { if gone[gone.len() - 1].text("harness") == p.harness { used = c.talks[gone.len() - 1].model.clone() } }
+    let head = a.head_of(p, used)
+    let note = ""
     if c.live is .None {
         let cwd = a.chat_cwd(id)
         if cwd == "" {
@@ -458,34 +483,39 @@ fn App.deliver(mut a: App, mut c: Chat, n: Note) needs { FrameSys, std.sys.Proce
         let l = v.of("segments").items()
         let sid = ""
         let resume = false
+        let claude = p.harness == "claude"
         if l.len() > 0 {
             let s = l[l.len() - 1].clone()
-            if s.text("harness") == "claude" && s.text("sessionId") != "" {
+            if s.text("harness") == p.harness && s.text("sessionId") != "" {
                 sid = s.text("sessionId")
                 if s.text("cwd") != "" { cwd = s.text("cwd") }
-                resume = std.sys.Fs.exists(transcript_of(c.paths, cwd, sid)) ?? false
-            }
+                resume = !claude || (std.sys.Fs.exists(transcript_of(c.paths, cwd, sid)) ?? false)
+            } else if s.text("harness") == p.harness && !s.yes("used") { let _ = l.pop() catch { _ => Json.Null } } else if s.yes("used") { note = a.hand_over(c, maker_name(s.text("harness"))) }
         }
+        let e = l.len()
         if sid == "" {
-            sid = uuid()
+            if claude { sid = uuid() }
             let s = Obj.new()
-            s.set("harness", js("claude"))
+            s.set("harness", js(p.harness))
             s.set("sessionId", js(sid))
             s.set("since", .Num("${now}"))
             s.set("cwd", js(cwd))
             l.push(.Map(s))
-        }
-        let e = l.len() - 1
+        } else { e -= 1 }
         l[e].set("model", js(p.model))
         l[e].set("effort", js(p.effort))
+        if p.title != "" { l[e].set("title", js(p.title)) }
         l[e].set("used", .Bool(true))
         a.chat_set(id, { mut o => o.set("segments", .List(l.clone())) })
-        let bin = maker_config(a.home).of("claude").text("path")
-        c.live = start_kid(a.home, a.env_file("claude", c.id), bin, cwd, sid, resume, p, now)
+        if claude { c.live = start_kid(a.home, a.env_file("claude", c.id), a.program_of("claude"), words_in(maker_config(a.home).of("claude").of("args")), cwd, sid, resume, p, now) } else {
+            let w = a.words_for(p)
+            if w.len() == 0 { return a.chat_wrong(mut c, "It is not ready: see Settings, Providers") }
+            c.live = start_wire(a.home, a.env_file(p.harness, c.id), w, cwd, c.id, sid, p, now)
+        }
         if c.live is .None { return a.chat_wrong(mut c, "It could not be started") }
     }
     if c.live.clone() is .Some(k) {
-        k.tell(n.text, n.id, now, n.steer)
+        k.tell(if note == "" { n.text.clone() } else { "${n.text}\n\n${note}" }, n.id, now, n.steer)
         c.live = .Some(k)
     }
     c.pending.push(Pending { id: n.id.clone(), text: n.text.clone(), at: now, steer: n.steer, head: if c.fresh() { head } else { "" } })
@@ -505,7 +535,8 @@ fn App.chat_reads(mut a: App, mut c: Chat, mut room: Vec<u8>, seen: bool) needs 
     for i in 0..l.len() {
         let sid = l[i].text("sessionId")
         let cwd = l[i].text("cwd")
-        let path = if sid == "" { "" } else { transcript_of(c.paths, if cwd == "" { a.chat_cwd(c.id) } else { cwd }, sid) }
+        let h = l[i].text("harness")
+        let path = if sid == "" { "" } else if h == "codex" { a.rollout_of(l[i]) } else if h != "claude" && h != "" { "${a.home}/acp/${sid}.jsonl" } else { transcript_of(c.paths, if cwd == "" { a.chat_cwd(c.id) } else { cwd }, sid) }
         if i >= c.talks.len() { c.talks.push(Talk.new(path, c.most)) } else if c.talks[i].path != path || c.talks[i].most != c.most { c.talks[i] = Talk.new(path, c.most) }
         // One that is over doesn't grow.
         if i + 1 < l.len() && c.talks[i].whole { continue }
@@ -549,9 +580,9 @@ fn lay_chat(a: App, f: Fonts, mut c: Chat, v: Json, w: i32, high: i32) {
     let parts: Vec<Stint> = []
     let heads: Vec<str> = []
     for s in v.of("segments").items() {
-        let p = Pick { harness: "claude", model: s.text("model"), effort: s.text("effort"), access: "", fast: false, ultra: false }
-        heads.push("Claude Code|${p.model}|${effort_shown(p)}|claude")
-        parts.push(Stint { harness: "claude", model: p.model.clone(), effort: p.effort.clone(), since: s.num("since", 0.0).to_i64(), handoff: false })
+        let p = Pick { harness: if s.text("harness") == "" { "claude" } else { s.text("harness") }, model: s.text("model"), effort: s.text("effort"), access: "", fast: false, ultra: false, title: s.text("title") }
+        heads.push(a.head_of(p, if parts.len() < c.talks.len() { c.talks[parts.len()].model.clone() } else { "" }))
+        parts.push(Stint { harness: p.harness.clone(), model: if p.harness == "claude" { p.model.clone() } else { pick_title(p, true) }, effort: p.effort.clone(), since: s.num("since", 0.0).to_i64(), handoff: false })
     }
     while parts.len() < c.talks.len() { parts.push(Stint { harness: "claude", model: "", effort: "", since: 0, handoff: false }) }
     let faults: Vec<Fault> = []
@@ -1035,14 +1066,14 @@ fn App.buttons(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, c
     add(mut hits, r, .Chat(id.clone(), .Btn("send")))
     let right = r.x - a.z(4.0)
     let (name, glyph) = ("Full access", "shield-slash")
-    for x in ACCESS { if x.0 == pick.access {
+    for x in access_of(pick.harness) { if x.0 == pick.access {
         name = x.1.clone()
         glyph = x.2.clone()
     } }
-    let full = pick.access == "bypassPermissions"
+    let full = is_full(pick.access)
     let l: Vec<Knob> = [
         Knob { on: "mic", w: a.z(28.0), glyph: icon("microphone"), text: "", more: "", c: t.muted },
-        Knob { on: "model", w: 0, glyph: 0, text: model_title(pick.model, true), more: effort_shown(pick), c: t.fg },
+        Knob { on: "model", w: 0, glyph: 0, text: pick_title(pick, true), more: effort_shown(pick), c: t.fg },
         Knob { on: "mode", w: 0, glyph: icon(glyph), text: name.clone(), more: "", c: if full { t.error } else { t.muted } },
         Knob { on: "genui", w: a.z(28.0), glyph: icon("squares-four"), text: "", more: "", c: t.muted },
     ]
@@ -1081,8 +1112,8 @@ fn App.buttons(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, c
         let hot = on_it(a, id, .Btn(b.on.clone()))
         if hot { cv.round(r, 13.0 * k, t.hover, 1.0, 4.0) }
         if b.on == "model" {
-            let bin = if maker_of("claude") is .Some(q) { q.bin.clone() } else { "claude" }
-            let _ = logos.put(mut cv, bin, r.x + a.z(9.0), r.y + a.z(6.5), a.z(15.0), if maker_of("claude") is .Some(q) { q.color ?? t.fg } else { t.fg })
+            let q = a.maker(pick.harness)
+            if !logos.put(mut cv, q.bin, r.x + a.z(9.0), r.y + a.z(6.5), a.z(15.0), q.color ?? t.fg) { cv.icon(r.x.to_f32() + 16.5 * k, r.cy(), icon("robot"), 15.0 * k, t.fg, false) }
             let x = r.x + a.z(31.0)
             cv.fit(x, r.y + a.z(18.6), r.right() - a.z(6.0) - x, b.text, MEDIUM, 13.0 * k, b.c)
             if b.more != "" { let _ = cv.text(x + cv.width(b.text, MEDIUM, 13.0 * k) + a.z(7.0), r.y + a.z(18.6), b.more, REGULAR, 13.0 * k, t.muted) }
@@ -1167,7 +1198,7 @@ fn App.chat_full(a: App, c: Chat) -> f64 {
     let i = c.talks.len()
     while i > 0 {
         i -= 1
-        if c.talks[i].items.len() > 0 { return std.num.min(100.0f64, c.talks[i].used / window_of(c.talks[i].model) * 100.0) }
+        if c.talks[i].items.len() > 0 { return std.num.min(100.0f64, c.talks[i].used / (if c.talks[i].max > 0.0 { c.talks[i].max } else { window_of(c.talks[i].model) }) * 100.0) }
     }
     0.0
 }

@@ -225,10 +225,10 @@ fn App.chat_button(mut a: App, i: u64, b: str) needs { std.sys.Random, FrameSys 
         "mode" => {
             let now = a.pick_of(id)
             let l: Vec<Item> = []
-            for x in ACCESS {
+            for x in access_of(now.harness) {
                 let m = chat_item(id, x.2, x.1, "access:${x.0}")
                 m.on = x.0 == now.access
-                m.danger = x.0 == "bypassPermissions"
+                m.danger = is_full(x.0)
                 l.push(move m)
             }
             a.open_over(id, "mode", l)
@@ -537,7 +537,7 @@ pub fn App.chat_shortcut(mut a: App, name: str) needs { std.sys.Random } {
     match name {
         "pickModel" => a.pick_open(id),
         "effortUp" | "effortDown" => {
-            let (l, own) = efforts_of(p.model)
+            let (l, own) = a.levels(p)
             let at: i64 = 0
             for n in 0..l.len() { if l[n] == (if p.effort == "default" { own } else { p.effort.clone() }) { at = n.to_i64() } }
             at = std.num.max(0i64, std.num.min(at + if name == "effortUp" { 1 } else { -1 }, l.len().to_i64() - 1))
@@ -547,9 +547,10 @@ pub fn App.chat_shortcut(mut a: App, name: str) needs { std.sys.Random } {
         }
         "nextAccess" => {
             let at: u64 = 0
-            for n in 0..ACCESS.len() { if ACCESS[n].0 == p.access { at = (n + 1) % ACCESS.len() } }
-            a.chat_act(id, "access:${ACCESS[at].0}")
-            a.say(ACCESS[at].1)
+            let l = access_of(p.harness)
+            for n in 0..l.len() { if l[n].0 == p.access { at = (n + 1) % l.len() } }
+            a.chat_act(id, "access:${l[at].0}")
+            a.say(l[at].1)
         }
         "chatDetail" => {
             let d = a.val("thread.detail").words()

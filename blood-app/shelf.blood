@@ -444,8 +444,8 @@ fn App.shelf_menu(mut a: App, on: Rack) {
         }
         if !a.by_project() && r.off == 0 { l.push(if r.settled > 0 { rack_item("arrow-u-up-left", "Un-settle", "settle", id) } else { rack_item("check", "Settle", "settle", id) }) }
         if a.chat_at(id) is .Some(i) { if a.chats[i].live is .Some(_) {
-            l.push(rack_item("terminal-window", "Show Claude Code terminal", "terminal", id).ruled())
-            l.push(rack_item("stop-circle", "Stop Claude Code", "stop", id))
+            l.push(rack_item("terminal-window", "Show ${a.maker(a.agent_of(id)).name} terminal", "terminal", id).ruled())
+            l.push(rack_item("stop-circle", "Stop ${a.maker(a.agent_of(id)).name}", "stop", id))
         } }
         if r.cwd == "" { l.push(rack_item("copy", "Copy thread ID", "copy", r.key).ruled()) } else {
             l.push(rack_item("copy", "Copy folder path", "copy", r.cwd).ruled())
@@ -510,7 +510,7 @@ pub fn App.shelf_act(mut a: App, what: str, id: str) needs { std.sys.Random, Fra
         "read" => a.thread_read(id),
         "wake" => a.snooze(id, 0),
         "snooze" => a.ask(Dialog.line("Snooze for how long? Like 2h, 45m or 3d", "1h", .Setup("thread-snooze", id.clone()))),
-        "delete" => a.ask(Dialog { title: "Delete thread?", label: "${strong(a.thread_title(id))} will be gone from TerminalVibe. Claude Code keeps its own record of it.", ok: "Delete", danger: true, act: .Setup("thread-delete", id.clone()) }),
+        "delete" => a.ask(Dialog { title: "Delete thread?", label: "${strong(a.thread_title(id))} will be gone from TerminalVibe. ${a.maker(a.agent_of(id)).name} keeps its own record of it.", ok: "Delete", danger: true, act: .Setup("thread-delete", id.clone()) }),
         _ => if what.starts_with("snooze:") { a.snooze(id, sum_num(what[7..what.len()].clone())) },
     }
 }
@@ -978,7 +978,7 @@ fn App.card(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, 
                 end -= l.z(8.0)
             }
             end -= l.z(14.0)
-            rack_agent(mut cv, mut logos, l, "claude", end, cy - l.z(7.0))
+            rack_agent(mut cv, mut logos, l, a.agent_of(w.id), end, cy - l.z(7.0))
             cv.fit(q.x + l.z(29.0), cy + l.z(4.4), end - l.z(8.0) - q.x - l.z(29.0), w.title, REGULAR, 12.5 * k, if hot || busy { t.fg } else { t.muted })
             add(mut hits, q.cut(l.all), .Shelf(.Kid(w.id.clone())))
             y += l.z(34.0)

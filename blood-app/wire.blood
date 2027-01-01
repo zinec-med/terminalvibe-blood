@@ -1,0 +1,755 @@
+//! The agents that speak JSON-RPC: Codex through its app server, and those of the Agent Client Protocol. The history of the
+//! latter can't be read, so what is said is kept in ~/.terminalvibe/acp/<session>.jsonl, and the chat reads it from there.
+namespace terminalvibe
+
+/// A model an agent offers, and how hard it can think.
+pub struct Mod { pub id: str, pub name: str, pub efforts: Vec<str>, pub own: str, pub tier: str = "" }
+struct Deed_ { id: str, name: str, title: str, input: Json, out: Json, came: bool }
+pub struct Wire {
+    /// "": it is Claude Code, which has a protocol of its own.
+    pub harness: str, cwd: str, resume: str, pub thread: str, turn: str,
+    ready: bool, turning: bool, preparing: bool, replays: bool, pub probe: bool,
+    asked: Vec<(u32, str)>, hold: Vec<(str, str)>, last: str,
+    role: str, said: str, calls: Vec<Deed_>,
+    /// The options of the session, and what they are set to.
+    model_by: str, effort_by: str, mode_by: str, modes: Vec<str>, model: str, effort: str, mode: str, window: f64,
+    /// Lines for the transcript that aren't in it yet.
+    pub rows: str,
+}
+pub fn Wire.new(h: str) -> Wire { Wire { harness: h.clone(), cwd: "", resume: "", thread: "", turn: "", ready: false, turning: false, preparing: false, replays: false, probe: false, asked: [], hold: [], last: "", role: "", said: "", calls: [], model_by: "", effort_by: "", mode_by: "", modes: [], model: "", effort: "", mode: "", window: 0.0, rows: "" } }
+fn ob(l: Vec<(str, Json)>) -> Json {
+    let o = Obj.new()
+    for p in l { o.set(p.0, p.1.clone()) }
+    .Map(o)
+}
+/// What they may do: the name for it, what the button says, its icon.
+pub fn access_of(h: str) -> Vec<(str, str, str)> {
+    let ask: (str, str, str) = ("default", "Ask first", "shield")
+    let full: (str, str, str) = ("full", "Full access", "shield-slash")
+    match h {
+        "claude" => ACCESS.to_vec(),
+        "codex" => [ask, ("read-only", "Read only", "eye"), ("workspace-write", "Workspace write", "pencil-simple"), full],
+        "antigravity" | "opencode" => [ask, ("auto", "Auto", "magic-wand"), ("accept-edits", "Accept edits", "pencil-simple"), ("plan", "Plan only", "list-checks"), full],
+        _ => [ask, full],
+    }
+}
+pub fn is_full(access: str) -> bool { access == "full" || access == "bypassPermissions" }
+/// Talks here; the others run in a terminal.
+pub fn talks_here(m: Maker) -> bool { m.source != "" || m.id == "claude" || m.id == "codex" || m.id == "antigravity" || m.id == "opencode" }
+fn two_of(n: i64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+/// Milliseconds since 1970 as "2026-01-02T03:04:05.678Z".
+pub fn iso_of(ms: i64) -> str {
+    let days = ms / 86400000
+    let left = ms - days * 86400000
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 }
+    let f = left % 1000
+    "${y}-${two_of(m)}-${two_of(doy - (153 * mp + 2) / 5 + 1)}T${two_of(left / 3600000)}:${two_of(left / 60000 % 60)}:${two_of(left / 1000 % 60)}.${if f < 10 { "00" } else if f < 100 { "0" } else { "" }}${f}Z"
+}
+
+// ── Starting ──
+pub fn start_wire(home: str, env: str, words: Vec<str>, cwd: str, key: str, resume: str, p: Pick, now: i64) -> Option<Kid> needs { FrameSys } {
+    let err = "${home}/chat-${key}.err"
+    let l: Vec<str> = ["/bin/sh", "-c", START.clone(), "sh", home.clone(), env.clone(), err.clone(), cwd.clone()]
+    for w in words { l.push(w.clone()) }
+    let bytes: Vec<u8> = []
+    for x in l {
+        bytes.push_str(x)
+        bytes.push(0)
+    }
+    let to: i32 = -1
+    let from: i32 = -1
+    let pid = FrameSys.kid(bytes, mut to, mut from)
+    if pid <= 0 { return .None }
+    let k = Kid.new(pid, to, from, resume, p, now, err)
+    k.w = Wire.new(p.harness)
+    k.w.cwd = cwd.clone()
+    k.w.resume = resume.clone()
+    let me = ob([("name", js("terminalvibe")), ("title", js("TerminalVibe")), ("version", js("1.0.0"))])
+    if p.harness == "codex" { k.request("initialize", ob([("clientInfo", me)]), "init") } else {
+        let fs = ob([("readTextFile", .Bool(false)), ("writeTextFile", .Bool(false))])
+        k.request("initialize", ob([("protocolVersion", .Num("1")), ("clientCapabilities", ob([("fs", fs), ("terminal", .Bool(false))])), ("clientInfo", me)]), "init")
+    }
+    .Some(k)
+}
+fn Kid.request(mut k: Kid, method: str, p: Json, what: str) {
+    k.n += 1
+    k.w.asked.push((k.n, what.clone()))
+    let o = Obj.new()
+    if k.w.harness != "codex" { o.set("jsonrpc", js("2.0")) }
+    o.set("id", .Num("${k.n}"))
+    o.set("method", js(method))
+    o.set("params", p.clone())
+    k.say_line(.Map(o))
+}
+fn Kid.notify(mut k: Kid, method: str, p: Json) {
+    let o = Obj.new()
+    if k.w.harness != "codex" { o.set("jsonrpc", js("2.0")) }
+    o.set("method", js(method))
+    o.set("params", p.clone())
+    k.say_line(.Map(o))
+}
+fn Kid.respond(mut k: Kid, id: Json, r: Json) {
+    let o = Obj.new()
+    if k.w.harness != "codex" { o.set("jsonrpc", js("2.0")) }
+    o.set("id", id.clone())
+    o.set("result", r.clone())
+    k.say_line(.Map(o))
+}
+fn codex_access(a: str) -> (str, str, Json) {
+    if a == "full" { return ("never", "danger-full-access", ob([("type", js("dangerFullAccess"))])) }
+    let no: Json = .Bool(false)
+    if a == "workspace-write" { return ("on-request", "workspace-write", ob([("type", js("workspaceWrite")), ("writableRoots", .List([])), ("networkAccess", no.clone()), ("excludeSlashTmp", no.clone()), ("excludeTmpdirEnvVar", no.clone())])) }
+    ("on-request", "read-only", ob([("type", js("readOnly")), ("networkAccess", no)]))
+}
+/// The conversation: a new one, or that of before.
+fn Kid.open_talk(mut k: Kid) {
+    let p = Obj.new()
+    p.set("cwd", js(k.w.cwd))
+    if k.w.harness == "codex" {
+        if k.w.probe { return k.request("model/list", ob([]), "models") }
+        let (policy, box_, _) = codex_access(k.pick.access)
+        if k.pick.model != "" && k.pick.model != "default" { p.set("model", js(k.pick.model)) }
+        p.set("approvalPolicy", js(policy))
+        p.set("sandbox", js(box_))
+        if k.w.resume == "" { return k.request("thread/start", .Map(p), "open") }
+        p.set("threadId", js(k.w.resume))
+        p.set("excludeTurns", .Bool(true))
+        return k.request("thread/resume", .Map(p), "open")
+    }
+    p.set("mcpServers", .List([]))
+    if k.w.resume == "" { return k.request("session/new", .Map(p), "open") }
+    p.set("sessionId", js(k.w.resume))
+    k.request("session/resume", .Map(p), "resume")
+}
+
+// ── Options ──
+fn option_values(o: Json) -> Vec<Json> {
+    let l: Vec<Json> = []
+    for x in o.of("options").items() { if x.of("options") is .List(g) { for y in g { l.push(y.clone()) } } else { l.push(x.clone()) } }
+    l
+}
+/// What a name is sorted by: what comes after its maker, numbers by how much they are.
+fn by_number(name: str) -> str {
+    let t = "${std.text.ascii_lower_str(end_of_path(name))} ${std.text.ascii_lower_str(name)} "
+    let out: Vec<u8> = []
+    let run: u64 = 0
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b >= 48 && b <= 57 {
+            run += 1
+            continue
+        }
+        if run > 0 {
+            for _n in run..8 { out.push(48) }
+            out.push_bytes(std.bytes.of_str(t[i - run..i]).view_of())
+            run = 0
+        }
+        out.push(b)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+/// What the session can be set to, and is.
+fn Kid.options(mut k: Kid, r: Json) -> Vec<Mod> {
+    let efforts: Vec<str> = []
+    let own = "default"
+    let out: Vec<Mod> = []
+    let models: Vec<Json> = []
+    for c in r.of("configOptions").items() {
+        let (id, cat) = (c.text("id"), c.text("category"))
+        if cat == "model" || id == "model" {
+            if k.w.model_by == "" { k.w.model = c.text("currentValue") }
+            k.w.model_by = id
+            models = option_values(c)
+        } else if cat == "thought_level" || id == "thought_level" || id == "effort" {
+            if k.w.effort_by == "" { k.w.effort = c.text("currentValue") }
+            k.w.effort_by = id
+            for v in option_values(c) { efforts.push(v.text("value")) }
+            own = c.text("currentValue")
+        } else if cat == "mode" || id == "mode" {
+            if k.w.mode_by == "" { k.w.mode = c.text("currentValue") }
+            k.w.mode_by = id
+            k.w.modes = []
+            for v in option_values(c) { k.w.modes.push(v.text("value")) }
+        }
+    }
+    if efforts.len() == 0 { efforts.push("default") }
+    for m in models { out.push(Mod { id: m.text("value"), name: if m.text("name") == "" { m.text("value") } else { m.text("name") }, efforts: efforts.clone(), own: own.clone() }) }
+    if out.len() == 0 { for m in r.of("models").of("availableModels").items() {
+        let id = if m.text("modelId") == "" { m.text("id") } else { m.text("modelId") }
+        if id != "" { out.push(Mod { id: id.clone(), name: if m.text("name") == "" { id } else { m.text("name") }, efforts: efforts.clone(), own: own.clone() }) }
+    } }
+    if k.w.harness == "opencode" { out.sort_by({ p, q => by_number(p.name).cmp(by_number(q.name)) }) }
+    if r.of("models").text("currentModelId") != "" && k.w.model == "" { k.w.model = r.of("models").text("currentModelId") }
+    if k.w.mode_by == "" && r.of("modes").text("currentModeId") != "" {
+        k.w.mode = r.of("modes").text("currentModeId")
+        k.w.modes = []
+        for m in r.of("modes").of("availableModes").items() { k.w.modes.push(m.text("id")) }
+    }
+    out
+}
+fn Kid.set_option(mut k: Kid, by: str, v: str, what: str) {
+    k.w.preparing = true
+    let p = Obj.new()
+    p.set("sessionId", js(k.w.thread))
+    if by != "" {
+        p.set("configId", js(by))
+        p.set("value", js(v))
+        return k.request("session/set_config_option", .Map(p), what)
+    }
+    p.set(if what == "set-model" { "modelId" } else { "modeId" }, js(v))
+    k.request(if what == "set-model" { "session/set_model" } else { "session/set_mode" }, .Map(p), what)
+}
+/// The mode of the agent's own that a pick stands for.
+fn Kid.mode_for(k: Kid) -> str {
+    let a = k.pick.access.clone()
+    if k.w.harness == "opencode" { return if a == "plan" { "plan" } else { "build" } }
+    if a == "full" || k.w.harness != "antigravity" { "" } else { a }
+}
+
+// ── Turns ──
+pub fn Kid.wire_tell(mut k: Kid, t: str, id: str, now: i64, steer: bool) {
+    k.w.hold.push((t.clone(), id.clone()))
+    if !k.busy { k.since = now }
+    k.busy = true
+    // There is no steering in ACP: what runs is cancelled, and this follows with all that was done so far.
+    if steer && k.w.turning && k.w.harness != "codex" {
+        k.drop_asks()
+        k.notify("session/cancel", ob([("sessionId", js(k.w.thread))]))
+    }
+    k.go_on(now)
+}
+/// Does the next thing there is to do.
+fn Kid.go_on(mut k: Kid, now: i64) {
+    if !k.w.ready || k.w.preparing || k.w.hold.len() == 0 { return }
+    if k.w.harness == "codex" { return k.codex_turn() }
+    if k.w.turning { return }
+    let p = k.pick.clone()
+    if p.model != "" && p.model != "default" && p.model != k.w.model {
+        k.w.model = p.model.clone()
+        return k.set_option(k.w.model_by.clone(), p.model, "set-model")
+    }
+    if p.effort != "" && p.effort != "default" && p.effort != k.w.effort && k.w.effort_by != "" {
+        k.w.effort = p.effort.clone()
+        return k.set_option(k.w.effort_by.clone(), p.effort, "set-effort")
+    }
+    let m = k.mode_for()
+    if m != "" && m != k.w.mode && k.w.modes.contains(m) {
+        k.w.mode = m.clone()
+        return k.set_option(k.w.mode_by.clone(), m, "set-mode")
+    }
+    let (t, _) = k.w.hold.remove(0) catch { _ => return }
+    k.w.turning = true
+    k.record([("role", js("user")), ("text", js(t))], now)
+    if std.text.ascii_lower_str(t.trim()) == "/compact" { k.compacting = true }
+    let part = ob([("type", js("text")), ("text", js(t))])
+    k.request("session/prompt", ob([("sessionId", js(k.w.thread)), ("prompt", .List([part]))]), "prompt")
+}
+fn Kid.codex_turn(mut k: Kid) {
+    if k.w.turning && k.w.turn == "" { return }
+    let (t, _) = k.w.hold.remove(0) catch { _ => return }
+    k.w.last = t.clone()
+    if std.text.ascii_lower_str(t.trim()) == "/compact" && !k.w.turning {
+        k.w.turning = true
+        return k.request("thread/compact/start", ob([("threadId", js(k.w.thread))]), "compact")
+    }
+    let input: Json = .List([ob([("type", js("text")), ("text", js(t)), ("text_elements", .List([]))])])
+    if k.w.turning { return k.request("turn/steer", ob([("threadId", js(k.w.thread)), ("expectedTurnId", js(k.w.turn)), ("input", input)]), "steer") }
+    k.w.turning = true
+    let (policy, _, sandbox) = codex_access(k.pick.access)
+    let p = Obj.new()
+    p.set("threadId", js(k.w.thread))
+    p.set("input", input)
+    p.set("approvalPolicy", js(policy))
+    p.set("sandboxPolicy", sandbox)
+    if k.pick.model != "" && k.pick.model != "default" { p.set("model", js(k.pick.model)) }
+    if k.pick.effort != "" && k.pick.effort != "default" { p.set("effort", js(k.pick.effort)) }
+    if k.pick.fast && k.pick.tier != "" { p.set("serviceTier", js(k.pick.tier)) }
+    k.request("turn/start", .Map(p), "turn")
+}
+fn Kid.finish(mut k: Kid, why: str, now: i64, mut out: Vec<Heard>) {
+    k.flush(now)
+    for c in std.mem.replace(mut k.w.calls, []) { k.record_call(c, false, now) }
+    k.w.turning = false
+    k.w.turn = ""
+    k.compacting = false
+    k.stopping = 0
+    if k.w.hold.len() == 0 {
+        k.busy = false
+        k.idle_at = now
+    }
+    out.push(.Over(why.clone()))
+    k.go_on(now)
+}
+pub fn Kid.wire_stop(mut k: Kid, now: i64) {
+    k.drop_asks()
+    k.w.hold = []
+    if k.w.harness == "codex" { if k.w.turn != "" { k.request("turn/interrupt", ob([("threadId", js(k.w.thread)), ("turnId", js(k.w.turn))]), "stop") } } else if k.w.thread != "" { k.notify("session/cancel", ob([("sessionId", js(k.w.thread))])) }
+    if k.w.turning { k.stopping = now }
+}
+fn Kid.drop_asks(mut k: Kid) {
+    if k.ask.clone() is .Some(q) { k.respond(q.id, q.other) }
+    for w in k.waits.clone() { k.respond(w.of("id"), wire_ask(w, k.w.harness).other) }
+    k.ask = .None
+    k.waits = []
+}
+
+// ── The transcript ──
+fn Kid.record(mut k: Kid, l: Vec<(str, Json)>, now: i64) {
+    if k.w.harness == "codex" || k.w.replays || k.w.probe { return }
+    let o = ob(l)
+    o.set("ts", js(iso_of(now)))
+    k.w.rows.push(o.write())
+    k.w.rows.push("\n")
+}
+fn Kid.flush(mut k: Kid, now: i64) {
+    let t = k.w.said.trim().clone()
+    if t != "" { k.record([("role", js(k.w.role)), ("text", js(t))], now) }
+    k.w.said = ""
+}
+fn Kid.record_call(mut k: Kid, c: Deed_, bad: bool, now: i64) {
+    let l: Vec<(str, Json)> = [("role", js("tool")), ("name", js(c.name)), ("summary", js(limited(if c.title == "" { call_line(c.input) } else { c.title.clone() }, 200))), ("detail", js(call_detail(c.input)))]
+    if c.out is .Null {} else { l.push(("output", js(limited(output_text(c.out, 0), 64000)))) }
+    if bad { l.push(("error", .Bool(true))) }
+    // What it changed, where it says so.
+    let files: Vec<Json> = []
+    for x in c.out.items() { if x.text("type") == "diff" {
+        let p = ""
+        for s in std.text.split(x.text("oldText"), "\n") { if x.text("oldText") != "" { p.push("-${s}\n") } }
+        for s in std.text.split(x.text("newText"), "\n") { p.push("+${s}\n") }
+        files.push(ob([("path", js(x.text("path"))), ("patch", js(p.trim()))]))
+    } }
+    if files.len() > 0 { l.push(("files", .List(files))) }
+    k.record(l, now)
+}
+
+// ── What comes ──
+pub fn Kid.wire_line(mut k: Kid, r: Json, now: i64, mut out: Vec<Heard>) {
+    k.heard = true
+    let method = r.text("method")
+    if method == "" {
+        let id = r.num("id", -1.0).to_i64()
+        let what = ""
+        for a in k.w.asked { if a.0.to_i64() == id { what = a.1.clone() } }
+        k.w.asked.retain({ a => a.0.to_i64() != id })
+        let e = r.of("error")
+        let why = if e is .Null { "" } else {
+            let d = e.of("data")
+            let more = if d is .Str(s) { s.clone() } else { d.text("message") }
+            if more != "" && e.text("message") == "Internal error" { more } else if e.text("message") == "" { "It refused ${what}" } else { e.text("message") }
+        }
+        return k.wire_answer(what, r.of("result"), why, now, mut out)
+    }
+    let id = r.of("id")
+    if id is .Null { return k.wire_told(method, r.of("params"), now, mut out) }
+    if k.w.harness != "codex" && method == "session/request_permission" { if own_answer(r.of("params"), k.w.harness, k.pick.access) is .Some(v) { return k.respond(id, v) } }
+    if !asks_here(method) {
+        let o = Obj.new()
+        if k.w.harness != "codex" { o.set("jsonrpc", js("2.0")) }
+        o.set("id", id)
+        o.set("error", ob([("code", .Num("-32601")), ("message", js("TerminalVibe does not handle ${method}"))]))
+        return k.say_line(.Map(o))
+    }
+    if k.ask is .None { k.ask = .Some(wire_ask(r, k.w.harness)) } else { k.waits.push(r.clone()) }
+}
+fn Kid.wire_answer(mut k: Kid, what: str, r: Json, why: str, now: i64, mut out: Vec<Heard>) {
+    match what {
+        "init" => {
+            if why != "" { return k.finish(why, now, mut out) }
+            if k.w.harness == "codex" { k.notify("initialized", ob([])) }
+            k.open_talk()
+        }
+        "models" => {
+            let l: Vec<Mod> = []
+            for m in r.of("data").items() { if !m.yes("hidden") {
+                let e: Vec<str> = []
+                for x in m.of("supportedReasoningEfforts").items() { e.push(x.text("reasoningEffort")) }
+                if e.len() == 0 { e.push("default") }
+                l.push(Mod { id: m.text("model"), name: if m.text("displayName") == "" { m.text("model") } else { m.text("displayName") }, efforts: e, own: m.text("defaultReasoningEffort"), tier: if m.of("serviceTiers").items().len() > 0 { m.of("serviceTiers").items()[0].text("id") } else { "" } })
+            } }
+            out.push(.Models(l, why.clone()))
+        }
+        "resume" => {
+            if why == "" { return k.opened(r, now, mut out) }
+            // An agent that only loads says all of it again, which is kept already.
+            k.w.replays = true
+            k.request("session/load", ob([("cwd", js(k.w.cwd)), ("mcpServers", .List([])), ("sessionId", js(k.w.resume))]), "load")
+        }
+        "open" | "load" => {
+            k.w.replays = false
+            if why != "" {
+                if k.w.probe { return out.push(.Models([], why.clone())) }
+                k.w.hold = []
+                return k.finish(why, now, mut out)
+            }
+            k.opened(r, now, mut out)
+        }
+        "set-model" | "set-effort" | "set-mode" => {
+            k.w.preparing = false
+            let l = if why == "" && r.of("configOptions") is .List(_) { k.options(r) } else { [] }
+            if what == "set-model" && l.len() > 0 { out.push(.Models(l, "")) }
+            k.go_on(now)
+        }
+        "turn" | "compact" => if why != "" { k.finish(why, now, mut out) } else if k.w.turning && k.w.turn == "" {
+            k.w.turn = r.of("turn").text("id")
+            k.go_on(now)
+        },
+        // It ended meanwhile: a turn of its own.
+        "steer" => if why != "" {
+            k.w.hold.insert(0, (k.w.last.clone(), "")) catch { _ => {} }
+            if !k.w.turning { k.go_on(now) }
+        } else { k.go_on(now) },
+        "prompt" => {
+            let u = r.of("usage")
+            let turn: Vec<(str, Json)> = []
+            for p in [("input", "inputTokens"), ("cacheRead", "cachedReadTokens"), ("cacheWrite", "cachedWriteTokens"), ("output", "outputTokens")] { turn.push((p.0.clone(), .Num("${u.num(p.1, 0.0).to_i64()}"))) }
+            if u is .Map(_) { k.record([("role", js("usage")), ("turn", ob(turn)), ("max", .Num("${k.w.window.to_i64()}")), ("model", js(k.w.model))], now) }
+            let s = r.text("stopReason")
+            k.finish(if why != "" { if k.stopping > 0 { "" } else { why.clone() } } else if s == "" || s == "end_turn" || s == "cancelled" { "" } else { "stopped (${s})" }, now, mut out)
+        }
+        _ => {}
+    }
+}
+fn Kid.opened(mut k: Kid, r: Json, now: i64, mut out: Vec<Heard>) {
+    let t = if k.w.harness == "codex" { r.of("thread").text("id") } else if k.w.resume != "" { k.w.resume.clone() } else { r.text("sessionId") }
+    if t == "" {
+        k.w.hold = []
+        return k.finish("It did not open a conversation", now, mut out)
+    }
+    k.w.thread = t.clone()
+    k.w.ready = true
+    if k.w.harness != "codex" {
+        let l = k.options(r)
+        out.push(.Models(l, ""))
+    } else if r.of("thread").text("path") != "" { out.push(.File(r.of("thread").text("path"))) }
+    if t != k.sid {
+        k.sid = t.clone()
+        out.push(.Session(t))
+    }
+    k.go_on(now)
+}
+fn Kid.wire_told(mut k: Kid, method: str, p: Json, now: i64, mut out: Vec<Heard>) {
+    let compact = p.of("item").text("type") == "contextCompaction"
+    match method {
+        "turn/started" => {
+            k.w.turn = p.of("turn").text("id")
+            k.w.turning = true
+            k.busy = true
+            k.go_on(now)
+        }
+        "turn/completed" => {
+            let e = p.of("turn").of("error").text("message")
+            k.finish(if p.of("turn").text("status") != "failed" { "" } else if e == "" { "The turn failed" } else { e }, now, mut out)
+        }
+        "item/started" => if compact { k.compacting = true },
+        "item/completed" => if compact { k.compacting = false },
+        "serverRequest/resolved" => {
+            let id = p.of("requestId").write()
+            k.waits.retain({ w => w.of("id").write() != id })
+            if k.ask.clone() is .Some(q) { if q.id.write() == id { k.next_ask() } }
+        }
+        "session/update" => k.update(p.of("update"), now),
+        _ => {}
+    }
+}
+fn Kid.update(mut k: Kid, u: Json, now: i64) {
+    let kind = u.text("sessionUpdate")
+    if kind == "usage_update" {
+        let size = u.num("size", 0.0)
+        if size > 0.0 { k.w.window = size }
+        if size > 0.0 && u.num("used", 0.0) > 0.0 { k.record([("role", js("usage")), ("used", u.of("used")), ("max", u.of("size")), ("model", js(k.w.model))], now) }
+        return
+    }
+    if kind == "config_option_update" {
+        let _ = k.options(u)
+        return
+    }
+    if k.w.replays { return }
+    if kind == "agent_message_chunk" || kind == "agent_thought_chunk" {
+        let role = if kind == "agent_message_chunk" { "assistant" } else { "thinking" }
+        if k.w.role != role { k.flush(now) }
+        k.w.role = role
+        k.w.said.push(u.of("content").text("text"))
+        return
+    }
+    if kind != "tool_call" && kind != "tool_call_update" { return }
+    if kind == "tool_call" { k.flush(now) }
+    let id = u.text("toolCallId")
+    let i = k.w.calls.len()
+    for n in 0..k.w.calls.len() { if k.w.calls[n].id == id { i = n } }
+    if i == k.w.calls.len() {
+        if kind != "tool_call" && (u.text("title") == "" && u.text("kind") == "") { return }
+        k.w.calls.push(Deed_ { id, name: "tool", title: "", input: .Null, out: .Null, came: false })
+    }
+    if u.text("name") != "" { k.w.calls[i].name = u.text("name") } else if k.w.calls[i].name == "tool" && u.text("kind") != "" { k.w.calls[i].name = u.text("kind") }
+    if u.text("title") != "" { k.w.calls[i].title = u.text("title") }
+    if u.of("rawInput") is .Map(m) { if m.keys.len() > 0 { k.w.calls[i].input = u.of("rawInput") } }
+    let diffs = false
+    for x in u.of("content").items() { if x.text("type") == "diff" { diffs = true } }
+    if diffs || u.of("rawOutput") is .Null { if u.of("content") is .List(l) { if l.len() > 0 { k.w.calls[i].out = u.of("content") } } } else { k.w.calls[i].out = u.of("rawOutput") }
+    let st = u.text("status")
+    if st == "completed" || st == "failed" {
+        let c = k.w.calls.remove(i) catch { _ => return }
+        k.record_call(c, st == "failed", now)
+    }
+}
+
+// ── Questions ──
+fn asks_here(m: str) -> bool { m == "session/request_permission" || m == "item/tool/requestUserInput" || m == "item/commandExecution/requestApproval" || m == "item/fileChange/requestApproval" || m == "item/permissions/requestApproval" }
+fn took_option(id: str) -> Json { ob([("outcome", ob([("outcome", js("selected")), ("optionId", js(id))]))]) }
+/// What is answered without the user, by what the agent may do.
+fn own_answer(p: Json, h: str, access: str) -> Option<Json> {
+    let kind = p.of("toolCall").text("kind")
+    let yes = is_full(access) || p.of("toolCall").text("name").trim() == "update_steps" || h == "opencode" && (access == "auto" || access == "accept-edits" && kind == "edit")
+    let no = h == "opencode" && access == "plan"
+    if !yes && !no { return .None }
+    let first = ""
+    for o in p.of("options").items() {
+        let w = std.text.ascii_lower_str(o.text("kind"))
+        let want = if yes { "allow" } else { "reject" }
+        if w == "${want}_once" { return .Some(took_option(o.text("optionId"))) }
+        if first == "" && w.starts_with(want) { first = o.text("optionId") }
+    }
+    if first == "" { .None } else { .Some(took_option(first)) }
+}
+fn offer_to(mut q: Query, label: str, v: Json) {
+    q.choices.push(Answer { label: label.clone(), desc: "", on: .None })
+    q.replies.push(v.clone())
+}
+fn wire_ask(r: Json, h: str) -> Query {
+    let p = r.of("params")
+    let m = r.text("method")
+    let q = Query { req: r.of("id").write(), tool: m.clone(), head: "", q: "", detail: "", choices: [], multi: false, own: false, input: .Null, sugg: .Null, qs: [], at: 0, answers: Obj.new(), id: r.of("id") }
+    let l: Vec<str> = []
+    if m == "session/request_permission" {
+        let t = p.of("toolCall")
+        let what = match t.text("kind") { "execute" => "this command", "edit" => "this edit", "delete" => "this deletion", _ => if t.text("name") != "" { t.text("name") } else { "this action" } }
+        q.q = "Allow ${what}?"
+        if t.text("title") != "" { l.push(limited(t.text("title"), 300)) }
+        for x in t.of("locations").items() { if x.text("path") != "" && !l.contains(x.text("path")) { l.push(x.text("path")) } }
+        for o in p.of("options").items() { offer_to(mut q, if o.text("name") == "" { o.text("optionId") } else { o.text("name") }, took_option(o.text("optionId"))) }
+        q.other = ob([("outcome", ob([("outcome", js("cancelled"))]))])
+    } else if m == "item/tool/requestUserInput" {
+        q.qs = p.of("questions").items()
+        q.other = ob([("answers", ob([]))])
+        if q.qs.len() > 0 {
+            let first = q.qs[0].clone()
+            of_question(first, mut q)
+        }
+    } else if m == "item/permissions/requestApproval" {
+        q.q = if p.text("reason") == "" { "Grant Codex extra permissions?" } else { limited(p.text("reason"), 300) }
+        l.push(limited(p.of("permissions").write(), 300))
+        q.other = ob([("permissions", ob([])), ("scope", js("turn"))])
+        offer_to(mut q, "Yes, for this turn", ob([("permissions", p.of("permissions")), ("scope", js("turn"))]))
+        offer_to(mut q, "No", q.other.clone())
+    } else {
+        let run = m == "item/commandExecution/requestApproval"
+        q.q = if p.text("reason") != "" { limited(p.text("reason"), 300) } else if run { "Run this command?" } else { "Allow these file changes?" }
+        for x in [p.text("command"), if run { p.text("cwd") } else { p.text("grantRoot") }] { if x != "" { l.push(limited(x, 400)) } }
+        let can = p.of("availableDecisions").items()
+        if can.len() == 0 || !run { can = [js("accept"), js("acceptForSession"), js("decline"), js("cancel")] }
+        for d in can {
+            let w = if d is .Str(s) { match s { "accept" => "Yes", "acceptForSession" => "Yes, for this session", "decline" => "No", "cancel" => "No, and stop", _ => s.clone() } } else if d.of("acceptWithExecpolicyAmendment") is .Null { "" } else { "Yes, and don't ask again for this command" }
+            if w != "" { offer_to(mut q, w, ob([("decision", d.clone())])) }
+        }
+        q.other = ob([("decision", js("decline"))])
+    }
+    q.detail = std.text.join(l, "\n")
+    q
+}
+/// The user picked one, or said it in words.
+pub fn Kid.wire_picked(mut k: Kid, i: u64, own: str) {
+    let q = k.ask.clone() ?? return
+    if q.qs.len() == 0 {
+        if i >= q.replies.len() { return }
+        k.respond(q.id, q.replies[i])
+        return k.next_ask()
+    }
+    let said = if own != "" { own.clone() } else if i < q.choices.len() { q.choices[i].label.clone() } else { "" }
+    if said == "" { return }
+    q.answers.set(q.qs[q.at].text("id"), ob([("answers", .List([js(said)]))]))
+    q.at += 1
+    if q.at < q.qs.len() {
+        let n = q.qs[q.at].clone()
+        of_question(n, mut q)
+        k.ask = .Some(q)
+        return
+    }
+    k.respond(q.id, ob([("answers", .Map(q.answers.clone()))]))
+    k.next_ask()
+}
+
+// ── What the files say ──
+fn files_in(v: Json) -> Vec<Change> {
+    let l: Vec<Change> = []
+    for x in v.items() { l.push(changed_file(x.text("path"), x.text("patch"))) }
+    l
+}
+/// A row of the transcript that is kept here.
+pub fn Talk.kept_row(mut k: Talk, r: Json) {
+    let at = stamp_of(r.text("ts"))
+    let role = r.text("role")
+    match role {
+        "user" => k.push(Said { who: .User, text: strip_note(r.text("text")), at }),
+        "assistant" | "thinking" => if r.text("text") != "" { k.push(Said { who: if role == "thinking" { Who.Thought } else { Who.Agent }, text: r.text("text"), at }) },
+        "event" => k.push(Said { who: .Event, kind: r.text("kind"), status: r.text("status"), title: r.text("title"), text: r.text("text"), in_turn: r.yes("inTurn"), at }),
+        "tool" => k.push(Said { who: .Tool, name: r.text("name"), sum: clipped(r.text("summary")), detail: r.text("detail"), out: if r.of("output") is .Null { Option<str>.None } else { .Some(output_text(r.of("output"), 0)) }, bad: r.yes("error"), files: files_in(r.of("files")), at }),
+        "interrupt" => if k.items.len() > 0 {
+            let n = k.items.len() - 1
+            k.items[n].broke = "reply"
+            k.touch(n)
+        },
+        "usage" => {
+            if r.num("max", 0.0) > 0.0 { k.max = r.num("max", 0.0) }
+            let t = r.of("turn")
+            let sum = t.num("input", 0.0) + t.num("cacheRead", 0.0) + t.num("cacheWrite", 0.0) + t.num("output", 0.0)
+            if r.num("used", 0.0) > 0.0 { k.used = r.num("used", 0.0) } else if k.used == 0.0 { k.used = sum }
+        }
+        _ => {}
+    }
+}
+fn patch_files(t: str) -> Vec<Change> {
+    let l: Vec<Change> = []
+    let path = ""
+    let p = ""
+    for s in std.text.split("${t}\n*** End", "\n") {
+        if s.starts_with("*** ") {
+            if path != "" { l.push(changed_file(path, p.trim())) }
+            path = ""
+            p = ""
+            for w in ["*** Add File: ", "*** Update File: ", "*** Delete File: "] { if s.starts_with(w) { path = s[w.len()..s.len()].clone() } }
+            if s.starts_with("*** Delete") { p = "-(file deleted)" }
+        } else if path != "" { p.push("${s}\n") }
+    }
+    l
+}
+/// A row of a session file of Codex.
+pub fn Talk.codex_row(mut k: Talk, r: Json) {
+    let p = r.of("payload")
+    let at = stamp_of(r.text("timestamp"))
+    let kind = p.text("type")
+    match r.text("type") {
+        "turn_context" => if p.text("model") != "" { k.model = p.text("model") },
+        "event_msg" => {
+            if kind == "token_count" {
+                let i = p.of("info")
+                let l = i.of("last_token_usage")
+                if l is .Map(_) {
+                    k.used = if l.num("input_tokens", 0.0) > 0.0 { l.num("input_tokens", 0.0) } else { l.num("total_tokens", 0.0) }
+                    k.max = i.num("model_context_window", 0.0)
+                }
+            } else if kind == "turn_aborted" && k.items.len() > 0 {
+                let n = k.items.len() - 1
+                k.items[n].broke = "reply"
+                k.touch(n)
+            } else if kind == "item_completed" {
+                let it = p.of("item")
+                // (A call that was told already.)
+                if it.text("id") != "" { if k.call_at(it.text("id")) is .Some(_) { return } }
+                match it.text("type") {
+                    "CommandExecution" => {
+                        let c = if it.of("command") is .List(l) { argv_text(l) } else { it.text("command") }
+                        let o = if it.of("aggregated_output") is .Null { if it.of("output") is .Null { js("${it.text("stdout")}${it.text("stderr")}") } else { it.of("output") } } else { it.of("aggregated_output") }
+                        k.push(Said { who: .Tool, name: "shell", sum: clipped(c), detail: limited(c, 4000), out: .Some(kept_output(output_text(o, 0))), bad: it.num("exit_code", 0.0) != 0.0, at })
+                    }
+                    "FileChange" => {
+                        let c = it.of("changes").obj()
+                        let l: Vec<Change> = []
+                        for i in 0..c.keys.len() {
+                            let v = c.values[i].clone()
+                            let t = ""
+                            if v.text("type") == "add" { for s in std.text.split(v.text("content"), "\n") { t.push("+${s}\n") } } else if v.text("type") == "delete" { t = "-(file deleted)" } else { t = v.text("unified_diff") }
+                            l.push(changed_file(c.keys[i], t.trim()))
+                        }
+                        k.push(Said { who: .Tool, name: "apply_patch", sum: clipped(std.text.join(c.keys, ", ")), detail: std.text.join(c.keys, "\n"), files: l, at })
+                    }
+                    "McpToolCall" => k.push(Said { who: .Tool, name: "${it.text("server")}.${it.text("tool")}", sum: call_line(it.of("arguments")), detail: call_detail(it.of("arguments")), bad: it.text("status") == "failed", at }),
+                    "ContextCompaction" => k.push(Said { who: .Event, kind: "compact", at }),
+                    "ImageView" => k.push(Said { who: .Tool, name: "view_image", sum: clipped(it.text("path")), detail: it.text("path"), at }),
+                    _ => {}
+                }
+            }
+        }
+        "response_item" => match kind {
+            "message" => {
+                let user = p.text("role") == "user"
+                if !user && p.text("role") != "assistant" { return }
+                let t = ""
+                let pics: u32 = 0
+                for c in p.of("content").items() {
+                    let s = c.text("text")
+                    if c.text("type") == "input_image" { pics += 1 }
+                    if s == "" || s.starts_with("<") { continue }
+                    if t != "" { t.push("\n") }
+                    t.push(s)
+                }
+                t = t.trim().clone()
+                if t == "" && pics == 0 || user && (t.starts_with("Continue this conversation. The full history with the previous agent is in ") || t.starts_with("# AGENTS.md instructions")) { return }
+                k.push(Said { who: if user { Who.User } else { Who.Agent }, text: if user { strip_note(t) } else { t }, pics, at })
+            }
+            "reasoning" => {
+                let t = ""
+                for s in p.of("summary").items() { if s.text("text") != "" { t.push("${s.text("text")}\n\n") } }
+                if t.trim() != "" { k.push(Said { who: .Thought, text: t.trim().clone(), at }) }
+            }
+            "function_call" | "custom_tool_call" | "local_shell_call" => {
+                let name = if p.text("name") != "" { p.text("name") } else if kind == "local_shell_call" { "shell" } else { "tool" }
+                // (Newer ones wrap their tools in a script; the steps it ran are told one by one.)
+                if name == "exec" { return }
+                let v = if p.of("arguments") is .Null { if p.of("input") is .Null { p.of("action") } else { p.of("input") } } else { p.of("arguments") }
+                if v is .Str(s) { if s.starts_with("{") { v = Json.parse(s) } }
+                let t = if v is .Str(s) { s.clone() } else if v.text("input") != "" { v.text("input") } else { v.text("patch") }
+                k.calls.push((p.text("call_id"), k.gone + k.items.len()))
+                k.push(Said { who: .Tool, name: name.clone(), sum: call_line(v), detail: call_detail(v), files: if name == "apply_patch" { patch_files(t) } else { [] }, at })
+            }
+            "function_call_output" | "custom_tool_call_output" => {
+                let i = k.call_at(p.text("call_id")) ?? return
+                let o = p.of("output")
+                if o is .Str(s) { if s.starts_with("{") { o = Json.parse(s) } }
+                k.items[i].out = .Some(kept_output(output_text(o, 0)))
+                k.items[i].bad = o.of("metadata").num("exit_code", 0.0) != 0.0
+                k.touch(i)
+            }
+            _ => {}
+        }
+        _ => {}
+    }
+}
+
+test "agents that speak JSON-RPC" {
+    assert by_number("X/GPT 5.2") < by_number("A/GPT 5.10")
+    assert iso_of(1767323045678) == "2026-01-02T03:04:05.678Z"
+    assert (when_of(iso_of(1798833800923)) ?? 0) == 1798833800923
+    let p = Pick { harness: "opencode", model: "a/b", effort: "default", access: "default", fast: false, ultra: false }
+    let k = Kid.new(0, -1, -1, "", p, 1, "")
+    k.w = Wire.new("opencode")
+    k.request("initialize", ob([]), "init")
+    let l: Vec<Heard> = []
+    k.wire_tell("hello", "m1", 5, false)
+    k.wire_line(Json.parse("{\"id\":1,\"result\":{}}"), 6, mut l)
+    k.wire_line(Json.parse("{\"id\":2,\"result\":{\"sessionId\":\"s1\",\"configOptions\":[{\"id\":\"model\",\"category\":\"model\",\"currentValue\":\"x/y\",\"options\":[{\"value\":\"x/y\",\"name\":\"Y\"},{\"value\":\"a/b\",\"name\":\"B\"}]}]}}"), 6, mut l)
+    assert k.sid == "s1"
+    assert std.text.from_utf8_lossy(k.out.view_of()).contains("session/set_config_option")
+    k.wire_line(Json.parse("{\"id\":3,\"result\":{}}"), 6, mut l)
+    assert std.text.from_utf8_lossy(k.out.view_of()).contains("session/prompt")
+    k.wire_line(Json.parse("{\"id\":9,\"method\":\"session/request_permission\",\"params\":{\"toolCall\":{\"kind\":\"execute\",\"title\":\"ls\"},\"options\":[{\"optionId\":\"o\",\"name\":\"Allow once\",\"kind\":\"allow_once\"}]}}"), 6, mut l)
+    assert k.ask is .Some(_)
+    k.wire_picked(0, "")
+    assert k.ask is .None
+    k.wire_line(Json.parse("{\"method\":\"session/update\",\"params\":{\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"hi\"}}}}"), 7, mut l)
+    k.wire_line(Json.parse("{\"id\":4,\"result\":{\"stopReason\":\"end_turn\"}}"), 8, mut l)
+    assert !k.busy
+    let t = Talk.new("", 0)
+    for s in std.text.split(k.w.rows, "\n") { if s != "" { t.kept_row(Json.parse(s)) } }
+    assert t.items.len() == 2 && t.items[0].text == "hello" && t.items[1].text == "hi"
+    t.codex_row(Json.parse("{\"timestamp\":\"2026-10-01T10:00:00.000Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"yo\"}]}}"))
+    assert t.items[2].text == "yo"
+    let c = patch_files("*** Begin Patch\n*** Update File: a.txt\n@@\n-x\n+y\n*** End Patch")
+    assert c.len() == 1 && c[0].add == 1 && c[0].del == 1
+}

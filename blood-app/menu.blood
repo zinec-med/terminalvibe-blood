@@ -241,10 +241,8 @@ pub fn App.open_menu(mut a: App, hit: Hit) {
             l.push(item(PLUS, "New terminal", .NewTab(g.clone())).key(a.key_label("newTerminal")))
             l.push(item(GLOBE, "New browser tab", .NewWeb(g.clone())).key(a.key_label("browserTab")))
             let c = item(icon("chats-circle"), "Chat", .Nothing)
-            let m = item(0, "Claude Code", .NewChat(g.clone()))
-            m.logo = "claude"
-            m.tint = if maker_of("claude") is .Some(q) { q.color } else { .None }
-            c.sub = [move m]
+            a.chores.push(("", "agents"))
+            c.sub = a.agent_items(g)
             l.push(move c)
             for s in a.shell_items(g) { l.push(s.clone()) }
         }

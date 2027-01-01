@@ -27,7 +27,7 @@ pub struct Talk {
     /// Items and messages that were let go before the first one kept.
     pub gone: u64, pub hidden: u64, pub most: u64,
     /// The context in use, and by which model.
-    pub used: f64, pub model: str,
+    pub used: f64, pub model: str, pub max: f64 = 0.0,
     /// Whether all there was has been read.
     pub whole: bool,
     at: u64, rest: std.bytes.Bytes, calls: Vec<(str, u64)>, queued: Vec<str>, ended: Vec<str>, tick: u32,
@@ -435,7 +435,14 @@ pub fn Talk.read(mut k: Talk, mut room: Vec<u8>, pieces: u64) -> bool needs { Fr
                 s
             }
             from = i + 1
-            if worth(t) {
+            let kind: u8 = if k.path.contains("/acp/") { 2 } else if k.path.contains("/rollout-") { 1 } else { 0 }
+            if kind == 2 {
+                k.kept_row(Json.parse(t))
+                came = true
+            } else if kind == 1 {
+                k.codex_row(Json.parse(t))
+                came = true
+            } else if worth(t) {
                 k.row(Json.parse(t))
                 came = true
             }

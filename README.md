@@ -10,14 +10,16 @@ The rewrite is not finished: see [what is missing](#what-is-missing).
 
 - The window with its own title bar, the workspaces and folders sidebar, tabs, split panes, menus, tips and toasts
 - Terminals: shells that keep running, colours, scrollback, selection, links, search, resize
-- Claude Code in a chat: streaming answers, tools, questions, steering and queueing, stopping, models, effort and
-  access, `@` files, `$` skills, `/` commands, `#` pull requests, stashed prompts, branch switching
+- Chats with the agents that are installed: Claude Code, Codex and OpenCode, and Antigravity and agents of the ACP
+  Registry, which are written but not tried with the real programs yet
+- In a chat: streaming answers, tools, questions, steering and queueing, stopping, models, effort and access,
+  handing over to another agent, `@` files, `$` skills, `/` commands, `#` pull requests, stashed prompts, branch switching
 - The Threads sidebar: search, filters, pin, rename, snooze, settle, delete, reopen
 - Settings, themes, fonts, profiles, usage, processes, scheduled tasks, MCP servers, snippets, SSH, the command palette
 
 ## What is missing
 
-- Chats with agents other than Claude Code; they run in a terminal tab
+- Chats with Cursor, Copilot, Amp, Qwen Code, Aider and ZCode: these run in a terminal tab
 - The GitHub pull request and issue pages, the view of uncommitted changes, the browser tab
 - Panels beside or under a chat, worktrees, Move to project, dictation, the phone page
 - Attachments as chips, content search in threads, mermaid and maths in answers
@@ -25,8 +27,8 @@ The rewrite is not finished: see [what is missing](#what-is-missing).
 
 ## Needs
 
-Linux with glibc 2.38 or newer, and X11 (or XWayland in a Wayland session). Chats need the `claude`
-command; `#` in a chat needs `gh`. State is kept in `~/.terminalvibe`, the folder the Rust app uses:
+Linux with glibc 2.38 or newer, and X11 (or XWayland in a Wayland session). Chats need an
+agent, such as `claude`, `codex` or `opencode`; `#` in a chat needs `gh`. State is kept in `~/.terminalvibe`, the folder the Rust app uses:
 set `TERMINALVIBE_DIR` to keep it somewhere else.
 
 ## Build, run and test

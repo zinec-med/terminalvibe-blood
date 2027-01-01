@@ -1,0 +1,270 @@
+//! The agents there are here: which are installed, what each is started with, the models they offer.
+namespace terminalvibe
+
+/// An agent by its name in the settings, those added there too.
+pub fn App.maker(a: App, id: str) -> Maker {
+    for m in makers(a.sets.prov.config) { if m.id == id { return m.clone() } }
+    Maker { id: id.clone(), name: id.clone(), bin: id.clone(), color: .None, source: "", agent: "" }
+}
+/// Where its program is; "" when that isn't known, and then its name has to do.
+pub fn App.program_of(a: App, h: str) -> str needs { std.sys.Fs } {
+    let c = maker_config(a.home).of(h).text("bin")
+    if c != "" { return c }
+    if a.agents.clone() is .Some(l) { for x in l { if x.0 == h { return x.1.clone() } } }
+    a.maker(h).bin
+}
+/// The agents to offer: those that are installed, once that is known.
+pub fn App.offered(a: App) -> Vec<Maker> {
+    let out: Vec<Maker> = []
+    let l = a.agents.clone() ?? return [a.maker("claude")]
+    for m in makers(a.sets.prov.config) { for x in l { if x.0 == m.id { out.push(m.clone()) } } }
+    out
+}
+pub fn App.agents_came(mut a: App, found: Obj) {
+    let l: Vec<(str, str)> = []
+    for m in makers(a.sets.prov.config) {
+        if a.sets.prov.config.of(m.id).of("enabled") is .Bool(b) { if !b { continue } }
+        let f = found.get(if m.source == "" { m.bin } else { m.id })
+        let p = f.text("path")
+        if p == "" || m.source != "" && f.text("state") != "ready" { continue }
+        l.push((m.id.clone(), p))
+    }
+    a.agents = .Some(l)
+    a.all = true
+    if a.sheet is .Models { a.picker_again() }
+    if a.menu.clone() is .Some(m) {
+        let n = m.clone()
+        for i in 0..n.items.len() { if n.items[i].label == "Chat" && n.items[i].sub.len() > 0 {
+            n.items[i].sub = a.agent_items(a.menu_group.clone())
+        } }
+        a.menu = .Some(n)
+    }
+}
+/// The agents a new chat can have.
+pub fn App.agent_items(mut a: App, g: str) -> Vec<Item> {
+    a.menu_group = g.clone()
+    let l: Vec<Item> = []
+    if a.agents is .None || a.offered().len() == 0 {
+        let m = item(icon(if a.agents is .None { "magnifying-glass" } else { "info" }), if a.agents is .None { "Looking for agents…" } else { "No agent CLI found on PATH" }, .Nothing)
+        m.off = true
+        l.push(move m)
+        return l
+    }
+    for q in a.offered() {
+        let m = item(0, q.name, .NewChat("${g}|${q.id}"))
+        m.logo = q.bin.clone()
+        m.tint = .Some(q.color ?? a.theme.fg)
+        l.push(move m)
+    }
+    l
+}
+/// Who speaks from here on, as a line of the chat says it: name, model, level, and whose mark.
+fn App.head_of(a: App, p: Pick, used: str) -> str {
+    let m = if p.model != "" && p.model != "default" { if p.harness == "claude" { p.model.clone() } else { pick_title(p, true) } } else if p.harness == "claude" { used.clone() } else { end_of_path(used) }
+    "${a.maker(p.harness).name}|${m}|${effort_shown(p)}|${p.harness}"
+}
+/// An agent that has no protocol runs in a terminal.
+pub fn App.run_agent(mut a: App, h: str) {
+    let m = a.maker(h)
+    let bin = m.bin.clone()
+    if a.agents.clone() is .Some(l) { for x in l { if x.0 == h { bin = x.1.clone() } } }
+    a.chores.push(("${m.name}\x01${in_shell(bin)}\r", "run-tab"))
+}
+/// What a chat with that agent starts with: what was picked the last time, if it was this one.
+pub fn App.first_pick(a: App, h: str) -> Pick {
+    let o = Json.parse(a.store.str("tv-chat-opts") ?? "")
+    if (if o.text("harness") == "" { "claude" } else { o.text("harness") }) == h { return pick_from(o) }
+    pick_from(ob([("harness", js(h))]))
+}
+/// The command that starts an agent of a protocol; none when it isn't ready.
+pub fn App.words_for(a: App, p: Pick) -> Vec<str> needs { std.sys.Fs } {
+    let m = a.maker(p.harness)
+    let c = maker_config(a.home).of(p.harness)
+    let out: Vec<str> = []
+    let run = a.program_of(p.harness)
+    if m.source == "acp-registry" {
+        for x in registry(a.home) { if x.id == m.agent {
+            if x.env.len() > 0 { out.push("env") }
+            for e in x.env { out.push(e.clone()) }
+            out.push(run.clone())
+            let name = end_of_path(run)
+            if name == "npx" || name == "uvx" {
+                if name == "npx" { out.push("-y") }
+                out.push(x.package.clone())
+                for w in x.run_args { out.push(w.clone()) }
+            } else { for w in x.bin_args { out.push(w.clone()) } }
+        } }
+        if out.len() == 0 { return out }
+    } else {
+        out.push(run)
+        if m.source == "" { out.push(if p.harness == "codex" { "app-server" } else { "acp" }) }
+        if p.harness == "antigravity" && p.access == "full" { out.push("--dangerously-skip-permissions") }
+    }
+    for w in words_in(c.of("args")) { out.push(w.clone()) }
+    out
+}
+/// Whether another program is needed for what is picked now.
+pub fn Wire.fixed(w: Wire, was: Pick, now: Pick) -> bool { w.harness == "antigravity" && is_full(was.access) != is_full(now.access) }
+/// What was said so far, in a file for the agent that goes on.
+fn App.hand_over(a: App, c: Chat, who: str) -> str needs { std.sys.Fs } {
+    let t = "# The conversation with ${who}\n"
+    let n: u64 = 0
+    for k in c.talks {
+        if k.hidden > 0 { t.push("\n(${k.hidden} earlier messages are left out.)\n") }
+        for m in k.items {
+            if m.text == "" && m.sum == "" { continue }
+            match m.who {
+                .User => t.push("\n## User\n${m.text}\n"),
+                .Agent => t.push("\n## Agent\n${m.text}\n"),
+                .Tool => t.push("\n- ${m.name}: ${m.sum}\n"),
+                _ => {}
+            }
+            n += 1
+        }
+    }
+    if n == 0 { return "" }
+    std.sys.Fs.make_dir_all("${a.home}/threads") catch { _ => {} }
+    let f = "${a.home}/threads/handoff-${c.id}.md"
+    std.sys.Fs.write(f, std.bytes.of_str(t)) catch { _ => return "" }
+    "<terminalvibe_context>\nThis conversation was begun with another agent, ${who}. What was said so far is in ${f}: read it before you answer.\n</terminalvibe_context>"
+}
+pub fn keep_rows(home: str, id: str, t: str) needs { std.sys.Fs } {
+    for c in std.text.chars(id) { let u: u32 = c; if u > 127 || !wordy(u, "_.:-") { return } }
+    if id.starts_with(".") { return }
+    std.sys.Fs.make_dir_all("${home}/acp") catch { _ => {} }
+    append("${home}/acp/${id}.jsonl", std.bytes.of_str(t))
+}
+/// The session file of Codex: told when the session opens, else looked for once.
+fn App.rollout_of(mut a: App, s: Json) -> str {
+    if s.text("file") != "" { return s.text("file") }
+    let id = s.text("sessionId")
+    if !a.asked_files.contains(id) {
+        a.asked_files.push(id.clone())
+        a.chores.push((id, "rollout"))
+    }
+    ""
+}
+pub fn App.rollout_came(mut a: App, sid: str, t: str) {
+    let f = t.trim().clone()
+    if f == "" { return }
+    for i in 0..a.chats.len() {
+        let id = a.chats[i].id.clone()
+        let l = a.chat_of(id).of("segments").items()
+        let hit = false
+        for j in 0..l.len() { if l[j].text("sessionId") == sid {
+            l[j].set("file", js(f))
+            hit = true
+        } }
+        if hit {
+            a.chat_set(id, { mut o => o.set("segments", .List(l.clone())) })
+            a.chats[i].next = 0
+        }
+    }
+}
+
+// ── Models ──
+fn mods_file(home: str, h: str) -> str { "${home}/models-${h}.json" }
+fn read_mods(t: str) -> Vec<Mod> {
+    let l: Vec<Mod> = []
+    for m in Json.parse(t).items() { l.push(Mod { id: m.text("id"), name: m.text("name"), efforts: words_in(m.of("efforts")), own: m.text("own"), tier: m.text("tier") }) }
+    l
+}
+/// The models of an agent, as far as they are known.
+pub fn App.models_of(a: App, h: str) -> Vec<Mod> {
+    let l: Vec<Mod> = []
+    if h == "claude" {
+        for m in claude_models() {
+            let (e, own) = efforts_of(m.0)
+            l.push(Mod { id: m.0.clone(), name: m.1.clone(), efforts: e, own })
+        }
+        return l
+    }
+    let n = a.maker(h).name
+    let none: Vec<str> = ["default"]
+    for x in a.mods { if x.0 == h && x.1.len() > 0 {
+        if h == "opencode" { l.push(Mod { id: "default", name: "OpenCode default", efforts: none.clone(), own: "default" }) }
+        for m in x.1 { l.push(m.clone()) }
+        return l
+    } }
+    l.push(Mod { id: "default", name: n, efforts: none, own: "default" })
+    l
+}
+pub fn App.levels(a: App, p: Pick) -> (Vec<str>, str) {
+    if p.harness == "claude" { return efforts_of(p.model) }
+    for m in a.models_of(p.harness) { if m.id == p.model { return (m.efforts.clone(), m.own.clone()) } }
+    (["default"], "default")
+}
+pub fn App.models_ask(mut a: App, h: str) needs { std.sys.Fs, FrameSys } {
+    if !(a.sheet is .Models) || h == "claude" { return }
+    let there = false
+    for x in a.mods { if x.0 == h { there = true } }
+    if !there {
+        a.mods.push((h.clone(), read_mods(std.sys.Fs.read_text(mods_file(a.home, h)) catch { _ => "" })))
+        a.picker_again()
+    }
+    if a.probe is .Some(_) || !talks_here(a.maker(h)) { return }
+    let p = pick_from(ob([("harness", js(h)), ("access", js("default"))]))
+    let w = a.words_for(p)
+    if w.len() == 0 { return }
+    a.probe = start_wire(a.home, a.env_file(h, "probe"), w, "/tmp", "probe", "", p, a.wall)
+    if a.probe.clone() is .Some(k) {
+        k.w.probe = true
+        a.probe = .Some(k)
+        a.probing = h.clone()
+        a.sorry = ""
+    }
+}
+pub fn App.models_came(mut a: App, h: str, l: Vec<Mod>) needs { std.sys.Fs } {
+    if l.len() == 0 { return }
+    let out: Vec<Json> = []
+    for m in l {
+        let e: Vec<Json> = []
+        for x in m.efforts { e.push(js(x)) }
+        out.push(ob([("id", js(m.id)), ("name", js(m.name)), ("efforts", .List(e)), ("own", js(m.own)), ("tier", js(m.tier))]))
+    }
+    std.sys.Fs.write(mods_file(a.home, h), std.bytes.of_str(Json.List(out).write())) catch { _ => {} }
+    if !(a.sheet is .Models) { return }
+    a.mods.retain({ x => x.0 != h })
+    a.mods.push((h.clone(), l.clone()))
+    a.picker_again()
+}
+/// Looks for the agents when it starts, and listens to the one that is asked for its models.
+pub fn App.agents_tick(mut a: App) needs { FrameSys, std.sys.Fs, std.sys.Process } {
+    if a.looked == 0 {
+        a.looked = 1
+        a.agents_look(false)
+        a.agents_at = a.now + 8000
+    } else if a.looked == 1 && a.now >= a.agents_at {
+        a.looked = 2
+        a.agents_look(true)
+    }
+    if !(a.sheet is .Models) && a.mods.len() > 0 { a.mods = [] }
+    if a.probe.clone() is .Some(k) {
+        let l: Vec<Heard> = []
+        let alive = k.pump(a.wall, mut l)
+        let done = !alive || !(a.sheet is .Models) || a.wall > k.born + 25000
+        for h in l { match h {
+            .Models(m, why) => {
+                done = true
+                if m.len() > 0 { a.models_came(a.probing.clone(), m) } else { a.sorry = why.clone() }
+            }
+            .Over(why) => if why != "" {
+                done = true
+                a.sorry = why.clone()
+            },
+            _ => {}
+        } }
+        if done {
+            if !alive && a.sorry == "" { a.sorry = why_ended(std.sys.Fs.read_text(k.err) catch { _ => "" }, FrameSys.kid_over(k.pid), a.maker(a.probing).name) }
+            k.close(false)
+            a.dying.push(k.pid)
+            std.sys.Fs.remove(k.err) catch { _ => {} }
+            a.probe = .None
+            a.probing = ""
+            a.all = true
+        } else {
+            a.fds.push(k.from)
+            a.probe = .Some(k)
+        }
+    }
+}

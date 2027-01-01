@@ -658,6 +658,7 @@ void tv_win_local(int64_t at, int32_t *out, uint64_t n) {
 // ── Programs the app talks to ──
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 // Starts a program with pipes both ways. `words`: its arguments, each ended by a zero. Its two ends come back.
@@ -670,6 +671,7 @@ int32_t tv_kid_start(const uint8_t *words, uint64_t n, int32_t *to, int32_t *fro
     if (pipe2(out, O_CLOEXEC)) { close(in[0]); close(in[1]); return -1; }
     pid_t p = fork();
     if (p == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGTERM); // An agent does not outlive the app.
         setpgid(0, 0);
         dup2(in[0], 0); dup2(out[1], 1);
         int z = open("/dev/null", O_WRONLY);

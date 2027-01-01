@@ -191,7 +191,8 @@ pub fn App.do_chores(mut a: App) needs { FrameSys, std.sys.Fs, std.sys.Clock, st
             "open" => open_outside(tab),
             "as-chat" => {
                 let p = std.text.split(tab, "\t")
-                a.errand("as-chat", p[0], ". \"$$2\"; d=\"$${CLAUDE_CONFIG_DIR:-$$HOME/.claude}/projects/$$(printf %s \"$$1\" | sed 's/[^A-Za-z0-9]/-/g')\"; f=$$(ls -t \"$$d\" | grep 'jsonl$$' | head -n 1); [ -n \"$$f\" ] && { basename \"$$f\" .jsonl; printf '%s\\n' \"$$1\"; }", [p[1].clone(), a.env_file("claude", "as")])
+                let h = if p.len() > 2 && p[2] != "" { p[2].clone() } else { "claude" }
+                if h == "codex" { a.errand("as-chat", p[0], "cd \"$${CODEX_HOME:-$$HOME/.codex}/sessions\" && for f in $$(find . -name 'rollout-*.jsonl' | sort -r | head -n 40); do head -n 1 \"$$f\" | grep -qF \"\\\"cwd\\\":\\\"$$1\\\"\" && { f=$${f%.jsonl}; printf '%s\\n%s\\ncodex\\n' \"$${f#\"$${f%????????????????????????????????????}\"}\" \"$$1\"; break; }; done", [p[1].clone()]) } else if h != "claude" { a.became_chat(p[0], "-\n${p[1]}\n${h}") } else { a.errand("as-chat", p[0], ". \"$$2\"; d=\"$${CLAUDE_CONFIG_DIR:-$$HOME/.claude}/projects/$$(printf %s \"$$1\" | sed 's/[^A-Za-z0-9]/-/g')\"; f=$$(ls -t \"$$d\" | grep 'jsonl$$' | head -n 1); [ -n \"$$f\" ] && { basename \"$$f\" .jsonl; printf '%s\\n' \"$$1\"; }", [p[1].clone(), a.env_file("claude", "as")]) }
             }
             "drop-thread" => {
                 a.drop_tab(tab)
@@ -208,6 +209,9 @@ pub fn App.do_chores(mut a: App) needs { FrameSys, std.sys.Fs, std.sys.Clock, st
             }
             "attach" => a.choose_file("attach", "chat:${tab}"),
             "hints" => a.hints_ask(tab),
+            "agents" => a.agents_look(false),
+            "models" => a.models_ask(tab),
+            "rollout" => a.errand("rollout", tab, "find \"$${CODEX_HOME:-$$HOME/.codex}/sessions\" -name \"rollout-*$$1.jsonl\" | head -n 1", [tab.clone()]),
             "branches" => a.errand("branches", tab, "cd \"$$1\" && git for-each-ref --sort=-committerdate '--format=%(refname:short)' refs/heads", [a.chat_cwd(tab)]),
             "switch" => {
                 let p = std.text.split(tab, "\t")

@@ -38,7 +38,7 @@ pub fn env_word(n: str) -> bool {
 }
 @derive(Eq)
 enum Offer { Ours(str), Listed(str), Local }
-struct Listing { id: str, name: str, version: str, says: str, authors: str, kinds: Vec<str>, package: str, cmd: str, archive: str, sha: str }
+struct Listing { id: str, name: str, version: str, says: str, authors: str, kinds: Vec<str>, package: str, cmd: str, archive: str, sha: str, bin_args: Vec<str> = [], run_args: Vec<str> = [], env: Vec<str> = [] }
 pub struct Adding { list: Vec<Listing>, known: bool, busy: bool, error: str, local: str, sel: Option<Offer>, top: i32, tall: i32, rows: Vec<Offer>, moved: bool }
 pub struct Prov { pub agents: Json, pub config: Json, at: u64, busy: bool, pub known: bool, sel: str, usage: Json, usage_busy: bool, seen: Vec<str>, error: str, args: u64, vars: Vec<bool>, pub due: u64, due_look: bool, preparing: str, login: bool, pub add: Option<Adding> }
 pub fn Prov.new() -> Prov { Prov { agents: .Null, config: .Null, at: 0, busy: false, known: false, sel: "", usage: .Null, usage_busy: false, seen: [], error: "", args: 0, vars: [], due: 0, due_look: false, preparing: "", login: false, add: .None } }
@@ -99,6 +99,15 @@ pub fn App.env_file(a: App, id: str, who: str) -> str needs { std.sys.Fs } {
     let t = ""
     for f in OWN_FOLDERS { if f.0 == id && c.text("configDir") != "" { t.push("export ${f.1}=${quoted(c.text("configDir"))}\ncase $$${f.1} in '~/'*) ${f.1}=$$HOME/$${${f.1}#??};; esac\n") } }
     let e = c.of("env").obj()
+    // OpenCode allows every tool by itself: the risky ones ask, and what was picked for the chat answers.
+    if id == "opencode" && who != "title" {
+        let o = Json.parse(e.str("OPENCODE_CONFIG_CONTENT") ?? "").obj()
+        let p = o.get("permission").obj()
+        if o.get("permission") is .Str(s) { p.set("*", js(s)) }
+        for k in ["edit", "write", "patch", "multiedit", "apply_patch", "bash", "shell", "webfetch", "external_directory"] { if (p.str(k) ?? "") != "deny" { p.set(k, js("ask")) } }
+        o.set("permission", .Map(p))
+        e.set("OPENCODE_CONFIG_CONTENT", js(Json.Map(o).write()))
+    }
     for i in 0..e.keys.len() { t.push("export ${e.keys[i]}=${quoted(e.values[i].words())}\n") }
     let p = "${a.home}/env-${id}-${who}-${a.now}"
     if private_text(p, t) { p } else { "/dev/null" }
@@ -107,13 +116,24 @@ pub fn App.env_file(a: App, id: str, who: str) -> str needs { std.sys.Fs } {
 // ── What is installed ──
 /// $1: our folder, then a name and the program chosen for it, in turns. The PATH is that of the user's shell, which a
 /// program started from a menu isn't given; it is kept, as asking takes a moment.
-const LOOK_FOR: str = "h=$$1; shift; ask() { timeout 8 \"$${SHELL:-/bin/sh}\" -ilc 'echo \"__TV_PATH__$$PATH\"' 2>/dev/null </dev/null | sed -n 's/^.*__TV_PATH__//p' | head -1 >\"$$h/shell-path.new\"; [ -s \"$$h/shell-path.new\" ] && mv \"$$h/shell-path.new\" \"$$h/shell-path\"; }; [ -s \"$$h/shell-path\" ] || ask; [ -s \"$$h/shell-path\" ] && PATH=$$(cat \"$$h/shell-path\"):$$PATH; P2=$$HOME/.local/bin:$$HOME/.bun/bin:$$HOME/.npm-global/bin:/usr/local/bin; one() { b=$$2; [ -n \"$$b\" ] || b=$$1; case $$b in '~/'*) b=$$HOME/$${b#??};; esac; case $$b in */*) p=; [ -f \"$$b\" ] && p=$$b;; *) p=$$(command -v -- \"$$b\" || PATH=$$P2 command -v -- \"$$b\");; esac; case $$p in /*) ;; *) return;; esac; v=; case $$1 in npx|uvx) ;; *) v=$$(timeout 8 \"$$p\" --version 2>/dev/null </dev/null | grep -oE '[0-9]+\\.[0-9]+[A-Za-z0-9_.+-]*' | head -1);; esac; printf '%s\\t%s\\t%s\\n' \"$$1\" \"$$p\" \"$$v\"; }; while [ $$# -gt 1 ]; do one \"$$1\" \"$$2\" & shift 2; done; wait"
+const LOOK_FOR: str = "h=$$1; shift; q=; case $$1 in -|+) q=$$1; shift 2;; esac\nsay() { timeout -s KILL 8 setsid \"$${SHELL:-/bin/sh}\" \"$$1\" 'echo \"__TV_PATH__$$PATH\"' 2>/dev/null </dev/null | sed -n 's/^.*__TV_PATH__//p' | head -1; }\nask() { n=$$h/shell-path.$$$$; a=$$(say -ilc); case $$SHELL in */bash) b=$$(say -ic);; *) b=;; esac; [ \"$$b\" = \"$$a\" ] && b=; a=$$a$${a:+$${b:+:}}$$b; [ -n \"$$a\" ] && printf '%s\\n' \"$$a\" >\"$$n\" && mv \"$$n\" \"$$h/shell-path\"; }\n[ \"$$q\" = - ] && [ -s \"$$h/shell-path\" ] || ask\n[ -s \"$$h/shell-path\" ] && PATH=$$(cat \"$$h/shell-path\"):$$PATH\nP2=$$HOME/.local/bin:$$HOME/.bun/bin:$$HOME/.npm-global/bin:/usr/local/bin:$$HOME/.opencode/bin:$$HOME/.cargo/bin:$$HOME/.deno/bin:$$HOME/.amp/bin:$$HOME/.local/share/pnpm:$$HOME/.local/share/pnpm/bin:$$HOME/.yarn/bin:$$HOME/.config/yarn/global/node_modules/.bin:$$HOME/.volta/bin:$$HOME/.asdf/shims:$$HOME/.local/share/mise/shims:$$HOME/go/bin:$$HOME/bin:$$HOME/.claude/local:$$HOME/.npm-packages/bin:$$HOME/.npm/bin:$$HOME/.local/share/npm/bin:$$HOME/n/bin:$$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/opt/homebrew/bin:/home/linuxbrew/.linuxbrew/bin:/snap/bin\nfor d in \"$$HOME\"/.nvm/versions/node/*/bin \"$$HOME\"/.local/share/fnm/node-versions/*/installation/bin; do [ -d \"$$d\" ] && P2=$$P2:$$d; done\none() { b=$$2; [ -n \"$$b\" ] || b=$$1; case $$b in '~/'*) b=$$HOME/$${b#??};; esac\ncase $$b in */*) p=; [ -f \"$$b\" ] && p=$$b;; *) p=$$(command -v -- \"$$b\" || PATH=$$P2 command -v -- \"$$b\");; esac; case $$p in /*) ;; *) return;; esac\nv=; [ -n \"$$q\" ] || case $$1 in npx|uvx) ;; *) v=$$(PATH=$$PATH:$${p%/*} timeout -s KILL 8 setsid \"$$p\" --version 2>/dev/null </dev/null | grep -oE '[0-9]+\\.[0-9]+[A-Za-z0-9_.+-]*' | head -1);; esac; printf '%s\\t%s\\t%s\\n' \"$$1\" \"$$p\" \"$$v\"; }\nwhile [ $$# -gt 1 ]; do one \"$$1\" \"$$2\" & shift 2; done; wait"
 /// Reads the program's own help for the command that signs in, and says that command's words, then the program's.
 const FIND_SIGN_IN: str = "help() { timeout 20 \"$$@\" --help 2>&1 </dev/null; }; pick() { grep -oiE \"^ +([a-z0-9_-]+ )?($$1)( |$$)\" | head -1 | awk '{print $$NF}'; }; l='login|signin|sign-in|log-in'; c=$$(help \"$$@\" | pick \"$$l\"); if [ -z \"$$c\" ]; then c=$$(help \"$$@\" | pick 'auth|authentication|account|accounts|oauth'); if [ -n \"$$c\" ]; then s=$$(help \"$$@\" \"$$c\" | pick \"$$l\"); c=\"$$c $$s\"; fi; fi; printf '%s\\n' \"$$c\" \"$$@\""
 const ASK_LIMITS: str = "d=$$(mktemp -d); trap 'rm -rf \"$$d\"' EXIT; trap '' PIPE; h=$$1; [ -s \"$$h/shell-path\" ] && PATH=$$(cat \"$$h/shell-path\"):$$PATH; talk() { n=$$1; f=$$2; end=$$3; say=$$4; shift 4; mkfifo \"$$d/$$n.i\"; : >\"$$d/$$n.o\"; ( . \"$$f\"; rm -f \"$$f\"; cd \"$$d\"; exec setsid \"$$@\" ) <\"$$d/$$n.i\" >\"$$d/$$n.o\" 2>/dev/null & p=$$!; exec 3>\"$$d/$$n.i\"; printf '%s\\n' \"$$say\" >&3; k=0; while kill -0 $$p 2>/dev/null && [ $$k -lt 150 ] && ! grep -q \"$$end\" \"$$d/$$n.o\"; do k=$$((k+1)); sleep 0.1; done; sleep 0.1; exec 3>&-; kill -- -$$p 2>/dev/null; printf '\\001%s\\n' \"$$n\"; grep -a -E 'control_response|\"id\" *: *[0-9]' \"$$d/$$n.o\" | head -c 400000; }; { [ -n \"$$2\" ] && talk claude \"$$3\" '\"request_id\" *: *\"usage\"' '{\"type\":\"control_request\",\"request_id\":\"init\",\"request\":{\"subtype\":\"initialize\"}}\n{\"type\":\"control_request\",\"request_id\":\"usage\",\"request\":{\"subtype\":\"get_usage\",\"skip_behaviors\":true}}' \"$$2\" -p --input-format stream-json --output-format stream-json --verbose --no-session-persistence >\"$$d/1\"; } & { [ -n \"$$4\" ] && talk codex \"$$5\" '\"id\" *: *3' '{\"method\":\"initialize\",\"id\":1,\"params\":{\"clientInfo\":{\"name\":\"terminalvibe\",\"title\":\"TerminalVibe\",\"version\":\"1.0.0\"}}}\n{\"method\":\"initialized\"}\n{\"method\":\"account/rateLimits/read\",\"id\":2,\"params\":null}\n{\"method\":\"account/read\",\"id\":3,\"params\":{\"refreshToken\":false}}' \"$$4\" app-server >\"$$d/2\"; } & wait; cat \"$$d/1\" \"$$d/2\" 2>/dev/null"
-pub fn App.makers_look(mut a: App) needs { std.sys.Process, std.sys.Fs } {
+pub fn App.makers_look(mut a: App) needs { std.sys.Process, std.sys.Fs } { a.makers_ask("") }
+/// Which agents there are, and nothing else of them. `fresh`: the PATH is asked for again.
+pub fn App.agents_look(mut a: App, fresh: bool) needs { std.sys.Process, std.sys.Fs } {
+    if !fresh && a.now < a.agents_at { return }
+    a.agents_at = a.now + 3000
+    a.makers_ask(if fresh { "+" } else { "-" })
+}
+fn App.makers_ask(mut a: App, how: str) needs { std.sys.Process, std.sys.Fs } {
     if a.sets.prov.config is .Null { a.sets.prov.config = maker_config(a.home) }
     let args: Vec<str> = [a.home.clone()]
+    if how != "" {
+        args.push(how.clone())
+        args.push("")
+    }
     for m in makers(a.sets.prov.config) { if m.source != "acp-registry" {
         args.push(m.bin.clone())
         args.push(a.sets.prov.config.of(m.id).text("bin"))
@@ -122,7 +142,7 @@ pub fn App.makers_look(mut a: App) needs { std.sys.Process, std.sys.Fs } {
         args.push(x.clone())
         args.push("")
     }
-    a.errand("prov", "", LOOK_FOR, args)
+    a.errand(if how == "" { "prov" } else { "agents" }, "", LOOK_FOR, args)
 }
 fn App.makers_open(mut a: App) needs { std.sys.Process, std.sys.Fs } {
     if a.sets.prov.busy { return }
@@ -278,7 +298,7 @@ pub fn found_in(t: str) -> Obj {
 }
 pub fn App.maker_told(mut a: App, what: str, about: str, t: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     match what {
-        "prov" => {
+        "prov" | "agents" => {
             let found = found_in(t)
             for m in makers(a.sets.prov.config) { if m.source != "" {
                 let c = a.sets.prov.config.of(m.id)
@@ -289,6 +309,8 @@ pub fn App.maker_told(mut a: App, what: str, about: str, t: str) needs { std.sys
                     .Map(o)
                 } else { a.look_up(m, c, found) })
             } }
+            a.agents_came(found)
+            if what == "agents" { return }
             a.sets.prov.agents = .Map(found)
             a.sets.prov.at = a.now
             a.sets.prov.busy = false
@@ -325,6 +347,11 @@ pub fn App.maker_told(mut a: App, what: str, about: str, t: str) needs { std.sys
 }
 
 // ── The registry ──
+fn words_in(v: Json) -> Vec<str> {
+    let l: Vec<str> = []
+    for x in v.items() { l.push(x.words()) }
+    l
+}
 fn listing(v: Json) -> Option<Listing> {
     let id = v.text("id")
     if id == "" || id.len() > 128 { return .None }
@@ -336,13 +363,22 @@ fn listing(v: Json) -> Option<Listing> {
     let b = d.of("binary").of(OUR_TARGET)
     if d.of("binary").obj().keys.len() > 0 { kinds.push("binary") }
     let package = ""
+    let (bin_args, run_args) = (words_in(b.of("args")), words_in(.Null))
+    let env = d.of("binary").obj().keys.len() > 0
+    let e = b.of("env").obj()
     for k in ["npx", "uvx"] { if d.of(k).text("package") != "" && !d.of(k).text("package").starts_with("-") {
         kinds.push(k.clone())
-        if package == "" { package = d.of(k).text("package") }
+        if package == "" {
+            package = d.of(k).text("package")
+            run_args = words_in(d.of(k).of("args"))
+            if !env { e = d.of(k).of("env").obj() }
+        }
     } }
+    let vars: Vec<str> = []
+    for i in 0..e.keys.len() { if env_word(e.keys[i]) { vars.push("${e.keys[i]}=${e.values[i].words()}") } }
     let who = ""
     for x in v.of("authors").items() { who.push("${x.words()} ") }
-    .Some(Listing { id, name, version, says: v.text("description"), authors: who, kinds, package, cmd: b.text("cmd"), archive: if b.text("archive").starts_with("https://") { b.text("archive") } else { "" }, sha: std.text.ascii_lower_str(b.text("sha256")) })
+    .Some(Listing { id, name, version, says: v.text("description"), authors: who, kinds, package, cmd: b.text("cmd"), archive: if b.text("archive").starts_with("https://") { b.text("archive") } else { "" }, sha: std.text.ascii_lower_str(b.text("sha256")), bin_args, run_args, env: vars })
 }
 const OUR_TARGET: str = "linux-x86_64"
 fn registry(home: str) -> Vec<Listing> needs { std.sys.Fs } {

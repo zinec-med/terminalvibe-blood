@@ -186,8 +186,9 @@ fn tab_bar(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, g
         if tab.raw.is("chat") {
             let (x0, y0) = (tx, r.y + a.z(9.0))
             let runs = a.agent_lives(tab.id)
-            let own = if maker_of("claude") is .Some(q) { q.color ?? c } else { c }
-            let _ = logos.put(mut cv, if runs { "claude" } else { "~claude" }, x0, y0, a.z(13.0), if runs { own } else { t.dim })
+            let q = a.maker(a.agent_of(tab.id))
+            let own = if runs { q.color ?? c } else { t.dim }
+            if !logos.put(mut cv, if runs { q.bin.clone() } else { "~${q.bin}" }, x0, y0, a.z(13.0), own) { cv.icon(x0.to_f32() + 6.5 * k, y0.to_f32() + 6.5 * k, icon("robot"), 13.0 * k, own, false) }
             tx += a.z(20.0)
             // How its last answer went, at the logo's corner, until it was seen.
             let v = a.chat_of(tab.id)
