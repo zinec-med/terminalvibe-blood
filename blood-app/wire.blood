@@ -7,7 +7,7 @@ pub struct Mod { pub id: str, pub name: str, pub efforts: Vec<str>, pub own: str
 struct Deed_ { id: str, name: str, title: str, input: Json, out: Json, came: bool }
 pub struct Wire {
     /// "": it is Claude Code, which has a protocol of its own.
-    pub harness: str, cwd: str, resume: str, pub thread: str, turn: str,
+    pub harness: str, pub brief: str = "", cwd: str, resume: str, pub thread: str, turn: str,
     ready: bool, turning: bool, preparing: bool, replays: bool, pub probe: bool,
     asked: Vec<(u32, str)>, hold: Vec<(str, str, Vec<Json>)>, last: str, last_shots: Vec<Json>, sees: bool,
     role: str, said: str, calls: Vec<Deed_>,
@@ -54,7 +54,8 @@ pub fn iso_of(ms: i64) -> str {
 }
 
 // ── Starting ──
-pub fn start_wire(home: str, env: str, words: Vec<str>, cwd: str, key: str, resume: str, p: Pick, now: i64) -> Option<Kid> needs { FrameSys } {
+pub fn start_wire(home: str, env: str, words: Vec<str>, cwd: str, key: str, resume: str, p: Pick, now: i64) -> Option<Kid> needs { FrameSys, std.sys.Fs } {
+    std.sys.Fs.write("${home}/openui-guide.md", unpack(ASSET_UI_GUIDE, ASSET_UI_GUIDE_LEN)) catch { _ => {} }
     let err = "${home}/chat-${key}.err"
     let l: Vec<str> = ["/bin/sh", "-c", START.clone(), "sh", home.clone(), env.clone(), err.clone(), cwd.clone()]
     for w in words { l.push(w.clone()) }
@@ -71,6 +72,7 @@ pub fn start_wire(home: str, env: str, words: Vec<str>, cwd: str, key: str, resu
     k.w = Wire.new(p.harness)
     k.w.cwd = cwd.clone()
     k.w.resume = resume.clone()
+    k.w.brief = ui_brief(home)
     let me = ob([("name", js("terminalvibe")), ("title", js("TerminalVibe")), ("version", js("1.0.0"))])
     if p.harness == "codex" { k.request("initialize", ob([("clientInfo", me)]), "init") } else {
         let fs = ob([("readTextFile", .Bool(false)), ("writeTextFile", .Bool(false))])
@@ -118,6 +120,7 @@ fn Kid.open_talk(mut k: Kid) {
         if k.pick.model != "" && k.pick.model != "default" { p.set("model", js(k.pick.model)) }
         p.set("approvalPolicy", js(policy))
         p.set("sandbox", js(box_))
+        p.set("developerInstructions", js(k.w.brief))
         if k.w.resume == "" { return k.request("thread/start", .Map(p), "open") }
         p.set("threadId", js(k.w.resume))
         p.set("excludeTurns", .Bool(true))

@@ -65,6 +65,7 @@ fn App.press(mut a: App, button: Button, clicks: u32) needs { std.sys.Random, Fr
         if h is .Sheet(p) { if left { a.sheet_click(p) } else if a.sheet is .Tasks { a.tasks_menu(p) } else if a.sheet is .Profiles && p >= 100 { a.who_menu((if p >= 1000 { p - 1000 } else { p - 100 }).to_u64()) } } else if h is .Outside {
             if a.sheet is .SignIn { a.hub_shut() }
             if a.sheet is .View { a.view_shut() }
+            if a.sheet is .Html { a.big_shut() }
             a.sheet = .None
             a.all = true
         }
@@ -115,6 +116,11 @@ fn App.press(mut a: App, button: Button, clicks: u32) needs { std.sys.Random, Fr
             } else if button is .Middle { if !a.tell_mouse(t, .Middle, .Press) { a.from_mark = true } } else if !a.tell_mouse(t, .Right, .Press) { a.open_menu(h) }
         }
         .Chat(t, on) => a.chat_press(t, on, button),
+        .Live(t) => {
+            a.focus(t)
+            if button is .Right { return a.chat_press(t, .Body, button) }
+            if button is .Left { a.block_press(clicks) }
+        }
         .Page(t, w) => a.web_press(t, w, button),
         .Shelf(on) => a.shelf_press(on, button),
         .Thumb(t) => if left { if a.pane(t) is .Some(p) { if a.screen(t) is .Some(i) { if a.thumb(a.panes[p].area, a.screens[i]) is .Some(r) { a.drag = .Thumb(t.clone(), a.my - r.y) } } } },
@@ -303,6 +309,7 @@ fn App.roll(mut a: App, dy: f32) {
             a.all = true
         }
         .Chat(t, on) => a.chat_roll(t, on, dy),
+        .Live(t) => if a.shift { a.block_wheel(dy) } else { a.chat_roll(t, .Body, dy) },
         .Page(t, w) => a.web_roll(t, w, dy),
         .Shelf(_) => a.glide(5, dy.to_f64()),
         .Bar(g) | .Plus(g) => a.slide(g, dy),
@@ -412,7 +419,7 @@ fn App.key_down(mut a: App, k: Press) needs { std.sys.Random, FrameSys } {
     }
     if a.reading_key(k) { return }
     if a.shelf.typing > 0 { return a.shelf_key(k) }
-    if a.chat_here() is .Some(i) { return a.chat_key(i, k) }
+    if a.chat_here() is .Some(i) { return if a.block_key(k) {} else { a.chat_key(i, k) } }
     let app = if a.screen(a.active()) is .Some(i) { a.screens[i].vt.modes().app_cursor } else { false }
     a.typed(key_bytes(k, app))
 }
@@ -468,6 +475,7 @@ pub fn App.take(mut a: App, e: Happened) needs { std.sys.Random, FrameSys } {
             if a.sheet is .Usage { if a.hover is .Sheet(5) { a.usage_roams() } }
         }
         .Up => {
+            a.block_release()
             // (After the system moved the window, where the mouse is now is not known.)
             if !(a.drag is .Window | .Frame(_)) {
                 a.mx = e.x
@@ -482,14 +490,14 @@ pub fn App.take(mut a: App, e: Happened) needs { std.sys.Random, FrameSys } {
             a.drag = .None
         }
         .Leave => a.leaves(),
-        .Wheel(_, dy) => if dy != 0.0 { a.roll(dy) },
+        .Wheel(dx, dy) => if dy != 0.0 { a.roll(dy) } else if dx != 0.0 && a.hover is .Live(_) { a.block_wheel(dx) },
         .Text(text) => {
             a.keyed = true
             a.typed_at = a.now
             let v: Vec<u8> = []
             v.push_str(text)
             a.untip()
-            if a.dialog is .Some(_) { a.ask_text(text) } else if a.menu is .Some(_) { a.menu_text(text) } else if !(a.sheet is .None) { a.sheet_text(text) } else if a.finding() { a.find_text(text) } else if a.web_types() { a.web_text(text) } else if a.shelf.typing > 0 { a.shelf_text(text) } else if a.chat_here() is .Some(i) { a.chat_text(i, text) } else if !a.reading_text(text) { a.typed(v) }
+            if a.dialog is .Some(_) { a.ask_text(text) } else if a.menu is .Some(_) { a.menu_text(text) } else if a.block_types() { a.block_text(text) } else if !(a.sheet is .None) { a.sheet_text(text) } else if a.finding() { a.find_text(text) } else if a.web_types() { a.web_text(text) } else if a.shelf.typing > 0 { a.shelf_text(text) } else if a.chat_here() is .Some(i) { a.chat_text(i, text) } else if !a.reading_text(text) { a.typed(v) }
         }
         .Key(key) => {
             a.keyed = true
@@ -547,6 +555,7 @@ fn App.point(mut a: App, e: Happened) {
     a.peeks()
     a.hovers()
     a.refer_look()
+    a.block_roams()
 }
 /// What the mouse is on may have changed: it moved, or something else is there now.
 pub fn App.hovers(mut a: App) {

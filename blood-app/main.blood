@@ -17,7 +17,7 @@ pub fn open_app(home: str) -> App needs { std.sys.Fs, std.sys.Env, std.sys.Rando
         side: !set.has("sidebarExpanded") || set.yes("sidebarExpanded"), side_w: std.num.max(160.0f32, std.num.min(480.0f32, set.num("sidebarWidth", 200.0).to_f32())), side_top: 0, side_tall: 0,
         focused: true, maximized: false, blink_on: true, all: true, save_at: 0, home: home.clone(), now: 0, blink_at: 530, recent: [], ends: [], quit: false, drag: .None,
         shift: false, ctrl: false, alt: false, to_clip: .None, from_clip: false, to_mark: .None, from_mark: false, typed_at: 0, wheel: 0.0, fds: [], fresh_type: true, veil: Veil.new(), askers: [], beneath: .None, keyboard: false, menu: .None, dialog: .None, find: .None, tip: .None, tip_at: 0, tip_warm: 0, toasts: [], toast_next: 0, toasts_open: false, logos: Logos.new(), shells: local_shells(), keyed: false, peek: false, front: [], unnoted: [], press_x: 0, press_y: 0, ghost: .None, stops: [], drop_at: .None, drop_half: .None, lane_at: .None, side_spot: .None, type_in: [], chores: [], logs: [],
-        picker: Picker.new(), shelf: Shelf.new(store_), hints: Hints.new(), hub: Hub.new(), web: Web {}, refer: .None, refer_at: (0, 0), agents: .None, agents_at: 0, looked: 0, mods: [], probe: .None, probing: "", sorry: "", menu_group: "", asked_files: [], probed: [], closed: set.get("closedThreads").items(), faces: Fonts.none(), sheet: .None, pal: Palette.new(), profiles: Json.parse(std.sys.Fs.read_text("${home}/profiles.json") catch { _ => "" }), who_sel: 0, who_cols: 1, who_top: 0, who_tall: 0, store: store_.clone(), clips: [], picked: [], numbers: 0, gone: [], watched: [], again: [], sets: Sets.new(), clicks: 1, ssh_names: ssh_known(), errands: [], tasks: Tasks.new(), usage: Usage.new(), ending: "", turning: .None, poke: .None, tried: ("", ""),
+        picker: Picker.new(), shelf: Shelf.new(store_), hints: Hints.new(), hub: Hub.new(), web: Web {}, blocks: Blocks {}, refer: .None, refer_at: (0, 0), agents: .None, agents_at: 0, looked: 0, mods: [], probe: .None, probing: "", sorry: "", menu_group: "", asked_files: [], probed: [], closed: set.get("closedThreads").items(), faces: Fonts.none(), sheet: .None, pal: Palette.new(), profiles: Json.parse(std.sys.Fs.read_text("${home}/profiles.json") catch { _ => "" }), who_sel: 0, who_cols: 1, who_top: 0, who_tall: 0, store: store_.clone(), clips: [], picked: [], numbers: 0, gone: [], watched: [], again: [], sets: Sets.new(), clicks: 1, ssh_names: ssh_known(), errands: [], tasks: Tasks.new(), usage: Usage.new(), ending: "", turning: .None, poke: .None, tried: ("", ""),
     }
     if a.model.ws.len() == 0 { a.add_ws("", "Main") }
     a
@@ -136,7 +136,7 @@ fn App.idle_for(a: App, cv: Canvas, looked: u64) -> i32 {
     let by = looked + 500
     let chat = a.chats_due()
     if chat < by { by = chat }
-    let times: Vec<u64> = [a.sets.prov.due, a.save_at, a.numbers, a.tip_at, a.web_due()]
+    let times: Vec<u64> = [a.sets.prov.due, a.save_at, a.numbers, a.tip_at, a.web_due(), a.blocks_due()]
     if a.blinks(typing_in(cv)) || !a.blink_on { times.push(a.blink_at) }
     if a.turning is .Some(t) { if !t.shown { times.push(t.since + SOON) } }
     if a.sheet is .Tasks { times.push(a.tasks.next) }
@@ -218,6 +218,7 @@ fn run() needs { pty.PtySys, FrameSys, std.os.Libc, std.sys.Env, std.sys.Fs, std
         a.do_chores()
         serve(mut a, mut shells, hooks_, wayland)
         a.chats_tick(mut room)
+        a.blocks_tick()
         a.web_tick()
         a.shelf_tick()
         if a.now >= looked + 500 {

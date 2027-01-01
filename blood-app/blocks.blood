@@ -1,0 +1,876 @@
+//! The live parts of replies: charts and forms (OpenUI), laid-out HTML, diagrams, formulas. Web code draws them (assets/blocks), in a page
+//! of the browser that is there only while a reply has one. Nothing is served for it: what the page asks for is answered over the pipe to
+//! the browser. Charts, forms and HTML are shown from a picture of that page, each at its place in the chat; diagrams and formulas become
+//! pictures, which are kept.
+namespace terminalvibe
+
+pub const BLOCKS: str = "#blocks"
+const BLOCKS_AT: str = "http://blocks.terminalvibe.invalid/"
+/// As high as the page gets, in points: what is more than that is not drawn.
+const BLOCKS_MOST: f32 = 8000.0
+
+/// A picture that was drawn: how large it is in points, and where its line of text is. Not wider than nothing: it can't be drawn.
+pub struct Drawn { pub id: str, pub w: f32, pub h: f32, pub base: f32 }
+/// What the layout of a chat has to know. `off`: nothing can be drawn here.
+pub struct Lore { pub off: bool = true, pub gen: u64 = 0, pub tall: Vec<(str, f32)> = [], pub drawn: Vec<Drawn> = [], pub views: Vec<(str, f32, f32, f32)> = [], pub home: str = "" }
+/// A block in a chat. `near`: near what shows. `lock`: its form is over.
+@derive(Eq)
+pub struct Nearby { pub id: str, pub kind: str, pub src: str, pub w: i32, pub near: bool, pub lock: bool }
+/// How the page has them: which picture of it this is, how high, and where each is and how high.
+struct Plan { gen: u32, h: f32, at: Vec<(str, f32, f32)> }
+pub struct Blocks {
+    pub known: Lore = Lore {}, pub near: Vec<(str, Vec<Nearby>)> = [], pub open: bool = false, ready: bool = false, want: Vec<str> = [], plans: Vec<Plan> = [], told: str = "", wide: i32 = 0, high: i32 = 0,
+    rest: u64 = 0, touched: u64 = 0, asking: Vec<str> = [], pub dirty: bool = false, frozen: bool = false, pub typing: bool = false, used: bool = false,
+    pub shown: Vec<(str, str, Rect, Rect)> = [], pub at_chat: str = "", at_id: str = "", pub big: Option<(str, Nearby, str)> = Option<(str, Nearby, str)>.None, pub top: i32 = 0, pub tall: i32 = 0,
+    pic: Option<Pic> = Option<Pic>.None, plan: Option<Plan> = Option<Plan>.None, pub cursor: str = "", down: bool = false, mine: bool = false, falls: u32 = 0, fell: u64 = 0,
+}
+pub fn block_id(kind: str, src: str) -> str {
+    let h: u64 = 14695981039346656037
+    for b in std.bytes.of_str("${kind}\x01${src}").view_of() { h = (h ^ b.to_u64()).wrapping_mul(1099511628211) }
+    let o = ""
+    for i in 0u64..12 { o.push_byte(std.bytes.of_str("0123456789abcdef").view_of()[h >> (i * 4) & 15]) }
+    o
+}
+fn f_of(v: Json) -> f32 { (v.number() ?? 0.0).to_f32() }
+
+// ── In the layout ──
+/// A live block where the pen is. False: it is none, or it can't be drawn here.
+pub fn Lay.live(mut l: Lay, kind: str, src: str, x: f32, w: f32) -> bool {
+    if l.known.off { return false }
+    let id = block_id(kind, src)
+    let h: f32 = 120.0
+    for t in l.known.tall { if t.0 == id { h = t.1 } }
+    if h < 0.0 { return false }
+    let r = rect(round_i(x), round_i(l.y), round_i(w), round_i(h * l.k))
+    l.p.ops.push(.Live(r, id, kind.clone(), src.clone()))
+    l.y = (r.y + r.h).to_f32()
+    true
+}
+/// A diagram or a formula: a picture that is drawn once. None: it comes later, or (`.w` 0) it can't be drawn.
+pub fn Lay.drawn(mut l: Lay, kind: str, src: str, size: f32, c: u32) -> Option<Drawn> {
+    let id = block_id("${kind} ${size} ${c}", src)
+    if l.known.off { return .Some(Drawn { id, w: 0.0, h: 0.0, base: 0.0 }) }
+    for d in l.known.drawn { if d.id == id { return .Some(d.clone()) } }
+    l.p.ops.push(.Wait(id, kind.clone(), src.clone(), size, c))
+    .None
+}
+pub fn Lay.drawn_file(l: Lay, id: str) -> str { "${l.known.home}/cache/drawn/${id}.png" }
+pub fn is_svg(t0: str) -> bool {
+    let t = t0.trim()
+    if t.starts_with("<?xml") { if find_at(t, "?>", 0) is .Some(i) { t = t[i + 2..t.len()].trim_start() } }
+    if t.len() < 12 { return false }
+    let l = t[0..5].lower()
+    l.starts_with("<svg") && (blank(l.byte(4).to_u32()) || l.ends_with(">")) && t[t.len() - 6..t.len()].lower() == "</svg>"
+}
+fn svg_num(s: str) -> f32 {
+    let n: u64 = 0
+    while n < s.len() && (s.byte(n) >= '0' && s.byte(n) <= '9' || s.byte(n) == '.') { n += 1 }
+    let r = s[n..s.len()].trim()
+    if r == "" || r == "px" { num_of(s[0..n]).to_f32() } else { 0.0 }
+}
+/// How large a drawing says it is.
+fn svg_wide(t: str) -> Option<(f32, f32)> {
+    let i = find_at(t, "<svg", 0) ?? return .None
+    let e = find_at(t, ">", i) ?? return .None
+    let tag = t[i..e].clone()
+    let w = svg_num((attribute(tag, " width") ?? "").trim())
+    let h = svg_num((attribute(tag, " height") ?? "").trim())
+    if w > 0.0 && h > 0.0 { return .Some((w, h)) }
+    let v: Vec<f32> = []
+    for p in std.text.split(std.text.replace(attribute(tag, " viewbox") ?? "", ",", " "), " ") { if p.trim() != "" { v.push(num_of(p.trim()).to_f32()) } }
+    if v.len() == 4 { if v[2] > 0.0 && v[3] > 0.0 { return .Some(if w > 0.0 { (w, w * v[3] / v[2]) } else if h > 0.0 { (h * v[2] / v[3], h) } else { (v[2], v[3]) }) } }
+    .None
+}
+/// A block of code that is a picture: that, or the code. It moves with the mouse, and grows with the wheel.
+pub fn Lay.figure(mut l: Lay, f: Fonts, kind: str, tag: str, text: str, x: f32, w: f32, key: str) {
+    let k = l.k
+    let fold = "${key}:code"
+    let y0 = l.y
+    let code = l.open.contains(fold)
+    let plain = kind == "svg"
+    for t in ["<text", "<foreignObject", "<style", "<image", "<use", "currentColor"] { if text.contains(t) { plain = false } }
+    let src = ""
+    let got = Drawn { id: "", w: 0.0, h: 60.0, base: 0.0 }
+    let own = if plain { svg_wide(text) } else { Option<(f32, f32)>.None }
+    if own is .Some(s) {
+        src = "data:image/svg+xml;base64,${base64(std.bytes.of_str(text).view_of().to_vec())}"
+        got = Drawn { id: "", w: s.0, h: s.1, base: 0.0 }
+    } else if l.drawn(kind, text, 13.0, l.t.fg) is .Some(d) {
+        if d.w <= 0.0 { return l.code(f, tag, text, x, w, key) }
+        src = l.drawn_file(d.id)
+        got = d.clone()
+    }
+    if code { l.code_block(f, tag, text, x, w, key, false) } else {
+        let pad = 13.0 * k
+        let pw: f32 = 0.0
+        let ph: f32 = 60.0 * k
+        if src != "" {
+            let s = fmin((w - 2.0 * pad) / (got.w * k), 360.0 / got.h)
+            if kind != "mermaid" { s = fmin(s, 1.0) }
+            pw = got.w * k * s
+            ph = got.h * k * s
+        }
+        let r = rect(x.to_i32(), l.y.to_i32(), w.to_i32(), (ph + 2.0 * pad).to_i32())
+        l.p.ops.push(.Round(r, 16.0 * k, l.t.surface))
+        if src != "" {
+            let p = pad.to_i32()
+            l.p.ops.push(.Fig(rect(r.x + p, r.y + p, r.w - 2 * p, r.h - 2 * p), pw.to_i32(), ph.to_i32(), src, key.clone()))
+            l.p.hits.push((r, .Pan(key.clone())))
+        }
+        l.p.ops.push(.Frame(r, 16.0 * k, l.t.line))
+        l.y += r.h.to_f32()
+    }
+    let r = rect(x.to_i32(), y0.to_i32(), w.to_i32(), (l.y - y0).to_i32())
+    let b = rect(r.right() - l.z(30.0), r.y + l.z(6.0), l.z(24.0), l.z(24.0))
+    let step = l.z(28.0)
+    l.tool(r, b.by(-step, 0), "copy", 13.0, "Copy code", .Copy(text.clone()))
+    l.tool(r, b, if code { "eye" } else { "code" }, 13.0, if code { "Preview" } else { "Show code" }, .Fold(fold))
+    if !code {
+        let low = rect(b.x, r.bottom() - l.z(30.0), b.w, b.h)
+        l.tool(r, low, "corners-in", 13.0, "Reset view", .Figure("reset", key.clone()))
+        l.tool(r, low.by(-step, 0), "magnifying-glass-plus", 13.0, "Zoom in", .Figure("in", key.clone()))
+        l.tool(r, low.by(-2 * step, 0), "magnifying-glass-minus", 13.0, "Zoom out", .Figure("out", key.clone()))
+    }
+}
+/// What the user answered in a form: a label over quiet pills, or over a text.
+pub fn Lay.answers(mut l: Lay, f: Fonts, src: str, x: f32, w: f32) {
+    let k = l.k
+    let rows = answer_rows(src)
+    if rows.len() == 0 { return }
+    let (bg, fg) = (l.t.bg, l.t.fg)
+    l.y += 10.0 * k
+    let one = hi(l.z(1.0), 1)
+    l.p.ops.push(.Fill(rect(x.to_i32(), l.y.to_i32(), w.to_i32(), one), l.t.line))
+    l.y += one.to_f32()
+    for row in rows {
+        l.y += 10.0 * k
+        l.rich(f, [bit(row.0)], x, w, Style { size: 11.5, lh: 15.0, weight: REGULAR, c: l.t.dim, sent: true })
+        l.br()
+        l.y += 4.0 * k
+        let parts: Vec<str> = []
+        if !row.1.contains("\n") { for p in std.text.split(row.1, ", ") { if p.trim() != "" { parts.push(p.trim().clone()) } } }
+        let short = parts.len() > 0
+        for p in parts { if letters_in(p) > 48 { short = false } }
+        if short {
+            let at = x
+            let h = 20.0 * k
+            for p in parts {
+                let n = f.measure(p, REGULAR, 11.5 * k) + 14.0 * k
+                if at > x && at + n > x + w {
+                    at = x
+                    l.y += h + 4.0 * k
+                }
+                l.p.ops.push(.Round(rect(at.to_i32(), l.y.to_i32(), fmin(n, w).to_i32(), h.to_i32()), 6.0 * k, mix(bg, fg, 0.22)))
+                let b = l.base(l.y + 2.0 * k, 16.0, 11.5, false)
+                let _ = l.fit(f, at + 7.0 * k, b, w - 14.0 * k, p, REGULAR, 11.5, fg)
+                at += n + 4.0 * k
+            }
+            l.y += h
+        } else {
+            let at = l.p.ops.len()
+            let y = l.y
+            l.p.ops.push(.Fill(rect(0, 0, 0, 0), 0))
+            l.y += 6.0 * k
+            for s in std.text.split(row.1, "\n") {
+                l.rich(f, [bit(s)], x + 9.0 * k, w - 18.0 * k, Style { size: 12.5, lh: 18.0, weight: REGULAR, c: fg, sent: true })
+                l.br()
+            }
+            l.y += 6.0 * k
+            l.p.ops[at] = .Round(rect(x.to_i32(), y.to_i32(), w.to_i32(), (l.y - y).to_i32()), 10.0 * k, mix(bg, fg, 0.14))
+        }
+    }
+}
+fn answer_word(v: Json) -> str { match v {
+    .Str(s) => s.trim().clone(),
+    .Null => "",
+    .List(l) => {
+        let o: Vec<str> = []
+        for x in l { o.push(if x is .Str(s) { s.clone() } else { x.write() }) }
+        std.text.join(o, ", ")
+    }
+    _ => v.write(),
+} }
+/// A form's answers as they are read: from what its button sent.
+fn answer_rows(src: str) -> Vec<(str, str)> {
+    let a = Json.parse(src)
+    let l: Vec<(str, str)> = []
+    for r in a.of("answers").items() { if r is .List(x) { if x.len() > 1 { l.push((answer_word(x[0]), answer_word(x[1]))) } } }
+    if a.of("answers").items().len() == 0 {
+        let o = a.of("values").obj()
+        for k in o.keys { l.push((k.clone(), answer_word(o.get(k)))) }
+    }
+    if l.len() == 0 {
+        let o = a.of("context").obj()
+        for k in o.keys { l.push((k.clone(), answer_word(o.get(k)))) }
+    }
+    l.retain({ r => r.1 != "" })
+    l
+}
+
+// ── In the window ──
+/// The blocks in what was laid out, and the pictures it waits for.
+pub fn live_in(ops: Vec<Op>, x: i32, y: i32, mut lives: Vec<(Rect, str, str, str)>, mut waits: Vec<(str, str, str, f32, u32)>) {
+    for o in ops { match o {
+        .Live(r, id, kind, src) => lives.push((r.by(x, y), id.clone(), kind.clone(), src.clone())),
+        .Wait(id, kind, src, size, c) => waits.push((id.clone(), kind.clone(), src.clone(), size, c)),
+        .Box(b) => live_in(b.part.ops, x + b.r.x, y + b.r.y, mut lives, mut waits),
+        _ => {}
+    } }
+}
+/// What a chat has of them now: `near` in its order.
+pub fn App.blocks_near(mut a: App, chat: str, move near: Vec<Nearby>) {
+    for i in 0..a.blocks.near.len() { if a.blocks.near[i].0 == chat {
+        if a.blocks.near[i].1 != near {
+            a.blocks.near[i] = (chat.clone(), near)
+            a.blocks.dirty = true
+        }
+        return
+    } }
+    if near.len() > 0 {
+        a.blocks.near.push((chat.clone(), near))
+        a.blocks.dirty = true
+    }
+}
+/// A block's place in the page's picture, in pixels.
+fn Blocks.place(b: Blocks, id: str, k: f32) -> Option<(i32, i32)> {
+    if b.plan is .Some(p) { for q in p.at { if q.0 == id && q.1 >= 0.0 && q.2 > 0.0 { return .Some((round_i(q.1 * k), round_i(q.2 * k))) } } }
+    .None
+}
+/// Shows one where the chat has it.
+pub fn App.block_shows(mut a: App, mut cv: Canvas, chat: str, id: str, r: Rect, part: Rect) {
+    if a.blocks.place(id, a.scale) is .Some(at) { if a.blocks.pic is .Some(p) {
+        let was = cv.clip
+        cv.clip = part.cut(was)
+        cv.tile(rect(r.x, r.y, lo(r.w, p.w), lo(at.1, p.h - at.0)), p, 0, at.0)
+        cv.clip = was
+    } }
+    a.blocks.shown.push((chat.clone(), id.clone(), r, part))
+}
+/// Pictures whose files are there already, and those that have to be drawn.
+pub fn App.blocks_waits(mut a: App, l: Vec<(str, str, str, f32, u32)>) needs { std.sys.Fs } {
+    for w in l {
+        let have = a.blocks.asking.contains(w.0)
+        for d in a.blocks.known.drawn { if d.id == w.0 { have = true } }
+        if have { continue }
+        let t = std.sys.Fs.read_text("${a.home}/cache/drawn/${w.0}") ?? ""
+        let p = std.text.split(t.trim(), " ")
+        if p.len() == 3 {
+            a.block_drawn(w.0, num_of(p[0]).to_f32(), num_of(p[1]).to_f32(), num_of(p[2]).to_f32())
+            continue
+        }
+        a.blocks.asking.push(w.0.clone())
+        let v = ob([("id", js(w.0)), ("kind", js(if w.1 == "mermaid" || w.1 == "svg" { w.1 } else { "math" })), ("block", .Bool(w.1 == "block")), ("size", .Num("${w.3}")), ("color", js(hex_of(w.4))), ("k", .Num("${fmax(a.scale * 1.5, 2.0)}")), ("src", js(w.2))])
+        a.blocks_do("draw(${v.write()})")
+    }
+}
+fn App.block_drawn(mut a: App, id: str, w: f32, h: f32, base: f32) {
+    a.blocks.asking.retain({ x => x != id })
+    if a.blocks.known.drawn.len() > 400 { a.blocks.known.drawn = [] }
+    a.blocks.known.drawn.push(Drawn { id: id.clone(), w, h, base })
+    a.blocks_anew()
+}
+/// The chats are laid out again: something has another size.
+pub fn App.blocks_anew(mut a: App) {
+    a.blocks.known.gen += 1
+    for i in 0..a.chats.len() { a.chats[i].stale = true }
+    a.all = true
+}
+/// A script in the page, which is opened for it.
+fn App.blocks_do(mut a: App, js_: str) {
+    if !a.blocks.open {
+        a.blocks.open = true
+        a.blocks.ready = false
+        a.blocks.plans = []
+        a.blocks.wide = 0
+        if a.web_at(BLOCKS) is .None { a.web.pages.push(WebPage { id: BLOCKS.clone() }) }
+    }
+    a.blocks.rest = 0
+    a.blocks.frozen = false
+    if a.blocks.ready { a.web_go(BLOCKS, "Runtime.evaluate", ob([("expression", js("void (${js_})"))])) } else { a.blocks.want.push(js_.clone()) }
+}
+fn App.blocks_shut(mut a: App) {
+    a.blocks.open = false
+    a.blocks.ready = false
+    a.blocks.told = ""
+    a.blocks.want = []
+    a.blocks.plans = []
+    a.blocks.asking = []
+    a.blocks.typing = false
+    a.blocks.down = false
+}
+/// It can't be drawn: no browser, or it is gone.
+pub fn App.blocks_lost(mut a: App) {
+    let had = a.blocks.open
+    let fault: i32 = 0
+    if a.web_at(BLOCKS) is .Some(i) { fault = a.web.pages[i].fault }
+    a.web.pages.retain({ p => p.id != BLOCKS })
+    let asked = a.blocks.asking.len() > 0
+    if had {
+        a.blocks.falls = if a.now > a.blocks.fell + 60000 { 1 } else { a.blocks.falls + 1 }
+        a.blocks.fell = a.now
+    }
+    a.blocks_shut()
+    a.blocks.pic = .None
+    a.blocks.plan = .None
+    if had && (fault != 0 || a.blocks.falls > 3) {
+        a.blocks.known.off = true
+        a.blocks.near = []
+        a.blocks_anew()
+    } else {
+        a.blocks.dirty = true
+        // What was being drawn is asked for again.
+        if asked { a.blocks_anew() }
+    }
+}
+/// After painting: what the page should have now, and whether it is needed.
+pub fn App.blocks_tick(mut a: App) needs { std.sys.Fs } {
+    if a.blocks.known.home == "" {
+        a.blocks.known.home = a.home.clone()
+        a.blocks.known.off = false
+    }
+    if a.blocks.open { if a.web_at(BLOCKS) is .Some(i) { if a.web.pages[i].fault != 0 { a.blocks_lost() } } }
+    let waits: Vec<(str, str, str, f32, u32)> = []
+    for i in 0..a.chats.len() { if a.chats[i].waits.len() > 0 {
+        for w in a.chats[i].waits { waits.push(w.clone()) }
+        a.chats[i].waits = []
+    } }
+    if waits.len() > 0 { a.blocks_waits(waits) }
+    if a.blocks.touched != 0 && a.blocks.ready && !a.blocks.used && !a.blocks.typing && a.blocks.big is .None && a.blocks.asking.len() == 0 && a.blocks.near.len() > 0 && a.now >= a.blocks.touched + 45000 {
+        // Nobody has used what shows for a while: its picture stays, and the browser's memory is free.
+        if a.blocks.plan is .Some(_) {
+            let told = a.blocks.told.clone()
+            a.blocks_shut()
+            a.blocks.told = told
+            a.blocks.frozen = true
+        }
+        a.blocks.touched = 0
+    }
+    if a.blocks.rest != 0 && a.now >= a.blocks.rest {
+        a.blocks.rest = 0
+        a.blocks.used = false
+        a.blocks_shut()
+        a.blocks.pic = .None
+        a.blocks.plan = .None
+        a.blocks.at_chat = ""
+        a.blocks.at_id = ""
+    }
+    if !a.blocks.dirty { return }
+    a.blocks.dirty = false
+    let gone: Vec<str> = []
+    for n in a.blocks.near { if n.1.len() == 0 || a.pane(n.0) is .None { gone.push(n.0.clone()) } }
+    a.blocks.near.retain({ n => !gone.contains(n.0) })
+    if a.blocks.near.len() == 0 {
+        if a.blocks.open && a.blocks.asking.len() == 0 && a.blocks.rest == 0 { a.blocks.rest = a.now + if a.blocks.used { 1800000 } else { 30000 } }
+        return
+    }
+    a.blocks.rest = 0
+    let t = a.theme.clone()
+    let css = "--bg:${hex_of(t.bg)};--fg:${hex_of(t.fg)};--cursor:${hex_of(t.cursor)};--selection:${hex_of(t.selection)};--accent:${hex_of(t.accent)};--ws-active-strip:${hex_of(t.accent)};--accent-dim:${hex_of(t.accent)}26;"
+    let names = ["red", "green", "yellow", "blue", "magenta", "cyan"]
+    for i in 0..names.len() { css.push("--ansi-${names[i]}:${hex_of(t.palette[9 + i])};") }
+    let l: Vec<Json> = []
+    let done: Vec<str> = []
+    let wide: i32 = 64
+    let all = a.blocks.near.clone()
+    if a.blocks.big.clone() is .Some(b) { all.push((b.0.clone(), [b.1.clone()])) }
+    for c in all {
+        let cwd = a.chat_cwd(c.0)
+        for n in c.1 {
+            wide = hi(wide, n.w)
+            if done.contains(n.id) { continue }
+            done.push(n.id.clone())
+            l.push(ob([("id", js(n.id)), ("kind", js(n.kind)), ("src", js(n.src)), ("w", .Num("${n.w}")), ("near", .Bool(n.near)), ("lock", .Bool(n.lock)), ("cwd", js(cwd))]))
+        }
+    }
+    let v = ob([("list", .List(l)), ("css", js(css)), ("light", .Bool(!is_dark(t.bg))), ("still", .Bool(!a.animates()))]).write()
+    if v == a.blocks.told && (a.blocks.frozen || a.blocks.open) { return }
+    a.blocks_do("set(${v})")
+    a.blocks.told = v
+    a.blocks.touched = a.now
+    a.blocks_sized(wide, a.blocks.high)
+}
+fn App.blocks_sized(mut a: App, w: i32, h0: i32) {
+    let h = held(h0, 64, BLOCKS_MOST.to_i32())
+    if a.blocks.wide == w && a.blocks.high == h { return }
+    a.blocks.wide = w
+    a.blocks.high = h
+    a.web_go(BLOCKS, "Emulation.setDeviceMetricsOverride", ob([("width", .Num("${w}")), ("height", .Num("${h}")), ("deviceScaleFactor", .Num("${a.scale}")), ("mobile", .Bool(false))]))
+}
+pub fn App.blocks_due(a: App) -> u64 {
+    if a.blocks.dirty { return a.now + 1 }
+    let t = if a.blocks.touched != 0 && a.blocks.ready && !a.blocks.used { a.blocks.touched + 45000 } else { 0 }
+    if a.blocks.rest != 0 && (t == 0 || a.blocks.rest < t) { a.blocks.rest } else { t }
+}
+
+// ── What the browser says of the page ──
+/// It is there: what it asks for is answered here.
+pub fn App.blocks_joined(mut a: App, line: str) {
+    for m in ["Page.enable", "Runtime.enable"] { a.web_go(BLOCKS, m, nothing()) }
+    a.web_go(BLOCKS, "Runtime.addBinding", ob([("name", js("__tvSay"))]))
+    a.web_go(BLOCKS, "Emulation.setFocusEmulationEnabled", ob([("enabled", .Bool(true))]))
+    a.web_go(BLOCKS, "Fetch.enable", ob([("patterns", .List([ob([("urlPattern", js("${BLOCKS_AT}*"))])]))]))
+    let (w, h) = (a.blocks.wide, a.blocks.high)
+    a.blocks.wide = 0
+    a.blocks_sized(hi(w, 64), h)
+    a.web_go(BLOCKS, "Page.navigate", ob([("url", js("${BLOCKS_AT}b/"))]))
+}
+fn App.blocks_give(mut a: App, ask: str, kind: str, b: Vec<u8>) {
+    let none = kind == ""
+    a.web_go(BLOCKS, "Fetch.fulfillRequest", ob([("requestId", js(ask)), ("responseCode", .Num(if none { "404" } else { "200" })), ("responseHeaders", .List([ob([("name", js("Content-Type")), ("value", js(if none { "text/plain" } else { kind }))])])), ("body", js(base64(b)))]))
+}
+fn unpercent(t: str) -> str {
+    let o: Vec<u8> = []
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t.byte(i)
+        i += 1
+        if c == '%' && i + 1 < t.len() { if hex_digit(t.byte(i)) is .Some(x) { if hex_digit(t.byte(i + 1)) is .Some(y) {
+            c = (x * 16 + y).to_u8()
+            i += 2
+        } } }
+        o.push(c)
+    }
+    std.text.from_utf8_lossy(o.view_of())
+}
+const PREVIEW: str = "curl -sSL --max-time 6 --proto =https --proto-redir =https --max-filesize 4000000 -A 'Mozilla/5.0 TerminalVibe' \"$$1\" | head -c 409600"
+const PIC_SEARCH: str = "curl -sS --max-time 6 -G -A 'TerminalVibe/1.0 (desktop app)' --data-urlencode \"gsrsearch=$$1 filetype:bitmap\" 'https://commons.wikimedia.org/w/api.php?action=query&format=json&generator=search&gsrnamespace=6&gsrlimit=5&prop=imageinfo&iiprop=url%7Cmime&iiurlwidth=640' | tr -d '\\n'; echo; curl -sS --max-time 6 -G -A 'TerminalVibe/1.0 (desktop app)' --data-urlencode \"q=$$1\" 'https://api.openverse.org/v1/images/?page_size=5&mature=false'"
+fn App.blocks_asked(mut a: App, p: Json) needs { std.sys.Fs } {
+    let ask = p.text("requestId")
+    let u = p.of("request").text("url")
+    let none: Vec<u8> = []
+    if !u.starts_with(BLOCKS_AT) { return a.blocks_give(ask, "", none) }
+    let t = u[BLOCKS_AT.len()..u.len()].clone()
+    if t.starts_with("b/") { t = t[2..t.len()].clone() }
+    let q = ""
+    if find_at(t, "?", 0) is .Some(i) {
+        q = unpercent(t[i + 1..t.len()])
+        t = t[0..i].clone()
+    }
+    if t == "" { return a.blocks_give(ask, "text/html; charset=utf-8", block_file("blocks.html")) }
+    if t == "preview" || t == "search" {
+        q = q.trim().clone()
+        if q == "" || t == "preview" && !public_page(q) { return a.blocks_give(ask, "", none) }
+        a.chores.push(("${ask}\n${t}\n${first_letters(flat_line(q), 400)}", "blocks-ask"))
+        return
+    }
+    // Only pictures: nothing else of the computer gets into the page.
+    if t == "file" {
+        let l = q.lower()
+        let kind = if l.ends_with(".png") { "image/png" } else if l.ends_with(".jpg") || l.ends_with(".jpeg") { "image/jpeg" } else if l.ends_with(".gif") { "image/gif" } else if l.ends_with(".webp") { "image/webp" } else if l.ends_with(".svg") { "image/svg+xml" } else if l.ends_with(".bmp") { "image/bmp" } else { "" }
+        let f = a.own_path(q)
+        let b = if kind == "" || !(std.sys.Fs.exists(f) ?? false) { none } else { std.sys.Fs.read(f) ?? none }
+        return a.blocks_give(ask, if b.len() == 0 || b.len() > 33554432 { "" } else { kind }, b)
+    }
+    let b = match t {
+        "fonts/GeistSans.woff2" => unpack(ASSET_GEIST, ASSET_GEIST_LEN),
+        "fonts/GeistSans-Medium.woff2" => unpack(ASSET_GEIST_MEDIUM, ASSET_GEIST_MEDIUM_LEN),
+        "fonts/GeistSans-Semibold.woff2" => unpack(ASSET_GEIST_SEMIBOLD, ASSET_GEIST_SEMIBOLD_LEN),
+        "fonts/GeistMono.woff2" => unpack(ASSET_GEIST_MONO, ASSET_GEIST_MONO_LEN),
+        "lucide.woff2" => unpack(ASSET_LUCIDE, ASSET_LUCIDE_LEN),
+        _ => block_file(t),
+    }
+    a.blocks_give(ask, if b.len() == 0 { "" } else if t.ends_with(".js") { "text/javascript; charset=utf-8" } else if t.ends_with(".css") { "text/css; charset=utf-8" } else { "font/woff2" }, b)
+}
+/// Never the user's own machine or network, for a link that an agent wrote.
+fn public_page(u: str) -> bool {
+    if !u.starts_with("https://") { return false }
+    let h = std.text.split(std.text.split(std.text.split(u[8..u.len()].clone(), "/")[0], "?")[0], "#")[0].lower()
+    if h.contains("@") || h.contains("[") { return false }
+    h = std.text.split(h, ":")[0].clone()
+    if h == "localhost" || h.ends_with(".localhost") || h.ends_with(".local") || !h.contains(".") { return false }
+    let letter = false
+    for c in std.bytes.of_str(h).view_of() { if c >= 'a' && c <= 'z' { letter = true } }
+    letter
+}
+pub fn App.blocks_fetch(mut a: App, what: str) needs { std.sys.Process } {
+    let p = std.text.split(what, "\n")
+    if p.len() == 3 { a.errand("blocks", "${p[0]}\n${p[1]}\n${p[2]}", if p[1] == "preview" { PREVIEW } else { PIC_SEARCH }, [p[2].clone()]) }
+}
+pub fn App.blocks_told(mut a: App, about: str, t: str) {
+    let p = std.text.split(about, "\n")
+    let u = if p[1] == "preview" { preview_of(t, p[2]) } else { found_picture(t) }
+    a.blocks_give(p[0], if u == "" { "" } else { "text/plain; charset=utf-8" }, std.bytes.of_str(u).view_of().to_vec())
+}
+/// The picture that a page says stands for it.
+fn preview_of(t: str, page: str) -> str {
+    for want in ["og:image:secure_url", "og:image", "og:image:url", "twitter:image", "twitter:image:src"] {
+        let at: u64 = 0
+        while find_at(t, "<meta", at) is .Some(i) {
+            let e = find_at(t, ">", i) ?? break
+            at = e
+            let tag = t[i..e].clone()
+            if (attribute(tag, " property") ?? attribute(tag, " name") ?? "").lower() != want { continue }
+            let u = (attribute(tag, " content") ?? "").trim().clone()
+            if u.starts_with("//") { u = "https:${u}" } else if u.starts_with("/") { u = "https://${std.text.split(page[8..page.len()].clone(), "/")[0]}${u}" }
+            if u.starts_with("https://") { return u }
+        }
+    }
+    ""
+}
+fn found_picture(t: str) -> str {
+    let l = std.text.split(t, "\n")
+    let o = Json.parse(l[0]).of("query").of("pages").obj()
+    let best = ""
+    let n: f64 = 1000000.0
+    for k in o.keys {
+        let p = o.get(k)
+        let i = p.of("imageinfo").items()
+        if i.len() == 0 || p.num("index", 0.0) >= n { continue }
+        let m = i[0].text("mime")
+        if (m == "image/jpeg" || m == "image/png" || m == "image/webp") && i[0].text("thumburl").starts_with("https://") {
+            n = p.num("index", 0.0)
+            best = i[0].text("thumburl")
+        }
+    }
+    if best == "" && l.len() > 1 { for r in Json.parse(l[1]).of("results").items() { if best == "" && r.text("thumbnail").starts_with("https://") { best = r.text("thumbnail") } } }
+    best
+}
+pub fn App.blocks_got(mut a: App, what: str, p: Json) needs { std.sys.Fs, std.sys.Random, FrameSys } {
+    match what {
+        "Fetch.requestPaused" => a.blocks_asked(p),
+        "Runtime.bindingCalled" => a.blocks_said(Json.parse(p.text("payload"))),
+        "Page.screencastFrame" => {
+            a.web_go(BLOCKS, "Page.screencastFrameAck", ob([("sessionId", .Num("${p.num("sessionId", 0.0).to_i64()}"))]))
+            let b = std.enc.base64_decode_vec(std.bytes.of_str(p.text("data")).view_of(), .Standard) ?? return
+            let x = decode_pic(b) ?? return
+            // A mark in its corner says which arrangement it shows.
+            let i = ((x.w + 1) * 4).to_u64()
+            if x.w < 4 || x.h < 4 { return }
+            if x.px[i + 2] != 165 { return }
+            let gen = x.px[i].to_u32() << 8 | x.px[i + 1].to_u32()
+            for q in a.blocks.plans { if q.gen == gen {
+                a.blocks.plan = .Some(q.clone())
+                a.blocks.pic = .Some(x.clone())
+                a.all = true
+                break
+            } }
+        }
+        _ => {}
+    }
+}
+/// What the page itself tells.
+fn App.blocks_said(mut a: App, v: Json) needs { std.sys.Fs, std.sys.Random, FrameSys } {
+    let id = v.text("id")
+    let chat = ""
+    for n in a.blocks.near { for x in n.1 { if x.id == id && id != "" && chat == "" { chat = n.0.clone() } } }
+    if a.blocks.big is .Some(b) { if b.1.id == id || chat == "" { chat = b.0.clone() } }
+    if chat == "" { chat = a.blocks.at_chat.clone() }
+    let what = v.text("is")
+    if a.blocks.big is .Some(_) && (what == "link" || what == "run" || what == "image") { a.big_shut() }
+    match what {
+        "ready" => {
+            a.blocks.ready = true
+            // Not before: a browser that is busy starting falls over it.
+            a.web_go(BLOCKS, "Page.startScreencast", ob([("format", js("png"))]))
+            for s in std.mem.replace(mut a.blocks.want, []) { a.web_go(BLOCKS, "Runtime.evaluate", ob([("expression", js("void (${s})"))])) }
+        }
+        "laid" => {
+            let o = v.of("at").obj()
+            let at: Vec<(str, f32, f32)> = []
+            let new = false
+            for k in o.keys {
+                let p = o.get(k).items()
+                if p.len() < 2 { continue }
+                let h = f_of(p[1])
+                at.push((k.clone(), f_of(p[0]), h))
+                if h == 0.0 { continue }
+                let same = false
+                for t in a.blocks.known.tall { if t.0 == k && t.1 == h { same = true } }
+                if same { continue }
+                a.blocks.known.tall.retain({ t => t.0 != k })
+                if a.blocks.known.tall.len() > 500 { let _ = a.blocks.known.tall.remove(0) catch { _ => return } }
+                a.blocks.known.tall.push((k.clone(), h))
+                new = true
+            }
+            if new { a.blocks_anew() }
+            let h = v.num("h", 64.0)
+            a.blocks.plans.push(Plan { gen: v.num("gen", 0.0).to_u32(), h: h.to_f32(), at })
+            if a.blocks.plans.len() > 12 { let _ = a.blocks.plans.remove(0) catch { _ => return } }
+            a.blocks_sized(hi(a.blocks.wide, 64), ceil_i(h.to_f32()))
+        }
+        "drawn" => {
+            let b = std.enc.base64_decode_vec(std.bytes.of_str(v.text("data")).view_of(), .Standard) ?? []
+            let (w, h, base) = (v.num("w", 0.0), v.num("h", 0.0), v.num("base", 0.0))
+            if b.len() == 0 || w <= 0.0 || h <= 0.0 || !a.blocks.asking.contains(id) { return a.block_drawn(id, 0.0, 0.0, 0.0) }
+            let dir = "${a.home}/cache/drawn"
+            std.sys.Fs.make_dir_all(dir) catch { _ => {} }
+            std.sys.Fs.write("${dir}/${id}.png", b) catch { _ => return a.block_drawn(id, 0.0, 0.0, 0.0) }
+            std.sys.Fs.write("${dir}/${id}", std.bytes.of_str("${w} ${h} ${base}").view_of().to_vec()) catch { _ => {} }
+            a.block_drawn(id, w.to_f32(), h.to_f32(), base.to_f32())
+            a.blocks.dirty = true
+        }
+        "typing" => {
+            a.blocks.typing = v.yes("on")
+            if a.blocks.typing { a.blocks.used = true }
+            a.all = true
+        }
+        "cursor" => a.blocks.cursor = v.text("on"),
+        "link" => a.open_link(chat, v.text("to"), a.shift),
+        "copy" => {
+            a.to_clip = .Some(v.text("text"))
+            a.say("Copied")
+        }
+        "clip" => if v.text("text") != "" { a.to_clip = .Some(v.text("text")) },
+        "run" => {
+            a.add_tab("")
+            a.type_in.push((a.active(), v.text("text").trim_end().clone()))
+        }
+        "image" => {
+            let s = v.text("src")
+            if find_at(s, "file?", 0) is .Some(i) { s = a.own_path(unpercent(s[i + 5..s.len()])) }
+            a.view_pics([s.clone()], s)
+        }
+        "send" => a.chat_sends(chat, v.text("text")),
+        "expand" => for n in a.blocks.near { if n.0 == chat { for x in n.1 { if x.id == id {
+            let b = Nearby { id: block_id("expand", x.src), kind: "expand", src: x.src.clone(), w: x.w, near: true, lock: false }
+            a.blocks.big = .Some((chat.clone(), b, ""))
+            a.blocks.top = 0
+            a.blocks.dirty = true
+            a.sheet = .Html
+            a.all = true
+            return
+        } } } },
+        "titled" => if a.blocks.big.clone() is .Some(b) {
+            a.blocks.big = .Some((b.0, b.1, v.text("text")))
+            a.all = true
+        },
+        _ => {}
+    }
+}
+/// Gives the agent a message, as if it was typed; it waits while the agent works.
+pub fn App.chat_sends(mut a: App, id: str, text: str) needs { std.sys.Random } {
+    let i = a.chat_at(id) ?? return
+    let m = Note { id: uuid(), text: text.clone(), at: a.wall, steer: false, files: [] }
+    a.chats[i].stick = true
+    a.chats[i].stale = true
+    a.all = true
+    if a.chats[i].work() is .None && a.chats[i].todo.len() == 0 { return a.chats[i].todo.push(m) }
+    a.chat_set(id, { mut o => {
+        let l = o.get("queuedMessages").items()
+        if l.len() == 0 { o.drop("queuePaused") }
+        l.push(ob([("id", js(m.id)), ("text", js(m.text)), ("typed", js(m.text)), ("at", .Num("${m.at}"))]))
+        o.set("queuedMessages", .List(l))
+    } })
+}
+
+// ── The mouse and the keys ──
+fn App.block_mouse(mut a: App, kind: str, more: Vec<(str, Json)>) {
+    for s in a.blocks.shown.clone() { if s.0 == a.blocks.at_chat && s.1 == a.blocks.at_id {
+        let p = a.blocks.place(s.1, a.scale) ?? return
+        let m: i32 = (if a.alt { 1 } else { 0 }) + (if a.ctrl { 2 } else { 0 }) + if a.shift { 8 } else { 0 }
+        let o = Obj.new()
+        o.set("type", js(kind))
+        o.set("x", .Num("${(a.mx - s.2.x).to_f32() / a.scale}"))
+        o.set("y", .Num("${(a.my - s.2.y + p.0).to_f32() / a.scale}"))
+        o.set("modifiers", .Num("${m}"))
+        for x in more { o.set(x.0, x.1.clone()) }
+        a.web_go(BLOCKS, "Input.dispatchMouseEvent", .Map(o))
+        return
+    } }
+}
+/// It is used: the page is there, or comes back.
+fn App.blocks_touch(mut a: App) {
+    a.blocks.touched = a.now
+    if a.blocks.frozen {
+        a.blocks.told = ""
+        a.blocks.dirty = true
+    }
+}
+/// The mouse moved: over a block, or away from one.
+pub fn App.block_roams(mut a: App) {
+    if a.blocks.shown.len() == 0 { return }
+    if a.blocks.down { return a.block_mouse("mouseMoved", [("button", js("left")), ("buttons", .Num("1"))]) }
+    let on = a.hover is .Live(_) || a.sheet is .Html && a.hover == Hit.Sheet(2)
+    if on { for s in a.blocks.shown.clone() { if s.3.has(a.mx, a.my) {
+        a.blocks.at_chat = s.0.clone()
+        a.blocks.at_id = s.1.clone()
+        a.blocks_touch()
+    } } }
+    if on { a.block_mouse("mouseMoved", []) } else if a.blocks.mine { a.web_go(BLOCKS, "Input.dispatchMouseEvent", ob([("type", js("mouseMoved")), ("x", .Num("-9")), ("y", .Num("-9"))])) }
+    a.blocks.mine = on
+}
+pub fn App.block_press(mut a: App, clicks: u32) {
+    a.block_roams()
+    a.blocks.down = true
+    a.block_mouse("mousePressed", [("button", js("left")), ("buttons", .Num("1")), ("clickCount", .Num("${(clicks - 1) % 3 + 1}"))])
+}
+pub fn App.block_release(mut a: App) {
+    if !a.blocks.down { return }
+    a.blocks.down = false
+    a.block_mouse("mouseReleased", [("button", js("left")), ("clickCount", .Num("1"))])
+}
+pub fn App.block_wheel(mut a: App, dx: f32) { a.block_mouse("mouseWheel", [("deltaX", .Num("${dx}")), ("deltaY", .Num("0"))]) }
+/// Something else was clicked: what is typed goes there again.
+pub fn App.block_leave(mut a: App) { if a.blocks.typing {
+    a.blocks.typing = false
+    a.web_go(BLOCKS, "Runtime.evaluate", ob([("expression", js("document.activeElement?.blur()"))]))
+} }
+/// Whether what is typed is a block's.
+pub fn App.block_types(a: App) -> bool { a.blocks.typing && a.blocks.ready && a.blocks.at_chat == a.active() && (a.sheet is .None | .Html) }
+pub fn App.block_text(mut a: App, t: str) {
+    a.blocks_touch()
+    a.web_go(BLOCKS, "Input.insertText", ob([("text", js(t))]))
+}
+/// True: the key was the block's.
+pub fn App.block_key(mut a: App, k: Press) -> bool {
+    if !a.block_types() || k.alt || k.meta { return false }
+    a.blocks_touch()
+    let (name, code, text): (str, i32, str) = match k.key {
+        .Enter => ("Enter", 13, "\r"), .Tab => ("Tab", 9, ""), .Escape => ("Escape", 27, ""), .Backspace => ("Backspace", 8, ""), .Delete => ("Delete", 46, ""), .Home => ("Home", 36, ""), .End => ("End", 35, ""),
+        .PageUp => ("PageUp", 33, ""), .PageDown => ("PageDown", 34, ""), .Left => ("ArrowLeft", 37, ""), .Up => ("ArrowUp", 38, ""), .Right => ("ArrowRight", 39, ""), .Down => ("ArrowDown", 40, ""), .Space => (" ", 32, " "),
+        .Char { ch } => if k.ctrl { match ch {
+            'a' => ("selectAll", 65, ""), 'z' => (if k.shift { "redo" } else { "undo" }, 90, ""), 'Z' => ("redo", 90, ""), 'y' => ("redo", 89, ""),
+            'c' | 'x' => {
+                a.web_go(BLOCKS, "Runtime.evaluate", ob([("expression", js("{ const t = marked(); if (t) { say({ is: 'clip', text: t });${if ch == 'x' { " document.execCommand('delete');" } else { "" }} } }"))]))
+                return true
+            }
+            _ => return false,
+        } } else { return false },
+        _ => return false,
+    }
+    let m: i32 = (if k.ctrl { 2 } else { 0 }) + if k.shift { 8 } else { 0 }
+    let o = Obj.new()
+    o.set("type", js(if text != "" { "keyDown" } else { "rawKeyDown" }))
+    o.set("windowsVirtualKeyCode", .Num("${code}"))
+    o.set("modifiers", .Num("${m}"))
+    if name == "selectAll" || name == "undo" || name == "redo" {
+        o.set("commands", .List([js(name)]))
+        name = "a"
+    }
+    o.set("key", js(name))
+    o.set("code", js(if name == " " { "Space" } else if name == "a" { "KeyA" } else { name }))
+    if text != "" { o.set("text", js(text)) }
+    a.web_go(BLOCKS, "Input.dispatchKeyEvent", .Map(o.clone()))
+    o.set("type", js("keyUp"))
+    o.drop("text")
+    o.drop("commands")
+    a.web_go(BLOCKS, "Input.dispatchKeyEvent", .Map(o))
+    true
+}
+pub fn App.block_cursor(a: App) -> i32 { match a.blocks.cursor { "pointer" => 1, "text" => 2, _ => 0 } }
+
+// ── Diagrams: moved and made larger ──
+pub fn App.figure_view(mut a: App, key: str, what: str, dx: f32, dy: f32) {
+    let v = (key.clone(), 0.0f32, 0.0f32, 1.0f32)
+    for x in a.blocks.known.views { if x.0 == key { v = x.clone() } }
+    a.blocks.known.views.retain({ x => x.0 != key })
+    a.all = true
+    if what == "reset" { return }
+    if what == "pan" {
+        a.blocks.known.views.push((v.0, v.1 + dx, v.2 + dy, v.3))
+        return
+    }
+    let z = std.f32.clamp(v.3 * (if what == "in" { 1.25 } else if what == "out" { 0.8 } else { std.f32.exp(-dy * 0.002) }), 0.25, 8.0)
+    a.blocks.known.views.push((v.0, v.1 * z / v.3, v.2 * z / v.3, z))
+}
+/// A picture in its place, as far and as large as it was moved and zoomed.
+pub fn Canvas.figure(mut cv: Canvas, room: Rect, w0: i32, h0: i32, src: str, v: (f32, f32, f32), k: f32) {
+    let w = hi(round_i(w0.to_f32() * v.2), 1)
+    let h = hi(round_i(h0.to_f32() * v.2), 1)
+    let o = rect(room.x + (room.w - w) / 2 + v.0.to_i32(), room.y + (room.h - h) / 2 + v.1.to_i32(), w, h)
+    let q = (12.0 * k).to_i32()
+    let was = cv.clip
+    cv.clip = rect(room.x - q, room.y - q, room.w + 2 * q, room.h + 2 * q).cut(was)
+    let from = ob([(if src.starts_with("data:") { "image" } else { "file" }, js(src))])
+    if src.starts_with("data:") { from = js(src) }
+    if v.2 == 1.0 { let _ = cv.shown(o, from, 0.0, 4.0) } else if cv.pics.whole(from) is .Some(i) { if cv.pics.big[i].pic is .Some(p) { cv.zoomed(o, p) } }
+    cv.clip = was
+}
+/// Between the pixels of a picture, only where it shows.
+fn Canvas.zoomed(mut cv: Canvas, r: Rect, p: Pic) {
+    let c = r.cut(cv.room())
+    let kx = p.w.to_f32() / r.w.to_f32()
+    let ky = p.h.to_f32() / r.h.to_f32()
+    for y in c.y..c.y + c.h { for x in c.x..c.x + c.w {
+        let fx = std.f32.max(((x - r.x).to_f32() + 0.5) * kx - 0.5, 0.0)
+        let fy = std.f32.max(((y - r.y).to_f32() + 0.5) * ky - 0.5, 0.0)
+        let (ix, iy) = (lo(fx.to_i32(), p.w - 1), lo(fy.to_i32(), p.h - 1))
+        let (tx, ty) = (fx - ix.to_f32(), fy - iy.to_f32())
+        let (jx, jy) = (lo(ix + 1, p.w - 1), lo(iy + 1, p.h - 1))
+        let l: [(i32, i32, f32); 4] = [(ix, iy, (1.0 - tx) * (1.0 - ty)), (jx, iy, tx * (1.0 - ty)), (ix, jy, (1.0 - tx) * ty), (jx, jy, tx * ty)]
+        let s: [f32; 4] = [0.0; 4]
+        for q in l {
+            let i = ((q.1 * p.w + q.0) * 4).to_u64()
+            let m = p.px[i + 3].to_f32() * q.2
+            for n in 0..3 { s[n] = s[n] + p.px[i + n].to_f32() * m }
+            s[3] = s[3] + m
+        }
+        if s[3] < 0.5 { continue }
+        let d = (y * cv.w + x).to_u64()
+        cv.px[d] = blend(cv.px[d], (s[0] / s[3]).to_u32_sat() << 16 | (s[1] / s[3]).to_u32_sat() << 8 | (s[2] / s[3]).to_u32_sat(), s[3].to_u32_sat())
+    } }
+}
+
+// ── Laid-out HTML in a window of its own ──
+pub fn App.big_shut(mut a: App) {
+    a.blocks.big = .None
+    a.blocks.dirty = true
+    if a.sheet is .Html { a.sheet = .None }
+    a.all = true
+}
+pub fn App.big_wheel(mut a: App, by: i32) { a.blocks.top = held(a.blocks.top + by, 0, a.blocks.tall) }
+pub fn App.big_key(mut a: App, k: Press) {
+    if a.block_key(k) { return }
+    match k.key { .Escape => a.big_shut(), .Down => a.big_wheel(40), .Up => a.big_wheel(-40), .PageDown => a.big_wheel(400), .PageUp => a.big_wheel(-400), _ => {} }
+}
+pub fn paint_big(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>) {
+    let (chat, n, title) = a.blocks.big.clone() ?? return
+    let t = a.theme.clone()
+    let k = a.scale
+    let one = hi(a.z(1.0), 1)
+    cv.frost(0.5)
+    let w = lo(a.z(1200.0), a.w - a.z(48.0))
+    let wide = round_i((w - 2 * one).to_f32() / k - 40.0)
+    if n.w != wide {
+        n.w = wide
+        a.blocks.big = .Some((chat.clone(), n.clone(), title.clone()))
+        a.blocks.dirty = true
+    }
+    let at = a.blocks.place(n.id, k)
+    let high = if at is .Some(p) { p.1 } else { a.z(60.0) }
+    let h = lo(high + a.z(49.0) + a.z(40.0) + a.z(2.0), a.h - a.z(48.0))
+    let r = rect((a.w - w) / 2, (a.h - h) / 2, w, h)
+    add(mut hits, rect(0, 0, a.w, a.h), .Outside)
+    add(mut hits, r, .Sheet(0))
+    cv.round(r, 24.0 * k, t.bg, 1.0, 4.0)
+    cv.fit(r.x + a.z(21.0), r.y + a.z(30.0), r.w - a.z(80.0), if title == "" { "HTML" } else { title }, SEMIBOLD, 15.0 * k, t.fg)
+    let x = rect(r.right() - a.z(41.0), r.y + a.z(11.0), a.z(28.0), a.z(28.0))
+    hub_button(mut cv, Ink { t: t.clone(), k, l: Look { t: t.clone(), k }, on: -1 }, x, "x", a.hover == Hit.Sheet(1))
+    add(mut hits, x, .Sheet(1))
+    cv.fill(rect(r.x + one, r.y + a.z(49.0), r.w - 2 * one, one), t.line)
+    let body = rect(r.x + one, r.y + a.z(50.0), r.w - 2 * one, r.h - a.z(50.0) - one)
+    a.blocks.tall = hi(high + a.z(40.0) - body.h, 0)
+    a.blocks.top = held(a.blocks.top, 0, a.blocks.tall)
+    if at is .Some(_) {
+        let q = rect(body.x + a.z(20.0), body.y + a.z(20.0) - a.blocks.top, a.z(n.w.to_f32()), high)
+        let part = q.cut(body)
+        a.block_shows(mut cv, chat, n.id, q, part)
+        add(mut hits, part, .Sheet(2))
+    }
+    if a.blocks.tall > 0 { cv.bar(body, a.blocks.top, a.blocks.tall, k, t.fg) }
+    cv.frame(r, 24.0 * k, k, t.border)
+}
+
+test "a form's answers" {
+    let one = answer_rows("{\"values\":{\"a\":\"x\"},\"answers\":[[\"Name\",\"Kim\"],[\"None\",\"\"]]}")
+    assert one.len() == 1
+    assert one[0].1 == "Kim"
+    assert answer_rows("{\"values\":{\"b\":[\"u\",\"v\"]}}")[0].1 == "u, v"
+    assert answer_rows("{\"context\":{\"n\":3}}")[0].1 == "3"
+    assert answer_rows("no").len() == 0
+    assert unpercent("%2Fa%20b%") == "/a b%"
+}
+test "only public pages are looked at" {
+    assert public_page("https://a.org/x")
+    for u in ["http://a.org", "https://localhost/", "https://127.0.0.1/", "https://10.0.0.1:80/x", "https://[::1]/", "https://u@a.org/", "https://nas/"] { assert !public_page(u) }
+}
+test "the files of the page are there" {
+    for n in ["app.css", "md.js", "openui.js", "openui.min.js", "highlight.js", "mermaid.js", "names.js", "katex.js", "katex.css", "fonts/KaTeX_Main-Regular.woff2", "blocks.html"] { assert block_file(n).len() > 1000 }
+    assert block_file("x").len() == 0
+}
+test "drawings" {
+    assert is_svg(" <svg width='10'></svg>\n")
+    assert !is_svg("<svgx></svg>")
+    let (w, h) = svg_wide("<svg width=\"20px\" viewBox=\"0 0 4 2\">") ?? (0.0f32, 0.0f32)
+    assert w == 20.0 && h == 10.0
+}

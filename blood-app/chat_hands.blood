@@ -51,6 +51,13 @@ pub fn App.chat_press(mut a: App, id: str, on: On, button: Button) needs { std.s
             let p = a.chat_place(a.chats[i])
             a.chats[i].moved = false
             a.chats[i].down = d.clone()
+            if d is .Some(x) { if x is .Pan(key) {
+                if n > 1 { a.figure_view(key, "reset", 0.0, 0.0) }
+                a.chats[i].pan = .Some((key.clone(), a.mx, a.my))
+                a.chats[i].sel = .None
+                a.drag = .Chat(id.clone(), 4)
+                return
+            } }
             let in_tray = false
             if a.chats[i].tray is .Some(t) { in_tray = t.0.has(a.mx, a.my) }
             a.chats[i].sel = .None
@@ -106,6 +113,12 @@ pub fn App.chat_pull(mut a: App, id: str, what: i32) {
         let at = a.input_place(a.chats[i])
         return a.chats[i].edit.take(at, 1, true)
     }
+    if what == 4 {
+        let p = a.chats[i].pan.clone() ?? return
+        a.figure_view(p.0, "pan", (a.mx - p.1).to_f32(), (a.my - p.2).to_f32())
+        a.chats[i].pan = .Some((p.0, a.mx, a.my))
+        return
+    }
     if what == 2 {
         let c = a.chats[i].body
         let most = hi(a.chats[i].tall - c.h, 0)
@@ -151,6 +164,7 @@ fn App.chat_does(mut a: App, i: u64, d: Deed) needs { std.sys.Random, FrameSys }
             // What opened is looked at, not what comes after it.
             if a.chats[i].work() is .None { a.chats[i].stick = false }
         }
+        .Figure(what, key) => a.figure_view(key, what, 0.0, 0.0),
         .Older => {
             a.chats[i].most += 20
             a.chats[i].next = 0
@@ -255,7 +269,16 @@ fn App.chat_button(mut a: App, i: u64, b: str) needs { std.sys.Random, FrameSys 
             a.keep_draft(i)
         }
         "mic" => a.later("Dictation"),
-        "genui" => a.later("Interactive UI"),
+        "genui" => {
+            let off = a.plain_ui(id)
+            let on_ = chat_item(id, "squares-four", "Interactive UI", "genui:auto")
+            on_.on = !off
+            on_.tip = "The agent uses interactive UI where it helps"
+            let no = item(SLASHED, "Plain text", .Chat(id.clone(), "genui:off"))
+            no.on = off
+            no.tip = "Markdown only, no interactive UI"
+            a.open_over(id, "genui", [move on_, move no])
+        }
         "sum" => a.later("The view of uncommitted changes"),
         "cwd" => a.cwd_menu(i),
         "branch" => a.chores.push((id.clone(), "branches")),
@@ -334,6 +357,12 @@ fn App.chat_right(mut a: App, i: u64, on: On) {
     if l.len() > 0 { a.open_items(l) }
 }
 /// What a menu of a chat says.
+/// Whether the agent of a chat is to write plain text only.
+pub fn App.plain_ui(a: App, id: str) -> bool {
+    let o = a.chat_of(id).of("opts").obj()
+    let v = if o.has("genui") { o.get("genui") } else { o.get("a2ui") }
+    v is .Bool(false) || (if v is .Str(s) { s == "off" } else { false })
+}
 pub fn App.chat_act(mut a: App, id: str, what: str) needs { std.sys.Random } {
     let i = a.chat_at(id) ?? return
     let n = std.text.find(what, ":") catch { _ => return }
@@ -341,6 +370,15 @@ pub fn App.chat_act(mut a: App, id: str, what: str) needs { std.sys.Random } {
     a.all = true
     a.chats[i].stale = true
     match what[0..n] {
+        "genui" => {
+            let o = a.chat_of(id).of("opts").obj()
+            if o.keys.len() == 0 {
+                let p = a.pick_of(id)
+                for x in [("harness", p.harness), ("model", p.model), ("effort", p.effort), ("access", p.access)] { o.set(x.0, js(x.1)) }
+            }
+            o.set("genui", js(v))
+            a.chat_set(id, { mut c => c.set("opts", .Map(o.clone())) })
+        }
         "access" => {
             let p = a.pick_of(id)
             p.access = v
@@ -418,6 +456,12 @@ pub fn App.chat_roll(mut a: App, id: str, on: On, dy: f32) {
         a.all = true
         return
     }
+    // Over a diagram the wheel makes it larger, unless the chat is rolling already.
+    if on is .Body | .Zone(_) && a.now > a.chats[i].rolled + 250 {
+        let y = a.my - a.chats[i].body.y + a.chats[i].top - a.chats[i].col.1
+        for s in a.chats[i].slabs { if y >= s.y && y < s.y + s.part.h { for h in s.part.hits { if h.0.has(a.mx - a.chats[i].col.0, y - s.y) { if h.1 is .Pan(key) { return a.figure_view(key, "wheel", 0.0, dy) } } } } }
+    }
+    a.chats[i].rolled = a.now
     a.chats[i].over += 1
     a.rolled = id.clone()
     a.glide(4, dy.to_f64())
@@ -518,7 +562,7 @@ pub fn App.chat_tip(a: App, id: str, on: On) -> str {
             "attach" => "Attach files (or drop / paste them)",
             "model" => a.with_key("Agent, model and reasoning", "pickModel"),
             "mic" => a.with_key("Dictate", "dictation"),
-            "genui" => "Interactive UI",
+            "genui" => if a.plain_ui(id) { "Plain text" } else { "Interactive UI" },
             "ctx" => { let n = a.chat_full(a.chats[i]); if n > 0.0 { "Context ${std.f64.round(n).to_i64()}%" } else { "Context: counted at the next reply" } },
             "send" => match a.send_mode(a.chats[i], v).0 { "Save queued message" => "Save queued message (Enter)", "Queue message" => "Queue for next turn (Ctrl+Enter)", "Stop" => "Stop (Esc in the agent)", "Steer" => "Steer (Enter) · Queue (Ctrl+Enter)", "Continue" => "Continue (Enter)", _ => "Send (Enter)" },
             "cwd" => if v.yes("scratch") || a.chat_cwd(id) == "" { "Working folder: a new scratch folder" } else { "Working folder: ${a.veil.path(a.chat_cwd(id))}" },

@@ -116,7 +116,7 @@ pub struct Query { pub req: str, pub tool: str, pub head: str, pub q: str, pub d
 pub enum Heard { Error(str), Over(str), Idea(str), Session(str), Steered, Models(Vec<Mod>, str), File(str) }
 pub struct Kid {
     pub pid: i32, to: i32, pub from: i32, out: std.bytes.Bytes, gone: u64, rest: std.bytes.Bytes, pub sid: str, pub pick: Pick, n: u32,
-    pub busy: bool, pub compacting: bool, pub ask: Option<Query>, waits: Vec<Json>, pub born: i64, pub since: i64, pub idle_at: i64, pub steers: u32, pub stopping: i64, pub err: str, pub heard: bool, pub w: Wire,
+    pub busy: bool, pub compacting: bool, pub ask: Option<Query>, waits: Vec<Json>, pub born: i64, pub since: i64, pub idle_at: i64, pub steers: u32, pub stopping: i64, pub err: str, pub heard: bool, pub w: Wire, pub ui_off: bool = false, pub briefed: bool = false,
 }
 fn Kid.new(pid: i32, to: i32, from: i32, sid: str, p: Pick, now: i64, err: str) -> Kid {
     Kid { pid, to, from, out: std.bytes.Bytes.new(), gone: 0, rest: std.bytes.Bytes.new(), sid: sid.clone(), pick: p.clone(), n: 0, busy: false, compacting: false, ask: .None, waits: [], born: now, since: now, idle_at: 0, steers: 0, stopping: 0, err: err.clone(), heard: false, w: Wire.new("") }
@@ -131,7 +131,8 @@ pub fn transcript_of(dir: str, cwd: str, sid: str) -> str {
     }
     "${dir}/projects/${n}/${sid}.jsonl"
 }
-pub fn start_kid(home: str, env: str, bin: str, more: Vec<str>, cwd: str, sid: str, resume: bool, p: Pick, now: i64) -> Option<Kid> needs { FrameSys } {
+pub fn ui_brief(home: str) -> str { std.text.replace(unpack_text(ASSET_UI_BRIEF, ASSET_UI_BRIEF_LEN), "call openui_guide for their signatures", "read ${home}/openui-guide.md for their signatures") }
+pub fn start_kid(home: str, env: str, bin: str, more: Vec<str>, cwd: str, sid: str, resume: bool, p: Pick, now: i64) -> Option<Kid> needs { FrameSys, std.sys.Fs } {
     let err = "${home}/chat-${sid}.err"
     let l: Vec<str> = ["/bin/sh", "-c", START.clone(), "sh", home.clone(), env.clone(), err.clone(), cwd.clone(), if bin == "" { "claude" } else { bin.clone() },
         "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--replay-user-messages", "--permission-prompt-tool", "stdio", "--allow-dangerously-skip-permissions", "--model", p.model.clone()]
@@ -149,6 +150,12 @@ pub fn start_kid(home: str, env: str, bin: str, more: Vec<str>, cwd: str, sid: s
         l.push("--settings")
         l.push(Json.Map(s).write())
     }
+    // What can be shown in a chat here, and where the rest of it is written.
+    std.sys.Fs.write("${home}/openui-guide.md", unpack(ASSET_UI_GUIDE, ASSET_UI_GUIDE_LEN)) catch { _ => {} }
+    l.push("--append-system-prompt")
+    l.push(ui_brief(home))
+    l.push("--allowedTools")
+    l.push("Read(/${home}/openui-guide.md)")
     l.push(if resume { "--resume" } else { "--session-id" })
     l.push(sid.clone())
     for x in more { l.push(x.clone()) }

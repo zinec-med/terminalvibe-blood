@@ -8,7 +8,7 @@ pub struct Bit { pub t: str, pub d: Dress }
 pub struct Point { pub depth: u64, pub num: i64, pub text: Vec<Bit> }
 pub enum Piece {
     Text(Vec<Vec<Bit>>), Head(u32, Vec<Bit>), Points(Vec<Point>), Table(Vec<u32>, Vec<Vec<Vec<Bit>>>, str), Quote(Vec<Vec<Bit>>), Rule,
-    Code(str, str, bool), Math(str), Image(str, str), More(Vec<Bit>, bool, Vec<Piece>),
+    Code(str, str, bool), Math(str), Image(str, str), Html(str, Vec<Piece>), More(Vec<Bit>, bool, Vec<Piece>),
 }
 pub fn bit(t: str) -> Bit { Bit { t: t.clone(), d: Dress {} } }
 pub fn find_at(t: str, w: str, from: u64) -> Option<u64> {
@@ -597,6 +597,64 @@ fn blocks_into(t: str, mut out: Vec<Piece>) {
         i += 1
     }
 }
+/// Text with laid-out HTML in it (a dashboard, a row of cards): that apart, the rest as ever.
+fn laid_into(t: str, mut out: Vec<Piece>) {
+    let i: u64 = 0
+    let from: u64 = 0
+    while find_at(t, "<", i) is .Some(at) {
+        i = at + 1
+        let name = top_tag(t, at + 1)
+        if name == "" { continue }
+        let b = at
+        while b > from && (t.byte(b - 1) == 32 || t.byte(b - 1) == 9) { b -= 1 }
+        if b > from && t.byte(b - 1) != 10 { continue }
+        // To the end tag that belongs to it.
+        let deep: i32 = 0
+        let j = at
+        let end: u64 = 0
+        while find_at(t, "<", j) is .Some(q) {
+            j = q + 1
+            let off = j < t.len() && t.byte(j) == '/'
+            if !tag_there(t, if off { j + 1 } else { j }, name) { continue }
+            deep += if off { -1 } else { 1 }
+            if deep == 0 {
+                if find_at(t, ">", q) is .Some(e) { end = e + 1 }
+                break
+            }
+        }
+        if end == 0 { continue }
+        let src = t[at..end].clone()
+        let low = std.text.ascii_lower_str(src.clone())
+        i = end
+        let looks = false
+        for w in ["flex", "grid", "background", "border:", "box-shadow", "<table"] { if low.contains(w) { looks = true } }
+        if !looks { continue }
+        if from < at { blocks_into(t[from..at].clone(), mut out) }
+        let plain: Vec<Piece> = []
+        blocks_into(src, mut plain)
+        out.push(.Html(src, bare(move plain)))
+        from = end
+    }
+    if from < t.len() { blocks_into(t[from..t.len()].clone(), mut out) }
+}
+fn tag_there(t: str, at: u64, name: str) -> bool {
+    let e = at + name.len()
+    if e >= t.len() { return false }
+    for i in 0..name.len() {
+        let c = t.byte(at + i)
+        if c >= 'A' && c <= 'Z' { c += 32 }
+        if c != name.byte(i) { return false }
+    }
+    let c = t.byte(e)
+    !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z')
+}
+fn top_tag(t: str, at: u64) -> str {
+    for n in ["div", "section", "article", "main", "aside", "figure", "header", "footer", "center"] { if tag_there(t, at, n) {
+        let c = t.byte(at + n.len())
+        if c == 32 || c == '>' || c == 10 || c == 9 || c == '/' { return n.clone() }
+    } }
+    ""
+}
 fn heading_of(s: str) -> u32 {
     let n: u64 = 0
     while n < s.len() && s.byte(n) == '#' { n += 1 }
@@ -638,14 +696,17 @@ fn bare(move l: Vec<Piece>) -> Vec<Piece> {
     out
 }
 /// A reply, or a message: into blocks. Empty lines beside a block are the space it has anyway.
-pub fn blocks_of(t: str) -> Vec<Piece> {
+pub fn blocks_of(t: str) -> Vec<Piece> { pieces(t, false) }
+/// What an agent said: laid-out HTML in it is a block of its own.
+pub fn reply_blocks(t: str) -> Vec<Piece> { pieces(t, true) }
+fn pieces(t: str, laid: bool) -> Vec<Piece> {
     let out: Vec<Piece> = []
     let l = std.text.split(t, "\n")
     let i: u64 = 0
     let from: u64 = 0
     while i < l.len() {
         if fence_of(l[i]) is .Some(f) {
-            if from < i { blocks_into(span_of(l, from, i), mut out) }
+            if from < i { if laid { laid_into(span_of(l, from, i), mut out) } else { blocks_into(span_of(l, from, i), mut out) } }
             i += 1
             let body = ""
             let closed = false
@@ -668,7 +729,7 @@ pub fn blocks_of(t: str) -> Vec<Piece> {
             from = i
         } else { i += 1 }
     }
-    if from < l.len() { blocks_into(span_of(l, from, l.len()), mut out) }
+    if from < l.len() { if laid { laid_into(span_of(l, from, l.len()), mut out) } else { blocks_into(span_of(l, from, l.len()), mut out) } }
     bare(move out)
 }
 fn bits_text(l: Vec<Bit>) -> str {
@@ -690,6 +751,7 @@ pub fn words_of(l: Vec<Piece>) -> str {
                 for c in r[i] { out.push("${bits_text(c)} ") }
             },
             .Code(_, x, _) | .Math(x) => out.push(x),
+            .Html(_, l) => out.push(words_of(l)),
             .More(t, _, i) => out.push("${bits_text(t)}\n${words_of(i)}"),
             _ => {},
         }
@@ -815,4 +877,11 @@ test "markdown is read" {
     assert(l[3] is .Table(_, _, _))
     if l[4] is .Code(t, x, c) { assert(t == "rs" && x == "fn x() {}" && c) } else { assert(false) }
     assert(tex("\\frac{a+b}{2} \\alpha^2 x_i") == "(a+b)/2 α² xᵢ")
+}
+
+test "laid-out HTML is apart" {
+    let b = reply_blocks("One\n<div style=\"display:flex\"><div>a</div><div>b</div></div>\nTwo <b>x</b>")
+    assert b.len() == 3
+    assert if b[1] is .Html(s, _) { s.ends_with("b</div></div>") } else { false }
+    for t in ["<div>plain</div>", "<div style=\"display:flex\">open", "`<div style=\"display:flex\">x</div>`", "```html\n<div style=\"display:flex\">x</div>\n```"] { for p in reply_blocks(t) { assert !(p is .Html(_, _)) } }
 }

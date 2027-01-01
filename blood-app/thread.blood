@@ -14,9 +14,9 @@ pub struct Slab { pub key: str, pub sig: u64, pub part: Sheaf, pub y: i32, pub a
 /// Everything the page shows.
 pub struct Scene {
     pub talks: Vec<Talk>, pub parts: Vec<Stint>, pub pending: Vec<Pending>, pub faults: Vec<Fault>, pub stops: Vec<Fault>, pub doing: Option<Doing>,
-    pub awaiting: bool, pub alive: bool, pub born: i64, pub deep: u32, pub open: Vec<str>, pub cwd: str, pub high: i32, pub now: i64, pub zone: i64, pub heavy: Vec<(str, str)>,
+    pub awaiting: bool, pub alive: bool, pub born: i64, pub deep: u32, pub open: Vec<str>, pub cwd: str, pub high: i32, pub now: i64, pub zone: i64, pub heavy: Vec<(str, str)>, pub known: Lore = Lore {},
 }
-struct Page { t: Theme, k: f32, w: f32, last: str, deep: u32, open: Vec<str>, high: i32, alive: bool, born: i64, cwd: str, zone: i64, harness: str, heavy: Vec<(str, str)> }
+struct Page { t: Theme, k: f32, w: f32, last: str, deep: u32, open: Vec<str>, high: i32, alive: bool, born: i64, cwd: str, zone: i64, harness: str, heavy: Vec<(str, str)>, known: Lore }
 
 pub fn in_secs(s: i64) -> str { if s < 60 { "${s}s" } else { "${s / 60}m ${s % 60}s" } }
 fn two_signs(n: i64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
@@ -324,6 +324,7 @@ fn Page.prompt(p: Page, mut l: Lay, f: Fonts, text: str, pics: u32, kind: str, a
         l.p.ops.push(.Fill(rect(0, 0, 0, 0), 0))
         l.begin()
         l.heavy = p.heavy.clone()
+        l.known = p.known.clone()
         l.blocks(f, sent_blocks(body, is_dark(t.bg), cites), 0.0, room, look, "m${at}")
         let part = l.end()
         let least: f32 = 0.0
@@ -347,7 +348,8 @@ fn Page.reply(p: Page, mut l: Lay, f: Fonts, text0: str, key: str, bad: bool, w:
     let c = if bad { p.t.error } else { p.t.fg }
     let x = if bad { 22.0 * k } else { 0.0 }
     if bad { l.icon(0.0, l.y + 10.4 * k, "warning-circle", 14.0, c) }
-    l.blocks(f, blocks_of(text0), x, w - x, p.style(c), key)
+    l.known = p.known.clone()
+    l.blocks(f, reply_blocks(text0), x, w - x, p.style(c), key)
 }
 fn Page.thought(p: Page, mut l: Lay, f: Fonts, text: str, key: str, w: f32) {
     let k = p.k
@@ -795,9 +797,10 @@ fn take_old(mut old: Vec<Slab>, key: str, sig: u64) -> Option<Sheaf> {
 }
 /// Lays out what changed since the last time; the rest is kept.
 pub fn lay_thread(v: Scene, heads: Vec<str>, mut old: Vec<Slab>, f: Fonts, t: Theme, k: f32, w: i32) -> Vec<Slab> {
-    let p = Page { t: t.clone(), k, w: w.to_f32(), last: "", deep: v.deep, open: v.open.clone(), high: v.high, alive: v.alive, born: v.born, cwd: v.cwd.clone(), zone: v.zone, harness: "", heavy: v.heavy.clone() }
+    let p = Page { t: t.clone(), k, w: w.to_f32(), last: "", deep: v.deep, open: v.open.clone(), high: v.high, alive: v.alive, born: v.born, cwd: v.cwd.clone(), zone: v.zone, harness: "", heavy: v.heavy.clone(), known: v.known.clone() }
     let out: Vec<Slab> = []
     let ground = sig_add(sig_add(sig_add(sig_add(w.to_u64(), v.high.to_u64()), (k * 100.0).to_u64()), t.bg.to_u64() * 7 + t.fg.to_u64()), v.deep.to_u64() + t.accent.to_u64())
+    ground = sig_add(ground, v.known.gen + if v.known.off { 500000 } else { 0 })
     for o in v.open { ground = sig_str(ground, o) }
     let hidden: u64 = 0
     for s in v.talks { hidden += s.hidden }

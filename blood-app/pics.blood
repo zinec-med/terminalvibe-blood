@@ -4,8 +4,8 @@ namespace terminalvibe
 /// One as it stands in the window. `ground`: mixed with this colour already, and how much of that.
 struct Kept { key: str, src: Json, w: i32, h: i32, ground: Option<u32>, thick: f32, pic: Option<Pic> }
 /// What was decoded, and what the last picture of the window asked for in vain.
-pub struct Pics { l: Vec<Kept>, pub wants: Vec<Kept> }
-pub fn Pics.new() -> Pics { Pics { l: [], wants: [] } }
+pub struct Pics { l: Vec<Kept>, pub wants: Vec<Kept>, pub big: Vec<Kept> }
+pub fn Pics.new() -> Pics { Pics { l: [], wants: [], big: [] } }
 fn where_it_is(v: Json) -> str { match v { .Str(s) => s.clone(), _ => if v.text("image") != "" { v.text("image") } else { v.text("file") } } }
 pub fn has_picture(v: Json) -> bool { where_it_is(v) != "" }
 pub fn Pics.find(mut p: Pics, src: Json, w: i32, h: i32, ground: Option<u32>, thick: f32) -> Option<u64> {
@@ -18,12 +18,25 @@ pub fn Pics.find(mut p: Pics, src: Json, w: i32, h: i32, ground: Option<u32>, th
     p.wants.push(Kept { key, src: src.clone(), w, h, ground, thick, pic: .None })
     .None
 }
+/// One as large as it is: only the last of them is kept.
+pub fn Pics.whole(mut p: Pics, src: Json) -> Option<u64> {
+    let id = where_it_is(src)
+    for i in 0..p.big.len() { if p.big[i].key == id { return .Some(i) } }
+    p.wants.push(Kept { key: id, src: src.clone(), w: -1, h: -1, ground: .None, thick: 0.0, pic: .None })
+    .None
+}
 /// Reads what was asked for. True: something came.
 pub fn Pics.bring(mut p: Pics, home: str) -> bool needs { std.sys.Fs } {
     if p.wants.len() == 0 { return false }
     let any = false
     for w in std.mem.replace(mut p.wants, []) {
         let k = w.clone()
+        if k.w < 0 {
+            k.pic = load_pic(home, k.src)
+            p.big = [move k]
+            any = true
+            continue
+        }
         if load_pic(home, k.src) is .Some(x) {
             let s = x.sized(k.w, k.h, false)
             if k.ground is .Some(bg) {

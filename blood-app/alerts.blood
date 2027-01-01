@@ -194,6 +194,7 @@ pub fn App.do_chores(mut a: App) needs { FrameSys, std.sys.Fs, std.sys.Clock, st
             "web-drop" => a.web_drop(),
             "web-swap" => a.web_swap(),
             "refer" => a.refer_read(tab),
+            "blocks-ask" => a.blocks_fetch(tab),
             "web-halt" => a.web_halt(),
             "web-dock" => std.sys.Fs.write("${a.home}/browser-tools", std.bytes.of_str(tab)) catch { _ => {} },
             "web-saved" => a.web_saved(tab),

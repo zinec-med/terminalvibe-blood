@@ -139,7 +139,7 @@ pub fn App.tip_soon(mut a: App) {
 pub fn App.tips(mut a: App) {
     if a.tip_at == 0 || a.tip_at > a.now { return }
     a.tip_at = 0
-    if a.menu is .Some(_) || !(a.drag is .None) || !a.focused { return }
+    if a.menu is .Some(_) && !(a.hover is .Item(_)) || !(a.drag is .None) || !a.focused { return }
     let max = if a.model.now() is .Some(i) { a.model.ws[i].max != "" } else { false }
     let rows: Vec<Hint> = []
     let programs: Vec<str> = []
@@ -161,6 +161,7 @@ pub fn App.tips(mut a: App) {
         .Pins => if a.state.yes("pinnedCollapsed") { "Expand pinned" } else { "Collapse pinned" },
         .Ask(p) => a.ask_tip(p),
         .Sheet(p) => a.sheet_tip(p),
+        .Item(n) => if a.menu.clone() is .Some(m) { if n.to_u64() < m.items.len() { m.items[n.to_u64()].tip.clone() } else { "" } } else { "" },
         .Chat(t, on) => a.chat_tip(t, on),
         .Shelf(on) => {
             a.shelf_hints(on, mut rows, mut agents)
@@ -437,7 +438,7 @@ fn paint_maxed(a: App, mut cv: Canvas, p: Pane) {
 pub fn overlay(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos) {
     if a.find.clone() is .Some(f) { paint_find(mut a, mut cv, mut hits, f) }
     paint_numbers(a, mut cv)
-    match a.sheet { .Palette => paint_palette(mut a, mut cv, mut hits), .Profiles => paint_profiles(mut a, mut cv, mut hits), .Models => paint_picker(mut a, mut cv, mut hits, mut logos), .Settings => paint_settings(mut a, mut cv, mut hits, mut logos), .Tasks => paint_tasks(mut a, mut cv, mut hits, mut logos), .Usage => paint_usage(mut a, mut cv, mut hits, mut logos), .Hub => paint_hub(mut a, mut cv, mut hits), .View => paint_view(mut a, mut cv, mut hits), .Weigh => paint_weigh(mut a, mut cv, mut hits), .SignIn => paint_sign(mut a, mut cv, mut hits, mut logos), .None => {} }
+    match a.sheet { .Palette => paint_palette(mut a, mut cv, mut hits), .Profiles => paint_profiles(mut a, mut cv, mut hits), .Models => paint_picker(mut a, mut cv, mut hits, mut logos), .Settings => paint_settings(mut a, mut cv, mut hits, mut logos), .Tasks => paint_tasks(mut a, mut cv, mut hits, mut logos), .Usage => paint_usage(mut a, mut cv, mut hits, mut logos), .Hub => paint_hub(mut a, mut cv, mut hits), .View => paint_view(mut a, mut cv, mut hits), .Html => paint_big(mut a, mut cv, mut hits), .Weigh => paint_weigh(mut a, mut cv, mut hits), .SignIn => paint_sign(mut a, mut cv, mut hits, mut logos), .None => {} }
     paint_turn(a, mut cv, mut hits, mut logos)
     paint_ask(mut a, mut cv, mut hits, mut logos)
     paint_menu(mut a, mut cv, mut hits, mut logos)

@@ -3,7 +3,7 @@ namespace terminalvibe
 
 /// What a click on a part of a chat does.
 @derive(Eq)
-pub enum Deed { None, Link(str), Copy(str), Fold(str), Older, Run(str), Diff(str), Skill(str), Thread(str), Sign(str), Reply(str), Fork(u64, u64), Say(str), Sub(u64, u64), Pic(str) }
+pub enum Deed { None, Link(str), Copy(str), Fold(str), Older, Run(str), Diff(str), Skill(str), Thread(str), Sign(str), Reply(str), Fork(u64, u64), Say(str), Sub(u64, u64), Pic(str), Pan(str), Figure(str, str) }
 pub const NO_TEXT: u64 = 0xffffffff
 pub enum Op {
     Text(f32, i32, str, u32, f32, u32, u64), Mono(f32, i32, str, f32, u32, bool, bool, u64), Shine(f32, i32, str, u32, f32),
@@ -14,6 +14,8 @@ pub enum Op {
     Box(Inner),
     /// A picture, in a place with round corners.
     Pic(Rect, f32, str),
+    /// A live block (its name, kind and text); what a picture is waited for (kind, text, size, colour); a picture that can be moved.
+    Live(Rect, str, str, str), Wait(str, str, str, f32, u32), Fig(Rect, i32, i32, str, str),
 }
 /// A thing with its own scrolling. `end`: it starts at its end, and stays there.
 pub struct Inner { pub key: str, pub r: Rect, pub wide: i32, pub part: Sheaf, pub fade: bool, pub end: bool, pub from: u64, pub to: u64 }
@@ -21,7 +23,7 @@ pub struct Sheaf { pub h: i32 = 0, pub ops: Vec<Op> = [], pub hits: Vec<(Rect, D
 @derive(Copy)
 pub struct Style { pub size: f32, pub lh: f32, pub weight: u32, pub c: u32, pub sent: bool = false }
 struct Parked { part: Sheaf, y: f32 }
-pub struct Lay { pub t: Theme, pub k: f32, pub p: Sheaf, pub y: f32, spots: Vec<(Vec<Rect>, Vec<Op>)>, kept: Vec<Parked>, aside: Vec<Vec<Op>>, pub open: Vec<str>, pub heavy: Vec<(str, str)> = [] }
+pub struct Lay { pub t: Theme, pub k: f32, pub p: Sheaf, pub y: f32, spots: Vec<(Vec<Rect>, Vec<Op>)>, kept: Vec<Parked>, aside: Vec<Vec<Op>>, pub open: Vec<str>, pub heavy: Vec<(str, str)> = [], pub known: Lore = Lore {} }
 pub fn Lay.new(t: Theme, k: f32, open: Vec<str>) -> Lay { Lay { t: t.clone(), k, p: Sheaf {}, y: 0.0, spots: [], kept: [], aside: [], open: open.clone() } }
 pub fn Lay.z(l: Lay, v: f32) -> i32 { round_i(v * l.k) }
 pub fn Lay.done(mut l: Lay) -> Sheaf {
@@ -134,6 +136,9 @@ fn moved_ops(mut ops: Vec<Op>, x: i32, y: i32, at: u64) -> Vec<Op> {
             Op.Over(r.by(x, y), moved_ops(mut p, x, y, at), moved_ops(mut q, x, y, at))
         },
         .Pic(r, q, s) => Op.Pic(r.by(x, y), q, s.clone()),
+        .Live(r, i, n, s) => Op.Live(r.by(x, y), i.clone(), n.clone(), s.clone()),
+        .Wait(i, n, s, z, c) => Op.Wait(i.clone(), n.clone(), s.clone(), z, c),
+        .Fig(r, w, h, s, n) => Op.Fig(r.by(x, y), w, h, s.clone(), n.clone()),
         .Links(l, a) => {
             let m: Vec<Rect> = []
             for r in l { m.push(r.by(x, y)) }
@@ -228,7 +233,7 @@ pub fn cells_of(t: str) -> u64 {
     for c in std.text.chars(t) { n += letter_cells(c) }
     n
 }
-struct Spell { link: u64, x: f32, w: f32, t: str, whole: str, d: Dress, lead: f32, a: bool, b: bool }
+struct Spell { link: u64, x: f32, w: f32, t: str, whole: str, d: Dress, lead: f32, a: bool, b: bool, pic: Option<Drawn> = Option<Drawn>.None }
 fn size_of_bit(d: Dress, size: f32, k: f32) -> f32 { if d.small { size * 0.85 } else if d.code { size - k } else { size } }
 fn weight_of(d: Dress, w: u32) -> u32 { (if d.bold { SEMIBOLD } else { w }) | if d.italic { ITALIC } else { 0 } }
 fn bit_width(f: Fonts, t: str, d: Dress, w: u32, sz: f32) -> f32 { if d.code { cells_of(t).to_f32() * 0.6 * sz } else { f.measure(t, weight_of(d, w), sz) } }
@@ -259,6 +264,16 @@ pub fn Lay.rich(mut l: Lay, f: Fonts, bits: Vec<Bit>, x0: f32, w: f32, st: Style
     for nth in 0..bits.len() {
         let s = bits[nth].clone()
         if s.d.math {
+            if l.drawn("line", s.t, st.size, st.c) is .Some(p) { if p.w > 0.0 {
+                let n = (p.w - 2.0) * k
+                if x > 0.0 && x + n > w {
+                    l.lined_up(f, mut runs, x0, st)
+                    x = 0.0
+                }
+                runs.push(Spell { link: 0, x, w: n, t: s.t.clone(), whole: "", d: s.d.clone(), lead: 0.0, a: true, b: true, pic: .Some(p.clone()) })
+                x += n
+                continue
+            } }
             s.t = tex(s.t)
             s.d.math = false
             s.d.italic = true
@@ -366,12 +381,25 @@ pub fn chip_ink(to: str, t: Theme, own: u32) -> u32 {
 fn Lay.lined_up(mut l: Lay, f: Fonts, mut runs: Vec<Spell>, x0: f32, st: Style) {
     let k = l.k
     let lh = st.lh * k
+    // A formula that is higher than its line makes room.
+    let on = (l.base(l.y, st.lh, st.size, false)).to_f32() - l.y
+    let up: f32 = 0.0
+    let down: f32 = 0.0
+    for r in runs { if r.pic is .Some(p) {
+        up = fmax(up, p.base * k - on)
+        down = fmax(down, (p.h - p.base) * k - (lh - on))
+    } }
+    l.y += std.f32.round(up)
     let y = l.y
     let base = l.base(y, st.lh, st.size, false)
     for r in std.mem.replace(mut runs, []) {
         let x = x0 + r.x
         let size = if r.d.small { st.size * 0.85 } else if r.d.code { st.size - 1.0 } else { st.size }
         let at = l.note(if r.whole != "" { r.whole } else { r.t })
+        if r.pic is .Some(p) {
+            l.p.ops.push(.Pic(rect(round_i(x), base - round_i(p.base * k), round_i(p.w * k), round_i(p.h * k)), -1.0, l.drawn_file(p.id)))
+            continue
+        }
         let to = r.d.link
         let web = to.starts_with("http")
         let t = l.t.clone()
@@ -413,7 +441,7 @@ fn Lay.lined_up(mut l: Lay, f: Fonts, mut runs: Vec<Spell>, x0: f32, st: Style) 
             }
         }
     }
-    l.y += lh
+    l.y += lh + std.f32.round(down)
 }
 pub fn end_of_path(p: str) -> str {
     let out = p.clone()
@@ -532,7 +560,9 @@ pub fn Lay.tool(mut l: Lay, zone: Rect, b: Rect, name: str, size: f32, tip: str,
     l.p.hits.push((b, move act))
     l.p.tips.push((b, tip.clone()))
 }
-fn Lay.code(mut l: Lay, f: Fonts, tag: str, text: str, x: f32, w: f32, key: str) {
+pub fn Lay.code(mut l: Lay, f: Fonts, tag: str, text: str, x: f32, w: f32, key: str) { l.code_block(f, tag, text, x, w, key, true) }
+/// `own`: with its own buttons.
+pub fn Lay.code_block(mut l: Lay, f: Fonts, tag: str, text: str, x: f32, w: f32, key: str, own: bool) {
     let k = l.k
     let y = l.y
     let back = l.p.ops.len()
@@ -550,6 +580,7 @@ fn Lay.code(mut l: Lay, f: Fonts, tag: str, text: str, x: f32, w: f32, key: str)
     l.y += 10.0 * k
     let r = rect(x.to_i32(), y.to_i32(), w.to_i32(), (l.y - y).to_i32())
     l.p.ops[back] = .Round(r, 13.0 * k, mix(l.t.bg, l.t.fg, 0.05))
+    if !own { return }
     let b = rect(r.right() - l.z(30.0), r.y + l.z(6.0), l.z(24.0), l.z(24.0))
     l.tool(r, b, "copy", 13.0, "Copy code", .Copy(text.clone()))
     if text.trim() != "" { match label { "sh" | "bash" | "zsh" | "shell" | "console" | "fish" => l.tool(r, b.by(-l.z(28.0), 0), "play", 13.0, "Run in terminal", .Run(text.clone())), _ => {} } }
@@ -726,6 +757,15 @@ pub fn Lay.blocks(mut l: Lay, f: Fonts, b: Vec<Piece>, x: f32, w: f32, st: Style
             },
             .Math(m) => {
                 l.space(last, eight)
+                if l.drawn("block", m, st.size, st.c) is .Some(d) { if d.w > 0.0 {
+                    let s = fmin(w / (d.w * k), 1.0)
+                    let (pw, ph) = (d.w * k * s, d.h * k * s)
+                    let _ = l.note(m)
+                    l.p.ops.push(.Pic(rect(round_i(x + (w - pw) / 2.0), round_i(l.y), round_i(pw), round_i(ph)), -1.0, l.drawn_file(d.id)))
+                    l.y += std.f32.round(ph)
+                    last = 8.0
+                    continue
+                } }
                 for s in std.text.split(tex(m), "\n") {
                     let wide = letters_in(s).to_f32() * 0.6 * 14.0 * k
                     let base = l.base(l.y, 24.0, 14.0, true)
@@ -735,9 +775,22 @@ pub fn Lay.blocks(mut l: Lay, f: Fonts, b: Vec<Piece>, x: f32, w: f32, st: Style
                 }
                 last = 8.0
             },
-            .Code(tag, text, _) => {
+            .Code(tag, text, closed) => {
+                let name = tag.trim().lower()
+                if closed && name == "openui-action" {
+                    l.answers(f, text, x, w)
+                    last = 8.0
+                    continue
+                }
+                let ui = closed && (name == "openui" || name == "openui-lang")
+                l.space(last, if ui { 12.0 } else { eight })
+                last = if ui { 12.0 } else { 8.0 }
+                if ui && l.live("openui", text, x, w) { continue }
+                if closed && name == "mermaid" && text.trim() != "" && !l.known.off { l.figure(f, "mermaid", tag, text, x, w, key) } else if (name == "svg" || name == "xml" || name == "html" || name == "") && text.len() <= 200000 && !l.known.off && is_svg(text) { l.figure(f, "svg", tag, text, x, w, key) } else { l.code(f, tag, text, x, w, key) }
+            },
+            .Html(src, plain) => {
                 l.space(last, eight)
-                l.code(f, tag, text, x, w, key)
+                if st.sent || !l.live("html", src, x, w) { l.blocks(f, plain, x, w, st, key) }
                 last = 8.0
             },
             .Table(align, rows, source) => {
@@ -778,7 +831,7 @@ pub fn Lay.blocks(mut l: Lay, f: Fonts, b: Vec<Piece>, x: f32, w: f32, st: Style
 
 // ── Painting ──
 /// What is marked, where things are scrolled to, and the places that do something, for the window.
-pub struct Glance { pub sel: Option<(u64, u64)>, pub slid: Vec<(str, i32, i32)>, pub time: f32, pub mx: i32, pub my: i32, pub zones: Vec<(Rect, Deed)>, pub tips: Vec<(Rect, str)>, pub dark: bool }
+pub struct Glance { pub sel: Option<(u64, u64)>, pub slid: Vec<(str, i32, i32)>, pub time: f32, pub mx: i32, pub my: i32, pub zones: Vec<(Rect, Deed)>, pub tips: Vec<(Rect, str)>, pub dark: bool, pub seen: Vec<(str, Rect, Rect)> = [], pub views: Vec<(str, f32, f32, f32)> = [] }
 pub fn Inner.at(b: Inner, slid: Vec<(str, i32, i32)>) -> (i32, i32) {
     let mx = hi(b.wide - b.r.w, 0)
     let my = hi(b.part.h - b.r.h, 0)
@@ -829,6 +882,10 @@ fn draw_ops(ops: Vec<Op>, mut cv: Canvas, mut s: Glance, mut logos: Logos, t: Th
         .Pic(r0, rad, src) => {
             let r = r0.by(ox, oy)
             if r.bottom() < top || r.y > end { continue }
+            if rad < 0.0 {
+                let _ = cv.shown(r, ob([("file", js(src))]), 0.0, 4.0)
+                continue
+            }
             if r.h > 20 * k.to_i32() { cv.round(r, rad, mix(t.bg, t.fg, 0.06), 1.0, 4.0) }
             let _ = cv.shown(r, ob([(if src.starts_with("data:") { "image" } else { "file" }, js(src))]), rad, 4.0)
         },
@@ -887,6 +944,19 @@ fn draw_ops(ops: Vec<Op>, mut cv: Canvas, mut s: Glance, mut logos: Logos, t: Th
         },
         .Path(p, w, c) => for i in 1..p.len() { cv.stroke(p[i - 1].0 + ox.to_f32(), p[i - 1].1 + oy.to_f32(), p[i].0 + ox.to_f32(), p[i].1 + oy.to_f32(), w, c) },
         .Logo(x, y, n, name, c) => if y + oy < end && y + n + oy > top { if !logos.put(mut cv, name, x + ox, y + oy, n, c) { cv.icon((x + ox).to_f32() + n.to_f32() / 2.0, (y + oy).to_f32() + n.to_f32() / 2.0, icon("robot"), n.to_f32(), c, false) } },
+        .Live(r0, id, _, _) => {
+            let r = r0.by(ox, oy)
+            let part = r.cut(cv.clip)
+            if part.w > 0 && part.h > 0 { s.seen.push((id.clone(), r, part)) }
+        },
+        .Wait(_, _, _, _, _) => {}
+        .Fig(r0, w, h, src, key) => {
+            let r = r0.by(ox, oy)
+            if r.bottom() < top || r.y > end { continue }
+            let v = (0.0f32, 0.0f32, 1.0f32)
+            for x in s.views { if x.0 == key { v = (x.1, x.2, x.3) } }
+            cv.figure(r, w, h, src, v, k)
+        },
         .Over(r0, on, off) => {
             let r = r0.by(ox, oy).cut(cv.clip)
             if r.w > 0 && r.h > 0 { s.zones.push((r, .None)) }

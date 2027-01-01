@@ -127,9 +127,15 @@ pub fn App.web_drop(mut a: App) needs { FrameSys, std.sys.Fs } {
     a.toast(if well { .Good } else { .Bad }, if well { "Chromium was removed" } else { "Not all of Chromium could be removed" }, "", "")
     a.web_find()
 }
-/// Pages without a browser try once more.
-pub fn App.web_again(mut a: App) { for i in 0..a.web.pages.len() { if a.web.pages[i].fault >= 3 {
+/// Pages without a browser try once more, and the live parts of chats.
+pub fn App.web_again(mut a: App) {
+    if a.blocks.known.off && a.blocks.known.home != "" {
+        a.blocks.known.off = false
+        a.blocks_anew()
+    }
+    for i in 0..a.web.pages.len() { if a.web.pages[i].fault >= 3 {
     a.web.pages[i].fault = 0
     a.web.pages[i].loading = true
     a.web.pages[i].retry()
-} } }
+} }
+}

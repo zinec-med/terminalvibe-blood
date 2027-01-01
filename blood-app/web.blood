@@ -226,6 +226,10 @@ fn App.web_over(mut a: App, code: i32) needs { FrameSys, std.sys.Fs } {
     a.web.swap = false
     a.web.worlds = []
     if a.web.filled != "" { a.web_fill(a.web.filled.clone(), false) }
+    if a.web_at(BLOCKS) is .Some(i) { if a.web.pages[i].fault == 0 || !early && code != 44 {
+        a.web.pages[i].fault = 0
+        a.blocks_lost()
+    } }
     a.web.pages.retain({ p => p.of == "" })
     a.web.docks = []
     a.web.typing = ""
@@ -268,6 +272,7 @@ fn App.web_joined(mut a: App, id: str, line: str) {
     a.web.pages[i].hunt = a.now + 8000
     a.web.pages[i].next = a.now
     a.web.lines.push((line.clone(), id.clone(), true))
+    if id == BLOCKS { return a.blocks_joined(line) }
     if a.web.pages[i].of == "" { a.web.settle(line) } else {
         for m in ["Page.enable", "Runtime.enable"] { a.web.go(line, m, nothing()) }
         a.web.go(line, "Runtime.addBinding", ob([("name", js("__tvSend"))]))
@@ -336,10 +341,12 @@ fn App.web_window(mut a: App, id: str, r: Json) needs { FrameSys } {
 /// The window fills its place now: it goes into the tab.
 fn App.web_in(mut a: App, id: str) needs { FrameSys } {
     let i = a.web_at(id) ?? return
+    let hid = id == BLOCKS
     if a.web.pages[i].win == 0 { return }
     if a.web.pages[i].slot == 0 { a.web.pages[i].slot = FrameSys.slot() }
     let r = a.web.pages[i].at
-    FrameSys.adopt(a.web.pages[i].slot, a.web.pages[i].win, if r.w > 0 { r.w } else { 800 }, if r.h > 0 { r.h } else { 600 }, 0)
+    FrameSys.adopt(a.web.pages[i].slot, a.web.pages[i].win, if r.w > 0 { r.w } else { 800 }, if r.h > 0 { r.h } else { 600 }, if hid { 1 } else { 0 })
+    if hid { return }
     a.web.pages[i].shown = false
     a.web.typing = ""
     a.all = true
@@ -467,6 +474,7 @@ fn App.web_got(mut a: App, v: Json) needs { FrameSys, std.sys.Random, std.sys.Fs
         id = l.1.clone()
         main = l.2
     } }
+    if id == BLOCKS { return a.blocks_got(v.text("method"), p) }
     match v.text("method") {
         "Runtime.bindingCalled" => a.web_told(id, line, p, main),
         "Target.attachedToTarget" => {
@@ -930,7 +938,7 @@ pub fn App.web_tick(mut a: App) needs { FrameSys, std.sys.Random, std.sys.Fs } {
     // Pages whose tab is gone, and tabs that are looked at for the first time.
     for p in a.web.pages.clone() {
         let tab = if p.of != "" { p.of.clone() } else { p.id.clone() }
-        let here_ = a.model.of_tab(tab) is .Some(_) && (p.of == "" || a.web_docked(p.of) is .Some(_))
+        let here_ = if p.id == BLOCKS { a.blocks.open } else { a.model.of_tab(tab) is .Some(_) && (p.of == "" || a.web_docked(p.of) is .Some(_)) }
         if here_ { continue }
         if p.slot != 0 { FrameSys.unslot(p.slot, p.win) }
         if p.frame != "" { a.web.go("", "Target.closeTarget", ob([("targetId", js(p.frame))])) }
@@ -952,6 +960,7 @@ pub fn App.web_tick(mut a: App) needs { FrameSys, std.sys.Random, std.sys.Fs } {
         }
         if !a.web.pages[i].goes && a.web.pages[i].fault == 0 && !is_blank(a.web.pages[i].url) { a.web_make(q.tab) }
     } }
+    if a.web_at(BLOCKS) is .Some(i) { if !a.web.pages[i].goes && a.web.pages[i].fault == 0 { a.web_make(BLOCKS) } }
     a.web_get_tick()
     if a.web.filled != "" && a.pane(a.web.filled) is .None { a.web_fill(a.web.filled.clone(), false) }
     if a.web.pid == 0 { return }

@@ -245,6 +245,7 @@ pub fn App.paste(mut a: App, t: str) {
     }
     let tab = a.active()
     if a.web_types() { return a.web_text(t) }
+    if a.block_types() { return a.block_text(t) }
     if a.shelf.typing > 0 { return a.shelf_text(t) }
     if a.chat_here() is .Some(i) { return a.chat_paste(i, t) }
     let i = a.screen(tab) ?? return
