@@ -631,7 +631,7 @@ fn Sets.setting(mut s: Sets, a: App, mut cv: Canvas, p: Ink, r: Setting, o: Spot
             let l = std.text.split(r.arg, ";")
             let glyph = if l.len() > 1 { l[1].clone() } else { "" }
             let said = ""
-            if r.key == "speech" { said = "Small · English" } else if r.key == "voices" { said = "None yet" }
+            if r.key == "speech" { said = a.mic_label() } else if r.key == "voices" { said = "None yet" }
             if said != "" {
                 let bw = cv.width(l[0], MEDIUM, 13.0 * k) + p.z(40.0)
                 let w = cv.width(said, REGULAR, 12.5 * k)
@@ -1303,7 +1303,8 @@ fn App.set_do(mut a: App, what: str, v: str) {
         } },
         "ssh-del" => a.ask(Dialog { label: "Delete SSH host \"${v}\" from ~/.ssh/config?", ok: "Delete", danger: true, act: .Setup("ssh-del", v.clone()) }),
         "ssh-own" => {}
-        "speech" | "voices" => a.later("Dictation and read aloud"),
+        "speech" => a.mic_models("", false),
+        "voices" => a.later("Read aloud"),
         "browserGet" => if v == "stop" { a.chores.push(("", "web-halt")) } else if v == "drop" {
             a.ask(Dialog { ready: true, title: "Remove Chromium ${a.web.have}?", label: "${if a.web_own() { "Open pages load again in another browser, if there is one. " } else { "" }}Its files are deleted from TerminalVibe's own folder. Your logins on websites stay, and you can download it again at any time.", ok: "Remove", danger: true, act: .Setup("browser-del", "") })
         } else { a.chores.push(("", "web-get")) },
@@ -1331,6 +1332,7 @@ pub fn App.set_sure(mut a: App, what: str, v: str, said: str, color: str) {
     }
     if what.starts_with("thread-") { return a.thread_sure(what, v, said) }
     if what == "hub" { return a.hub_did(v) }
+    if what == "mic-del" || what == "mic-trust" { return a.chores.push((v.clone(), what.clone())) }
     if what == "browser-del" { return a.chores.push(("", "web-drop")) }
     match what {
         "restore" => for k in a.altered(a.sets.bits[a.sets.cat].clone()) {

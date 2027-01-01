@@ -41,6 +41,7 @@ fn App.errand_done(mut a: App, what: str, about: str, t: str) needs { std.sys.Fs
         "as-chat" => a.became_chat(about, t),
         "title" => a.titled(about, t),
         "blocks" => a.blocks_told(about, t),
+        "speech" => a.speech_told(about, t),
         "sums" => a.sums_came(about, t),
         "usage" => a.usage_came(about, t),
         "mcp-test" | "mcp-web" => a.mcp_tried(what, about, t),

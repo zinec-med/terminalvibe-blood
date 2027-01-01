@@ -1,0 +1,338 @@
+//! Speech models: what there is of them, and those of one's own choice, from Hugging Face: looked at before anything big is fetched, then
+//! kept in ~/.terminalvibe/models, each in a folder of its own with a file that says where it came from (`model.json`).
+//! Only public repositories, and only what the engines here can run: Whisper as ONNX, and Vosk's zip files.
+namespace terminalvibe
+
+const FACE: str = "https://huggingface.co"
+/// A file of it: where it is there, what it is called here, how big it is, and its sum (SHA-256, only the big ones have one).
+pub struct Need { pub from: str, pub to: str, pub size: u64, pub sum: str }
+pub struct Size { pub id: str, pub label: str, pub size: u64, pub needs: Vec<Need> }
+/// What a repository has for us. `about`: what the model is; `work`: how many times what Whisper tiny calculates for the same sound.
+pub struct Repo { pub repo: str, pub rev: str, pub vosk: bool, pub about: str, pub work: f64, pub sizes: Vec<Size>, pub pick: u64 }
+/// One that is here.
+pub struct OwnModel { pub id: str, pub repo: str, pub rev: str, pub vosk: bool, pub choice: str, pub about: str, pub size: u64, pub work: f64 }
+pub struct Asked { pub repo: str, pub rev: str, pub file: str }
+
+fn letter_ok(c: u8) -> bool { c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+fn letters_ok(s: str, more: str) -> bool {
+    for i in 0..s.len() { if !letter_ok(s.byte(i)) {
+        let ok = false
+        for j in 0..more.len() { if more.byte(j) == s.byte(i) { ok = true } }
+        if !ok { return false }
+    } }
+    true
+}
+fn repo_ok(r: str) -> bool {
+    let l = std.text.split(r, "/")
+    if l.len() != 2 || r.contains("..") || r.contains("--") || r.ends_with(".") { return false }
+    for x in l { if x == "" || x.len() > 96 || !letter_ok(x.byte(0)) || !letters_ok(x, "_.-") { return false } }
+    true
+}
+/// A path in a repository that is asked for as it is, without anything in it that means something else.
+fn path_ok(p: str) -> bool {
+    if p.len() >= 300 { return false }
+    for x in std.text.split(p, "/") { if x == "" || x.contains("..") || !(letter_ok(x.byte(0)) || x.byte(0) == '_') || !letters_ok(x, "_.+=@-") { return false } }
+    true
+}
+const ASK_HOW: str = "Write it as owner/name, such as onnx-community/whisper-base, or paste its huggingface.co link."
+/// `owner/name`, or a link to it, to one of its branches or to a file in it.
+pub fn asked_for(text: str) -> Result<Asked, str> {
+    let t = std.text.split(std.text.split(text.trim().clone(), "?")[0].clone(), "#")[0].clone()
+    while t.ends_with("/") { t = t[0..t.len() - 1].clone() }
+    let bare = t.clone()
+    for h in ["https://", "http://"] { if bare.starts_with(h) { bare = bare[h.len()..bare.len()].clone() } }
+    let link = bare.len() != t.len()
+    let l = std.text.split(bare, "/")
+    let host = l[0].lower()
+    if host.starts_with("www.") { host = host[4..host.len()].clone() }
+    let from: u64 = 0
+    if host == "huggingface.co" || host == "hf.co" { from = 1 } else if link { return .Err("Only links to huggingface.co work here.") }
+    let w: Vec<str> = []
+    for i in from..l.len() { w.push(l[i].clone()) }
+    if w.len() > 1 { for k in ["datasets", "spaces", "collections", "papers"] { if w[0] == k { return .Err("That isn't a model on Hugging Face, but another kind of page.") } } }
+    if w.len() < 2 { return .Err(ASK_HOW) }
+    let a = Asked { repo: "${w[0]}/${w[1]}", rev: "", file: "" }
+    if !repo_ok(a.repo) { return .Err(ASK_HOW) }
+    if w.len() > 2 {
+        if w.len() < 4 || w[2] != "tree" && w[2] != "blob" && w[2] != "resolve" && w[2] != "raw" { return .Err(ASK_HOW) }
+        if w[3] == "" || !letter_ok(w[3].byte(0)) || !letters_ok(w[3], "_.%-") || w[3].contains("..") { return .Err(ASK_HOW) }
+        a.rev = w[3].clone()
+        for i in 4..w.len() { a.file = if a.file == "" { w[i].clone() } else { "${a.file}/${w[i]}" } }
+        if a.file != "" && !path_ok(a.file) { return .Err(ASK_HOW) }
+    }
+    .Ok(a)
+}
+pub fn face_api(a: Asked) -> str { "${FACE}/api/models/${a.repo}${if a.rev == "" { "" } else { "/revision/${a.rev}" }}?blobs=true" }
+
+/// The files of a repository that we may ask for: path, size and sum.
+fn face_files(v: Json) -> Vec<(str, u64, str)> {
+    let l: Vec<(str, u64, str)> = []
+    for f in v.of("siblings").items() {
+        let p = f.text("rfilename")
+        let n = f.of("size").number() ?? continue
+        let sum = f.of("lfs").text("sha256")
+        if path_ok(p) { l.push((p, n.to_u64(), if sum.len() == 64 { sum } else { "" })) }
+    }
+    l
+}
+fn weights_of(name: str, base: str) -> bool {
+    if !name.starts_with(base) { return false }
+    let t = name[base.len()..name.len()].clone()
+    if t.starts_with("_data") || t.starts_with(".data") { t = t[5..t.len()].clone() } else { return false }
+    if t == "" { return true }
+    if !t.starts_with("_") || t.len() < 2 { return false }
+    for i in 1..t.len() { if t.byte(i) < '0' || t.byte(i) > '9' { return false } }
+    true
+}
+/// The sizes our engine runs, by what a file's name ends with (each tried).
+const SORTS: [(str, str); 5] = [("quantized", "8-bit"), ("int8", "8-bit"), ("q4", "4-bit"), ("q4f16", "4-bit and 16-bit"), ("", "Full, 32-bit")]
+fn whisper_sizes(l: Vec<(str, u64, str)>) -> Vec<Size> {
+    let out: Vec<Size> = []
+    for dir in ["onnx/", ""] { for s in SORTS {
+        let tail = if s.0 == "" { "" } else { "_${s.0}" }
+        let id = if s.0 == "" { "full" } else { s.0.clone() }
+        let needs: Vec<Need> = []
+        let whole = true
+        for h in [("encoder_model", "encoder.onnx"), ("decoder_model_merged", "decoder.onnx")] {
+            let base = "${h.0}${tail}.onnx"
+            let here = false
+            for f in l { if f.0 == "${dir}${base}" {
+                here = true
+                needs.push(Need { from: f.0.clone(), to: h.1.clone(), size: f.1, sum: f.2.clone() })
+            } }
+            if !here { whole = false }
+            // Weights in files beside it: those are looked for by the name they have there.
+            if here { for f in l { if f.0.starts_with(dir) { if weights_of(f.0[dir.len()..f.0.len()], base) { needs.push(Need { from: f.0.clone(), to: f.0[dir.len()..f.0.len()].clone(), size: f.1, sum: f.2.clone() }) } } } }
+        }
+        if !whole { continue }
+        let size: u64 = 0
+        for n in needs { size += n.size }
+        let again = false
+        for c in out {
+            if c.id == id { again = true }
+            // int8 is mostly the same as quantized once more, a few bytes apart.
+            if id == "int8" && c.id == "quantized" && (if c.size > size { c.size - size } else { size - c.size }) <= size / 100 { again = true }
+            if c.needs.len() == needs.len() {
+                let same = true
+                for i in 0..needs.len() { if c.needs[i].sum == "" || c.needs[i].sum != needs[i].sum { same = false } }
+                if same { again = true }
+            }
+        }
+        if !again { out.push(Size { id, label: s.1.clone(), size, needs }) }
+    } }
+    out.sort_by({ a, b => a.size.cmp(b.size) })
+    out
+}
+/// A name of a model of Vosk's.
+pub fn vosk_name(n: str) -> bool { n.len() > 11 && n.lower().starts_with("vosk-model-") && letter_ok(n.byte(11)) && letters_ok(n, "_.-") && !n.contains("..") }
+fn vosk_sizes(l: Vec<(str, u64, str)>) -> Vec<Size> {
+    let out: Vec<Size> = []
+    for f in l {
+        let p = std.text.split(f.0, "/")
+        let n = p[p.len() - 1].clone()
+        if !n.ends_with(".zip") { continue }
+        n = n[0..n.len() - 4].clone()
+        if !vosk_name(n) || n.starts_with("vosk-model-spk") || n.ends_with(".part") { continue }
+        let again = false
+        for c in out { if c.id == n { again = true } }
+        if !again { out.push(Size { id: n.clone(), label: n.clone(), size: f.1, needs: [Need { from: f.0.clone(), to: "model.zip", size: f.1, sum: f.2.clone() }] }) }
+    }
+    out.sort_by({ a, b => a.id.cmp(b.id) })
+    out
+}
+/// What it calculates for each 30 seconds of sound, by the sizes in its config: against Whisper tiny.
+fn work_of(c: Json) -> f64 {
+    let (n, d, t) = (c.num("encoder_layers", 4.0), c.num("d_model", 384.0), c.num("max_source_positions", 1500.0))
+    n * (12.0 * d * d * t + 2.0 * t * t * d) / (4.0 * (12.0 * 384.0 * 384.0 * 1500.0 + 2.0 * 1500.0 * 1500.0 * 384.0))
+}
+/// What our Whisper can't do of what a config says.
+fn unfit(c: Json) -> str {
+    let kind = if c.text("model_type") == "" { "unknown" } else { c.text("model_type") }
+    if kind != "whisper" { return "It is a model of another kind (\"${first_letters(kind, 40)}\"). Only Whisper and Vosk models run here." }
+    let (mel, long) = (c.num("num_mel_bins", 80.0), c.num("max_source_positions", 1500.0))
+    if mel != 80.0 && mel != 128.0 || long < 750.0 || long > 1500.0 { "It is a Whisper model that takes sound in another shape than the usual one." } else { "" }
+}
+/// Why nothing in it runs here.
+fn why_not(l: Vec<(str, u64, str)>, v: Json) -> str {
+    let kind = v.of("config").text("model_type")
+    if kind == "" { kind = v.text("pipeline_tag") }
+    let (enc, merged, dec, onnx, ggml, python) = (false, false, false, false, false, false)
+    for f in l {
+        let p = f.0.lower()
+        let q = std.text.split(p, "/")
+        let b = q[q.len() - 1].clone()
+        let o = p.ends_with(".onnx")
+        if b.starts_with("encoder_model") { enc = true }
+        if o && b.starts_with("decoder_model_merged") { merged = true }
+        if o && b.starts_with("decoder_model") { dec = true }
+        if o { onnx = true }
+        if p.ends_with(".gguf") || b.starts_with("ggml") && p.ends_with(".bin") { ggml = true }
+        for e in [".safetensors", ".bin", ".pt", ".msgpack"] { if p.ends_with(e) { python = true } }
+    }
+    let speech = kind == "" || kind == "whisper" || kind == "automatic-speech-recognition"
+    let what = if merged && enc { "Its ONNX files come only in sizes that don't run here: it needs those that end in quantized, int8, q4, q4f16, or in nothing." } else if dec && enc { "Its ONNX files have no merged decoder (decoder_model_merged), which is what runs here." } else if !speech && kind.len() < 60 { "It isn't a speech model that runs here (\"${kind}\")." } else if onnx { "Its ONNX files are made for another program: they have no encoder_model and decoder_model_merged." } else if ggml { "It has GGML files, which only whisper.cpp runs." } else if python { "It has the weights for Python only (safetensors or PyTorch), and no ONNX files." } else { "There is no speech model in it that runs here." }
+    "${what} Look for a Whisper model as ONNX, with files called encoder_model and decoder_model_merged, or for a Vosk zip file."
+}
+/// What is under way of a look. `Ask`: a page that is needed for the rest.
+pub enum FaceSays { Got(Repo), No(str, str), Ask(str, str) }
+fn full_hex(s: str) -> bool {
+    if s.len() != 40 { return false }
+    for i in 0u64..40 { if hex_digit(s.byte(i)) is .None { return false } }
+    true
+}
+/// What the answer about a repository comes to.
+pub fn face_look(ask: Asked, code: str, v: Json) -> FaceSays {
+    let gone = "There is no public repository ${ask.repo}. It is misspelt, or private: those need access, which TerminalVibe can't ask for."
+    if code == "000" || code == "" { return .No("Hugging Face can't be reached. Is this computer online?", "") }
+    if code == "404" && ask.rev != "" { return .No("${ask.repo} isn't there in the version of that link.", "") }
+    if code == "401" || code == "403" || code == "404" { return .No(gone, "") }
+    if code == "429" { return .No("Hugging Face got too many questions from this network. Try again in a few minutes.", "") }
+    if code != "200" { return .No("Hugging Face answered with an error (HTTP ${code}). Try again later.", "") }
+    let (repo, rev) = (v.text("id"), v.text("sha"))
+    if !repo_ok(repo) { return .No(gone, "") }
+    if !full_hex(rev) { return .No("Hugging Face didn't say which version of it is the current one.", "") }
+    if v.yes("private") || !(v.of("gated") is .Null | .Bool(false)) { return .No("${repo} is only for accounts it gave access to. TerminalVibe downloads without an account.", "") }
+    if v.yes("disabled") { return .No("Hugging Face has blocked ${repo}.", "") }
+    let l = face_files(v)
+    if whisper_sizes(l).len() > 0 {
+        let (words, conf) = (false, false)
+        for f in l {
+            if f.0 == "vocab.json" || f.0 == "tokenizer.json" { words = true }
+            if f.0 == "config.json" { conf = true }
+        }
+        if !words || !conf { return .No("Its ONNX files come without config.json and vocab.json, which say how to use them.", "") }
+        return .Ask("config", "${FACE}/${repo}/resolve/${rev}/config.json")
+    }
+    let z = vosk_sizes(l)
+    if z.len() > 0 {
+        // Each knows another language: then the smallest says nothing.
+        let at: Option<u64> = .None
+        let least: u64 = 0
+        for i in 0..z.len() {
+            if at is .None && z[i].id.contains("-en-") { at = .Some(i) }
+            if z[i].size < z[least].size { least = i }
+            if ask.file != "" && z[i].needs[0].from == ask.file { at = .Some(i) }
+        }
+        return .Got(Repo { repo, rev, vosk: true, about: "Vosk", work: 0.0, pick: at ?? least, sizes: z })
+    }
+    // Somebody may have made of it what we need.
+    let other = "onnx-community/${std.text.split(repo, "/")[1]}"
+    if other != repo && v.of("config").text("model_type") == "whisper" { return .Ask("other", "${FACE}/api/models/${other}?blobs=true") }
+    .No(why_not(l, v), "")
+}
+/// The same, once its config is here too.
+pub fn face_fits(ask: Asked, v: Json, code: str, c: Json) -> FaceSays {
+    let (repo, rev) = (v.text("id"), v.text("sha"))
+    if code != "200" || !(c is .Map(_)) { return .No("The file config.json of ${repo} can't be read.", "") }
+    let bad = unfit(c)
+    if bad != "" { return .No(bad, "") }
+    let l = face_files(v)
+    let z = whisper_sizes(l)
+    let vocab = false
+    for f in l { if f.0 == "vocab.json" { vocab = true } }
+    let small: Vec<Need> = []
+    for f in l { if f.0 == (if vocab { "vocab.json" } else { "tokenizer.json" }) || f.0 == "config.json" || f.0 == "generation_config.json" || f.0 == "preprocessor_config.json" { small.push(Need { from: f.0.clone(), to: f.0.clone(), size: f.1, sum: f.2.clone() }) } }
+    let pick: u64 = 0
+    for i in 0..z.len() {
+        for n in z[i].needs { if ask.file != "" && n.from == ask.file { pick = i } }
+        for n in small {
+            z[i].size += n.size
+            z[i].needs.push(n.clone())
+        }
+    }
+    let n = c.num("vocab_size", 0.0)
+    .Got(Repo { repo, rev, vosk: false, about: if n > 0.0 && n <= 51864.0 { "Whisper · English only" } else if n == 51866.0 { "Whisper · 100 languages" } else { "Whisper · 99 languages" }, work: work_of(c), pick, sizes: z })
+}
+pub fn face_else(v: Json, code: str, o: Json) -> FaceSays {
+    .No(why_not(face_files(v), v), if code == "200" && whisper_sizes(face_files(o)).len() > 0 { o.text("id") } else { "" })
+}
+/// Whether a name means one of these, here or not.
+pub fn is_own(n: str) -> bool { n.starts_with("hf--") }
+fn own_ok(n: str) -> bool { n.starts_with("hf--") && n.len() < 240 && letters_ok(n, "_.-") && !n.contains("..") && !n.ends_with(".part") && !n.ends_with(".") && std.text.split(n, "--").len() == 4 }
+pub fn Repo.id(f: Repo, i: u64) -> str { "hf--${std.text.replace(f.repo, "/", "--")}--${f.sizes[i].id}" }
+/// "whisper-base".
+pub fn OwnModel.name(m: OwnModel) -> str { if m.vosk { m.choice.clone() } else { std.text.split(m.repo, "/")[1].clone() } }
+/// Which size of a model it is, where that is worth a word.
+pub fn OwnModel.sort(m: OwnModel) -> str { if m.vosk || m.choice == "quantized" { "" } else { m.choice.clone() } }
+/// One that is here with all its files.
+pub fn own_model(home: str, id: str) -> Option<OwnModel> needs { std.sys.Fs } {
+    if !own_ok(id) { return .None }
+    let d = "${home}/models/${id}"
+    let v = Json.parse(std.sys.Fs.read_text("${d}/model.json") ?? return .None)
+    let l = v.of("files").obj()
+    if l.keys.len() == 0 || !repo_ok(v.text("repo")) { return .None }
+    for k in l.keys { if !path_ok(k) || weight_of_model("${d}/${k}") != l.num(k, -1.0) { return .None } }
+    .Some(OwnModel { id: id.clone(), repo: v.text("repo"), rev: v.text("revision"), vosk: v.text("kind") == "vosk", choice: v.text("choice"), about: v.text("about"), size: v.num("size", 0.0).to_u64(), work: v.num("work", 1.0) })
+}
+fn weight_of_model(p: str) -> f64 needs { std.sys.Fs } {
+    let m = std.sys.Fs.stat(p) catch { _ => return -2.0 }
+    m.len.to_f64()
+}
+/// All that is here: those of ours by their names, and those from Hugging Face.
+pub fn models_here(home: str) -> (Vec<str>, Vec<OwnModel>) needs { std.sys.Fs } {
+    let have: Vec<str> = []
+    let own: Vec<OwnModel> = []
+    for e in std.sys.Fs.list("${home}/models") catch { _ => return (have, own) } {
+        if e.name.ends_with(".zip") && vosk_name(e.name[0..e.name.len() - 4]) { have.push(e.name[0..e.name.len() - 4].clone()) }
+        if is_own(e.name) { if own_model(home, e.name) is .Some(m) {
+            have.push(m.id.clone())
+            own.push(m)
+        } }
+    }
+    if weight_of_model("${home}/models/whisper-tiny/encoder.onnx") >= 5242880.0 && weight_of_model("${home}/models/whisper-tiny/decoder.onnx") >= 20971520.0 && weight_of_model("${home}/models/whisper-tiny/vocab.json") > 102400.0 { have.push(WHISPER.clone()) }
+    own.sort_by({ a, b => "${a.repo.lower()} ${a.size + 100000000000}".cmp("${b.repo.lower()} ${b.size + 100000000000}") })
+    (have, own)
+}
+fn files_under(d: str, at: str, mut out: Obj, mut size: u64) needs { std.sys.Fs } {
+    for e in std.sys.Fs.list("${d}/${at}") catch { _ => return } {
+        let n = "${at}${e.name}"
+        if folder_here("${d}/${n}") { files_under(d, "${n}/", mut out, mut size) } else if n != "model.json" && n != "about.json" && n != "rev" && path_ok(n) {
+            let w = weight_of_model("${d}/${n}")
+            out.set(n, .Num("${w.to_u64()}"))
+            size += w.to_u64()
+        }
+    }
+}
+/// What was fetched becomes a model that is here: a zip its folder `model`, which is the one with the acoustic model in it. What went wrong, or "".
+pub fn keep_model(tmp: str, to: str) -> str needs { std.sys.Fs } {
+    let v = Json.parse(std.sys.Fs.read_text("${tmp}/about.json") ?? "").obj()
+    if (v.str("kind") ?? "") == "vosk" {
+        let b = std.sys.Fs.read("${tmp}/model.zip") catch { _ => return "What came isn't the file it should be." }
+        let all = "${tmp}/all"
+        std.sys.Fs.remove_tree(all) catch { _ => {} }
+        if !unzip(b, all, "", false) { return "Could not unpack it. Is the disk full?" }
+        let at = ""
+        if is_vosk(all) { at = all.clone() }
+        for e in std.sys.Fs.list(all) catch { _ => return "Could not unpack it. Is the disk full?" } { if at == "" && is_vosk("${all}/${e.name}") { at = "${all}/${e.name}" } }
+        if at == "" { return "There is no Vosk speech model in that zip file." }
+        std.sys.Fs.rename(at, "${tmp}/model") catch { _ => return "Could not unpack it. Is the disk full?" }
+        std.sys.Fs.remove_tree(all) catch { _ => {} }
+        std.sys.Fs.remove("${tmp}/model.zip") catch { _ => {} }
+    }
+    let l = Obj.new()
+    let size: u64 = 0
+    files_under(tmp, "", mut l, mut size)
+    v.set("files", .Map(l))
+    v.set("size", .Num("${size}"))
+    std.sys.Fs.write("${tmp}/model.json", std.bytes.of_str(Json.Map(v).write()).view_of().to_vec()) catch { _ => return "The disk is full." }
+    std.sys.Fs.remove("${tmp}/about.json") catch { _ => {} }
+    std.sys.Fs.remove_tree(to) catch { _ => {} }
+    std.sys.Fs.rename(tmp, to) catch { _ => return "The disk is full." }
+    ""
+}
+fn is_vosk(d: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.exists("${d}/am/final.mdl") ?? false) || (std.sys.Fs.exists("${d}/final.mdl") ?? false) }
+
+test "what was asked for" {
+    for t in [(" onnx-community/whisper-base ", "onnx-community/whisper-base", "", ""), ("huggingface.co/a/b?x=1#files", "a/b", "", ""), ("https://hf.co/a/b/tree/main", "a/b", "main", ""), ("https://huggingface.co/a/b/resolve/main/onnx/x_q4.onnx?download=true", "a/b", "main", "onnx/x_q4.onnx")] {
+        assert match asked_for(t.0) { .Ok(a) => a.repo == t.1 && a.rev == t.2 && a.file == t.3, .Err(_) => false }
+    }
+    for t in ["", "whisper-base", "https://example.com/a/b", "https://huggingface.co.example.com/a/b", "../..", "a/..", "a/b..c", "a/b/c", "https://huggingface.co/datasets/a/b", "a/b c", "a/b/resolve/main/../../x", "a--b/c"] { assert asked_for(t) is .Err(_) }
+    assert own_ok("hf--onnx-community--whisper-tiny.en--quantized") && !own_ok("hf--a--b") && !own_ok("hf--a--b--c.part") && !path_ok("../x") && !path_ok("a//b")
+}
+test "sizes to choose from" {
+    let l: Vec<(str, u64, str)> = [("onnx/encoder_model.onnx", 400, ""), ("onnx/encoder_model.onnx_data", 9000, ""), ("onnx/decoder_model_merged.onnx", 2000, ""), ("onnx/encoder_model_quantized.onnx", 100, ""), ("onnx/decoder_model_merged_quantized.onnx", 200, ""), ("onnx/encoder_model_int8.onnx", 100, ""), ("onnx/decoder_model_merged_int8.onnx", 200, ""), ("onnx/decoder_model_merged_q4.onnx", 5, "")]
+    let s = whisper_sizes(l)
+    assert s.len() == 2 && s[0].id == "quantized" && s[0].size == 300 && s[1].id == "full" && s[1].size == 11400 && s[1].needs[1].to == "encoder_model.onnx_data"
+    let z: Vec<(str, u64, str)> = [("a/vosk-model-small-ca-0.4.zip", 5, ""), ("vosk-model-spk-0.4.zip", 5, ""), ("other.zip", 5, "")]
+    assert vosk_sizes(z).len() == 1
+}

@@ -372,7 +372,7 @@ fn App.shortcut(mut a: App, name: str) -> bool needs { std.sys.Random } {
         "newChat" | "openWork" | "reviewWork" | "pickModel" | "effortUp" | "effortDown" | "nextAccess" | "chatDetail" => a.chat_shortcut(name),
         "copyMode" => a.read_mode(),
         "shortcutList" => a.open_settings("shortcuts", ""),
-        "dictation" => a.later("Dictation"),
+        "dictation" => a.mic_toggle(),
         _ => return a.pane_key(name),
     }
     true

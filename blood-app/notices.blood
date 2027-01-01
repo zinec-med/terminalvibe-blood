@@ -3,7 +3,7 @@ namespace terminalvibe
 
 /// What runs in a terminal. `since`: when an agent's answer began.
 pub struct Busy { pub tab: str, pub name: str, pub since: u64 }
-enum Sound { Done, Ask }
+pub enum Sound { Done, Ask, Ready }
 
 fn little(mut o: Vec<u8>, v: u64, bytes: u32) { for i in 0..bytes { o.push((v >> (8 * i) & 255).to_u8()) } }
 /// The sounds are kept as the change from sample to sample, which packs far better: left, then right less left; high bytes, then low ones.
@@ -38,11 +38,11 @@ fn wav(b: Vec<u8>) -> Vec<u8> {
     }
     out
 }
-fn App.play(a: App, s: Sound) needs { std.sys.Fs, std.sys.Process } {
-    let path = "${a.home}/sounds/${if s is .Done { "end-response" } else { "question" }}.wav"
+pub fn App.play(a: App, s: Sound) needs { std.sys.Fs, std.sys.Process } {
+    let path = "${a.home}/sounds/${match s { .Done => "end-response", .Ask => "question", .Ready => "dictation-ready" }}.wav"
     if !(std.sys.Fs.exists(path) ?? false) {
         std.sys.Fs.make_dir_all("${a.home}/sounds") catch { _ => return }
-        let b = wav(if s is .Done { unpack(ASSET_SOUND_DONE, ASSET_SOUND_DONE_LEN) } else { unpack(ASSET_SOUND_ASK, ASSET_SOUND_ASK_LEN) })
+        let b = wav(match s { .Done => unpack(ASSET_SOUND_DONE, ASSET_SOUND_DONE_LEN), .Ask => unpack(ASSET_SOUND_ASK, ASSET_SOUND_ASK_LEN), .Ready => unpack(ASSET_SOUND_READY, ASSET_SOUND_READY_LEN) })
         std.sys.Fs.write_atomic(path, b) catch { _ => return }
     }
     let script = "for p in pw-play paplay 'aplay -q'; do $$p \"$$0\" </dev/null >/dev/null 2>&1 && exit; done &"

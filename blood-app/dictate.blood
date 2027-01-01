@@ -1,0 +1,921 @@
+//! Dictation: the microphone of a chat's composer. This program once more, out of sight (hear.blood), listens and writes down what is
+//! said, with Vosk or Whisper; Claude Code's own /voice does it by itself. Unused for five minutes, that ends.
+namespace terminalvibe
+
+pub const WHISPER: str = "whisper-tiny-multilingual"
+pub const VOICE: str = "claude-voice"
+const FIRST_MODEL: str = "vosk-model-small-en-us-0.15"
+/// Name, what it is called, and how many MB it takes.
+const VOICES: [(str, str, u32); 21] = [(WHISPER, "Auto · Whisper (99 languages)", 42), (FIRST_MODEL, "English (US)", 40), ("vosk-model-small-en-in-0.4", "English (India)", 36), ("vosk-model-small-ar-0.3", "Arabic", 100), ("vosk-model-small-ar-tn-0.1-linto", "Arabic (Tunisian)", 158),
+    ("vosk-model-small-fr-0.22", "French", 40), ("vosk-model-small-es-0.42", "Spanish", 38), ("vosk-model-small-de-0.15", "German", 44), ("vosk-model-small-it-0.22", "Italian", 47), ("vosk-model-small-pt-0.3", "Portuguese", 31), ("vosk-model-small-nl-0.22", "Dutch", 39), ("vosk-model-small-ru-0.22", "Russian", 44),
+    ("vosk-model-small-uk-v3-small", "Ukrainian", 137), ("vosk-model-small-pl-0.22", "Polish", 51), ("vosk-model-small-tr-0.3", "Turkish", 35), ("vosk-model-small-fa-0.42", "Persian", 51), ("vosk-model-small-hi-0.22", "Hindi", 42), ("vosk-model-small-cn-0.22", "Chinese", 42), ("vosk-model-small-ja-0.22", "Japanese", 47), ("vosk-model-small-ko-0.22", "Korean", 83), ("vosk-model-small-vn-0.4", "Vietnamese", 32)]
+/// How far a dictation is, and what follows it. `at` 1: it opens the microphone; 2: it listens; 3: it writes down the rest.
+pub struct MicRun { chat: str, at: u32, name: str, before: str, after: str, wrote: bool, level: f32, shown: f32, past: Vec<f32>, peak: f32, until: u64, then: bool }
+/// A download. `stop`: it was told to end.
+pub struct MicDown { name: str, label: str, tmp: str, stop: bool, pid: i32, to: i32, from: i32, said: str, part: str, had: u64, got: u64, all: u64, speed: f64, last: u64, since: u64, next: u64 }
+/// The page to add one from Hugging Face.
+pub struct AddModel { text: Field, n: u32, looking: bool, ask: Option<Asked>, v: Json, got: Option<Repo>, bad: str, other: str, pick: u64, all: u64, free: u64, top: i32, tall: i32, high: i32 }
+pub struct Mic {
+    own: Vec<OwnModel>, have: Vec<str>, pub run: Option<MicRun>, n: u32, pid: i32, to: i32, from: i32, rest: str, out: std.bytes.Bytes, gone: u64, sleep: u64, pub down: Option<MicDown>, notice: str, trusts: bool, known: bool,
+    chat: str, start: bool, pub top: i32, tall: i32, room: i32, pub add: Option<AddModel>,
+}
+pub fn Mic.new() -> Mic { Mic { own: [], have: [], run: .None, n: 0, pid: 0, to: 0, from: 0, rest: "", out: std.bytes.Bytes.new(), gone: 0, sleep: 0, down: .None, notice: "", trusts: false, known: false, chat: "", start: false, top: 0, tall: 0, room: 0, add: .None } }
+fn AddModel.new() -> AddModel { AddModel { text: Field.new("", false), n: 0, looking: false, ask: .None, v: .Null, got: .None, bad: "", other: "", pick: 0, all: 0, free: 0, top: 0, tall: 0, high: 0 } }
+
+fn voice_label(n: str) -> str {
+    if n == VOICE { return "Claude Code voice" }
+    for m in VOICES { if m.0 == n { return m.1.clone() } }
+    n.clone()
+}
+fn voice_title(n: str) -> str { if n == WHISPER { "onnx-community/whisper-tiny" } else if n == VOICE { "Claude Code voice" } else { n.clone() } }
+pub fn memory_word(b: u64) -> str {
+    let m = b.to_f64() / 1048576.0
+    if m >= 1024.0 {
+        let t = std.f64.round(m / 102.4).to_u64()
+        "${t / 10}.${t % 10} GB"
+    } else { "${std.f64.round(m).to_u64()} MB" }
+}
+fn Mic.one(m: Mic, id: str) -> Option<OwnModel> {
+    for o in m.own { if o.id == id { return .Some(o.clone()) } }
+    .None
+}
+fn App.voice_can(a: App, id: str) -> bool {
+    if id == "" || a.pick_of(id).harness != "claude" { return false }
+    let l = a.agents.clone() ?? return true
+    for x in l { if x.0 == "claude" { return true } }
+    false
+}
+fn App.mic_model(a: App, id: str) -> str {
+    if a.set.yes("thread.claudeVoice") && a.voice_can(id) { return VOICE }
+    let n = a.set.str("thread.dictation") ?? ""
+    if n == "" { n = FIRST_MODEL }
+    if is_own(n) && a.mic.one(n) is .None { a.mic_spare() } else { n }
+}
+/// What listens where a model that was chosen isn't here any more: one that is here, if there is any.
+fn App.mic_spare(a: App) -> str {
+    for n in [WHISPER, FIRST_MODEL] { if a.mic.have.contains(n) { return n.clone() } }
+    if a.mic.own.len() > 0 { return a.mic.own[0].id.clone() }
+    for m in VOICES { if a.mic.have.contains(m.0) { return m.0.clone() } }
+    FIRST_MODEL
+}
+/// What a model is called: those from Hugging Face by their repository.
+fn App.mic_name(a: App, n: str) -> str {
+    if a.mic.one(n) is .Some(m) { return if m.sort() == "" { m.name() } else { "${m.name()} · ${m.sort()}" } }
+    if a.mic.down is .Some(d) { if d.name == n { return d.label.clone() } }
+    voice_label(n)
+}
+pub fn App.mic_label(a: App) -> str {
+    let n = a.mic_model(if a.chat_here() is .Some(i) { a.chats[i].id.clone() } else { "" })
+    if a.mic.one(n) is .Some(m) { "${a.mic_name(n)} · ${memory_word(m.size)}" } else { a.mic_name(n) }
+}
+fn App.mic_choices(a: App, id: str) -> Vec<str> {
+    let l: Vec<str> = []
+    if a.voice_can(id) { l.push(VOICE.clone()) }
+    if a.mic.down is .Some(d) { if is_own(d.name) && a.mic.one(d.name) is .None { l.push(d.name.clone()) } }
+    for m in a.mic.own { l.push(m.id.clone()) }
+    for m in VOICES { l.push(m.0.clone()) }
+    l
+}
+fn App.mic_choose(mut a: App, n: str) {
+    if n != VOICE { a.choose("thread.dictation", js(n)) }
+    a.choose("thread.claudeVoice", .Bool(n == VOICE))
+}
+/// What a chat's composer shows.
+pub fn App.mic_on(a: App, id: str) -> u32 { if a.mic.run is .Some(r) { if r.chat == id { return r.at } }; 0 }
+/// Whether it is a Whisper: those write down what was said between two pauses.
+fn App.mic_writes(a: App, n: str) -> bool { n == WHISPER || (if a.mic.one(n) is .Some(m) { !m.vosk } else { false }) }
+/// The microphone's button.
+pub fn App.mic_press(mut a: App, id: str) {
+    if a.mic.run is .Some(r) { return if r.at == 2 { a.mic_stop(true) } }
+    a.chores.push((id.clone(), "mic"))
+}
+/// Its shortcut.
+pub fn App.mic_toggle(mut a: App) {
+    if a.mic.run is .Some(_) { return a.mic_stop(true) }
+    if a.chat_here() is .Some(i) { a.chores.push((a.chats[i].id.clone(), "mic")) }
+}
+fn App.mic_scan(mut a: App) needs { std.sys.Fs } {
+    let (h, o) = models_here(a.home)
+    a.mic.have = h
+    a.mic.own = o
+    a.mic.known = true
+}
+fn App.mic_tell(mut a: App, v: Json) { a.mic.out.push_str("${v.write()}\n") }
+/// Opens the microphone for a chat, or the list of models when there is none.
+pub fn App.mic_start(mut a: App, id: str) needs { FrameSys, std.sys.Fs } {
+    if a.mic.run is .Some(_) { return }
+    let was = a.set.str("thread.dictation") ?? ""
+    a.mic_scan()
+    let name = a.mic_model(id)
+    // The one that was chosen lost its files: say so once, and go on with what there is.
+    if name != VOICE && is_own(was) && was != name {
+        a.mic_choose(name)
+        a.toast(.Plain, "The speech model you chose isn't here any more", "Dictation uses ${a.mic_name(name)} instead.", "")
+    }
+    if name != VOICE && !a.mic.have.contains(name) { return a.mic_models(id, true) }
+    a.mic.n += 1
+    a.mic.sleep = 0
+    a.mic.run = .Some(MicRun { chat: id.clone(), at: 1, name: name.clone(), before: "", after: "", wrote: false, level: 0.0, shown: 0.0, past: [], peak: 0.0, until: 0, then: false })
+    a.all = true
+    if a.mic.pid == 0 {
+        let to: i32 = -1
+        let from: i32 = -1
+        let pid = FrameSys.kid(ended_by_0([std.sys.Fs.read_link("/proc/self/exe") ?? "terminalvibe", LISTEN, a.home.clone()]), mut to, mut from)
+        if pid <= 0 { return a.mic_failed(false, "The listener didn't start.") }
+        a.mic.pid = pid
+        a.mic.to = to
+        a.mic.from = from
+        a.mic.rest = ""
+    }
+    a.mic_tell(ob([("do", js("start")), ("n", .Num("${a.mic.n}")), ("name", js(name)), ("label", js(a.mic_name(name))), ("kind", js(if name == VOICE { "claude" } else if a.mic_writes(name) { "whisper" } else { "vosk" }))]))
+}
+/// `rest`: what was said last is still written down. Without, nothing comes after this.
+pub fn App.mic_stop(mut a: App, rest: bool) {
+    let r = a.mic.run.clone() ?? return
+    if r.at == 3 { return }
+    let keep = rest && r.at == 2
+    let voice = r.name == VOICE
+    if a.mic.pid != 0 { a.mic_tell(ob([("do", js("stop")), ("keep", .Bool(keep))])) }
+    a.all = true
+    if !keep { return a.mic_over() }
+    r.at = 3
+    let work = if a.mic.one(r.name) is .Some(m) { m.work } else { 1.0 }
+    r.until = a.now + 1000 * if voice { 12 } else if a.mic_writes(r.name) { (60.0 * std.f64.clamp(work, 1.0, 10.0)).to_u64() } else { 30 }
+    a.mic.run = .Some(r)
+}
+/// Stop, and send once all is written.
+pub fn App.mic_then(mut a: App) {
+    let r = a.mic.run.clone() ?? return
+    if r.at == 1 { return }
+    r.then = true
+    let live = r.at == 2
+    a.mic.run = .Some(r)
+    if live { a.mic_stop(true) }
+}
+fn App.mic_over(mut a: App) {
+    let r = a.mic.run.clone() ?? return
+    a.mic.run = .None
+    a.mic.sleep = a.now + 300000
+    a.all = true
+    if a.chat_at(r.chat) is .Some(i) { a.keep_draft(i) }
+    a.caret()
+    if r.then { a.chores.push((r.chat.clone(), "mic-send")) }
+}
+fn App.mic_failed(mut a: App, denied: bool, why: str) {
+    a.mic.run = .None
+    a.mic.sleep = a.now + 300000
+    a.all = true
+    if why == "" && !denied { return }
+    if denied { a.toast(.Bad, "No microphone available", "Allow microphone access, or connect one, to dictate.", "") } else { a.toast(.Bad, "Dictation failed", why, "") }
+}
+fn blank_end(t: str) -> bool { t.len() > 0 && t.byte(t.len() - 1) <= 32 }
+/// The words so far, where the cursor was when it began.
+fn App.mic_write(mut a: App, done: str, part: str) {
+    let r = a.mic.run.clone() ?? return
+    let i = a.chat_at(r.chat) ?? return
+    let t = if done != "" && part != "" { "${done} ${part}" } else { "${done}${part}" }
+    let b = r.before.trim_end().clone()
+    if t != "" && (b == "" || b.ends_with(".") || b.ends_with("!") || b.ends_with("?") || r.before[b.len()..r.before.len()].contains("\n")) {
+        let f = first_letters(t, 1)
+        t = "${f.upper()}${t[f.len()..t.len()]}"
+    }
+    let head = "${r.before}${if r.before != "" && !blank_end(r.before) && t != "" { " " } else { "" }}${t}"
+    let all = "${head}${if r.after != "" && r.after.byte(0) > 32 && t != "" { " " } else { "" }}${r.after}"
+    // One undo takes all of it back.
+    if !r.wrote { a.chats[i].edit.set(all) } else { a.chats[i].edit.text = all }
+    r.wrote = true
+    a.chats[i].edit.cur = head.len()
+    a.chats[i].edit.from = head.len()
+    a.mic.run = .Some(r)
+    a.keep_draft(i)
+}
+fn App.mic_live(mut a: App) {
+    let r = a.mic.run.clone() ?? return
+    if r.at != 1 { return }
+    let i = a.chat_at(r.chat) ?? return
+    let (p, q) = a.chats[i].edit.span()
+    r.at = 2
+    r.before = a.chats[i].edit.text[0..p].clone()
+    r.after = a.chats[i].edit.text[q..a.chats[i].edit.text.len()].clone()
+    a.mic.run = .Some(r)
+    a.all = true
+    if a.set.at("notificationSound") is .None || a.set.yes("notificationSound") { a.chores.push(("", "mic-sound")) }
+}
+fn App.mic_said(mut a: App, v: Json) {
+    let r = a.mic.run.clone() ?? return
+    let voice = r.name == VOICE
+    if v.num("n", 0.0).to_u32() != a.mic.n { return }
+    match v.text("is") {
+        "failed" => a.mic_failed(v.yes("denied"), v.text("error")),
+        "live" => if voice { a.chores.push(("", "mic-voice")) } else { a.mic_live() },
+        "level" => {
+            r.level = v.num("v", 0.0).to_f32()
+            r.peak = fmax(r.peak, r.level)
+            a.mic.run = .Some(r)
+        }
+        "text" => a.mic_write(v.text("done"), v.text("part")),
+        "end" => if !voice { a.mic_over() },
+        "ended" => if voice && r.at == 2 { a.mic_stop(true) },
+        "voice" => if v.yes("trust") {
+            a.mic.trusts = true
+            a.ask(Dialog { ready: true, label: "Claude Code asks if you trust ${v.text("dir")}, the empty folder TerminalVibe runs its voice dictation in.", ok: "Trust folder", act: .Setup("mic-trust", "") })
+        } else if v.yes("ok") { a.mic_live() } else {
+            a.mic_tell(ob([("do", js("stop")), ("keep", .Bool(false))]))
+            a.mic_failed(false, if v.text("error") == "" { "Claude Code did not start recording." } else { v.text("error") })
+        },
+        "heard" => {
+            if v.text("text") != "" { a.mic_write(v.text("text"), "") } else if r.peak >= 0.1 { if v.text("error") != "" { a.toast(.Bad, "Dictation failed", v.text("error"), "") } else { a.toast(.Bad, "No speech heard", "Claude Code heard no words. Check which microphone your system uses, and its volume.", "") } }
+            a.mic_over()
+        }
+        _ => {}
+    }
+}
+/// Claude Code's own voice, in the same process. `trust`: the user said its folder is fine.
+pub fn App.mic_voice(mut a: App, trust: bool) needs { std.sys.Fs, std.sys.Random } {
+    a.mic.trusts = false
+    if !(a.mic.run is .Some(_)) { return }
+    a.mic_tell(ob([("do", js("voice")), ("n", .Num("${a.mic.n}")), ("bin", js(a.program_of("claude"))), ("id", js(uuid())), ("env", js(a.env_file("claude", "voice"))), ("trust", .Bool(trust))]))
+}
+fn App.mic_kill(mut a: App) needs { FrameSys } {
+    if a.mic.pid == 0 { return }
+    FrameSys.kid_end(a.mic.pid, a.mic.to, 1)
+    FrameSys.kid_end(0, a.mic.from, 0)
+    a.dying.push(a.mic.pid)
+    a.mic.pid = 0
+    a.mic.out = std.bytes.Bytes.new()
+    a.mic.gone = 0
+}
+pub fn App.mic_tick(mut a: App) needs { FrameSys, std.sys.Fs } {
+    if !a.mic.known { a.mic_scan() }
+    a.mic_get_tick()
+    if a.mic.trusts && a.dialog is .None {
+        a.mic.trusts = false
+        if a.mic.run is .Some(_) {
+            a.mic_tell(ob([("do", js("stop")), ("keep", .Bool(false))]))
+            a.mic_failed(false, "")
+        }
+    }
+    if a.mic.pid != 0 {
+        let n = a.mic.out.len()
+        if n > a.mic.gone {
+            let k = FrameSys.kid_write(a.mic.to, a.mic.out.view_of()[a.mic.gone..n])
+            if k > 0 { a.mic.gone += k.to_u64() }
+            if a.mic.gone >= n {
+                a.mic.out = std.bytes.Bytes.new()
+                a.mic.gone = 0
+            }
+        }
+        let b: Vec<u8> = Vec.filled(8192, 0)
+        let ended = false
+        for _i in 0..64 {
+            let n = FrameSys.kid_read(a.mic.from, mut b)
+            if n == 0 { break }
+            if n < 0 {
+                ended = true
+                break
+            }
+            a.mic.rest.push(std.text.from_utf8_lossy(b[0..n.to_u64()]))
+        }
+        while find_at(a.mic.rest, "\n", 0) is .Some(i) {
+            let l = a.mic.rest[0..i].clone()
+            a.mic.rest = a.mic.rest[i + 1..a.mic.rest.len()].clone()
+            a.mic_said(Json.parse(l))
+        }
+        if ended {
+            a.mic_kill()
+            // It fell over: only that is news.
+            if a.mic.run is .Some(_) { a.mic_failed(false, "The speech engine stopped by itself.") }
+        } else if a.mic.sleep != 0 && a.mic.sleep <= a.now && a.mic.run is .None { a.mic_kill() } else { a.fds.push(a.mic.from) }
+    }
+    if a.mic.pid == 0 || a.mic.sleep <= a.now { a.mic.sleep = 0 }
+    let r = a.mic.run.clone() ?? return
+    if a.chat_at(r.chat) is .None || a.cli.contains(r.chat) { return a.mic_stop(false) }
+    if r.until != 0 && r.until <= a.now {
+        a.mic_kill()
+        return a.mic_over()
+    }
+    if r.at == 2 {
+        r.shown += (r.level - r.shown) * 0.25
+        r.past.push(r.shown)
+        if r.past.len() > 400 { r.past = r.past[200..r.past.len()].to_vec() }
+        if a.pane(r.chat) is .Some(_) { a.all = true }
+        a.mic.run = .Some(r)
+    }
+}
+pub fn App.mic_due(a: App) -> u64 {
+    if a.mic.run is .Some(r) { return a.now + if r.at == 2 { 16 } else { 50 } }
+    if a.mic.down is .Some(_) { return a.now + 100 }
+    if a.mic.pid != 0 { a.mic.sleep } else { 0 }
+}
+/// How loud it is, over the time that fits.
+pub fn App.mic_wave(a: App, mut cv: Canvas, r: Rect) {
+    let run = a.mic.run.clone() ?? return
+    let k = a.scale
+    let n = std.num.max(((r.w - a.z(12.0)).to_f32() / (5.0 * k)).to_u64(), 8u64)
+    let c = mix(a.theme.surface, a.theme.fg, 0.58)
+    let skip = if run.past.len() > n { run.past.len() - n } else { 0 }
+    for i in 0..n {
+        let v = if skip + i < run.past.len() { run.past[skip + i] } else { 0.0 }
+        let h = a.z(std.f32.clamp(3.0 + v * 29.0, 3.0, 32.0))
+        cv.round(rect(r.x + a.z(6.0) + round_i(i.to_f32() * 5.0 * k), r.y + (r.h - h) / 2, hi(a.z(3.0), 1), h), 1.5 * k, c, 1.0, 2.0)
+    }
+}
+/// The menu of the microphone: what listens.
+pub fn App.mic_menu(mut a: App, id: str) needs { std.sys.Fs } {
+    a.mic_scan()
+    let now = a.mic_model(id)
+    let l: Vec<Item> = []
+    for n in a.mic_choices(id) { if n == VOICE || a.mic.have.contains(n) {
+        let x = item(icon("microphone"), a.mic_name(n), .Chat(id.clone(), "micuse:${n}"))
+        x.on = n == now
+        x.danger = n == VOICE
+        x.keys = if n == VOICE { "Risk" } else if a.mic.one(n) is .Some(m) { memory_word(m.size) } else { "" }
+        l.push(move x)
+    } }
+    if l.len() == 0 {
+        let x = item(icon("microphone"), "No models downloaded", .Nothing)
+        x.off = true
+        l.push(move x)
+    }
+    let x = item(icon("download-simple"), "Download a model…", .Chat(id.clone(), "micget:"))
+    x.sep = true
+    l.push(move x)
+    a.open_over(id, "mic", l)
+}
+pub fn App.mic_use(mut a: App, id: str, n: str) {
+    if n != a.mic_model(id) { if a.mic.run is .Some(_) { a.mic_stop(false) } }
+    a.mic_choose(n)
+}
+
+// ── Downloads ──
+/// `$0`: the folder; then this program, what it is and what that needs. It says: part FILE HAD, all BYTES, ok, bad WHY.
+const GET_SPEECH: str = "d=$$0; me=$$1; k=$$2; shift 2\nmkdir -p \"$$d\" || { echo 'bad The folder for it could not be made.'; exit; }\ncut='The connection broke off'\n# URL FILE HAD: fetched, going on with what is there.\nget() {\n  echo \"part $$2 $$3\"\n  c=$$(curl -sSL --connect-timeout 20 --retry 3 -C - -o \"$$2\" -w '%{http_code}' \"$$1\" 2>/dev/null); r=$$?\n  case $$c in 2*) [ $$r = 0 ] && return 0; why=$$cut;; 416) return 0;; 000) why=$$cut;; *) why=\"Download failed (HTTP $$c)\"; unlink \"$$2\" 2>/dev/null;; esac\n  return 1\n}\nsum() { [ \"$$(sha256sum \"$$1\" | cut -d' ' -f1)\" = \"$$2\" ]; }\n# What reads the models is fetched with the first one.\nengine() {\n  case $$(uname -m) in x86_64) m=x;; aarch64) m=a;; *) echo 'bad There is no speech engine for this kind of computer.'; exit;; esac\n  if [ \"$$1\" = vosk ]; then\n    e=$$d/engine-vosk-0.3.45; f=libvosk.so; z=$$d/vosk.whl.part\n    if [ $$m = x ]; then u=fc/ca/83398cfcd557360a3d7b2d732aee1c5f6999f68618d1645f38d53e14c9ff/vosk-0.3.45-py3-none-manylinux_2_12_x86_64.manylinux2010_x86_64.whl; s=25e025093c4399d7278f543568ed8cc5460ac3a4bf48c23673ace1e25d26619f; else u=a4/23/3130a69fa0bf4f5566a52e415c18cd854bf561547bb6505666a6eb1bb625/vosk-0.3.45-py3-none-manylinux2014_aarch64.whl; s=54efb47dd890e544e9e20f0316413acec7f8680d04ec095c6140ab4e70262704; fi\n    u=https://files.pythonhosted.org/packages/$$u\n  else\n    e=$$d/engine-onnx-1.20.1; f=libonnxruntime.so; z=$$d/onnx.tgz.part\n    if [ $$m = x ]; then n=onnxruntime-linux-x64-1.20.1; s=67db4dc1561f1e3fd42e619575c82c601ef89849afc7ea85a003abbac1a1a105; else n=onnxruntime-linux-aarch64-1.20.1; s=ae4fedbdc8c18d688c01306b4b50c63de3445cdf2dbd720e01a2fa3810b8106a; fi\n    u=https://github.com/microsoft/onnxruntime/releases/download/v1.20.1/$$n.tgz\n  fi\n  [ -s \"$$e/$$f\" ] && return\n  get \"$$u\" \"$$z\" 0 || { echo \"bad Could not get the speech engine: $$why\"; exit; }\n  sum \"$$z\" $$s || { unlink \"$$z\"; echo 'bad Could not get the speech engine: the file that came is not the right one.'; exit; }\n  if [ \"$$1\" = vosk ]; then \"$$me\" unzip-to \"$$z\" \"$$e\" vosk/ 0; else mkdir -p \"$$e\" && tar xzf \"$$z\" -C \"$$e\" --strip-components=2 \"$$n/lib/libonnxruntime.so.1.20.1\" && mv \"$$e/libonnxruntime.so.1.20.1\" \"$$e/$$f\"; fi >/dev/null 2>&1\n  unlink \"$$z\"\n  [ -s \"$$e/$$f\" ] || { echo 'bad Could not unpack the speech engine. Is the disk full?'; exit; }\n}\ncase $$k in\nwhisper)\n  echo 'all 44040192'; w=$$d/whisper-tiny; mkdir -p \"$$w\"; had=0\n  for x in 'onnx/encoder_model_quantized.onnx encoder.onnx 5242880' 'onnx/decoder_model_merged_quantized.onnx decoder.onnx 20971520' 'vocab.json vocab.json 102400' 'generation_config.json generation_config.json 100'; do\n    set -- $$x\n    if [ \"$$(stat -c %s \"$$w/$$2\" 2>/dev/null || echo 0)\" -lt $$3 ]; then\n      get \"https://huggingface.co/onnx-community/whisper-tiny/resolve/ff4177021cc41f7db950912b73ea4fdf7d01d8e7/$$1\" \"$$w/$$2.part\" $$had || { echo \"bad $$why\"; exit; }\n      [ \"$$(stat -c %s \"$$w/$$2.part\")\" -ge $$3 ] || { unlink \"$$w/$$2.part\"; echo 'bad Download was cut short'; exit; }\n      mv \"$$w/$$2.part\" \"$$w/$$2\"\n    fi\n    had=$$((had + $$(stat -c %s \"$$w/$$2\")))\n  done\n  engine onnx;;\nvosk)\n  n=$$1; why=$$cut; done=\n  for u in https://huggingface.co/localstack/vosk-models/resolve/main https://huggingface.co/super-boy/vosk-models/resolve/main https://alphacephei.com/vosk/models; do\n    l=$$(curl -fsSIL --max-time 15 \"$$u/$$n.zip\" | tr -d '\\r' | awk 'tolower($$1)==\"content-length:\"{n=$$2} END{print n}')\n    [ -n \"$$l\" ] && echo \"all $$l\"\n    if get \"$$u/$$n.zip\" \"$$d/$$n.zip.part\" 0 && [ \"$$(head -c 2 \"$$d/$$n.zip.part\")\" = PK ] && \"$$me\" unzip-to \"$$d/$$n.zip.part\" \"$$d/$$n.part-open\" '' 1 >/dev/null 2>&1; then mv \"$$d/$$n.part-open\" \"$$d/$$n\"; mv \"$$d/$$n.zip.part\" \"$$d/$$n.zip\"; done=1; break; fi\n    unlink \"$$d/$$n.zip.part\" 2>/dev/null\n  done\n  [ -n \"$$done\" ] || { echo \"bad $$why\"; exit; }\n  engine vosk;;\nown)\n  t=$$1; to=$$2; e=$$3; shift 3; had=0\n  while [ $$# -gt 3 ]; do\n    u=$$1; f=$$t/$$2; n=$$3; s=$$4; shift 4\n    if [ \"$$(stat -c %s \"$$f\" 2>/dev/null || echo 0)\" != $$n ]; then\n      get \"$$u\" \"$$f.part\" $$had || { echo \"bad $$why. What came is kept: try again to go on from there.\"; exit; }\n      { [ \"$$(stat -c %s \"$$f.part\")\" = $$n ] && { [ -z \"$$s\" ] || sum \"$$f.part\" $$s; }; } || { unlink \"$$f.part\"; echo \"bad What came isn't the file it should be.\"; exit; }\n      mv \"$$f.part\" \"$$f\"\n    fi\n    had=$$((had + n))\n  done\n  w=$$(\"$$me\" speech-put \"$$t\" \"$$to\"); [ -z \"$$w\" ] || { echo \"bad $$w\"; exit; }\n  engine $$e;;\nesac\necho ok"
+fn App.mic_get(mut a: App, name: str, label: str, tmp: str, all: u64, more: Vec<str>) needs { FrameSys, std.sys.Fs } {
+    if a.mic.down is .Some(_) { return }
+    a.mic.notice = ""
+    let w: Vec<str> = ["/bin/sh", "-c", GET_SPEECH, "${a.home}/models", std.sys.Fs.read_link("/proc/self/exe") ?? "terminalvibe"]
+    for x in more { w.push(x.clone()) }
+    let to: i32 = -1
+    let from: i32 = -1
+    let pid = FrameSys.kid(ended_by_0(w), mut to, mut from)
+    if pid > 0 { a.mic.down = .Some(MicDown { name: name.clone(), label: label.clone(), tmp: tmp.clone(), stop: false, pid, to, from, said: "", part: "", had: 0, got: 0, all, speed: 0.0, last: 0, since: a.now, next: 0 }) }
+    a.all = true
+}
+/// A model of ours.
+pub fn App.mic_fetch(mut a: App, n: str) needs { FrameSys, std.sys.Fs } {
+    if n == WHISPER { a.mic_get(n, voice_label(n), "", 44040192, ["whisper"]) } else if vosk_name(n) { a.mic_get(n, voice_label(n), "", 0, ["vosk", n.clone()]) }
+}
+/// One from Hugging Face, in the size that is picked.
+pub fn App.mic_fetch_own(mut a: App) needs { FrameSys, std.sys.Fs } {
+    let d = a.mic.add.clone() ?? return
+    let f = d.got.clone() ?? return
+    if a.mic.down is .Some(_) { return }
+    let c = f.sizes[d.pick].clone()
+    let id = f.id(d.pick)
+    let (tmp, to) = ("${a.home}/models/${id}.part", "${a.home}/models/${id}")
+    if (std.sys.Fs.read_text("${tmp}/rev") ?? f.rev) != f.rev { std.sys.Fs.remove_tree(tmp) catch { _ => {} } }
+    std.sys.Fs.make_dir_all(tmp) catch { _ => return a.toast(.Bad, "Could not download the ${f.repo} model.", "The folder for it could not be made.", "") }
+    std.sys.Fs.write("${tmp}/rev", std.bytes.of_str(f.rev).view_of().to_vec()) catch { _ => {} }
+    let v = ob([("from", js("${FACE}/${f.repo}/tree/${f.rev}")), ("repo", js(f.repo)), ("revision", js(f.rev)), ("kind", js(if f.vosk { "vosk" } else { "whisper" })), ("choice", js(c.id)), ("about", js(f.about)), ("work", .Num("${f.work}")), ("fetched", .Num("${a.wall}"))])
+    std.sys.Fs.write("${tmp}/about.json", std.bytes.of_str(v.write()).view_of().to_vec()) catch { _ => {} }
+    let w: Vec<str> = ["own", tmp.clone(), to, if f.vosk { "vosk" } else { "onnx" }]
+    let l = c.needs.clone()
+    // What is small shows at once whether it works at all.
+    l.sort_by({ x, y => x.size.cmp(y.size) })
+    for n in l { for x in ["${FACE}/${f.repo}/resolve/${f.rev}/${n.from}", n.to.clone(), "${n.size}", n.sum.clone()] { w.push(x.clone()) } }
+    a.mic.add = .None
+    a.mic.top = 0
+    a.mic_get(id, if f.vosk { c.label.clone() } else { std.text.split(f.repo, "/")[1].clone() }, tmp, c.size, w)
+}
+/// The download under way ends, and leaves nothing.
+pub fn App.mic_halt(mut a: App) needs { FrameSys, std.sys.Fs } {
+    let d = a.mic.down.clone() ?? return
+    FrameSys.kid_end(d.pid, d.to, 1)
+    FrameSys.kid_end(0, d.from, 0)
+    a.dying.push(d.pid)
+    if d.part.starts_with("${a.home}/models/") && d.part.ends_with(".part") { std.sys.Fs.remove(d.part) catch { _ => {} } }
+    if d.tmp.starts_with("${a.home}/models/hf--") { std.sys.Fs.remove_tree(d.tmp) catch { _ => {} } }
+    a.mic.down = .None
+    a.all = true
+}
+fn App.mic_get_tick(mut a: App) needs { FrameSys, std.sys.Fs } {
+    let d = a.mic.down.clone() ?? return
+    if a.now < d.next { return }
+    d.next = a.now + 200
+    let b: Vec<u8> = Vec.filled(4096, 0)
+    let n = FrameSys.kid_read(d.from, mut b)
+    if n > 0 { d.said.push(std.text.from_utf8_lossy(b[0..n.to_u64()])) }
+    let end = ""
+    for l in std.text.split(d.said, "\n") {
+        if l.starts_with("part ") {
+            let w = std.text.split(l, " ")
+            d.had = sum_num(w[w.len() - 1].clone()).to_u64()
+            d.part = l[5..l.len() - w[w.len() - 1].len() - 1].clone()
+        } else if l.starts_with("all ") { d.all = sum_num(l[4..l.len()].clone()).to_u64() } else if l == "ok" || l.starts_with("bad ") { end = l.clone() }
+    }
+    // (What reads the models comes after them, and counts for nothing.)
+    if d.part != "" && !d.part.ends_with(".whl.part") && !d.part.ends_with(".tgz.part") {
+        let got = d.had + weight_of_file(d.part).to_u64()
+        if d.last != 0 && got > d.got {
+            let s = (got - d.got).to_f64() * 1000.0 / std.num.max(a.now - d.last, 1u64).to_f64()
+            d.speed = if d.speed > 0.0 { d.speed * 0.7 + s * 0.3 } else { s }
+        }
+        if got >= d.got { d.got = got }
+        d.last = a.now
+    }
+    a.all = true
+    if n >= 0 && end == "" {
+        a.mic.down = .Some(d)
+        return
+    }
+    FrameSys.kid_end(0, d.to, 0)
+    FrameSys.kid_end(0, d.from, 0)
+    a.dying.push(d.pid)
+    a.mic.down = .None
+    a.mic_scan()
+    let seen = a.sheet is .Speech
+    if end == "ok" {
+        if !seen { return a.toast(.Good, "Speech model downloaded", "${d.label} is in the microphone's menu now.", "") }
+        if a.mic.start && a.mic.add is .None { a.mic_take(d.name) }
+        return
+    }
+    let more = "${if end == "" { "The download ended by itself" } else if end.ends_with(".") { end[4..end.len() - 1].clone() } else { end[4..end.len()].clone() }}."
+    if seen { a.mic.notice = "Could not download the ${d.label} model. ${more}" } else { a.toast(.Bad, "Could not download the ${d.label} model.", more, "") }
+}
+/// Delete one from Hugging Face. What was chosen falls back to one of ours.
+pub fn App.mic_delete(mut a: App, id: str) needs { FrameSys, std.sys.Fs } {
+    let n = a.mic_name(id)
+    if a.mic.one(id) is .None { return }
+    if a.mic.run is .Some(r) { if r.name == id { a.mic_stop(false) } }
+    // The listener may still have its files open.
+    a.mic_kill()
+    std.sys.Fs.remove_tree("${a.home}/models/${id}") catch { _ => return a.toast(.Bad, "Could not delete it", "", "") }
+    a.mic_scan()
+    if (a.set.str("thread.dictation") ?? "") == id { a.choose("thread.dictation", js(a.mic_spare())) }
+    a.say("Deleted ${n}")
+}
+
+// ── The models ──
+const MIC_SHUT: u32 = 1
+const MIC_ADD: u32 = 2
+const MIC_FIELD: u32 = 3
+const MIC_LOOK: u32 = 4
+const MIC_BACK: u32 = 5
+const MIC_FETCH: u32 = 6
+const MIC_OTHER: u32 = 7
+const MIC_ROW: u32 = 10
+const MIC_DROP: u32 = 500
+const MIC_SIZE: u32 = 1000
+/// `start`: the chat wants to be dictated to as soon as there is a model.
+pub fn App.mic_models(mut a: App, chat: str, start: bool) {
+    a.mic.notice = ""
+    a.mic.chat = if chat != "" { chat.clone() } else if a.chat_here() is .Some(i) { a.chats[i].id.clone() } else { "" }
+    a.mic.start = start
+    a.mic.top = 0
+    a.mic.add = .None
+    a.menu = .None
+    a.sheet = .Speech
+    a.all = true
+}
+fn App.mic_take(mut a: App, n: str) {
+    a.mic_choose(n)
+    a.sheet = .None
+    if a.mic.start { a.chores.push((a.mic.chat.clone(), "mic")) }
+    a.mic.start = false
+}
+fn App.mic_row(a: App, p: u32, from: u32) -> str {
+    if p < from { return "" }
+    let l = a.mic_choices(a.mic.chat)
+    if (p - from).to_u64() < l.len() { l[(p - from).to_u64()].clone() } else { "" }
+}
+pub fn App.speech_click(mut a: App, p: u32) {
+    if a.mic.add.clone() is .Some(d) {
+        match p {
+            MIC_SHUT => a.sheet = .None,
+            MIC_BACK => a.mic.add = .None,
+            MIC_LOOK => a.speech_look(),
+            MIC_FIELD => a.poke_here(),
+            MIC_OTHER => if d.other != "" {
+                d.text = Field.new(d.other, false)
+                a.mic.add = .Some(d)
+                a.speech_look()
+            },
+            MIC_FETCH => a.chores.push(("", "mic-own")),
+            _ => if p >= MIC_SIZE {
+                d.pick = (p - MIC_SIZE).to_u64()
+                a.mic.add = .Some(d)
+            },
+        }
+        return
+    }
+    if p == MIC_SHUT { return a.sheet = .None }
+    if p == MIC_ADD { return a.mic.add = .Some(AddModel.new()) }
+    if p >= MIC_DROP {
+        let n = a.mic_row(p, MIC_DROP)
+        if a.mic.one(n) is .Some(m) { a.ask(Dialog { ready: true, title: "Delete this speech model?", label: "${a.mic_name(n)} takes ${memory_word(m.size)} on this computer. To use it again it has to be downloaded again.", ok: "Delete", danger: true, act: .Setup("mic-del", n.clone()) }) }
+        return
+    }
+    let n = a.mic_row(p, MIC_ROW)
+    if n == "" { return }
+    if a.mic.down is .Some(d) { if d.name == n { return a.chores.push(("", "mic-halt")) } }
+    if n == VOICE || a.mic.have.contains(n) { return a.mic_take(n) }
+    if !is_own(n) && a.mic.down is .None { a.chores.push((n, "mic-get")) }
+}
+pub fn App.speech_key(mut a: App, k: Press) {
+    if a.mic.add.clone() is .Some(d) {
+        match k.key {
+            .Escape => a.mic.add = .None,
+            .Enter => if d.got is .Some(_) { a.chores.push(("", "mic-own")) } else { a.speech_look() },
+            .Down | .Up => if d.got is .Some(f) {
+                let l = f.sizes.len()
+                d.pick = (d.pick + if k.key is .Down { 1 } else { l - 1 }) % l
+                d.top = -1
+                a.mic.add = .Some(d)
+            },
+            _ => {
+                let was = d.text.text.clone()
+                let w = d.text.press(k)
+                if was != d.text.text { d.edited() }
+                a.mic.add = .Some(d)
+                a.wants(w)
+            }
+        }
+        return
+    }
+    match k.key {
+        .Escape => a.sheet = .None,
+        .Down => a.speech_wheel(33),
+        .Up => a.speech_wheel(-33),
+        _ => {}
+    }
+}
+fn AddModel.edited(mut d: AddModel) {
+    d.n += 1
+    d.looking = false
+    d.got = .None
+    d.bad = ""
+    d.other = ""
+}
+pub fn App.speech_text(mut a: App, t: str) { if a.mic.add.clone() is .Some(d) {
+    d.text.put(std.text.replace(t, "\n", ""))
+    d.edited()
+    a.mic.add = .Some(d)
+} }
+pub fn App.speech_wheel(mut a: App, by: i32) {
+    if a.mic.add.clone() is .Some(d) {
+        d.top = held(d.top + by, 0, hi(d.tall - d.high, 0))
+        a.mic.add = .Some(d)
+    } else { a.mic.top = held(a.mic.top + by, 0, hi(a.mic.tall - a.mic.room, 0)) }
+}
+pub fn App.speech_tip(a: App, p: u32) -> str {
+    if a.mic.add is .Some(_) { return if p == MIC_SHUT { "Close" } else if p == MIC_BACK { "Back to the list (Esc)" } else { "" } }
+    if p == MIC_SHUT { return "Close (Esc)" }
+    if p >= MIC_DROP { return "Delete" }
+    let n = a.mic_row(p, MIC_ROW)
+    if n == "" { return "" }
+    if a.mic.down is .Some(d) { if d.name == n { return "Stop the download" } }
+    if a.mic.one(n) is .Some(m) { return "Use ${a.mic_name(n)} · ${m.about} · version ${first_letters(m.rev, 7)}" }
+    "${if n == VOICE || a.mic.have.contains(n) { "Use" } else { "Download" }} ${voice_label(n)}"
+}
+/// Looks at what is typed.
+fn App.speech_look(mut a: App) {
+    let d = a.mic.add.clone() ?? return
+    if d.text.text.trim() == "" || d.looking { return }
+    d.edited()
+    match asked_for(d.text.text) {
+        .Ok(q) => {
+            d.looking = true
+            a.chores.push(("${d.n}\tapi\t${face_api(q)}", "mic-look"))
+            d.ask = .Some(q)
+        }
+        .Err(e) => d.bad = e.clone(),
+    }
+    a.mic.add = .Some(d)
+}
+pub fn App.speech_ask(mut a: App, v: str) needs { std.sys.Process } {
+    let l = std.text.split(v, "\t")
+    if l.len() == 3 { a.errand("speech", "${l[0]}\t${l[1]}", "awk '/^MemTotal|^MemAvailable/{print $$2}' /proc/meminfo; curl -sSL --connect-timeout 15 --max-time 30 --max-filesize 16000000 -w '\\n%{http_code}' \"$$1\"", [l[2].clone()]) }
+}
+pub fn App.speech_told(mut a: App, about: str, t: str) {
+    let d = a.mic.add.clone() ?? return
+    let w = std.text.split(about, "\t")
+    if w.len() != 2 || w[0] != "${d.n}" || !d.looking { return }
+    let l = std.text.split(t, "\n")
+    let q = d.ask.clone() ?? return
+    if l.len() > 1 {
+        d.all = sum_num(l[0].clone()).to_u64() * 1024
+        d.free = sum_num(l[1].clone()).to_u64() * 1024
+    }
+    let body = ""
+    for i in 2..l.len() - std.num.min(l.len(), 1) { body = if body == "" { l[i].clone() } else { "${body}\n${l[i]}" } }
+    let (code, v) = (l[l.len() - 1].trim().clone(), Json.parse(body))
+    let s = if w[1] == "api" {
+        d.v = v.clone()
+        face_look(q, code, v)
+    } else if w[1] == "config" { face_fits(q, d.v, code, v) } else { face_else(d.v, code, v) }
+    match s {
+        .Ask(what, url) => a.chores.push(("${d.n}\t${what}\t${url}", "mic-look")),
+        .Got(f) => {
+            d.looking = false
+            d.pick = f.pick
+            d.top = -1
+            d.v = .Null
+            d.got = .Some(f.clone())
+        }
+        .No(why, other) => {
+            d.looking = false
+            d.v = .Null
+            d.bad = why.clone()
+            d.other = other.clone()
+        }
+    }
+    a.mic.add = .Some(d)
+    a.all = true
+}
+/// What to know before it is fetched. About how much memory the listener takes with it at most was measured, by kind and size.
+fn speech_warnings(vosk: bool, sort: str, size: u64, work: f64, all: u64, free: u64) -> Vec<str> {
+    let need = if vosk { 125829120 + size * 3 } else { 335544320 + size * (if sort == "full" { 3 } else if sort == "q4" { 4 } else { 6 }) / 2 }
+    let l: Vec<str> = []
+    if all > 0 && need > free { l.push("It takes about ${memory_word(need)} of memory while it listens, and ${memory_word(free)} of ${memory_word(all)} are free now.") }
+    if !vosk && work >= 8.0 { l.push("It calculates about ${std.f64.round(work).to_u64()} times as much as Whisper tiny for the same words, so they may come late.") }
+    l
+}
+
+// ── How it looks ──
+fn speech_page(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, h: i32) -> Rect {
+    cv.frost(0.5)
+    let w = hi(lo(a.z(460.0), a.w - 2 * a.z(16.0)), 1)
+    let top = a.z(16.0)
+    let room = a.h - 2 * top
+    let high = hi(lo(h, room), 1)
+    let r = rect((a.w - w) / 2, top + (room - high) / 2, w, high)
+    add(mut hits, rect(0, 0, a.w, a.h), .Outside)
+    add(mut hits, r, .Sheet(0))
+    cv.round(r, 19.0 * a.scale, a.theme.bg, 1.0, 4.0)
+    r
+}
+fn speech_button(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, b: Rect, glyph: str, part: u32, bad: bool) {
+    let t = a.theme
+    let hot = a.hover is .Sheet(n) && n == part
+    if hot { cv.round(b, 10.0 * a.scale, if bad { mix(t.hover, t.error, 0.14) } else { t.hover }, 1.0, 4.0) }
+    cv.icon(b.cx(), b.cy(), icon(glyph), 15.0 * a.scale, if hot && bad { t.error } else if hot { t.fg } else { t.muted }, false)
+    add(mut hits, b.cut(cv.clip), .Sheet(part))
+}
+/// A button with a word and a frame, that ends at `right`.
+fn speech_word(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, right: i32, y: i32, l: str, part: u32) -> i32 {
+    let k = a.scale
+    let w = cv.width(l, MEDIUM, 13.0 * k) + a.z(22.0)
+    let b = rect(right - w, y, w, a.z(24.0))
+    if a.hover is .Sheet(n) && n == part { cv.round(b, 16.0 * k, a.theme.hover, 1.0, 4.0) }
+    cv.frame(b, 16.0 * k, k, a.theme.border)
+    let _ = cv.text(b.x + a.z(11.0), b.y + a.z(16.6), l, MEDIUM, 13.0 * k, a.theme.fg)
+    add(mut hits, b, .Sheet(part))
+    w
+}
+fn voice_lines(mut cv: Canvas, t: str, w: i32, sz: f32) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in wrap(mut cv, t, w, sz) {
+        let s = ""
+        for x in l { s.push(x.t) }
+        out.push(s)
+    }
+    out
+}
+fn mb_word(v: f64) -> str {
+    if v < 10485760.0 {
+        let t = std.f64.round(v / 104857.6).to_u64()
+        "${t / 10}.${t % 10} MB"
+    } else { "${std.f64.round(v / 1048576.0).to_u64()} MB" }
+}
+fn MicDown.words(d: MicDown, now: u64) -> str {
+    if d.stop { return "Stopping…" }
+    let l: Vec<str> = ["Downloading"]
+    if d.all > 0 { l.push("${std.num.min(d.got * 100 / d.all, 100u64)}%") }
+    if d.got > 0 { l.push(if d.speed >= 1048576.0 { "${mb_word(d.speed)}/s" } else { "${std.f64.round(d.speed / 1024.0).to_u64()} KB/s" }) }
+    let s = (now - d.since) / 1000
+    l.push("${s / 60}:${if s % 60 < 10 { "0" } else { "" }}${s % 60}")
+    std.text.join(l, " · ")
+}
+pub fn paint_speech(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>) {
+    if a.mic.add is .Some(_) { return paint_add_model(mut a, mut cv, mut hits) }
+    let t = a.theme.clone()
+    let k = a.scale
+    let one = hi(a.z(1.0), 1)
+    let l = a.mic_choices(a.mic.chat)
+    let now = a.mic_model(a.mic.chat)
+    let w0 = lo(a.z(460.0), a.w - a.z(32.0))
+    let lines: Vec<str> = if a.mic.notice == "" { [] } else { voice_lines(mut cv, a.mic.notice, w0 - a.z(66.0), 13.0 * k) }
+    let said = if lines.len() == 0 { 0 } else { a.z(16.0) + lines.len().to_i32() * a.z(18.2) }
+    let row = a.z(32.0) + one
+    a.mic.tall = l.len().to_i32() * row
+    a.mic.room = lo(a.mic.tall, lo(a.z(460.0), a.h * 58 / 100))
+    a.mic.top = held(a.mic.top, 0, hi(a.mic.tall - a.mic.room, 0))
+    let r = speech_page(mut a, mut cv, mut hits, a.z(61.0) + said + a.mic.room + a.z(46.0))
+    let (x, w) = (r.x + a.z(21.0), r.w - a.z(42.0))
+    let _ = cv.text(x, r.y + a.z(40.2), "Dictation models", SEMIBOLD, 15.0 * k, t.fg)
+    speech_button(a, mut cv, mut hits, rect(x + w - a.z(28.0), r.y + a.z(21.0), a.z(28.0), a.z(28.0)), "x", MIC_SHUT, false)
+    let y = r.y + a.z(61.0)
+    if lines.len() > 0 {
+        y += a.z(4.0)
+        cv.icon(x.to_f32() + 8.0 * k, y.to_f32() + 8.0 * k, icon("warning-circle"), 14.0 * k, t.error, false)
+        for s in lines {
+            let _ = cv.text(x + a.z(24.0), y + a.z(13.4), s, REGULAR, 13.0 * k, t.muted)
+            y += a.z(18.2)
+        }
+        y += a.z(12.0)
+    }
+    let list = rect(r.x, y, r.w, a.mic.room)
+    cv.fill(rect(x, y, w, one), t.line)
+    let was = cv.clip
+    cv.clip = list.cut(was)
+    let down = a.mic.down.clone()
+    for i in 0..l.len() {
+        let n = l[i].clone()
+        let y = list.y + i.to_i32() * row - a.mic.top
+        if y + row < list.y || y > list.bottom() { continue }
+        if i > 0 { cv.fill(rect(x, y, w, one), t.line) }
+        y += one
+        let voice = n == VOICE
+        let own = a.mic.one(n)
+        let dl = voice || a.mic.have.contains(n)
+        let cur = n == now
+        let me: Option<MicDown> = if down.clone() is .Some(d) { if d.name == n { .Some(d) } else { .None } } else { .None }
+        let coming = me is .Some(_)
+        let b = rect(x + w - a.z(30.0), y + a.z(2.0), a.z(28.0), a.z(28.0))
+        let meta = ""
+        if me.clone() is .Some(d) { meta = d.words(a.now) } else if own.clone() is .Some(m) { meta = "${memory_word(m.size)}${if cur { " · Current" } else { "" }}" } else {
+            meta = "Audio to Anthropic"
+            for m in VOICES { if m.0 == n { meta = "${m.2} MB" } }
+            meta = "${meta}${if cur && dl { " · Current" } else if dl && !voice { " · Downloaded" } else { "" }}"
+        }
+        let mw = ceil_i(letters_in(meta).to_f32() * 6.6 * k)
+        let mx = b.x - a.z(8.0) - mw - if own is .Some(_) { a.z(30.0) } else { 0 }
+        cv.mono(mx, y + a.z(20.0), mw + one, meta, 11.0 * k, if coming { t.fg } else { t.muted })
+        let (name, more) = (voice_title(n), "")
+        if own.clone() is .Some(m) {
+            name = if m.vosk { m.choice.clone() } else { m.repo.clone() }
+            more = m.sort()
+        } else if me.clone() is .Some(d) { if is_own(n) { name = d.label.clone() } }
+        let left = mx - x - a.z(10.0) - if coming { a.z(22.0) } else { 0 }
+        cv.fit(x + a.z(2.0), y + a.z(20.6), left, name, MEDIUM, 13.0 * k, if voice { t.error } else { t.fg })
+        let nw = cv.width(name, MEDIUM, 13.0 * k)
+        if more != "" && nw + a.z(50.0) < left { cv.mono(x + nw + a.z(10.0), y + a.z(20.0), left - nw - a.z(10.0), more, 11.0 * k, t.dim) }
+        if coming { spinner(mut cv, rect(mx - a.z(22.0), y + a.z(9.0), a.z(14.0), a.z(14.0)), (a.now % 900).to_f32() / 900.0, t.muted) }
+        if voice {
+            let bx = x + a.z(2.0) + nw + a.z(8.0)
+            cv.round(rect(bx, y + a.z(8.0), cv.width("Risk", MEDIUM, 11.0 * k) + a.z(12.0), a.z(16.0)), 6.0 * k, mix(t.bg, t.error, 0.16), 1.0, 4.0)
+            let _ = cv.text(bx + a.z(6.0), y + a.z(19.8), "Risk", MEDIUM, 11.0 * k, t.error)
+        }
+        let c = b.cut(list)
+        let seen = c.h > a.z(8.0)
+        if own is .Some(_) { if seen { speech_button(a, mut cv, mut hits, b.by(-a.z(30.0), 0), "trash", MIC_DROP + i.to_u32(), true) } }
+        if coming { if seen { speech_button(a, mut cv, mut hits, b, "x", MIC_ROW + i.to_u32(), true) } } else if cur && dl { cv.icon(b.cx(), b.cy(), icon("check-circle"), 16.0 * k, success(t), false) } else if !dl && down is .Some(_) { cv.icon(b.cx(), b.cy(), icon("download-simple"), 16.0 * k, mix(t.bg, t.muted, 0.55), false) } else if seen { speech_button(a, mut cv, mut hits, b, if dl { "check" } else { "download-simple" }, MIC_ROW + i.to_u32(), false) }
+    }
+    cv.clip = was
+    cv.bar(list, a.mic.top, hi(a.mic.tall - a.mic.room, 0), k, t.fg)
+    let f = speech_foot(a, mut cv, r)
+    let _ = cv.text(f.x + a.z(21.0), f.y + a.z(26.6), "${a.mic.have.len()} downloaded", REGULAR, 12.0 * k, t.dim)
+    let _ = speech_word(a, mut cv, mut hits, f.right() - a.z(13.0), f.y + a.z(10.5), "Add from Hugging Face…", MIC_ADD)
+    cv.frame(r, 19.0 * k, k, mix(t.bg, t.fg, 0.14))
+}
+fn speech_foot(a: App, mut cv: Canvas, r: Rect) -> Rect {
+    let f = rect(r.x, r.bottom() - a.z(45.0), r.w, a.z(45.0))
+    let was = cv.clip
+    cv.clip = f.cut(was)
+    cv.round(r, 19.0 * a.scale, a.theme.surface, 1.0, 4.0)
+    cv.fill(rect(f.x, f.y, f.w, hi(a.z(1.0), 1)), a.theme.line)
+    cv.clip = was
+    f
+}
+fn paint_add_model(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>) {
+    let d = a.mic.add.clone() ?? return
+    let t = a.theme.clone()
+    let k = a.scale
+    let one = hi(a.z(1.0), 1)
+    let on: i64 = if a.hover is .Sheet(n) { n.to_i64() } else { -1 }
+    let tw = lo(a.z(460.0), a.w - a.z(32.0)) - a.z(42.0)
+    let step = a.z(18.2)
+    let row = a.z(32.0) + one
+    let warn: Vec<Vec<str>> = []
+    let said: Vec<str> = []
+    let rows: i32 = 0
+    let here = false
+    if d.got is .Some(f) {
+        rows = f.sizes.len().to_i32()
+        here = a.mic.have.contains(f.id(d.pick))
+        let c = f.sizes[d.pick].clone()
+        if !here { for s in speech_warnings(f.vosk, c.id, c.size, f.work, d.all, d.free) { warn.push(voice_lines(mut cv, s, tw - a.z(24.0), 13.0 * k)) } }
+    } else if d.bad != "" { said = voice_lines(mut cv, d.bad, tw - a.z(24.0), 13.0 * k) } else if !d.looking { said = voice_lines(mut cv, "Whisper models as ONNX, such as onnx-community/whisper-base, and Vosk zip files. You see what it is and how big before anything is downloaded.", tw, 13.0 * k) }
+    d.tall = rows * row
+    d.high = lo(d.tall, lo(a.h * 45 / 100, a.z(265.0)))
+    let body = hi(said.len().to_i32(), 1) * step + if d.other != "" { a.z(36.0) } else { 0 }
+    if rows > 0 {
+        body = a.z(48.0) + d.high + one + if warn.len() == 0 { 0 } else { a.z(4.0) }
+        for l in warn { body += l.len().to_i32() * step + a.z(10.0) }
+    }
+    let r = speech_page(mut a, mut cv, mut hits, a.z(61.0) + a.z(32.0) + a.z(16.0) + body + a.z(16.0) + a.z(45.0))
+    let (x, w) = (r.x + a.z(21.0), r.w - a.z(42.0))
+    let _ = cv.text(x, r.y + a.z(40.2), "Add from Hugging Face", SEMIBOLD, 15.0 * k, t.fg)
+    speech_button(a, mut cv, mut hits, rect(x + w - a.z(28.0), r.y + a.z(21.0), a.z(28.0), a.z(28.0)), "x", MIC_SHUT, false)
+    let y = r.y + a.z(61.0)
+    // Which one.
+    let ready = d.text.text.trim() != "" && !d.looking
+    let n = cv.width("Look", MEDIUM, 13.0 * k) + a.z(26.0)
+    let s = rect(x + w - n, y, n, a.z(32.0))
+    let f0 = rect(x, y, w - n - a.z(8.0), a.z(32.0))
+    let base = f0.y + a.z(20.6)
+    cv.round(f0, 10.0 * k, mix(t.bg, t.fg, 0.03), 1.0, 4.0)
+    cv.frame(f0, 10.0 * k, k, t.accent)
+    d.text.poke(mut a.poke, mut cv, f0.x + a.z(13.0), 13.0 * k)
+    if d.text.text == "" { cv.fit(f0.x + a.z(13.0), base, f0.w - a.z(26.0), "owner/name, or a huggingface.co link", REGULAR, 13.0 * k, t.dim) }
+    d.text.paint(mut cv, f0.x + a.z(13.0), base, f0.w - a.z(26.0), 13.0 * k, t, k)
+    add(mut hits, f0, .Sheet(MIC_FIELD))
+    if ready && on == MIC_LOOK.to_i64() { cv.round(s, 10.0 * k, t.hover, 1.0, 4.0) }
+    cv.frame(s, 10.0 * k, k, if ready { t.border } else { mix(t.bg, t.border, 0.5) })
+    let _ = cv.text(s.x + a.z(13.0), base, "Look", MEDIUM, 13.0 * k, if ready { t.fg } else { mix(t.bg, t.fg, 0.5) })
+    if ready { add(mut hits, s, .Sheet(MIC_LOOK)) }
+    y += a.z(48.0)
+    if d.looking {
+        a.all = true
+        spinner(mut cv, rect(x, y + a.z(2.0), a.z(14.0), a.z(14.0)), (a.now % 900).to_f32() / 900.0, t.muted)
+        let _ = cv.text(x + a.z(24.0), y + a.z(13.4), "Looking at what is there…", REGULAR, 13.0 * k, t.muted)
+    } else if d.got.clone() is .Some(f) {
+        cv.fit(x, y + a.z(13.4), w, f.repo, MEDIUM, 13.0 * k, t.fg)
+        cv.fit(x, y + a.z(32.4), w, "${f.about} · version ${first_letters(f.rev, 7)}", REGULAR, 12.0 * k, t.muted)
+        y += a.z(48.0)
+        if d.top < 0 { d.top = d.pick.to_i32() * row - d.high / 2 }
+        d.top = held(d.top, 0, hi(d.tall - d.high, 0))
+        let list = rect(r.x, y, r.w, d.high)
+        cv.fill(rect(x, y - one, w, one), t.line)
+        let was = cv.clip
+        cv.clip = list.cut(was)
+        for i in 0..f.sizes.len() {
+            let c = f.sizes[i]
+            let y = list.y + i.to_i32() * row - d.top
+            if y + row < list.y || y > list.bottom() { continue }
+            if i > 0 { cv.fill(rect(x, y, w, one), t.line) }
+            y += one
+            let b = rect(x, y, w, a.z(32.0))
+            let o = rect(x + a.z(2.0), y + a.z(9.0), a.z(14.0), a.z(14.0))
+            let mine = i == d.pick
+            if mine {
+                cv.round(o, 7.0 * k, t.accent, 1.0, 2.0)
+                cv.round(o.inset(a.z(4.5)), 2.5 * k, t.bg, 1.0, 2.0)
+            } else { cv.ring(o, 1.5 * k, if on == (MIC_SIZE + i.to_u32()).to_i64() { t.fg } else { t.border }) }
+            let end = "${memory_word(c.size)}${if a.mic.have.contains(f.id(i)) { " · Downloaded" } else { "" }}"
+            let ew = ceil_i(letters_in(end).to_f32() * 6.6 * k)
+            cv.mono(x + w - ew, y + a.z(20.0), ew + one, end, 11.0 * k, t.muted)
+            let lx = x + a.z(26.0)
+            let room = x + w - ew - a.z(12.0) - lx
+            cv.fit(lx, y + a.z(20.6), room, c.label, MEDIUM, 13.0 * k, if mine { t.fg } else { mix(t.bg, t.fg, 0.8) })
+            let lw = cv.width(c.label, MEDIUM, 13.0 * k) + a.z(8.0)
+            if c.id != c.label && !f.vosk && lw + a.z(60.0) < room { cv.mono(lx + lw, y + a.z(20.0), room - lw, c.id, 11.0 * k, t.dim) }
+            add(mut hits, b.cut(list), .Sheet(MIC_SIZE + i.to_u32()))
+        }
+        cv.clip = was
+        cv.bar(list, d.top, hi(d.tall - d.high, 0), k, t.fg)
+        y += d.high
+        cv.fill(rect(x, y, w, one), t.line)
+        y += one + a.z(4.0)
+        for l in warn {
+            y += a.z(10.0)
+            cv.icon(x.to_f32() + 8.0 * k, y.to_f32() + 9.0 * k, icon("warning"), 14.0 * k, warning(t), false)
+            for s in l {
+                let _ = cv.text(x + a.z(24.0), y + a.z(13.4), s, REGULAR, 13.0 * k, t.muted)
+                y += step
+            }
+        }
+    } else {
+        let bad = d.bad != ""
+        if bad { cv.icon(x.to_f32() + 8.0 * k, y.to_f32() + 9.0 * k, icon("warning-circle"), 14.0 * k, t.error, false) }
+        for s in said {
+            let _ = cv.text(x + if bad { a.z(24.0) } else { 0 }, y + a.z(13.4), s, REGULAR, 13.0 * k, t.muted)
+            y += step
+        }
+        if d.other != "" {
+            let l = "Look at ${d.other}"
+            let end = x + a.z(46.0) + cv.width(l, MEDIUM, 13.0 * k)
+            let _ = speech_word(a, mut cv, mut hits, end, y + a.z(12.0), l, MIC_OTHER)
+        }
+    }
+    let f = speech_foot(a, mut cv, r)
+    let busy = a.mic.down is .Some(_)
+    let got = d.got is .Some(_)
+    let l = if d.got.clone() is .Some(q) { if here { "Downloaded" } else { "Download ${memory_word(q.sizes[d.pick].size)}" } } else { "Download" }
+    let can = got && !busy && !here
+    let nw = cv.width(l, MEDIUM, 13.0 * k) + a.z(22.0)
+    let o = rect(r.right() - a.z(13.0) - nw, f.y + a.z(10.5), nw, a.z(24.0))
+    let c = if can && on == MIC_FETCH.to_i64() { mix(t.accent, 0xffffff, 0.15) } else { t.accent }
+    cv.round(o, 10.0 * k, if can { c } else { mix(t.surface, c, 0.5) }, 1.0, 4.0)
+    let _ = cv.text(o.x + a.z(11.0), o.y + a.z(16.6), l, MEDIUM, 13.0 * k, if can { 0x0d1017 } else { mix(t.surface, 0x0d1017, 0.5) })
+    if can { add(mut hits, o, .Sheet(MIC_FETCH)) }
+    let bw = speech_word(a, mut cv, mut hits, o.x - a.z(8.0), o.y, "Back", MIC_BACK)
+    if busy { cv.fit(x, f.y + a.z(26.6), o.x - a.z(24.0) - bw - x, "Another download is under way", REGULAR, 12.0 * k, t.dim) }
+    cv.frame(r, 19.0 * k, k, mix(t.bg, t.fg, 0.14))
+    a.mic.add = .Some(d)
+}
+test "what to warn of" {
+    assert speech_warnings(false, "quantized", 77594624, 2.4, 16777216000, 8388608000).len() == 0
+    let l = speech_warnings(false, "q4f16", 538u64 << 20, 64.4, 8192u64 << 20, 1024u64 << 20)
+    assert l.len() == 2 && l[0] == "It takes about 1.9 GB of memory while it listens, and 1.0 GB of 8.0 GB are free now."
+}

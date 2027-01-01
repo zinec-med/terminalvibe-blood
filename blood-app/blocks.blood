@@ -529,6 +529,11 @@ pub fn App.blocks_got(mut a: App, what: str, p: Json) needs { std.sys.Fs, std.sy
     match what {
         "Fetch.requestPaused" => a.blocks_asked(p),
         "Runtime.bindingCalled" => a.blocks_said(Json.parse(p.text("payload"))),
+        "Inspector.targetCrashed" => {
+            // Its process is gone, the browser is not: a new page does it again.
+            if a.web_at(BLOCKS) is .Some(i) { a.web.go("", "Target.closeTarget", ob([("targetId", js(a.web.pages[i].frame.clone()))])) }
+            a.blocks_lost()
+        }
         "Page.screencastFrame" => {
             a.web_go(BLOCKS, "Page.screencastFrameAck", ob([("sessionId", .Num("${p.num("sessionId", 0.0).to_i64()}"))]))
             let b = std.enc.base64_decode_vec(std.bytes.of_str(p.text("data")).view_of(), .Standard) ?? return

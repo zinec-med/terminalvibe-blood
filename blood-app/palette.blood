@@ -1,7 +1,7 @@
 //! One place to find things: open tabs, commands, snippets, pages visited, and what was copied before.
 namespace terminalvibe
 
-@derive(Eq, Copy) pub enum Sheet { None, Palette, Profiles, Settings, Tasks, Usage, Models, Hub, SignIn, View, Weigh, Html }
+@derive(Eq, Copy) pub enum Sheet { None, Palette, Profiles, Settings, Tasks, Usage, Models, Hub, SignIn, View, Weigh, Html, Speech }
 @derive(Eq, Copy) pub enum Mode { Tabs, Threads, Commands, Snippets, History, Clips, Projects }
 const MODES: [(Mode, str, str); 5] = [(.Tabs, "Tabs", "Search tabs…"), (.Threads, "Threads", "Search inside all threads…"), (.Commands, "Commands", "Type a command…"), (.Snippets, "Snippets", "Search snippets… (Ctrl+Enter runs)"), (.History, "History", "Search browser history…")]
 const MODE: u32 = 10
@@ -304,6 +304,7 @@ pub fn App.sheet_click(mut a: App, p: u32) needs { std.sys.Random, FrameSys } {
     if a.sheet is .Tasks { return a.tasks_click(p) }
     if a.sheet is .Usage { return a.usage_click(p) }
     if a.sheet is .Hub | .SignIn { return a.hub_click(p) }
+    if a.sheet is .Speech { return a.speech_click(p) }
     if a.sheet is .View { return a.view_click(p) }
     if a.sheet is .Html { return if p == 1 { a.big_shut() } else if p == 2 { a.block_press(a.clicks) } }
     if a.sheet is .Weigh {
@@ -327,6 +328,7 @@ pub fn App.sheet_hover(mut a: App, p: u32) { if a.sheet is .Tasks { a.tasks_hove
 pub fn App.sheet_text(mut a: App, t: str) {
     a.all = true
     if a.sheet is .Settings { a.set_text(t) }
+    if a.sheet is .Speech { return a.speech_text(t) }
     if a.sheet is .Hub | .SignIn { a.hub_text(t) }
     if a.sheet is .View { a.view_text(t) }
     if a.sheet is .Models { a.picker_text(t) }
@@ -337,7 +339,7 @@ pub fn App.sheet_text(mut a: App, t: str) {
     }
 }
 pub fn App.sheet_wheel(mut a: App, by: i32) {
-    if a.sheet is .View { a.view_wheel(by) } else if a.sheet is .Html { a.big_wheel(by) } else if a.sheet is .Hub { a.hub_wheel(by) } else if a.sheet is .Models { a.picker.top = held(a.picker.top + by, 0, a.picker.tall) } else if a.sheet is .Settings { a.set_wheel(by) } else if a.sheet is .Tasks { a.tasks_wheel(by) } else if a.sheet is .Usage { a.usage_wheel(by) } else if a.sheet is .Palette { a.pal.top = held(a.pal.top + by, 0, a.pal.tall) } else { a.who_top = held(a.who_top + by, 0, a.who_tall) }
+    if a.sheet is .View { a.view_wheel(by) } else if a.sheet is .Html { a.big_wheel(by) } else if a.sheet is .Hub { a.hub_wheel(by) } else if a.sheet is .Speech { a.speech_wheel(by) } else if a.sheet is .Models { a.picker.top = held(a.picker.top + by, 0, a.picker.tall) } else if a.sheet is .Settings { a.set_wheel(by) } else if a.sheet is .Tasks { a.tasks_wheel(by) } else if a.sheet is .Usage { a.usage_wheel(by) } else if a.sheet is .Palette { a.pal.top = held(a.pal.top + by, 0, a.pal.tall) } else { a.who_top = held(a.who_top + by, 0, a.who_tall) }
     a.all = true
 }
 pub fn App.sheet_tip(a: App, p: u32) -> str {
@@ -345,6 +347,7 @@ pub fn App.sheet_tip(a: App, p: u32) -> str {
     if a.sheet is .Tasks { return a.tasks_tip(p) }
     if a.sheet is .Usage { return a.usage_tip(p) }
     if a.sheet is .Hub | .SignIn { return a.hub_tip(p) }
+    if a.sheet is .Speech { return a.speech_tip(p) }
     if a.sheet is .View { return view_tip(p) }
     if a.sheet is .Html { return if p == 1 { "Close" } else { "" } }
     if a.sheet is .Weigh { return if p == 1 { "Summarize the earlier messages to free up context" } else { "" } }
@@ -360,6 +363,7 @@ pub fn App.sheet_key(mut a: App, k: Press) needs { std.sys.Random, FrameSys } {
     }
     if a.sheet is .Tasks { return a.tasks_key(k) }
     if a.sheet is .Hub | .SignIn { return a.hub_key(k) }
+    if a.sheet is .Speech { return a.speech_key(k) }
     if a.sheet is .View { return a.view_key(k) }
     if a.sheet is .Html { return a.big_key(k) }
     if a.sheet is .Models { return a.picker_key(k) }

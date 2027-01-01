@@ -1,0 +1,581 @@
+//! The other half of dictation (dictate.blood): this program once more, with no window, for as long as somebody dictates. It listens to
+//! the microphone and writes down what is said, with Vosk's own library or with Whisper. What it takes in memory is given back with its
+//! end, and a speech engine that falls over takes nobody else with it.
+//!
+//! In: a line of JSON for each thing to do. Out: a line for each thing to know.
+namespace terminalvibe
+
+pub extern service EarSys {
+    fn begin() = "tv_ear_begin"
+    /// 1: words came in; 2: sound did, or its end.
+    fn wait(ms: i32) -> i32 = "tv_ear_wait"
+    fn words(mut b: [u8]) -> i64 = "tv_ear_words"
+    fn why(mut b: [u8]) -> i64 = "tv_ear_why"
+    fn open() -> i32 = "tv_ear_open"
+    fn go(n: u32) = "tv_ear_go"
+    fn stop() = "tv_ear_stop"
+    fn end() = "tv_ear_end"
+    /// The next 64 ms. 0: none yet; 1: nobody speaks in it; 2: somebody does; 3: that was all; 4: the microphone is gone.
+    fn take(mut f: [f32]) -> i32 = "tv_ear_take"
+    fn vosk(words: [u8]) -> i32 = "tv_ear_vosk"
+    fn vosk_take() -> i32 = "tv_ear_vosk_take"
+    fn vosk_said(what: i32, mut b: [u8]) -> i64 = "tv_ear_vosk_said"
+    fn vosk_free() = "tv_ear_vosk_free"
+    fn ort(path: [u8]) -> i32 = "tv_ear_ort"
+    fn net(which: i32, path: [u8]) -> i32 = "tv_ear_net"
+    fn net_free() = "tv_ear_net_free"
+    fn hear(mel: [f32], bands: i32, frames: i32) -> i32 = "tv_ear_hear"
+    fn step(ids: [i32], fresh: i32, heads: i32, wide: i32, mut to: [f32]) -> i64 = "tv_ear_step"
+}
+pub const LISTEN: str = "listen-to-the-microphone"
+const FFT: u64 = 400
+const HOP: u64 = 160
+/// No sentence of 15 seconds is longer; what goes on is Whisper repeating itself.
+const MOST_WORDS: u64 = 160
+pub const VOSK_ENGINE: str = "engine-vosk-0.3.45"
+pub const ORT_ENGINE: str = "engine-onnx-1.20.1"
+
+// ── Whisper ──
+/// The words that aren't words. `write` -1, no `tongues`: a model that knows but one language isn't told either.
+@derive(Eq)
+pub struct Signs { end: i32, start: i32, tongues: Vec<i32>, write: i32, no_times: i32 }
+pub struct Whisper { signs: Signs, words: Vec<Vec<u8>>, never: Vec<bool>, not_first: Vec<bool>, mel: Vec<Vec<(u64, f32)>>, frames: u64, heads: i32, wide: i32, tongues: Vec<f32> }
+
+/// `set`: generation_config.json, `c`: config.json. What neither says follows from how many words there are, as all of OpenAI's have them.
+pub fn signs_of(set: Json, c: Json) -> Signs {
+    let words = c.num("vocab_size", 51865.0).to_i32()
+    let many = if set.of("is_multilingual") is .Bool(b) { b } else { words >= 51865 }
+    let one: i32 = if many { 1 } else { 0 }
+    let count = held(words - 51765 - one, 1, 200)
+    let n = fn_num(set, c, "eos_token_id", 50256 + one)
+    let start = fn_num(set, c, "decoder_start_token_id", n + 1)
+    let write = set.of("task_to_id").num("transcribe", (start + count + 2).to_f64()).to_i32()
+    let tongues: Vec<i32> = []
+    let l = set.of("lang_to_id").obj()
+    for k in l.keys { tongues.push(l.get(k).num_or(0.0).to_i32()) }
+    if tongues.len() == 0 { for i in 0..count { tongues.push(start + 1 + i) } }
+    if !many { tongues = [] }
+    Signs { end: n, start, tongues, write: if many { write } else { -1 }, no_times: fn_num(set, c, "no_timestamps_token_id", start + count + 6) }
+}
+fn Json.num_or(v: Json, or: f64) -> f64 { v.number() ?? or }
+fn fn_num(a: Json, b: Json, k: str, or: i32) -> i32 { (a.of(k).number() ?? (b.of(k).number() ?? or.to_f64())).to_i32() }
+
+/// GPT-2's way to write any byte as a letter one can see.
+fn seen_byte(b: u32) -> bool { b >= 33 && b <= 126 || b >= 161 && b <= 172 || b >= 174 && b <= 255 }
+fn letter_bytes() -> Vec<i32> {
+    let l: Vec<i32> = Vec.filled(600, -1)
+    let n: u64 = 256
+    for b in 0u32..256 { if seen_byte(b) { l[b.to_u64()] = b.to_i32() } else {
+        l[n] = b.to_i32()
+        n += 1
+    } }
+    l
+}
+/// The words of a vocab.json, or of the same in a tokenizer.json, each in its place: read as it comes, for there are fifty thousand.
+fn read_words(b: Vec<u8>, from: u64) -> Vec<Vec<u8>> {
+    let map = letter_bytes()
+    let out: Vec<Vec<u8>> = []
+    let i = from
+    let n = b.len()
+    while i < n && b[i] != '{' { i += 1 }
+    i += 1
+    while i < n {
+        while i < n && b[i] != '"' && b[i] != '}' { i += 1 }
+        if i >= n || b[i] == '}' { break }
+        i += 1
+        let w: Vec<u8> = []
+        while i < n && b[i] != '"' {
+            let c: u32 = b[i].to_u32()
+            i += 1
+            if c == '\\' && i < n {
+                let e = b[i]
+                i += 1
+                if e == 'u' && i + 4 <= n {
+                    c = 0
+                    for j in 0u64..4 { c = c * 16 + (hex_digit(b[i + j]) ?? 0) }
+                    i += 4
+                } else { c = e.to_u32() }
+            } else if c >= 0xe0 && i + 1 < n {
+                c = (c & 15) << 12 | (b[i].to_u32() & 63) << 6 | b[i + 1].to_u32() & 63
+                i += 2
+            } else if c >= 0xc0 && i < n {
+                c = (c & 31) << 6 | b[i].to_u32() & 63
+                i += 1
+            }
+            if c < 600 { if map[c.to_u64()] >= 0 { w.push(map[c.to_u64()].to_u8()) } }
+        }
+        i += 1
+        while i < n && (b[i] < '0' || b[i] > '9') { i += 1 }
+        let id: u64 = 0
+        while i < n && b[i] >= '0' && b[i] <= '9' && id < 1000000 {
+            id = id * 10 + (b[i] - '0').to_u64()
+            i += 1
+        }
+        if id >= 131072 { continue }
+        while out.len() <= id { out.push([]) }
+        out[id] = move w
+    }
+    out
+}
+fn mel_hz(m: f64) -> f64 { if m < 15.0 { m * 200.0 / 3.0 } else { 1000.0 * std.f64.exp((m - 15.0) * std.f64.ln(6.4) / 27.0) } }
+/// Which part of the spectrum each of the 80 or 128 bands hears, and how well (Slaney's scale, as Whisper was taught with).
+fn mel_bands(n: u64) -> Vec<Vec<(u64, f32)>> {
+    let top = 15.0 + std.f64.ln(8.0) * 27.0 / std.f64.ln(6.4)
+    let at: Vec<f64> = []
+    for i in 0..n + 2 { at.push(mel_hz(top * i.to_f64() / (n + 1).to_f64())) }
+    let out: Vec<Vec<(u64, f32)>> = []
+    for m in 0..n {
+        let (a, b, c) = (at[m], at[m + 1], at[m + 2])
+        let l: Vec<(u64, f32)> = []
+        for i in 0..FFT / 2 + 1 {
+            let f = i.to_f64() * 16000.0 / FFT.to_f64()
+            let (up, down) = ((f - a) / (b - a), (c - f) / (c - b))
+            let v = if up < down { up } else { down }
+            if v > 0.0 { l.push((i, (v * 2.0 / (c - a)).to_f32())) }
+        }
+        out.push(move l)
+    }
+    out
+}
+/// Cut in halves as long as that goes, then the plain way (25 is the rest of 400). `c`, `s`: the circle in 400 steps.
+fn fourier(x: Vec<f32>, at: u64, step: u64, n: u64, mut re: Vec<f32>, mut im: Vec<f32>, o: u64, c: Vec<f32>, s: Vec<f32>) {
+    let turn = FFT / n
+    if n % 2 == 1 {
+        for k in 0..n {
+            let a: f32 = 0.0
+            let b: f32 = 0.0
+            for i in 0..n {
+                let (v, w) = (x[at + i * step], k * i % n * turn)
+                a += v * c[w]
+                b -= v * s[w]
+            }
+            re[o + k] = a
+            im[o + k] = b
+        }
+        return
+    }
+    let h = n / 2
+    fourier(x, at, step * 2, h, mut re, mut im, o, c, s)
+    fourier(x, at + step, step * 2, h, mut re, mut im, o + h, c, s)
+    for k in 0..h {
+        let (cr, ci) = (c[k * turn], 0.0f32 - s[k * turn])
+        let (er, ei) = (re[o + k], im[o + k])
+        let (pr, pi) = (re[o + h + k], im[o + h + k])
+        let tr = cr * pr - ci * pi
+        let ti = cr * pi + ci * pr
+        re[o + k] = er + tr
+        im[o + k] = ei + ti
+        re[o + h + k] = er - tr
+        im[o + h + k] = ei - ti
+    }
+}
+/// The sound as the model sees it: its bands by its moments, 3000 for 30 seconds.
+fn sound_picture(s: Vec<f32>, mel: Vec<Vec<(u64, f32)>>, frames: u64) -> Vec<f32> {
+    let cs: Vec<f32> = []
+    let sn: Vec<f32> = []
+    for i in 0..FFT {
+        let a = 2.0f32 * 3.14159265 * i.to_f32() / FFT.to_f32()
+        cs.push(std.f32.cos(a))
+        sn.push(std.f32.sin(a))
+    }
+    let m: Vec<f32> = Vec.filled(mel.len() * frames, -10.0)
+    let re: Vec<f32> = Vec.filled(FFT, 0.0)
+    let im: Vec<f32> = Vec.filled(FFT, 0.0)
+    let x: Vec<f32> = Vec.filled(FFT, 0.0)
+    let ten = std.f32.ln(10.0)
+    for t in 0..std.num.min(frames, s.len() / HOP + 3) {
+        for i in 0..FFT {
+            let p = t * HOP + i
+            let at = if p < FFT / 2 { FFT / 2 - p } else { p - FFT / 2 }
+            x[i] = if at < s.len() { s[at] * (0.5f32 - 0.5 * cs[i]) } else { 0.0 }
+        }
+        fourier(x, 0, 1, FFT, mut re, mut im, 0, cs, sn)
+        for b in 0..mel.len() {
+            let e: f32 = 0.0
+            for q in mel[b] { e += (re[q.0] * re[q.0] + im[q.0] * im[q.0]) * q.1 }
+            m[b * frames + t] = std.f32.ln(if e > 0.0000000001 { e } else { 0.0000000001 }) / ten
+        }
+    }
+    let top: f32 = -1000.0
+    for v in m { if v > top { top = v } }
+    for i in 0..m.len() { m[i] = (fmax(m[i], top - 8.0) + 4.0) / 4.0 }
+    m
+}
+fn ended_by_0(l: Vec<str>) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for x in l {
+        b.push_str(x)
+        b.push(0)
+    }
+    b
+}
+fn ear_why() -> str needs { EarSys } {
+    let b: Vec<u8> = Vec.filled(600, 0)
+    let n = EarSys.why(mut b)
+    std.text.from_utf8_lossy(b[0..hi(n.to_i32(), 0).to_u64()])
+}
+fn json_file(path: str) -> Json needs { std.sys.Fs } { Json.parse(std.sys.Fs.read_text(path) ?? "") }
+/// Err: why not.
+fn whisper_load(home: str, name: str) -> Result<Whisper, str> needs { EarSys, std.sys.Fs } {
+    let dir = "${home}/models/${if name.starts_with("hf--") { name } else { "whisper-tiny" }}"
+    if EarSys.ort(ended_by_0(["${home}/models/${ORT_ENGINE}/libonnxruntime.so"])) == 0 { return .Err(ear_why()) }
+    let c = json_file("${dir}/config.json")
+    let set = json_file("${dir}/generation_config.json")
+    if set is .Null { set = c.clone() }
+    let sees = json_file("${dir}/preprocessor_config.json")
+    let mels = (c.of("num_mel_bins").number() ?? sees.num("feature_size", 80.0)).to_u64()
+    let frames = c.num("max_source_positions", 1500.0).to_u64() * 2
+    if mels != 80 && mels != 128 || frames < 1500 || frames > 3000 { return .Err("Whisper could not be loaded: it takes sound in another shape") }
+    // The newer ones have their words in another file.
+    let b = std.sys.Fs.read("${dir}/vocab.json") ?? []
+    let from: u64 = 0
+    if b.len() == 0 {
+        b = std.sys.Fs.read("${dir}/tokenizer.json") ?? []
+        from = b.len()
+        let key = std.bytes.of_str("\"vocab\"").view_of().to_vec()
+        for i in 0..b.len() - std.num.min(b.len(), 8) { if from == b.len() && b[i] == '"' && b[i + 1] == 'v' {
+            let same = true
+            for j in 0..key.len() { if b[i + j] != key[j] { same = false } }
+            if same { from = i }
+        } }
+        if from < b.len() { from += 7 }
+    }
+    let words = read_words(b, from)
+    if words.len() < 1000 { return .Err("Whisper could not be loaded: its words can't be read") }
+    for i in 0i32..2 { if EarSys.net(i, ended_by_0(["${dir}/${if i == 0 { "encoder" } else { "decoder" }}.onnx"])) == 0 {
+        let w = ear_why()
+        EarSys.net_free()
+        return .Err("Whisper could not be loaded: ${w}")
+    } }
+    let never: Vec<bool> = Vec.filled(60000, false)
+    let not_first: Vec<bool> = Vec.filled(60000, false)
+    for v in set.of("suppress_tokens").items() { if v.num_or(-1.0) >= 0.0 && v.num_or(-1.0) < 60000.0 { never[v.num_or(0.0).to_u64()] = true } }
+    for v in set.of("begin_suppress_tokens").items() { if v.num_or(-1.0) >= 0.0 && v.num_or(-1.0) < 60000.0 { not_first[v.num_or(0.0).to_u64()] = true } }
+    let heads = hi(c.num("decoder_attention_heads", 6.0).to_i32(), 1)
+    .Ok(Whisper { signs: signs_of(set, c), words, never, not_first, mel: mel_bands(mels), frames, heads, wide: c.num("d_model", 384.0).to_i32() / heads, tongues: [] })
+}
+/// The likeliest of those that may be.
+fn Whisper.best(w: Whisper, l: Vec<f32>, first: bool) -> i32 {
+    let at = w.signs.end
+    let top: f32 = -1000000000.0
+    for i in 0..std.num.min(l.len(), w.signs.end.to_u64() + 1) {
+        if l[i] > top && !w.never[i] && !(first && w.not_first[i]) {
+            top = l[i]
+            at = i.to_i32()
+        }
+    }
+    at
+}
+/// What is said in up to 30 seconds of sound.
+fn Whisper.write_down(mut w: Whisper, s: Vec<f32>) -> Option<str> needs { EarSys } {
+    if EarSys.hear(sound_picture(s, w.mel, w.frames), w.mel.len().to_i32(), w.frames.to_i32()) == 0 { return .None }
+    let l: Vec<f32> = Vec.filled(hi(w.words.len().to_i32(), 51866).to_u64() + 2000, -1000000.0)
+    let sg = w.signs.clone()
+    let begin: Vec<i32> = [sg.start]
+    if sg.tongues.len() > 0 {
+        let n = EarSys.step(begin, 1, w.heads, w.wide, mut l)
+        if n < 0 { return .None }
+        // Two words can sound like any language: all that was said since the start counts.
+        let top: f32 = -1000000.0
+        for i in sg.tongues { if i.to_i64() < n { top = fmax(top, l[i.to_u64()]) } }
+        let sum: f32 = 0.0
+        for i in sg.tongues { if i.to_i64() < n { sum += std.f32.exp(l[i.to_u64()] - top) } }
+        sum = std.f32.ln(sum)
+        if w.tongues.len() != l.len() { w.tongues = Vec.filled(l.len(), 0.0) }
+        let at = sg.tongues[0]
+        for i in sg.tongues { if i.to_i64() < n {
+            w.tongues[i.to_u64()] += l[i.to_u64()] - top - sum
+            if w.tongues[i.to_u64()] > w.tongues[at.to_u64()] { at = i }
+        } }
+        begin.push(at)
+    }
+    if sg.write >= 0 { begin.push(sg.write) }
+    begin.push(sg.no_times)
+    if EarSys.step(begin, 1, w.heads, w.wide, mut l) < 0 { return .None }
+    let said: Vec<i32> = []
+    while true {
+        let t = w.best(l, said.len() == 0)
+        if t == sg.end || said.len() >= MOST_WORDS { break }
+        said.push(t)
+        // The same few words for the fourth time: it hears nothing any more.
+        let again: u64 = 0
+        for n in 1u64..13 { if again == 0 && said.len() >= 4 * n {
+            let same = true
+            for j in 0..3 * n { if said[said.len() - 1 - j] != said[said.len() - 1 - j - n] { same = false } }
+            if same { again = n }
+        } }
+        if again > 0 {
+            said.truncate(said.len() - 3 * again)
+            break
+        }
+        let one: Vec<i32> = [t]
+        if EarSys.step(one, 0, w.heads, w.wide, mut l) < 0 { return .None }
+    }
+    let b: Vec<u8> = []
+    for t in said { if t.to_u64() < w.words.len() { for c in w.words[t.to_u64()] { b.push(c) } } }
+    .Some(std.text.from_utf8_lossy(b.view_of()).trim().clone())
+}
+
+// ── The one that listens ──
+@derive(Eq)
+enum Ear { None, Vosk, Whisper, Level }
+struct Hearing { n: u32, on: bool, ear: Ear, parts: Vec<f32>, quiet: f32, voiced: u32, done: str, told: str, whisper: Option<Whisper>, which: str, later: Vec<Json>, rest: str, fresh: bool }
+fn ear_says(n: u32, move v: Json) needs { std.sys.Stdio } {
+    let o = v.obj()
+    o.set("n", .Num("${n}"))
+    std.sys.Stdio.write_out("${Json.Map(o).write()}\n") catch { _ => {} }
+}
+fn ear_fails(n: u32, v: (bool, str)) needs { std.sys.Stdio } { ear_says(n, ob([("is", js("failed")), ("denied", .Bool(v.0)), ("error", js(v.1))])) }
+fn vosk_words(what: i32) -> str needs { EarSys } {
+    let b: Vec<u8> = Vec.filled(65536, 0)
+    let n = EarSys.vosk_said(what, mut b)
+    if n <= 0 { return "" }
+    Json.parse(std.text.from_utf8_lossy(b[0..n.to_u64()])).text(if what == 1 { "partial" } else { "text" })
+}
+fn Hearing.adds(mut h: Hearing, t: str) {
+    let x = t.trim()
+    if x == "" { return }
+    if h.done != "" { h.done.push(" ") }
+    h.done.push(x)
+}
+fn Hearing.tells(mut h: Hearing, part: str) needs { std.sys.Stdio } {
+    let now = "${h.done}\x01${part}"
+    if now == h.told { return }
+    h.told = now
+    ear_says(h.n, ob([("is", js("text")), ("done", js(h.done)), ("part", js(part))]))
+}
+/// Lines that came in, as things to do. False: nobody is there any more.
+fn Hearing.reads(mut h: Hearing) -> bool needs { EarSys } {
+    let b: Vec<u8> = Vec.filled(8192, 0)
+    let n = EarSys.words(mut b)
+    if n <= 0 { return false }
+    h.rest.push(std.text.from_utf8_lossy(b[0..n.to_u64()]))
+    while find_at(h.rest, "\n", 0) is .Some(i) {
+        let l = h.rest[0..i].clone()
+        h.rest = h.rest[i + 1..h.rest.len()].clone()
+        h.later.push(Json.parse(l))
+    }
+    true
+}
+fn Hearing.drops(mut h: Hearing) needs { EarSys } {
+    if h.on || h.ear != .None { EarSys.end() }
+    h.on = false
+    h.ear = .None
+    h.parts = []
+}
+/// What the first use of a Vosk model needs: it is a zip file until then.
+fn open_zip_model(home: str, name: str) -> bool needs { std.sys.Fs } {
+    let to = "${home}/models/${name}"
+    if (std.sys.Fs.exists("${to}/am/final.mdl") ?? false) || (std.sys.Fs.exists("${to}/final.mdl") ?? false) { return true }
+    let b = std.sys.Fs.read("${home}/models/${name}.zip") ?? return false
+    let tmp = "${to}.part-open"
+    if !unzip(b, tmp, "", true) { return false }
+    std.sys.Fs.rename(tmp, to) catch { _ => return false }
+    true
+}
+fn Hearing.starts(mut h: Hearing, home: str, v: Json) needs { EarSys, std.sys.Fs, std.sys.Stdio } {
+    h.drops()
+    h.n = v.num("n", 0.0).to_u32()
+    let (name, kind) = (v.text("name"), v.text("kind"))
+    if EarSys.open() == 0 { return ear_fails(h.n, (true, ear_why())) }
+    h.ear = .Level
+    // One model at a time is in memory.
+    if kind != "whisper" && h.whisper is .Some(_) {
+        h.whisper = .None
+        h.which = ""
+        EarSys.net_free()
+    }
+    if kind != "vosk" { EarSys.vosk_free() }
+    if kind == "vosk" {
+        let own = name.starts_with("hf--")
+        if !own && !open_zip_model(home, name) {
+            h.drops()
+            return ear_fails(h.n, (false, "That speech model isn't downloaded."))
+        }
+        if EarSys.vosk(ended_by_0(["${home}/models/${VOSK_ENGINE}/libvosk.so", if own { "${home}/models/${name}" } else { "${home}/models" }, if own { "model" } else { name.clone() }])) == 0 {
+            let w = ear_why()
+            h.drops()
+            return ear_fails(h.n, (false, if w == "" { "The ${v.text("label")} speech model failed to load." } else { w }))
+        }
+        h.ear = .Vosk
+    }
+    if kind == "whisper" {
+        if h.which != name {
+            h.whisper = .None
+            EarSys.net_free()
+            match whisper_load(home, name) {
+                .Ok(w) => {
+                    h.whisper = .Some(w)
+                    h.which = name.clone()
+                }
+                .Err(e) => {
+                    h.which = ""
+                    h.drops()
+                    return ear_fails(h.n, (false, e))
+                }
+            }
+        }
+        h.fresh = true
+        h.ear = .Whisper
+    }
+    // Loading takes a while: it may not be wanted any more.
+    if EarSys.wait(0) % 2 == 1 { let _ = h.reads() }
+    for x in h.later { if x.text("do") == "stop" { return h.drops() } }
+    h.done = ""
+    h.told = "\x01"
+    h.quiet = 0.0
+    h.voiced = 0
+    h.parts = []
+    h.on = true
+    EarSys.go(h.n)
+    ear_says(h.n, ob([("is", js("live"))]))
+}
+/// Writes down what was said between two pauses.
+fn Hearing.part(mut h: Hearing) needs { EarSys, std.sys.Stdio } {
+    let all = std.mem.replace(mut h.parts, [])
+    let n = h.voiced
+    h.quiet = 0.0
+    h.voiced = 0
+    // Shorter is a click.
+    if n < 3 || all.len() < 6400 { return }
+    let t = ""
+    if std.mem.replace(mut h.whisper, .None) is .Some(w0) {
+        let w = w0
+        // Somebody else may speak now, in another language.
+        if h.fresh { w.tongues = [] }
+        h.fresh = false
+        t = w.write_down(all) ?? ""
+        h.whisper = .Some(w)
+    }
+    if t != "" {
+        h.adds(t)
+        h.tells("")
+    }
+}
+fn Hearing.sound(mut h: Hearing) needs { EarSys, std.sys.Stdio } {
+    let f: Vec<f32> = Vec.filled(1024, 0.0)
+    let on = EarSys.take(mut f)
+    if on == 0 { return }
+    if on > 2 {
+        if h.ear == .Whisper { h.part() }
+        if h.ear == .Vosk {
+            h.adds(vosk_words(2))
+            h.tells("")
+        }
+        h.drops()
+        if on == 4 { ear_says(h.n, ob([("is", js("failed")), ("denied", .Bool(false)), ("error", js("The microphone went away."))])) }
+        return ear_says(h.n, ob([("is", js("end"))]))
+    }
+    if h.ear == .Vosk {
+        if EarSys.vosk_take() == 1 {
+            h.adds(vosk_words(0))
+            h.tells("")
+        } else { h.tells(vosk_words(1)) }
+    }
+    if h.ear != .Whisper { return }
+    for v in f { h.parts.push(v) }
+    h.quiet = if on == 2 { 0.0 } else { h.quiet + 64.0 }
+    if on == 2 { h.voiced += 1 }
+    // Of the time before the first word only its last half second is kept: from silence it makes words up.
+    if h.voiced == 0 {
+        if h.parts.len() > 8000 { h.parts = h.parts[h.parts.len() - 8000..h.parts.len()].to_vec() }
+        return
+    }
+    if h.quiet >= 700.0 && h.parts.len() >= 16000 || h.parts.len() >= 240000 { h.part() }
+}
+pub fn run_hear(home: str) needs { EarSys, std.sys.Fs, std.sys.Stdio, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Clock } {
+    EarSys.begin()
+    let h = Hearing { n: 0, on: false, ear: .None, parts: [], quiet: 0.0, voiced: 0, done: "", told: "", whisper: .None, which: "", later: [], rest: "", fresh: false }
+    let p: Vec<Shell> = []
+    let t = Tap.new()
+    while true {
+        let got = EarSys.wait(if h.later.len() > 0 { 0 } else if t.busy() { 25 } else { -1 })
+        let now: u64 = std.sys.Clock.now() / 1_000_000
+        if got % 2 == 1 { if !h.reads() {
+            EarSys.end()
+            break
+        } }
+        while h.later.len() > 0 {
+            let v = h.later.remove(0) ?? Json.Null
+            match v.text("do") {
+                "start" => h.starts(home, v),
+                "voice" => t.start(mut p, home, v, now),
+                "stop" => {
+                    if t.busy() { t.stop(mut p, v.yes("keep"), now) }
+                    if v.yes("keep") { EarSys.stop() } else { h.drops() }
+                }
+                _ => {}
+            }
+        }
+        if got >= 2 && h.on { h.sound() }
+        t.tick(mut p, now)
+    }
+    t.close(mut p, 0)
+    for s in move p { s.end() }
+}
+
+// ── Zip files ──
+fn in_folder(p: str) -> str {
+    let i = p.len()
+    while i > 1 && p.byte(i - 1) != '/' { i -= 1 }
+    p[0..i - 1].clone()
+}
+fn le(b: Vec<u8>, i: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    if i + n <= b.len() { for j in 0..n { v += b[i + j].to_u64() << (j * 8) } }
+    v
+}
+/// Everything in a zip whose name begins with `under`, into a folder, without that, or with `first` without its first folder. Nothing goes beside the folder, whatever the file says.
+pub fn unzip(b: Vec<u8>, to: str, under: str, first: bool) -> bool needs { std.sys.Fs } {
+    if b.len() < 22 { return false }
+    let end = b.len() - 22
+    while end > 0 && le(b, end, 4) != 0x06054b50 && b.len() - end < 65558 { end -= 1 }
+    if le(b, end, 4) != 0x06054b50 { return false }
+    let at = le(b, end + 16, 4)
+    let made: u64 = 0
+    for _ in 0..le(b, end + 10, 2) {
+        if le(b, at, 4) != 0x02014b50 { return false }
+        let (method, size, all, n, local) = (le(b, at + 10, 2), le(b, at + 20, 4), le(b, at + 24, 4), le(b, at + 28, 2), le(b, at + 42, 4))
+        if at + 46 + n > b.len() { return false }
+        let name = std.text.from_utf8_lossy(b[at + 46..at + 46 + n])
+        at += 46 + n + le(b, at + 30, 2) + le(b, at + 32, 2)
+        if name.ends_with("/") || !name.starts_with(under) { continue }
+        name = name[under.len()..name.len()].clone()
+        if first {
+            let i = find_at(name, "/", 0) ?? continue
+            name = name[i + 1..name.len()].clone()
+        }
+        if name.contains("\\") || name.contains(":") { return false }
+        for p in std.text.split(name, "/") { if p == "" || p == "." || p == ".." { return false } }
+        let start = local + 30 + le(b, local + 26, 2) + le(b, local + 28, 2)
+        if start + size > b.len() || all > b.len() * 30 + 134217728 { return false }
+        let data: Vec<u8> = if method == 0 { b[start..start + size].to_vec() } else { std.compress.deflate.inflate_raw(b[start..start + size], all) ?? return false }
+        if data.len() != all { return false }
+        let f = "${to}/${name}"
+        std.sys.Fs.make_dir_all(in_folder(f)) catch { _ => return false }
+        std.sys.Fs.write(f, data) catch { _ => return false }
+        made += 1
+    }
+    made > 0
+}
+
+test "sound as Whisper sees it" {
+    let b = mel_bands(80)
+    assert b.len() == 80 && b[0][0].0 == 1 && std.f32.abs(b[0][0].1 - 0.024862) < 0.0001
+    let tone: Vec<f32> = []
+    for i in 0u64..16000 { tone.push(0.5f32 * std.f32.sin(2.0f32 * 3.14159265 * 1000.0 * (i % 16).to_f32() / 16000.0)) }
+    let p = sound_picture(tone, b, 3000)
+    let at: u64 = 0
+    for i in 0u64..80 { if p[i * 3000 + 50] > p[at * 3000 + 50] { at = i } }
+    assert at >= 26 && at <= 29 && p[at * 3000 + 50] > p[at * 3000 + 500] + 1.5
+}
+test "the words of a model" {
+    let l = read_words(std.bytes.of_str("{\"\\u0120h\\u00c3\\u00a9\":1,\"a\\\"\": 0}").view_of().to_vec(), 0)
+    assert l.len() == 2 && std.text.from_utf8_lossy(l[1].view_of()) == " hé" && std.text.from_utf8_lossy(l[0].view_of()) == "a\""
+}
+test "signs follow from how many words there are" {
+    let s = signs_of(.Null, ob([("vocab_size", .Num("51865"))]))
+    assert s.end == 50257 && s.start == 50258 && s.tongues.len() == 99 && s.write == 50359 && s.no_times == 50363
+    let e = signs_of(.Null, ob([("vocab_size", .Num("51864"))]))
+    assert e.end == 50256 && e.start == 50257 && e.tongues.len() == 0 && e.write == -1 && e.no_times == 50362
+}

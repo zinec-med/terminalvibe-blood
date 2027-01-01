@@ -126,6 +126,7 @@ fn App.send_mode(a: App, c: Chat, v: Json) -> (str, str) {
 
 // ── Sending ──
 pub fn App.chat_submit(mut a: App, id: str) needs { std.sys.Random } {
+    if a.mic_on(id) >= 2 { return a.mic_then() }
     a.unhint()
     let i = a.chat_at(id) ?? return
     let v = a.chat_of(id)
@@ -924,7 +925,8 @@ fn App.page(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, 
     let edits = (if c.editing != "" { a.z(40.8) } else { 0 }) + a.reply_high(cv.fonts, c, w) + shelf_
     c.edit.lay(cv.fonts, (w - a.z(26.0)).to_f32(), 14.0 * k)
     let text_h = round_i(fmax(c.edit.rows.len().to_f32() * lh, 2.0 * lh))
-    let ih = lo(hi(text_h, a.z(44.0)), hi(lo(a.z(240.0), area.h / 2), a.z(44.0)))
+    let mic = a.mic_on(c.id)
+    let ih = if mic == 2 { a.z(44.0) } else { lo(hi(text_h, a.z(44.0)), hi(lo(a.z(240.0), area.h / 2), a.z(44.0))) }
     let ch = one * 2 + a.z(10.0) + edits + ih + a.z(4.0) + a.z(28.0) + a.z(6.0)
     let fresh = c.fresh() && !has_queue(v) && !was_used_by(v)
     let cy = if fresh { area.y + hi((area.h - ch - a.z(28.0)) / 2 + a.z(10.0), a.z(48.0)) } else { area.bottom() - a.z(38.0) - ch }
@@ -1176,6 +1178,10 @@ fn App.composer(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut c: Chat, bx: R
     cv.clip = rect(input.x - a.z(2.0), input.y, input.w + a.z(6.0), input.h).cut(was)
     let size = 14.0 * k
     let up = floor_i((lh - 1.14 * size) / 2.0) + round_i(0.92 * size)
+    if a.mic_on(c.id) == 2 {
+        cv.clip = was
+        return a.mic_wave(mut cv, input)
+    }
     if c.edit.text == "" {
         let own = false
         if c.live is .Some(k0) { if k0.ask is .Some(q) { own = q.own } }
@@ -1244,7 +1250,7 @@ fn App.buttons(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, c
     let id = c.id.clone()
     let one = hi(a.z(1.0), 1)
     let y = bx.bottom() - one - a.z(34.0)
-    let ok = mode != "Send" || c.input_there()
+    let ok = mode != "Send" || c.input_there() || a.mic_on(c.id) > 1
     let r = rect(bx.right() - one - a.z(34.0), y, a.z(28.0), a.z(28.0))
     let hot = on_it(a, id, .Btn("send"))
     if mode == "Stop" {
@@ -1267,6 +1273,7 @@ fn App.buttons(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, c
         glyph = x.2.clone()
     } }
     let full = is_full(pick.access)
+    let mic = a.mic_on(id)
     let l: Vec<Knob> = [
         Knob { on: "mic", w: a.z(28.0), glyph: icon("microphone"), text: "", more: "", c: t.muted },
         Knob { on: "model", w: 0, glyph: 0, text: pick_title(pick, true), more: effort_shown(pick), c: t.fg },
@@ -1278,11 +1285,12 @@ fn App.buttons(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, c
         if l[i].w == 0 {
             l[i].w = if l[i].on == "model" { a.z(40.0) + cv.width(l[i].text, MEDIUM, 13.0 * k) + if l[i].more == "" { 0 } else { a.z(7.0) + cv.width(l[i].more, REGULAR, 13.0 * k) } } else { a.z(36.0) + cv.width(l[i].text, MEDIUM, 12.5 * k) }
         }
-        sum += l[i].w + a.z(4.0)
+        if a.composer_hides(l[i].on) { l[i].w = 0 }
+        sum += if l[i].w == 0 { 0 } else { l[i].w + a.z(4.0) }
     }
     let room = right - bx.x - a.z(39.0)
     // What there is no room for, goes: words first.
-    if sum > room {
+    if sum > room && l[2].w > 0 {
         sum -= l[2].w - a.z(28.0)
         l[2].text = ""
         l[2].w = a.z(28.0)
@@ -1297,7 +1305,7 @@ fn App.buttons(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, c
         l[1].w -= n
         l[1].more = ""
     }
-    if sum > room {
+    if sum > room && l[0].w > 0 {
         sum -= l[0].w + a.z(4.0)
         l[0].w = 0
     }
@@ -1307,7 +1315,10 @@ fn App.buttons(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, c
         let r = rect(right - b.w, y, b.w, a.z(28.0))
         let hot = on_it(a, id, .Btn(b.on.clone()))
         if hot { cv.round(r, 13.0 * k, t.hover, 1.0, 4.0) }
-        if b.on == "model" {
+        if b.on == "mic" && mic == 2 {
+            cv.round(r, 13.0 * k, mix(t.surface, t.accent, 0.16), 1.0, 4.0)
+            cv.round(rect(r.x + a.z(9.0), r.y + a.z(9.0), a.z(10.0), a.z(10.0)), 4.0 * k, t.error, 1.0, 4.0)
+        } else if b.on == "mic" && mic == 1 { spinner(mut cv, rect(r.x + a.z(6.0), r.y + a.z(6.0), a.z(16.0), a.z(16.0)), (a.now % 900).to_f32() / 900.0, t.muted) } else if b.on == "model" {
             let q = a.maker(pick.harness)
             if !logos.put(mut cv, q.bin, r.x + a.z(9.0), r.y + a.z(6.5), a.z(15.0), q.color ?? t.fg) { cv.icon(r.x.to_f32() + 16.5 * k, r.cy(), icon("robot"), 15.0 * k, t.fg, false) }
             let x = r.x + a.z(31.0)
@@ -1324,7 +1335,16 @@ fn App.buttons(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, c
     let hot2 = on_it(a, id, .Btn("attach"))
     if hot2 { cv.round(q, 13.0 * k, t.hover, 1.0, 4.0) }
     cv.icon(q.cx(), q.cy(), icon("paperclip"), 16.0 * k, if hot2 { t.fg } else { t.muted }, false)
-    add(mut hits, q, .Chat(id, .Btn("attach")))
+    add(mut hits, q, .Chat(id.clone(), .Btn("attach")))
+    if mic == 3 {
+        cv.shade(rect(bx.x + a.z(6.0), bx.y + a.z(6.0), bx.w - a.z(12.0), bx.h - a.z(12.0)), t.surface, 0.4)
+        for h in ["mic", "model", "mode", "genui", "attach"] { hits.retain({ x => !(x.hit is .Chat(i, .Btn(n)) && i == id && n == h) }) }
+    }
+}
+/// What of the composer's buttons is hidden.
+fn App.composer_hides(a: App, b: str) -> bool {
+    for x in a.set.get("threadSettings").of("composerHidden").items() { if x is .Str(s) { if s == b || s == "a2ui" && b == "genui" { return true } } }
+    false
 }
 /// The top of a chat: its project and name, how much isn't committed, and a menu about its folder.
 fn App.chat_head(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, c: Chat, r: Rect, v: Json, fresh: bool) {

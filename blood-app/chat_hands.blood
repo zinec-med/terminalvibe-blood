@@ -268,7 +268,7 @@ fn App.chat_button(mut a: App, i: u64, b: str) needs { std.sys.Random, FrameSys 
             a.chats[i].files.retain({ f => !f.yes("reply") })
             a.keep_draft(i)
         }
-        "mic" => a.later("Dictation"),
+        "mic" => a.mic_press(id),
         "genui" => {
             let off = a.plain_ui(id)
             let on_ = chat_item(id, "squares-four", "Interactive UI", "genui:auto")
@@ -344,6 +344,7 @@ fn App.cwd_menu(mut a: App, i: u64) {
 fn App.chat_right(mut a: App, i: u64, on: On) {
     let id = a.chats[i].id.clone()
     let l: Vec<Item> = []
+    if on is .Btn(b) { if b == "mic" { return a.chores.push((id, "mic-menu")) } }
     if on is .Input {
         let (p, q) = a.chats[i].edit.span()
         if p < q { l.push(chat_item(id, "copy", "Copy", "copy:${a.chats[i].edit.text[p..q]}")) }
@@ -404,6 +405,8 @@ pub fn App.chat_act(mut a: App, id: str, what: str) needs { std.sys.Random } {
             a.chats[i].sums_at = 0
             a.chats[i].sums = .None
         }
+        "micuse" => a.mic_use(id, v),
+        "micget" => a.mic_models(id, false),
         "pickcwd" => a.chores.push((id.clone(), "pickcwd")),
         "branch" => {
             let cwd = a.chat_cwd(id)
@@ -508,6 +511,13 @@ pub fn App.chat_key(mut a: App, i: u64, k: Press) needs { std.sys.Random } {
     a.all = true
     a.caret()
     let page = a.chats[i].body.h - a.z(120.0)
+    let mic = a.mic_on(id)
+    if mic == 3 { return }
+    if mic == 2 {
+        if k.key is .Escape { return a.mic_stop(true) }
+        if k.key is .Enter { if !k.shift { return a.mic_then() } }
+        if !(k.key is .Left | .Right | .Up | .Down | .Home | .End) { a.mic_stop(false) }
+    }
     if a.hint_key(i, k) { return }
     if k.ctrl && !k.alt && !k.shift { if k.key is .Char { ch } { if (ch | 32) == 's' { return a.stash(i) } } }
     match k.key {
@@ -561,7 +571,7 @@ pub fn App.chat_tip(a: App, id: str, on: On) -> str {
         .Btn(b) => match b {
             "attach" => "Attach files (or drop / paste them)",
             "model" => a.with_key("Agent, model and reasoning", "pickModel"),
-            "mic" => a.with_key("Dictate", "dictation"),
+            "mic" => match a.mic_on(id) { 1 => "Starting dictation…", 2 => a.with_key("Stop dictation", "dictation"), 3 => "Writing down the rest…", _ => "${a.with_key("Dictate", "dictation")} · right-click to change model" },
             "genui" => if a.plain_ui(id) { "Plain text" } else { "Interactive UI" },
             "ctx" => { let n = a.chat_full(a.chats[i]); if n > 0.0 { "Context ${std.f64.round(n).to_i64()}%" } else { "Context: counted at the next reply" } },
             "send" => match a.send_mode(a.chats[i], v).0 { "Save queued message" => "Save queued message (Enter)", "Queue message" => "Queue for next turn (Ctrl+Enter)", "Stop" => "Stop (Esc in the agent)", "Steer" => "Steer (Enter) · Queue (Ctrl+Enter)", "Continue" => "Continue (Enter)", _ => "Send (Enter)" },

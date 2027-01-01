@@ -1,0 +1,251 @@
+//! Dictation with Claude Code's own voice mode (/voice). Only its interactive form has that, so a hidden one runs in tap mode: Space
+//! starts and stops the recording; Claude Code records and writes it down with its own sign-in. The text comes back through a
+//! UserPromptSubmit hook that blocks the prompt: it reaches no model and no chat.
+namespace terminalvibe
+
+/// How far it is. 1: it starts; 2: the question about its folder is answered; 3: that answer is taken; 4: a moment before it takes keys;
+/// 5: Space was pressed; 6: it records; 7: it writes down; 8: it goes.
+pub struct Tap { n: u32, at: u32, id: str, dir: str, out: str, seen: str, trust: bool, until: u64, next: u64, tries: u32, ended: bool, text: Option<str>, old: Vec<(str, u64)> }
+pub fn Tap.new() -> Tap { Tap { n: 0, at: 0, id: "", dir: "", out: "", seen: "", trust: false, until: 0, next: 0, tries: 0, ended: false, text: .None, old: [] } }
+pub fn Tap.busy(t: Tap) -> bool { t.at > 0 || t.old.len() > 0 }
+
+/// What a terminal's program wrote, without the signs for the terminal, and every gap one space.
+fn bare_text(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let gap = false
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 27 && i + 1 < s.len() {
+            let k = s.byte(i + 1)
+            i += 2
+            if k == '[' {
+                while i < s.len() && (s.byte(i) < 64 || s.byte(i) > 126) { i += 1 }
+                if i < s.len() { if s.byte(i) == 'C' || s.byte(i) == 'G' || s.byte(i) == 'H' || s.byte(i) == 'f' { gap = true } }
+                i += 1
+            } else if k == ']' {
+                while i < s.len() && s.byte(i) != 7 && s.byte(i) != 27 { i += 1 }
+                i += if i < s.len() && s.byte(i) == 27 { 2 } else { 1 }
+            }
+            continue
+        }
+        if c <= 32 { gap = true } else {
+            if gap { out.push_str(" ") }
+            gap = false
+            out.push_bytes(std.bytes.of_str(s).view_of()[i..i + 1])
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+/// Which answer the mark is at, the last time it was drawn: "Yes", "No" or "".
+fn tap_choice(t: str) -> str {
+    let got = ""
+    let at: u64 = 0
+    while find_at(t, "❯", at) is .Some(i) {
+        at = i + 3
+        let j = at
+        while j < t.len() && (t.byte(j) == ' ' || t.byte(j) == '.' || t.byte(j) >= '0' && t.byte(j) <= '9') { j += 1 }
+        for w in ["Yes", "No"] { if t[j..t.len()].starts_with(w) { got = w.clone() } }
+    }
+    got
+}
+fn tap_records(t: str) -> bool {
+    let at: u64 = 0
+    while find_at(t, "REC", at) is .Some(i) {
+        at = i + 3
+        let a = if i == 0 { 32 } else { t.byte(i - 1) }
+        let b = if at >= t.len() { 32 } else { t.byte(at) }
+        if !letter_ok(a) && !letter_ok(b) { return true }
+    }
+    false
+}
+/// Why it doesn't record, in its own words.
+fn tap_why(t: str) -> str {
+    let l = t.lower()
+    for w in ["/voice needs", "/voice isn", "voice mode needs", "voice mode isn", "voice mode couldn", "no audio"] { if find_at(l, w, 0) is .Some(i) {
+        let j = i
+        while j < t.len() && t.byte(j) != '.' && !t[j..t.len()].starts_with("─") { j += 1 }
+        return "${t[i..j].trim()}."
+    } }
+    "Claude Code did not start recording. Run /voice in Claude Code to check your sign-in and microphone."
+}
+fn tap_asks(t: str) -> bool { t.lower().contains("trust this folder") }
+fn tap_done(t: str) -> bool {
+    let l = t.lower()
+    for w in ["no speech", "no audio", "nothing heard", "dictation stopped", "dictation cancelled", "dictation failed"] { if l.contains(w) { return true } }
+    false
+}
+fn tap_says(n: u32, l: Obj) needs { std.sys.Stdio } {
+    let o = l.clone()
+    o.set("n", .Num("${n}"))
+    std.sys.Stdio.write_out("${Json.Map(o).write()}\n") catch { _ => {} }
+}
+pub fn Tap.start(mut t: Tap, mut p: Vec<Shell>, home: str, v: Json, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+    t.close(mut p, now)
+    t.n = v.num("n", 0.0).to_u32()
+    t.id = v.text("id")
+    t.dir = "${home}/voice"
+    t.trust = v.yes("trust")
+    t.ended = false
+    t.text = .None
+    t.out = ""
+    t.seen = ""
+    let bin = v.text("bin")
+    if bin == "" || t.id == "" { return tap_says(t.n, ob([("is", js("voice")), ("error", js("Claude Code is not installed."))]).obj()) }
+    std.sys.Fs.make_dir_all(t.dir) catch { _ => {} }
+    std.sys.Fs.remove("${t.dir}/said-${t.id}") catch { _ => {} }
+    let f = std.text.replace("${t.dir}/said-${t.id}", "'", "'\\''")
+    let cmd = "umask 077; cat >'${f}.part' && mv '${f}.part' '${f}'; printf '%s' '{\"decision\":\"block\",\"reason\":\"Dictated\",\"hookSpecificOutput\":{\"hookEventName\":\"UserPromptSubmit\",\"suppressOriginalPrompt\":true}}'"
+    let set = ob([("voice", ob([("enabled", .Bool(true)), ("mode", js("tap"))])), ("hooks", ob([("UserPromptSubmit", .List([ob([("hooks", .List([ob([("type", js("command")), ("command", js(cmd)), ("timeout", .Num("10"))])]))])]))]))])
+    let args: Vec<str> = ["-c", "${START}", "sh", home.clone(), v.text("env"), "/dev/tty", t.dir.clone(), bin, "--session-id", t.id.clone(), "--settings", set.write(), "--strict-mcp-config", "--tools", ""]
+    let more: Vec<(str, str)> = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("CLAUDE_CODE_NO_FLICKER", "0")]
+    let none: Vec<str> = []
+    let tty = pty.Pty.spawn("/bin/sh", args, pty.SpawnOptions { cwd: t.dir.clone(), env: .Overlay { set: more, unset: none }, size: pty.WinSize.new(30, 200) }) catch { _ => return tap_says(t.n, ob([("is", js("voice")), ("error", js("Claude Code could not be started."))]).obj()) }
+    let pid = tty.process_id().raw()
+    let fd = tty.wait_handle().as_raw_fd() ?? -1
+    p.push(Shell { id: t.id.clone(), tty: move tty, pid, fd, cols: 200, rows: 30 })
+    t.at = 1
+    t.until = now + 15000
+}
+pub fn Tap.close(mut t: Tap, mut p: Vec<Shell>, now: u64) needs { pty.PtySys, std.os.Libc } {
+    t.at = 0
+    while p.len() > 0 {
+        let s = p.swap_remove(0) catch { _ => break }
+        s.end()
+    }
+    // The blocked prompt's session is no chat to list: its file goes once Claude Code has.
+    if t.id != "" { t.old.push((t.id.clone(), now + 1500)) }
+    t.id = ""
+}
+fn Tap.fails(mut t: Tap, mut p: Vec<Shell>, now: u64, why: str) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
+    t.close(mut p, now)
+    tap_says(t.n, ob([("is", js("voice")), ("error", js(why))]).obj())
+}
+fn Tap.keys(t: Tap, mut p: Vec<Shell>, k: str) needs { pty.PtySys, std.os.Libc } { for i in 0..p.len() { p[i].write(std.bytes.of_str(k).view_of()) } }
+fn Tap.wipe(mut t: Tap) {
+    t.out = ""
+    t.seen = ""
+}
+/// Ends the recording, and waits for the words. Without `keep` nothing comes.
+pub fn Tap.stop(mut t: Tap, mut p: Vec<Shell>, keep: bool, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
+    if !keep { return t.close(mut p, now) }
+    if t.at != 6 {
+        t.close(mut p, now)
+        return tap_says(t.n, ob([("is", js("heard")), ("error", js("Claude Code stopped recording."))]).obj())
+    }
+    t.wipe()
+    if !t.ended { t.keys(mut p, " ") }
+    t.at = 7
+    t.tries = 0
+    t.until = now + if t.ended { 50 } else { 2500 }
+}
+fn gone_word(t: str) -> Json { Json.parse(t) }
+pub fn Tap.tick(mut t: Tap, mut p: Vec<Shell>, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let keep: Vec<(str, u64)> = []
+    for o in t.old { if o.1 > now { keep.push(o.clone()) } else {
+        let f = "${t.dir}/said-${o.0}"
+        let path = gone_word(std.sys.Fs.read_text(f) ?? "").text("transcript_path")
+        if path.ends_with("/${o.0}.jsonl") { std.sys.Fs.remove(path) catch { _ => {} } }
+        std.sys.Fs.remove(f) catch { _ => {} }
+    } }
+    t.old = keep
+    if t.at == 0 { return }
+    let into = std.bytes.Bytes.new()
+    let lives = p.len() > 0
+    for i in 0..p.len() { if !p[i].read(mut into) { lives = false } }
+    if into.len() > 0 {
+        t.out.push(std.text.from_utf8_lossy(into.view_of()))
+        t.seen = bare_text(t.out)
+    }
+    if t.at >= 6 && t.text is .None { 
+        let s = std.sys.Fs.read_text("${t.dir}/said-${t.id}") ?? ""
+        if s != "" { t.text = .Some(Json.parse(s).text("prompt").trim().clone()) }
+    }
+    if !lives && t.at < 8 {
+        if t.at < 6 { return t.fails(mut p, now, "Claude Code quit before it could record.") }
+        if t.at == 6 {
+            t.close(mut p, now)
+            return tap_says(t.n, ob([("is", js("ended"))]).obj())
+        }
+        if t.text is .None {
+            t.close(mut p, now)
+            return tap_says(t.n, ob([("is", js("heard")), ("error", js("Claude Code did not return a transcript."))]).obj())
+        }
+    }
+    match t.at {
+        1 => if tap_asks(t.seen) {
+            // Only the user answers this one.
+            if !t.trust {
+                t.close(mut p, now)
+                return tap_says(t.n, ob([("is", js("voice")), ("trust", .Bool(true)), ("dir", js(t.dir))]).obj())
+            }
+            t.at = 2
+            t.tries = 0
+            t.next = now
+        } else if t.seen.contains("❯") || now >= t.until {
+            t.at = 4
+            t.next = now + 400
+        },
+        // Claude Code draws the question again just after it appears and moves the choice back to No: Enter waits until Yes stays.
+        2 => if now >= t.next {
+            if t.tries > 0 && tap_choice(t.seen) == "Yes" {
+                t.wipe()
+                t.keys(mut p, "\r")
+                t.at = 3
+                t.until = now + 15000
+            } else if t.tries >= 8 { return t.fails(mut p, now, "Claude Code could not trust ${t.dir}. Run claude in that folder once and choose Yes.") } else {
+                if tap_choice(t.seen) != "Yes" { t.keys(mut p, "\x1b[B") }
+                t.tries += 1
+                t.next = now + 500
+            }
+        },
+        3 => if t.seen.contains("❯") && !tap_asks(t.seen) || now >= t.until {
+            t.at = 4
+            t.next = now + 400
+        },
+        4 => if now >= t.next {
+            if t.seen.lower().contains("not logged in") { return t.fails(mut p, now, "Claude Code is not signed in. Run /login in Claude Code, then try again.") }
+            t.wipe()
+            t.keys(mut p, " ")
+            t.at = 5
+            t.until = now + 8000
+        },
+        5 => if tap_records(t.seen) {
+            t.wipe()
+            t.at = 6
+            tap_says(t.n, ob([("is", js("voice")), ("ok", .Bool(true))]).obj())
+        } else if now >= t.until { return t.fails(mut p, now, tap_why(t.seen)) },
+        // It ends a recording by itself after a minute of silence or ten minutes: the composer has to follow.
+        6 => if !t.ended && t.seen.lower().contains("dictation stopped") {
+            t.ended = true
+            tap_says(t.n, ob([("is", js("ended"))]).obj())
+        },
+        7 => if t.text is .Some(_) || tap_done(t.seen) {
+            t.at = 8
+            t.next = now + if t.text is .Some(_) { 200 } else { 0 }
+        } else if now >= t.until {
+            // Three words or more submit themselves. Fewer, or words kept after it stopped by itself, wait for Enter.
+            if t.tries >= 3 {
+                t.close(mut p, now)
+                return tap_says(t.n, ob([("is", js("heard")), ("error", js("Claude Code did not return a transcript."))]).obj())
+            }
+            t.tries += 1
+            t.keys(mut p, "\r")
+            t.until = now + 1000
+        },
+        // It may take the block before it goes.
+        8 => if now >= t.next {
+            let s = t.text.clone() ?? ""
+            t.close(mut p, now)
+            tap_says(t.n, ob([("is", js("heard")), ("text", js(s))]).obj())
+        },
+        _ => {}
+    }
+}
+test "what Claude Code's voice mode shows" {
+    assert bare_text("a\x1b[2Cb\x1b[31m c\x1b]0;x\x07d") == "a b cd"
+    assert tap_choice("Do you trust this folder? 1. Yes ❯ 2. No") == "No" && tap_choice("❯ 2. No ❯ 1. Yes") == "Yes" && tap_choice("none") == ""
+    assert tap_records("x ● REC ") && !tap_records("RECORD") && tap_asks("Do you trust this folder?")
+    assert tap_why("x Voice mode needs a microphone. y") == "Voice mode needs a microphone."
+}
