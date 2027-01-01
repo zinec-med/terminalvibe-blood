@@ -60,7 +60,9 @@ pub fn App.act(mut a: App, what: Act, sure: bool) needs { std.sys.Random } {
         .Chat(id, w) => a.chat_act(id, w),
         .NewChat(g) => a.new_chat(g),
         .Shelf(w, id) => a.chores.push(("${w}\t${id}", "thread")),
-        .NewWeb(_) => a.later("The browser"),
+        .NewWeb(g) => { let _ = a.add_web(g, "") }
+        .Web(t, w) => a.web_act_on(t, w),
+        .WebSaid => a.web_reply(true, ""),
         .NewIn(w) => {
             a.go(w)
             a.add_tab("")
@@ -254,11 +256,12 @@ pub fn App.answer(mut a: App) needs { std.sys.Random } {
     let d = a.dialog.clone() ?? return
     a.unask()
     a.all = true
-    if d.again != "" && d.ticked {
+    if d.again != "" && d.ticked && !(d.act is .WebSaid) {
         let v = a.set.get("dontAsk").obj()
         v.set(d.again, .Bool(true))
         a.choose("dontAsk", .Map(v))
     }
+    if d.act is .WebSaid { return a.web_reply(true, if d.field.clone() is .Some(f) { f.text } else { "" }) }
     let f = d.field ?? {
         if d.act is .Setup(w, v) { a.set_sure(w, v, "", d.color ?? "") } else { a.act(d.act, true) }
         return

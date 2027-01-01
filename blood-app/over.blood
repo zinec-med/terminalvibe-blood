@@ -171,6 +171,7 @@ pub fn App.tips(mut a: App) {
         .Flip(_) => "Switch between chat and terminal",
         .Beside(_, n) => if n == 0 { "Show the terminal" } else { "Show the panel" },
         .Globe(_) => a.with_key("New browser tab", "browserTab"),
+        .Page(t, w) => a.web_tip(t, w),
         .Right(_) => a.with_key("Split horizontal", "splitH"),
         .Down(_) => a.with_key("Split vertical", "splitV"),
         .Full(_) => a.with_key(if max { "Restore" } else { "Maximize" }, "maximizeTab"),
@@ -335,6 +336,7 @@ pub fn Screen.seek(mut s: Screen, t: str, back: bool) -> bool {
 }
 pub fn App.seek(mut a: App, back: bool) {
     let f = a.find.clone() ?? return
+    if a.is_web(f.tab) { return a.web_seek(f.tab, f.field.text, back, true) }
     let i = a.screen(f.tab) ?? return
     a.all = true
     f.found = a.screens[i].seek(f.field.text, back)
@@ -344,6 +346,7 @@ pub fn App.find_text(mut a: App, t: str) {
     let f = a.find.clone() ?? return
     f.field.put(t)
     a.find = .Some(f.clone())
+    if a.is_web(f.tab) { return a.web_seek(f.tab, f.field.text, false, false) }
     if a.screen(f.tab) is .Some(i) { a.screens[i].mark = .None }
     a.seek(true)
 }
@@ -380,7 +383,7 @@ fn paint_find(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, move f: Find) {
     let t = a.theme
     let k = a.scale
     let bw = lo(a.z(320.0), p.w - a.z(16.0))
-    let r = rect(p.right() - bw - a.z(12.0), p.y + a.z(8.0), bw, a.z(40.0))
+    let r = rect(p.right() - bw - a.z(12.0), p.y + a.z(if a.is_web(f.tab) { 48.0 } else { 8.0 }), bw, a.z(40.0))
     cv.shadow(r, 16.0 * k, 24.0 * k, a.z(8.0), 0.33)
     cv.round(r, 16.0 * k, t.bg, 1.0, 4.0)
     cv.frame(r, 16.0 * k, k, t.border)
@@ -389,7 +392,11 @@ fn paint_find(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, move f: Find) {
     let own = t.clone()
     if !f.found && f.field.text != "" { own.fg = t.error }
     f.field.poke(mut a.poke, mut cv, r.x + a.z(36.0), 13.0 * k)
-    f.field.paint(mut cv, r.x + a.z(36.0), r.y + a.z(24.6), r.w - a.z(130.0), 13.0 * k, own, k)
+    f.field.paint(mut cv, r.x + a.z(36.0), r.y + a.z(24.6), r.w - a.z(if a.is_web(f.tab) { 190.0 } else { 130.0 }), 13.0 * k, own, k)
+    if f.field.text != "" { if a.web_at(f.tab) is .Some(j) { if a.web.pages[j].count >= 0 {
+        let l = if a.web.pages[j].count == 0 { "No results" } else { "${a.web.pages[j].nth}/${a.web.pages[j].count}" }
+        let _ = cv.text(r.right() - a.z(98.0) - cv.width(l, REGULAR, 11.0 * k), r.y + a.z(24.0), l, REGULAR, 11.0 * k, t.dim)
+    } } }
     add(mut hits, r, .Inside)
     for n in 0..3 {
         let hit = if n == 0 { Hit.FindPrev } else if n == 1 { Hit.FindNext } else { Hit.FindClose }
@@ -409,11 +416,14 @@ fn paint_maxed(a: App, mut cv: Canvas, p: Pane) {
     let t = a.theme
     let k = a.scale
     let two = hi(a.z(2.0), 1)
-    for e in [rect(r.x, r.y, r.w, two), rect(r.x, r.bottom() - two, r.w, two), rect(r.x, r.y + two, two, r.h - 2 * two), rect(r.right() - two, r.y + two, two, r.h - 2 * two)] { cv.shade(e, t.accent, 0.7) }
+    for e in [rect(r.x, r.y, r.w, two), rect(r.x, r.bottom() - two, r.w, two), rect(r.x, r.y + two, two, r.h - 2 * two), rect(r.right() - two, r.y + two, two, r.h - 2 * two)] {
+        cv.covers(e, 0.0)
+        cv.shade(e, t.accent, 0.7) }
     let w = cv.width("Maximized", MEDIUM, 11.0 * k) + a.z(15.0)
     let h = a.z(19.0)
     let left = rect(r.right() - a.z(80.0), r.bottom() - a.z(24.0), a.z(80.0), a.z(24.0)).has(a.mx, a.my)
     let tag = rect(if left { r.x + a.z(2.0) } else { r.right() - a.z(2.0) - w }, r.bottom() - a.z(2.0) - h, w, h)
+    cv.covers(tag, 0.0)
     let was = cv.clip
     cv.clip = tag.cut(was)
     let b = rect(if left { tag.x - a.z(12.0) } else { tag.x }, tag.y, tag.w + a.z(12.0), tag.h + a.z(12.0))

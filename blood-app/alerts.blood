@@ -189,6 +189,10 @@ pub fn App.do_chores(mut a: App) needs { FrameSys, std.sys.Fs, std.sys.Clock, st
             }
             "raise" => FrameSys.raise(),
             "open" => open_outside(tab),
+            "web-get" => a.web_get(),
+            "web-halt" => a.web_halt(),
+            "web-dock" => std.sys.Fs.write("${a.home}/browser-tools", std.bytes.of_str(tab)) catch { _ => {} },
+            "web-saved" => a.web_saved(tab),
             "as-chat" => {
                 let p = std.text.split(tab, "\t")
                 let h = if p.len() > 2 && p[2] != "" { p[2].clone() } else { "claude" }

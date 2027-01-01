@@ -10,6 +10,8 @@ pub struct Dialog {
     pub mark: u32 = 0, pub hold: str = "", pub hint: str = "", pub icon: Option<Json> = Option<Json>.None, pub color: Option<str> = Option<str>.None, pub pop: Pop = Pop.None, pub procs: Vec<Proc> = [], pub tail: str = "",
     /// The name under which it isn't asked any more, and whether that is ticked.
     pub again: str = "", pub ticked: bool = false,
+    /// Nothing but an OK.
+    pub sole: bool = false,
     /// Its icon is a picture from a file. It has to say something before it can be answered.
     pub face: bool = false, pub need: bool = false,
     /// What a popover looks for or says, and the icons it found.
@@ -212,7 +214,10 @@ fn App.ask_click(mut a: App, p: u32) {
     } else if p >= SWATCH && p < OWN {
         d.color = .Some(swatches(d, a.dark())[(p - SWATCH).to_u64()].clone())
         d.pop = .None
-    } else if p == DONE { d.pop = .None } else if p == AGAIN { d.ticked = !d.ticked } else if p >= CELL && (p - CELL).to_u64() < d.list.len() {
+    } else if p == DONE { d.pop = .None } else if p == AGAIN {
+        d.ticked = !d.ticked
+        if d.act is .WebSaid { a.web.hush = d.ticked }
+    } else if p >= CELL && (p - CELL).to_u64() < d.list.len() {
         let i = d.list[(p - CELL).to_u64()].clone()
         let o = Obj.new()
         o.set("lucide", js(i.name))
@@ -336,7 +341,9 @@ pub fn paint_ask(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Lo
     cv.shade(rect(0, 0, w, h), 0, 0.5)
     add(mut hits, rect(0, 0, w, h), .Outside)
     let titled = d.title != ""
-    let typed = d.field is .Some(_)
+    // A question with an answer under it, rather than the name of something.
+    let under_it = titled && d.field is .Some(_)
+    let typed = d.field is .Some(_) && !titled
     let side: f32 = if titled { 18.0 } else { 16.0 }
     let dw = hi(lo(a.z(if titled { 420.0 } else { 440.0 }), w - a.z(16.0)), a.z(120.0))
     let room = dw - a.z(2.0 * side)
@@ -364,7 +371,7 @@ pub fn paint_ask(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Lo
     }
     let block = if chips.len() > 0 { cy0 + a.z(24.0) + a.z(16.0) } else { 0 }
     let count = lines.len().to_f32()
-    let top = if titled { block + a.z(20.0 * tail.len().to_f32()) } else { 0 } + a.z(if titled { 60.0 + 20.0 * count } else if typed { 52.0 } else { 32.0 + 20.0 * count }) + one
+    let top = if titled { block + a.z(20.0 * tail.len().to_f32()) } else { 0 } + a.z(if titled { 60.0 + 20.0 * count } else if typed { 52.0 } else { 32.0 + 20.0 * count }) + if under_it { a.z(42.0) } else { 0 } + one
     let body = top + if d.color is .Some(_) { a.z(73.0) } else { 0 }
     let r = rect((w - dw) / 2, (h - body - a.z(45.0) + 1) / 2, dw, body + a.z(45.0))
     add(mut hits, r, .Inside)
@@ -378,7 +385,7 @@ pub fn paint_ask(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Lo
     cv.frame(r, 19.0 * k, k, edge)
     let x = r.x + a.z(side) + if typed { one } else { 0 }
     let under = rect(0, 0, 0, 0)
-    if d.field.clone() is .Some(f) {
+    if typed { if d.field.clone() is .Some(f) {
         if d.icon is .Some(v) {
             let b = rect(x, r.y + a.z(12.0), a.z(30.0), a.z(30.0))
             under = b
@@ -411,7 +418,7 @@ pub fn paint_ask(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Lo
         }
         add(mut hits, rect(x, r.y + one, r.right() - x - a.z(8.0), a.z(50.0)), .Ask(SAID))
         f.paint(mut cv, x, r.y + a.z(31.4), r.right() - x - a.z(16.0), 14.0 * k, t, k)
-    }
+    } }
     let own = rect(0, 0, 0, 0)
     if d.color is .Some(c) {
         let y = r.y + top
@@ -446,12 +453,22 @@ pub fn paint_ask(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Lo
     let y = r.y + one + a.z(16.0)
     if titled {
         y += a.z(2.0)
-        cv.icon(x.to_f32() + 8.0 * k, y.to_f32() + 10.0 * k, WARN, 16.0 * k, t.error, false)
+        cv.icon(x.to_f32() + 8.0 * k, y.to_f32() + 10.0 * k, if d.mark != 0 { d.mark } else { WARN }, 16.0 * k, if d.mark != 0 { t.muted } else { t.error }, false)
         let _ = cv.text(x + a.z(24.0), y + a.z(15.0), d.title, SEMIBOLD, 14.0 * k, t.fg)
         y += a.z(26.0)
     }
     let plain = if titled { t.muted } else { t.fg }
     y = rows(mut cv, x, y, lines, k, t.fg, plain)
+    if under_it { if d.field.clone() is .Some(f) {
+        let b = rect(x, y + a.z(8.0), r.w - a.z(2.0 * side), a.z(34.0))
+        cv.round(b, 12.0 * k, t.surface, 1.0, 4.0)
+        cv.frame(b, 12.0 * k, k, t.accent)
+        f.poke(mut a.poke, mut cv, b.x + a.z(12.0), 13.0 * k)
+        d.field = .Some(f.clone())
+        add(mut hits, b, .Ask(SAID))
+        f.paint(mut cv, b.x + a.z(12.0), b.y + a.z(21.8), b.w - a.z(24.0), 13.0 * k, t, k)
+        y += a.z(42.0)
+    } }
     let from = y + a.z(8.0)
     y += block
     for i in 0..chips.len() {
@@ -470,7 +487,8 @@ pub fn paint_ask(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Lo
     let _ = rows(mut cv, x, y, tail, k, t.fg, plain)
     let right = r.right() - a.z(12.0)
     let by = r.y + body + one + a.z(10.0)
-    for n in 0..2 {
+    let buttons: i32 = if d.sole { 1 } else { 2 }
+    for n in 0..buttons {
         let ok = n == 0
         let hit = if ok { Hit.Ok } else { Hit.Cancel }
         let l = if ok { d.ok.clone() } else { "Cancel" }
@@ -494,7 +512,7 @@ pub fn paint_ask(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Lo
             line = mix(t.surface, line, 0.45)
             c = mix(t.surface, c, 0.45)
         }
-        if a.keyed && !typed && ok == d.ready {
+        if a.keyed && !typed && !under_it && ok == d.ready {
             cv.round(b.inset(-a.z(4.0)), 14.0 * k, mix(t.surface, if d.danger && ok { t.error } else { t.accent }, 0.6), 1.0, 4.0)
             cv.round(b.inset(-a.z(2.0)), 12.0 * k, t.surface, 1.0, 4.0)
         }
@@ -505,7 +523,7 @@ pub fn paint_ask(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Lo
         right -= bw + a.z(8.0)
     }
     if d.again != "" {
-        let l = "Don't ask again"
+        let l = if d.act is .WebSaid { "No more from this page" } else { "Don't ask again" }
         let b = rect(r.x + a.z(16.0), by + a.z(5.0), a.z(14.0), a.z(14.0))
         let hot = a.hover == Hit.Ask(AGAIN)
         Look { t: t.clone(), k }.check(mut cv, b, if d.ticked { 1.0 } else { 0.0 }, false, hover(hot))

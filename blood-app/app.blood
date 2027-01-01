@@ -23,7 +23,7 @@ pub const PANEL: u32 = 0xe12a
 pub enum Hit {
     None, Title, Toggle, Users, Tasks, Threads, Settings, Min, Max, Close, AddWs, AddFolder, Pins, Edge, Outside, Inside, Ok, Cancel, FindPrev, FindNext, FindClose,
     Ws(str), Folder(str), FolderAdd(str), FolderMore(str), Bar(str), Tab(str), TabClose(str), Plus(str), Globe(str), Right(str), Down(str), Full(str), More(str),
-    Slide(str, i32), Sash(u64), Term(str), Thumb(str), Item(u32), Ask(u32), Toast(u64, u32), Lane(str, str), LockShut(str), Grip(str, i32), Dock(str), Sheet(u32), Turn(u64), Chat(str, On), Flip(str), Beside(str, i32), Shelf(Rack),
+    Slide(str, i32), Sash(u64), Term(str), Thumb(str), Item(u32), Ask(u32), Toast(u64, u32), Lane(str, str), LockShut(str), Grip(str, i32), Dock(str), Sheet(u32), Turn(u64), Chat(str, On), Flip(str), Beside(str, i32), Page(str, str), Shelf(Rack),
 }
 pub struct Spot2 { pub r: Rect, pub hit: Hit }
 pub fn add(mut hits: Vec<Spot2>, r: Rect, move hit: Hit) { hits.push(Spot2 { r, hit: move hit }) }
@@ -181,7 +181,7 @@ pub struct App {
     /// What the composer of a chat suggests.
     pub hints: Hints,
     /// The agents that are installed, each with its program; none until they were looked for. Their models, while they are shown.
-    pub hub: Hub,
+    pub hub: Hub, pub web: Web,
     pub agents: Option<Vec<(str, str)>>, pub agents_at: u64, pub looked: u32, pub mods: Vec<(str, Vec<Mod>)>, pub probe: Option<Kid>, pub probing: str, pub sorry: str, pub menu_group: str, pub asked_files: Vec<str>, pub probed: Vec<str>,
     /// Programs that were told to end.
     pub dying: Vec<i32> = [],
@@ -191,7 +191,7 @@ pub struct App {
     pub rolled: str = "",
 }
 /// What the held button does.
-pub enum Drag { None, Window, Frame(i32), Sash(u64), Edge(i32), Select(str), Thumb(str, i32), Ask(u32), Sheet(u32), Word, Tab(str, bool), Lane(str, str, bool), Side(bool, str, bool), Grip(str, i32, i32, i32, [f64; 4]), Chat(str, i32), Rack }
+pub enum Drag { None, Tools(str), Window, Frame(i32), Sash(u64), Edge(i32), Select(str), Thumb(str, i32), Ask(u32), Sheet(u32), Word, Tab(str, bool), Lane(str, str, bool), Side(bool, str, bool), Grip(str, i32, i32, i32, [f64; 4]), Chat(str, i32), Rack }
 pub fn App.z(a: App, v: f32) -> i32 { round_i(v * a.scale) }
 pub fn App.type_of(a: App, mut cv: Canvas, px: f32) -> Type {
     let s = std.num.max(6.0f32, std.num.min(px, 60.0f32)) * a.scale

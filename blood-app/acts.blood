@@ -6,6 +6,7 @@ pub const KEEPS: str = "A workspace keeps at least one terminal or chat"
 pub fn App.touch(mut a: App) { a.save_at = a.now + 400 }
 pub fn App.changed(mut a: App) {
     a.find = .None
+    a.web.past = .None
     a.layout()
     a.touch()
     a.caret()
@@ -243,6 +244,7 @@ pub fn App.paste(mut a: App, t: str) {
         return
     }
     let tab = a.active()
+    if a.web_types() { return a.web_text(t) }
     if a.shelf.typing > 0 { return a.shelf_text(t) }
     if a.chat_here() is .Some(i) { return a.chat_paste(i, t) }
     let i = a.screen(tab) ?? return

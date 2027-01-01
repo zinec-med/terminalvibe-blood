@@ -1,0 +1,694 @@
+//! How a browser tab looks: its bar, what is there without a page, its menus and the list of what was visited.
+namespace terminalvibe
+
+const WEB_BAR: f32 = 40.0
+/// The list of what was visited, over a page.
+pub struct Past { pub tab: str, pub field: Field, pub all: Vec<Json>, pub list: Vec<u64>, pub top: i32, pub tall: i32 }
+fn Past.seek(mut p: Past) {
+    let q = std.text.ascii_lower_str(p.field.text.trim().clone())
+    p.list = []
+    p.top = 0
+    for i in 0..p.all.len() { if q == "" || std.text.contains(std.text.ascii_lower_str("${p.all[i].text("url")} ${p.all[i].text("title")}"), q) { p.list.push(i) } }
+}
+/// The place of a page in its tab, and of the developer tools beside it with the line between them.
+pub fn App.web_rects(a: App, tab: str, r0: Rect) -> (Rect, Option<(Rect, Rect)>) {
+    let top = lo(a.z(WEB_BAR), r0.h)
+    let r = rect(r0.x, r0.y + top, r0.w, r0.h - top)
+    let (dock, part) = a.web_docked(tab) ?? return (r, .None)
+    let s = a.z(SASH)
+    let len = if dock == "bottom" { r.h } else { r.w }
+    let n = held((len.to_f32() * part).to_i32(), lo(a.z(80.0), len / 2), hi(len - a.z(120.0), len / 2))
+    if dock == "bottom" { return (rect(r.x, r.y, r.w, r.h - n - s), .Some((rect(r.x, r.bottom() - n - s, r.w, s), rect(r.x, r.bottom() - n, r.w, n)))) }
+    if dock == "left" { return (rect(r.x + n + s, r.y, r.w - n - s, r.h), .Some((rect(r.x + n, r.y, s, r.h), rect(r.x, r.y, n, r.h)))) }
+    (rect(r.x, r.y, r.w - n - s, r.h), .Some((rect(r.right() - n - s, r.y, s, r.h), rect(r.right() - n, r.y, n, r.h))))
+}
+pub fn App.is_web(a: App, tab: str) -> bool {
+    let w = a.model.of_tab(tab) ?? return false
+    let t = a.model.ws[w].tab(tab) ?? return false
+    t.web()
+}
+pub fn paint_web(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, p: Pane) {
+    let t = a.theme.clone()
+    let k = a.scale
+    let id = p.tab.clone()
+    let (page, more) = a.web_rects(id, p.area)
+    let one = hi(a.z(1.0), 1)
+    add(mut hits, p.area, .Page(id.clone(), "body"))
+    let i = a.web_at(id) ?? {
+        cv.fill(p.area, t.bg)
+        return
+    }
+    let bar = rect(p.area.x, p.area.y, p.area.w, page.y - p.area.y)
+    if more is .Some(m) { if m.1.y < page.y { bar.h = m.1.y - p.area.y } }
+    let was = cv.clip
+    cv.clip = p.area.cut(was)
+    cv.fill(bar, t.sidebar)
+    cv.fill(rect(bar.x, bar.bottom() - one, bar.w, one), t.line_side)
+    let blank = is_blank(a.web.pages[i].url)
+    let y = bar.y + a.z(5.5)
+    let step = a.z(32.0)
+    let gap = step - a.z(28.0)
+    let x = bar.x + a.z(6.0)
+    let loads = a.web.pages[i].loading
+    for n in 0..3 {
+        let what = ["back", "fwd", "reload"][n].clone()
+        let able = if n == 0 { a.web.pages[i].back >= 0 } else if n == 1 { a.web.pages[i].fwd >= 0 } else { !blank }
+        web_button(a, mut cv, mut hits, id, rect(x, y, a.z(28.0), a.z(28.0)), if n == 0 { 0xe06e } else if n == 1 { 0xe06f } else if loads { CLOSE } else { 0xe149 }, what, able, false)
+        x += step
+    }
+    let right = bar.right() - a.z(8.0)
+    // In a narrow pane the address comes first: buttons it has no room for go, from the left.
+    let room = held((right - x - a.z(100.0)) / a.z(32.0), 1, 4).to_u64()
+    for n in 0..room {
+        let what = ["more", "out", "pick", "ask"][n].clone()
+        right -= a.z(28.0)
+        let lit = n == 0 && a.menu is .Some(_) && a.web_menu_of(id)
+        web_button(a, mut cv, mut hits, id, rect(right, y, a.z(28.0), a.z(28.0)), [DOTS, 0xe0b9, 0xe509, 0xe47e][n], what, n == 0 || n == 3 || !blank, lit)
+        right -= gap
+    }
+    if a.web.pages[i].zoomed() && right - x > a.z(150.0) {
+        let l = "${a.web.pages[i].percent()}%"
+        let w = cv.width(l, REGULAR, 11.0 * k) + a.z(16.0)
+        right -= w
+        let b = rect(right, y, w, a.z(28.0))
+        let hit = Hit.Page(id.clone(), "zoom")
+        let hot = a.hover == hit
+        if hot { cv.round(b, 10.0 * k, t.hover, 1.0, 4.0) }
+        let _ = cv.text(b.x + a.z(8.0), b.y + a.z(18.0), l, REGULAR, 11.0 * k, if hot { t.fg } else { t.muted })
+        add(mut hits, b, hit)
+        right -= a.z(4.0)
+    }
+    let f = rect(x + a.z(4.0), bar.y + a.z(4.5), hi(right - x - a.z(4.0), a.z(20.0)), a.z(30.0))
+    let on = a.web.editing == id
+    let hit = Hit.Page(id.clone(), "url")
+    entry(mut cv, f, t, k, 16.0, on, if a.hover == hit { 1.0 } else { 0.0 }, false)
+    let tx = f.x + a.z(13.0)
+    let base = f.y + a.z(19.4)
+    let w = f.w - a.z(26.0)
+    let us = 12.5 * k
+    let text = a.web.pages[i].bar.text.clone()
+    if text == "" { cv.mono(tx, base, w, "Search or enter URL…", us, t.dim) }
+    if on {
+        a.web.pages[i].bar.mono = true
+        a.web.pages[i].bar.poke(mut a.poke, mut cv, tx, us)
+        a.web.pages[i].bar.paint(mut cv, tx, base, w, us, t, k)
+    } else { cv.mono(tx, base, w, text, us, t.fg) }
+    add(mut hits, f, hit)
+    paint_page(mut a, mut cv, mut hits, id, page)
+    if more is .Some(m) {
+        let hit = Hit.Page(id.clone(), "sash")
+        cv.fill(m.0, if a.hover == hit || a.drag is .Tools(_) { t.accent } else { t.line })
+        add(mut hits, m.0, hit)
+        add(mut hits, m.1, .Page("${id}#tools", "body"))
+        paint_page(mut a, mut cv, mut hits, "${id}#tools", m.1)
+    }
+    if a.web.past is .Some(d) { if d.tab == id { paint_past(mut a, mut cv, mut hits, page) } }
+    cv.clip = was
+}
+fn web_button(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, id: str, b: Rect, glyph: u32, what: str, able: bool, lit: bool) {
+    let t = a.theme
+    let hit = Hit.Page(id.clone(), what.clone())
+    let hot = able && (a.hover == hit || lit)
+    if hot { cv.round(b, 10.0 * a.scale, t.hover, 1.0, 4.0) }
+    cv.icon(b.x.to_f32() + b.w.to_f32() / 2.0, b.y.to_f32() + b.h.to_f32() / 2.0, glyph, 15.0 * a.scale, if hot { t.fg } else if able { t.muted } else { mix(t.sidebar, t.dim, 0.45) }, false)
+    if able { add(mut hits, b, hit) }
+}
+fn App.web_menu_of(a: App, id: str) -> bool { if a.menu is .Some(m) { m.chip.button == "web-more" && m.chip.chat == id } else { false } }
+/// What is where a page goes: the page itself is drawn by the browser.
+fn paint_page(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, id: str, r: Rect) {
+    let t = a.theme.clone()
+    let k = a.scale
+    cv.fill(r, t.bg)
+    let i = a.web_at(id) ?? return
+    cv.pages.push((id.clone(), r, cv.over.len()))
+    if a.web.pages[i].fault != 0 { return paint_broken(a, mut cv, mut hits, id, r, a.web.pages[i].fault) }
+    if is_blank(a.web.pages[i].url) && a.web.pages[i].of == "" {
+        let l = "Enter a URL or search term above"
+        let mx = r.x + r.w / 2
+        let my = r.y + r.h / 2
+        cv.icon(mx.to_f32(), (my - a.z(32.0)).to_f32(), GLOBE, 28.0 * k, t.dim, false)
+        let w = lo(cv.width(l, REGULAR, 13.0 * k), r.w - a.z(24.0))
+        cv.fit(mx - w / 2, my + a.z(5.0), w + a.z(2.0), l, REGULAR, 13.0 * k, t.muted)
+        return
+    }
+    let s = a.web.pages[i].still_at
+    if a.web.pages[i].still.len() > 0 && s.w > 0 {
+        let q = r.cut(rect(r.x, r.y, s.w, s.h)).cut(cv.clip).cut(cv.whole())
+        for y in q.y..q.y + q.h {
+            let from = ((y - r.y) * s.w + q.x - r.x).to_u64()
+            let to = (y * cv.w + q.x).to_u64()
+            for x in 0..hi(q.w, 0).to_u64() { cv.px[to + x] = a.web.pages[i].still[from + x] }
+        }
+    }
+    if a.web.pages[i].loading && a.web.pages[i].of == "" {
+        let at = (a.now % 1600).to_f32() / 1600.0
+        let from = std.f32.clamp(at * 1.4 - 0.4, 0.0, 1.0)
+        let to = std.f32.clamp(at * 1.4, 0.0, 1.0)
+        let b = rect(r.x + (from * r.w.to_f32()).to_i32(), r.y, ((to - from) * r.w.to_f32()).to_i32(), a.z(2.0))
+        cv.fill(b, t.accent)
+        cv.covers(b, 0.0)
+    }
+}
+fn paint_broken(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, id: str, r: Rect, kind: i32) {
+    let t = a.theme
+    let k = a.scale
+    let i = a.web_at(id) ?? return
+    let p = a.web.pages[i].clone()
+    let side = p.of != ""
+    let head = match kind { 1 => "Can't reach this page", 2 => "This page crashed", 3 => "Tabs need a browser to show pages", _ => "The page can't be shown" }
+    let url = if p.bad == "" { p.url.clone() } else { p.bad.clone() }
+    let off = false
+    for w in ["CONNECT", "TIMED_OUT", "NOT_RESOLVED", "UNREACHABLE"] { if std.text.contains(p.why, w) { off = true } }
+    // Each line, its size, and whether it is in the letters of code.
+    let lines: Vec<(str, f32, bool)> = match kind {
+        1 => [(url, 12.0, true), (if off { "Cannot connect to the site. It may be offline or unreachable." } else { "Failed to load page." }, 12.0, false), (std.text.replace(p.why, "net::", ""), 12.0, false)],
+        2 => if side { [] } else { [("The browser process for this tab stopped responding.", 13.0, false)] },
+        3 => [("There is none on this computer yet. TerminalVibe can download Chromium for it, about 200 MB: Google's Chrome for Testing. It stays in TerminalVibe's own folder, and can be removed in the settings.", 13.0, false)],
+        _ => [(p.why.clone(), 13.0, false)],
+    }
+    let was = cv.clip
+    cv.clip = r.cut(was)
+    let wide = hi(lo(r.w - a.z(48.0), a.z(420.0)), 1)
+    let rows: Vec<(str, f32, bool)> = []
+    for l in lines { if l.2 {
+        let n = hi((wide.to_f32() / (0.6 * l.1 * k)).to_i32(), 4).to_u64()
+        let s = ""
+        let c: u64 = 0
+        for ch in std.text.chars(first_letters(l.0, n * 4)) {
+            s.push_scalar(ch)
+            c += 1
+            if c == n {
+                rows.push((s, l.1, true))
+                s = ""
+                c = 0
+            }
+        }
+        if s != "" { rows.push((s, l.1, true)) }
+    } else { for x in wrap(mut cv, l.0, wide, l.1 * k) {
+        let s = ""
+        for q in x { s.push(q.t) }
+        if s.trim() != "" { rows.push((s.trim_end().clone(), l.1, false)) }
+    } } }
+    let mid = r.x + r.w / 2
+    let n = rows.len().to_i32()
+    let tall = a.z(32.0) + a.z(12.0) + a.z(20.0) + n * a.z(20.0) + if n == 0 { 0 } else { a.z(8.0) } + a.z(12.0) + a.z(32.0)
+    let y = r.y + hi((r.h - tall) / 2, a.z(12.0))
+    cv.icon(mid.to_f32(), y.to_f32() + 16.0 * k, WARN, 32.0 * k, if kind == 2 && !side { t.error } else { t.dim }, false)
+    y += a.z(44.0)
+    let hw = lo(cv.width(head, SEMIBOLD, 15.0 * k), wide)
+    cv.fit(mid - hw / 2, y + a.z(14.6), hw + a.z(2.0), head, SEMIBOLD, 15.0 * k, t.fg)
+    y += a.z(20.0)
+    if n > 0 { y += a.z(8.0) }
+    for l in rows {
+        if l.2 {
+            let w = (letters_in(l.0).to_f32() * 0.6 * l.1 * k).to_i32()
+            cv.mono(mid - w / 2, y + a.z(14.2), w + a.z(8.0), l.0, l.1 * k, t.muted)
+        } else {
+            let w = cv.width(l.0, REGULAR, l.1 * k)
+            let _ = cv.text(mid - w / 2, y + a.z(14.2), l.0, REGULAR, l.1 * k, if l.1 > 12.0 { t.muted } else { t.dim })
+        }
+        y += a.z(20.0)
+    }
+    y += a.z(12.0)
+    let look = Look { t: t.clone(), k }
+    if a.web_gets() is .Some(g) { if kind == 3 {
+        // How far it is, in place of the buttons.
+        let s = look.button_width(mut cv, "Stop", "")
+        let w = lo(a.z(200.0), wide - s - a.z(12.0))
+        let x = mid - (w + a.z(12.0) + s) / 2
+        cv.round(rect(x, y + a.z(6.0), w, a.z(4.0)), 2.0 * k, t.line, 1.0, 4.0)
+        let done = (w.to_f32() * g.1).to_i32()
+        if done > 0 { cv.round(rect(x, y + a.z(6.0), hi(done, a.z(4.0)), a.z(4.0)), 2.0 * k, t.accent, 1.0, 4.0) }
+        cv.fit(x, y + a.z(27.0), w, g.0, REGULAR, 12.0 * k, t.muted)
+        let b = rect(x + w + a.z(12.0), y, s, a.z(32.0))
+        let hit = Hit.Page(id.clone(), "halt")
+        look.button(mut cv, b, "Stop", "", .Plain, hover(a.hover == hit))
+        add(mut hits, b, hit)
+        cv.clip = was
+        return
+    } }
+    let l: Vec<(str, str, str)> = match kind {
+        1 => [("Open in browser", "arrow-square-out", "away"), ("Try again", "", "retry")],
+        2 => [(if side { "Try again" } else { "Reload" }, "", "retry")],
+        3 => [("Download", "download-simple", "get"), ("Try again", "", "retry")],
+        _ => [("Try again", "", "retry")],
+    }
+    let all: i32 = a.z(8.0) * (l.len().to_i32() - 1)
+    for b in l { all += look.button_width(mut cv, b.0, b.1) }
+    let x = mid - all / 2
+    for b in l {
+        let w = look.button_width(mut cv, b.0, b.1)
+        let hit = Hit.Page(id.clone(), b.2.clone())
+        let main = b.2 == (if kind == 3 { "get" } else { "retry" }) && kind != 2 && !side
+        look.button(mut cv, rect(x, y, w, a.z(32.0)), b.0, b.1, if main { .Primary } else { .Plain }, hover(a.hover == hit))
+        add(mut hits, rect(x, y, w, a.z(32.0)), hit)
+        x += w + a.z(8.0)
+    }
+    cv.clip = was
+}
+fn day_of(ms: i64, now: i64, zone: i64) -> str {
+    let d = (ms / 1000 + zone) / 86400
+    let t = (now / 1000 + zone) / 86400
+    if d == t { return "Today" }
+    if d == t - 1 { return "Yesterday" }
+    let days: [str; 7] = ["Thursday", "Friday", "Saturday", "Sunday", "Monday", "Tuesday", "Wednesday"]
+    let months: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    // (The day of the month from days since 1970, by the usual reckoning in eras of 400 years.)
+    let z = d + 719468
+    let e = z / 146097
+    let doe = z - e * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    "${days[(d % 7).to_u64()]}, ${months[(m - 1).to_u64()]} ${doy - (153 * mp + 2) / 5 + 1}"
+}
+fn paint_past(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, area: Rect) {
+    let d = a.web.past.clone() ?? return
+    let t = a.theme.clone()
+    let k = a.scale
+    let one = hi(a.z(1.0), 1)
+    let dw = lo(a.z(340.0), area.w * 9 / 10)
+    let r = rect(area.right() - dw, area.y, dw, area.h)
+    let was = cv.clip
+    cv.clip = area.cut(was)
+    cv.shadow(rect(r.x - a.z(8.0), r.y - a.z(20.0), r.w + a.z(40.0), r.h + a.z(40.0)), 0.0, 24.0 * k, 0, 0.27)
+    cv.fill(r, t.surface)
+    cv.fill(rect(r.x, r.y, one, r.h), t.line)
+    add(mut hits, r, .Page(d.tab.clone(), "past"))
+    let _ = cv.text(r.x + a.z(16.0), r.y + a.z(33.0), "History", SEMIBOLD, 14.0 * k, t.fg)
+    past_x(a, mut cv, mut hits, d.tab, rect(r.right() - a.z(40.0), r.y + a.z(14.0), a.z(28.0), a.z(28.0)), "past-close")
+    let f = rect(r.x + a.z(12.0), r.y + a.z(52.0), r.w - a.z(24.0), a.z(32.0))
+    entry(mut cv, f, t, k, 16.0, true, 0.0, false)
+    cv.icon(f.x.to_f32() + 17.0 * k, f.y.to_f32() + 16.0 * k, SEARCH, 14.0 * k, t.dim, false)
+    if d.field.text == "" { let _ = cv.text(f.x + a.z(33.0), f.y + a.z(20.6), "Search history", REGULAR, 13.0 * k, t.dim) }
+    d.field.poke(mut a.poke, mut cv, f.x + a.z(33.0), 13.0 * k)
+    d.field.paint(mut cv, f.x + a.z(33.0), f.y + a.z(20.6), f.w - a.z(43.0), 13.0 * k, t, k)
+    add(mut hits, f, .Page(d.tab.clone(), "past-field"))
+    let list = rect(r.x, r.y + a.z(92.0), r.w, r.h - a.z(92.0) - a.z(53.0))
+    let whole = cv.clip
+    cv.clip = list.cut(whole)
+    let y = list.y - d.top
+    let day = ""
+    let row = a.z(45.5)
+    for i in d.list {
+        let h = d.all[i].clone()
+        let ms = h.num("ts", 0.0).to_i64()
+        let l = day_of(ms, a.wall, a.zone)
+        if l != day {
+            let _ = cv.text(r.x + a.z(16.0), y + a.z(23.0), l, MEDIUM, 11.5 * k, t.dim)
+            y += a.z(31.0)
+            day = l
+        }
+        if y + row > list.y && y < list.bottom() {
+            let b = rect(r.x + a.z(6.0), y, r.w - a.z(12.0), row)
+            let hit = Hit.Page(d.tab.clone(), "past:${i}")
+            let del = Hit.Page(d.tab.clone(), "pdel:${i}")
+            let on = a.hover == hit || a.hover == del
+            if on { cv.round(b, 10.0 * k, t.hover, 1.0, 4.0) }
+            let url = h.text("url")
+            let room = b.w - a.z(64.0)
+            cv.fit(b.x + a.z(10.0), y + a.z(20.0), room, if h.text("title") == "" { url } else { h.text("title") }, MEDIUM, 13.0 * k, t.fg)
+            let u = if find_at(url, "://", 0) is .Some(n) { url[n + 3..url.len()].clone() } else { url }
+            if u.starts_with("www.") { u = u[4..u.len()].clone() }
+            cv.mono(b.x + a.z(10.0), y + a.z(35.0), room, first_letters(u, (room.to_f32() / (6.6 * k)).to_u64()), 11.0 * k, t.dim)
+            add(mut hits, b.cut(list), hit)
+            if on { past_x(a, mut cv, mut hits, d.tab, rect(b.right() - a.z(32.0), y + (row - a.z(28.0)) / 2, a.z(28.0), a.z(28.0)), "pdel:${i}") } else {
+                let s = (ms / 1000 + a.zone) % 86400
+                let w = "${two_of(s / 3600)}:${two_of(s / 60 % 60)}"
+                let n = cv.width(w, REGULAR, 11.0 * k)
+                let _ = cv.text(b.right() - a.z(10.0) - n, y + a.z(26.0), w, REGULAR, 11.0 * k, t.dim)
+            }
+        }
+        y += row
+    }
+    if d.list.len() == 0 {
+        let l = if d.all.len() == 0 { "No history yet" } else { "No matches" }
+        let w = cv.width(l, REGULAR, 12.0 * k)
+        let _ = cv.text(r.x + (r.w - w) / 2, list.y + a.z(44.0), l, REGULAR, 12.0 * k, t.muted)
+    }
+    d.tall = hi(y + d.top + a.z(8.0) - list.y - list.h, 0)
+    cv.bar(rect(list.x, list.y, list.w - a.z(4.0), list.h), d.top, d.tall, k, t.fg)
+    cv.clip = whole
+    let fy = r.bottom() - a.z(53.0)
+    cv.fill(rect(r.x + one, fy, r.w - one, one), t.line)
+    let able = d.all.len() > 0
+    let hit = Hit.Page(d.tab.clone(), "past-clear")
+    let hot = able && a.hover == hit
+    let b = rect(r.x + a.z(12.0), fy + a.z(11.0), cv.width("Clear history", MEDIUM, 12.0 * k) + a.z(26.0), a.z(32.0))
+    if hot { cv.round(b, 10.0 * k, mix(t.surface, t.error, 0.12), 1.0, 4.0) }
+    cv.frame(b, 10.0 * k, k, if hot { mix(t.surface, t.error, 0.4) } else { t.border })
+    let _ = cv.text(b.x + a.z(13.0), b.y + a.z(20.2), "Clear history", MEDIUM, 12.0 * k, if able { t.error } else { mix(t.surface, t.error, 0.4) })
+    add(mut hits, b, hit)
+    a.web.past = .Some(move d)
+    cv.clip = was
+}
+fn past_x(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, tab: str, b: Rect, what: str) {
+    let hit = Hit.Page(tab.clone(), what.clone())
+    let hot = a.hover == hit
+    if hot { cv.round(b, 10.0 * a.scale, a.theme.hover, 1.0, 4.0) }
+    cv.icon(b.x.to_f32() + b.w.to_f32() / 2.0, b.y.to_f32() + b.h.to_f32() / 2.0, CLOSE, 15.0 * a.scale, if hot { a.theme.fg } else { a.theme.muted }, false)
+    add(mut hits, b, hit)
+}
+
+// ── What one does there ──
+pub fn App.web_tip(a: App, tab: str, what: str) -> str {
+    if what.starts_with("past:") { if a.web.past is .Some(d) { return d.all[sum_num(what[5..what.len()].clone()).to_u64()].text("url") } }
+    if what.starts_with("pdel:") { return "Remove from history" }
+    match what {
+        "back" => "Back (Alt+Left)", "fwd" => "Forward (Alt+Right)", "reload" => if a.web_at(tab) is .Some(i) { if a.web.pages[i].loading { "Stop" } else { "Reload (Ctrl+R)" } } else { "" },
+        "ask" => "Ask the browser", "pick" => "Pick an element", "out" => "Open in new tab", "more" => "More", "zoom" => "Reset zoom (Ctrl+0)", "past-close" => "Close", _ => "",
+    }
+}
+pub fn App.web_press(mut a: App, tab: str, what: str, button: Button) needs { std.sys.Random, FrameSys } {
+    if !(tab.ends_with("#tools")) { a.focus(tab) }
+    if a.web.editing != "" && what != "url" { a.web_unedit() }
+    if what != "past" && what != "past-field" && !what.starts_with("p") { a.web.past = .None }
+    if !(button is .Left) { return }
+    a.web_do(tab, what)
+}
+pub fn App.web_do(mut a: App, tab: str, what: str) needs { std.sys.Random } {
+    let i = a.web_at(tab) ?? return
+    a.all = true
+    let p = a.web.pages[i].clone()
+    if what.starts_with("past:") {
+        let d = a.web.past.clone() ?? return
+        a.web.past = .None
+        return a.web_open(tab, d.all[sum_num(what[5..what.len()].clone()).to_u64()].text("url"))
+    }
+    if what.starts_with("pdel:") {
+        let d = a.web.past.clone() ?? return
+        let _ = d.all.remove(sum_num(what[5..what.len()].clone()).to_u64()) catch { _ => return }
+        a.store.set(WEB_PAST, js(Json.List(d.all.clone()).write()))
+        a.chores.push(("", "store"))
+        let top = d.top
+        d.seek()
+        d.top = top
+        a.web.past = .Some(d)
+        return
+    }
+    if what.starts_with("dock:") { return a.web_tools(tab, what[5..what.len()].clone()) }
+    match what {
+        "url" => {
+            if a.web.editing != tab {
+                a.web.editing = tab.clone()
+                a.web.pages[i].bar = Field.new(p.url, true)
+                a.web.past = .None
+            } else { a.poke_here() }
+        }
+        "back" | "fwd" => {
+            let e = if what == "back" { p.back } else { p.fwd }
+            if e >= 0 { a.web_go(tab, "Page.navigateToHistoryEntry", ob([("entryId", .Num("${e}"))])) }
+        }
+        "reload" | "fresh" => if p.loading { a.web_go(tab, "Page.stopLoading", nothing()) } else if p.fault != 0 { a.web_do(tab, "retry") } else if !is_blank(p.url) { a.web_go(tab, "Page.reload", ob([("ignoreCache", .Bool(what == "fresh"))])) },
+        "retry" => {
+            a.web.pages[i].fault = 0
+            a.web.pages[i].loading = true
+            if p.fault == 1 || p.fault == 2 { a.web_open(tab, if p.bad != "" { p.bad.clone() } else { p.url }) }
+            a.web.pages[i].bad = ""
+        }
+        "away" | "outside" => a.chores.push((if p.bad != "" { p.bad.clone() } else { p.url }, "open")),
+        "out" => { let _ = a.add_web("", p.url) }
+        "zoom" => a.web_zoom(tab, 0),
+        "more" => a.web_more(tab),
+        "history" => a.web_past(tab),
+        "past-close" => a.web.past = .None,
+        "past-field" => a.poke_here(),
+        "past-clear" => a.ask(Dialog { title: "Clear browser history?", label: "The list of visited pages is emptied. This can't be undone.", ok: "Clear", danger: true, act: .Web(tab.clone(), "forget") }),
+        "forget" => {
+            a.store.set(WEB_PAST, js("[]"))
+            a.chores.push(("", "store"))
+            if a.web.past is .Some(_) { a.web_past(tab) }
+        }
+        "find" => a.find = .Some(Find { tab: tab.clone(), field: Field.new("", false), found: true }),
+        "undo" | "redo" | "all" | "cut" | "copy" | "paste" => a.web_go(tab, "Input.dispatchKeyEvent", ob([("type", js("rawKeyDown")), ("commands", .List([js(if what == "all" { "selectAll" } else { what })]))])),
+        "sash" => a.drag = .Tools(tab.clone()),
+        "untool" => a.web_untool(tab),
+        "get" => a.chores.push(("", "web-get")),
+        "halt" => a.chores.push(("", "web-halt")),
+        "ask" => a.later("Asking the browser"),
+        "pick" => a.later("Picking an element"),
+        _ => {}
+    }
+}
+fn App.web_past(mut a: App, tab: str) {
+    a.web_unedit()
+    let d = Past { tab: tab.clone(), field: Field.new("", false), all: Json.parse(a.store.str(WEB_PAST) ?? "").items(), list: [], top: 0, tall: 0 }
+    d.seek()
+    a.web.past = .Some(d)
+    a.find = .None
+}
+pub fn App.web_roll(mut a: App, tab: str, what: str, dy: f32) {
+    if what.starts_with("p") && what != "pick" { if a.web.past.clone() is .Some(d) {
+        d.top = held(d.top + round_i(dy * a.scale), 0, d.tall)
+        a.web.past = .Some(d)
+        a.all = true
+        return
+    } }
+    if a.ctrl && what == "body" { a.web_zoom(tab, if dy < 0.0 { 1 } else { -1 }) }
+}
+// ── Menus ──
+fn web_act(glyph: u32, label: str, keys: str, tab: str, what: str) -> Item { item(glyph, label, .Web(tab.clone(), what.clone())).key(keys) }
+fn App.web_more(mut a: App, tab: str) {
+    let i = a.web_at(tab) ?? return
+    let on = a.web_docked(tab) is .Some(_)
+    let sub: Vec<Item> = [web_act(0, if on { "Close developer tools" } else { "Open developer tools" }, "F12", tab, if on { "untool" } else { "dock:${a.web.dock}" })]
+    for d in [("Dock right", "right"), ("Dock left", "left"), ("Dock bottom", "bottom"), ("Separate window", "external")] { sub.push(web_act(if a.web.dock == d.1 { 0xe06c } else { 0 }, d.0, "", tab, "dock:${d.1}")) }
+    let l: Vec<Item> = [web_act(0xe1f5, "History", "Ctrl+H", tab, "history")]
+    let dev = item(0xe093, "Developer tools", .Nothing).with(sub)
+    dev.off = is_blank(a.web.pages[i].url)
+    l.push(dev)
+    let r = rect(a.mx, a.my, 0, 0)
+    for h in a.hits { if h.hit == Hit.Page(tab.clone(), "more") { r = h.r } }
+    a.open_items(l)
+    if a.menu.clone() is .Some(m) {
+        m.x = r.right()
+        m.y = r.bottom() + a.z(6.0)
+        m.right = true
+        m.chip = Spot1 { chat: tab.clone(), button: "web-more" }
+        a.menu = .Some(m)
+    }
+}
+fn menu_more(mut l: Vec<Item>, move g: Vec<Item>) {
+    let first = l.len() > 0
+    for x0 in move g {
+        let x = move x0
+        if first { x.sep = true }
+        first = false
+        l.push(x)
+    }
+}
+fn on_web(u: str) -> bool { u.starts_with("http://") || u.starts_with("https://") }
+/// The menu of a page itself, on a right click.
+pub fn App.web_page_menu(mut a: App, id: str, v: Json) {
+    let i = a.web_at(id) ?? return
+    let link = v.text("link")
+    let src = v.text("src")
+    let l: Vec<Item> = []
+    let g: Vec<Item> = []
+    if link != "" {
+        if on_web(link) {
+            g.push(item(0xe13d, "Open link in new tab", .Web("", "new:${link}")))
+            g.push(item(0xe0b9, "Open link in default browser", .Web("", "outside:${link}")))
+        }
+        g.push(item(0xe102, "Copy link address", .Web("", "clip:${link}")))
+        menu_more(mut l, g)
+        g = []
+    }
+    if v.yes("image") && src != "" {
+        if on_web(src) { g.push(item(0xe0f6, "Open image in new tab", .Web("", "new:${src}"))) }
+        g.push(item(0xe102, "Copy image address", .Web("", "clip:${src}")))
+        menu_more(mut l, g)
+        g = []
+    }
+    if v.yes("edit") {
+        menu_more(mut l, [web_act(0xe19b, "Undo", "Ctrl+Z", id, "undo"), web_act(0xe143, "Redo", "Ctrl+Shift+Z", id, "redo")])
+        if v.text("text") != "" {
+            g.push(web_act(0xe14e, "Cut", "Ctrl+X", id, "cut"))
+            g.push(web_act(icon("copy"), "Copy", "Ctrl+C", id, "copy"))
+        }
+        g.push(web_act(icon("clipboard-text"), "Paste", "Ctrl+V", id, "paste"))
+        g.push(web_act(icon("terminal"), "Select all", "Ctrl+A", id, "all"))
+        menu_more(mut l, g)
+        g = []
+    } else if v.text("text").trim() != "" { menu_more(mut l, [web_act(icon("copy"), "Copy", "Ctrl+C", id, "copy")]) }
+    if a.web.pages[i].of == "" {
+        if a.web.pages[i].back >= 0 { g.push(web_act(0xe048, "Back", "Alt+Left", id, "back")) }
+        if a.web.pages[i].fwd >= 0 { g.push(web_act(0xe049, "Forward", "Alt+Right", id, "fwd")) }
+        g.push(web_act(0xe149, "Reload", "Ctrl+R", id, "reload"))
+        menu_more(mut l, g)
+        menu_more(mut l, [web_act(SEARCH, "Find in page", "Ctrl+F", id, "find"), web_act(0xe093, "Inspect", "", id, "inspect:${a.mx}:${a.my}")])
+    }
+    a.open_items(l)
+}
+/// A line of a menu that is no page's own.
+pub fn App.web_act_on(mut a: App, tab: str, what: str) needs { std.sys.Random } {
+    for k in ["new:", "outside:", "clip:", "inspect:"] { if what.starts_with(k) {
+        let u = what[k.len()..what.len()].clone()
+        match k {
+            "new:" => { let _ = a.add_web("", u) }
+            "outside:" => a.chores.push((u, "open")),
+            "clip:" => a.to_clip = .Some(u),
+            _ => {
+                let p = std.text.split(u, ":")
+                a.web_inspect(tab, sum_num(p[0].clone()).to_i32(), sum_num(p[1].clone()).to_i32())
+            }
+        }
+        return
+    } }
+    a.web_do(tab, what)
+}
+
+// ── Developer tools ──
+fn App.web_tools(mut a: App, tab: str, where_: str) {
+    let i = a.web_at(tab) ?? return
+    if where_ != a.web.dock {
+        a.web.dock = where_.clone()
+        a.chores.push((where_.clone(), "web-dock"))
+    }
+    if where_ == "external" {
+        a.say("With your own browser the developer tools stay in this window")
+        return a.web_tools(tab, "bottom")
+    }
+    let had = false
+    for j in 0..a.web.docks.len() { if a.web.docks[j].0 == tab {
+        let part = a.web.docks[j].2
+        a.web.docks[j] = (tab.clone(), where_.clone(), part)
+        had = true
+    } }
+    if had || a.web.pages[i].frame == "" { return }
+    a.web.docks.push((tab.clone(), where_.clone(), 0.4))
+    a.web.pages.push(WebPage { id: "${tab}#tools", of: tab.clone(), goes: true })
+    a.web.ask("", "Target.attachToTarget", ob([("targetId", js(a.web.pages[i].frame)), ("flatten", .Bool(true))]), "tools", tab, "")
+}
+fn App.web_untool(mut a: App, tab: str) { a.web.docks.retain({ d => d.0 != tab }) }
+fn App.web_inspect(mut a: App, tab: str, x: i32, y: i32) {
+    if a.web_docked(tab) is .None { a.web_tools(tab, if a.web.dock == "external" { "bottom" } else { a.web.dock.clone() }) }
+    let i = a.web_at(tab) ?? return
+    a.web.pages[i].spot = .Some((x - a.web.pages[i].at.x, y - a.web.pages[i].at.y))
+    if a.web_at("${tab}#tools") is .Some(j) { if a.web.pages[j].win != 0 { a.web_points(tab) } }
+}
+/// The line between a page and its tools is pulled.
+pub fn App.web_pull(mut a: App, tab: str) {
+    let i = a.pane(tab) ?? return
+    let r = a.panes[i].area
+    let top = a.z(WEB_BAR)
+    for j in 0..a.web.docks.len() { if a.web.docks[j].0 == tab {
+        let d = a.web.docks[j].1.clone()
+        let v = if d == "bottom" { (r.bottom() - a.my).to_f32() / hi(r.h - top, 1).to_f32() } else if d == "left" { (a.mx - r.x).to_f32() / hi(r.w, 1).to_f32() } else { (r.right() - a.mx).to_f32() / hi(r.w, 1).to_f32() }
+        a.web.docks[j] = (tab.clone(), d, std.f32.clamp(v, 0.05, 0.95))
+    } }
+    a.all = true
+}
+
+// ── Keys ──
+/// Whether what is typed goes to the address or to the search of what was visited.
+pub fn App.web_types(a: App) -> bool { a.web.past is .Some(_) || a.web.editing != "" && a.web.editing == a.active() }
+pub fn App.web_text(mut a: App, t0: str) {
+    let t = ""
+    for i in 0..t0.len() { if t0.byte(i) >= 32 { t.push_byte(t0.byte(i)) } }
+    a.all = true
+    if a.web.past.clone() is .Some(d) {
+        d.field.put(t)
+        d.seek()
+        a.web.past = .Some(d)
+        return
+    }
+    if a.web_at(a.web.editing) is .Some(i) { a.web.pages[i].bar.put(t) }
+}
+/// A key for the address, the list of what was visited, or the browser. False: for somebody else.
+pub fn App.web_key(mut a: App, k: Press, paged: bool) -> bool needs { std.sys.Random } {
+    let id = a.active()
+    if !a.is_web(id) { return false }
+    if a.web.past.clone() is .Some(d) {
+        a.all = true
+        match k.key {
+            .Escape => a.web.past = .None,
+            .Enter => if d.list.len() > 0 && d.field.text != "" { a.web_do(d.tab, "past:${d.list[0]}") },
+            _ => {
+                a.wants(d.field.press(k))
+                d.seek()
+                a.web.past = .Some(d)
+            }
+        }
+        return true
+    }
+    let plain = !k.ctrl && !k.alt && !k.meta
+    if k.key is .F { n } { if plain { match n {
+        5 => {
+            a.web_do(id, "reload")
+            return true
+        }
+        6 => {
+            a.web_address(id)
+            return true
+        }
+        12 => {
+            a.web_do(id, if a.web_docked(id) is .Some(_) { "untool" } else { "dock:${a.web.dock}" })
+            return true
+        }
+        _ => {}
+    } } else if n == 5 && k.ctrl {
+        a.web_do(id, "fresh")
+        return true
+    } }
+    if k.alt && !k.ctrl && !k.meta {
+        let what = match k.key { .Left => "back", .Right => "fwd", .Char { ch } => if ch == 'd' || ch == 'D' { "addr" } else { "" }, _ => "" }
+        if what == "addr" { a.web_address(id) } else if what != "" { a.web_do(id, what) }
+        if what != "" { return true }
+    }
+    if k.ctrl && !k.alt && !k.meta { if k.key is .Char { ch } {
+        let c = if ch >= 'A' && ch <= 'Z' { ch + 32 } else { ch }
+        if k.shift && c != '+' && c != '=' {
+            if c == 'r' {
+                a.web_do(id, "fresh")
+                return true
+            }
+            if c == 'i' {
+                a.web_do(id, if a.web_docked(id) is .Some(_) { "untool" } else { "dock:${a.web.dock}" })
+                return true
+            }
+        } else {
+            let hit = true
+            if c == 'f' { a.web_do(id, "find") } else if c == 'l' { a.web_address(id) } else if c == 'h' { a.web_do(id, "history") } else if c == 'r' { a.web_do(id, "reload") } else if c == '=' || c == '+' { a.web_zoom(id, 1) } else if c == '-' { a.web_zoom(id, -1) } else if c == '0' { a.web_zoom(id, 0) } else { hit = false }
+            if hit {
+                a.all = true
+                return true
+            }
+        }
+    } }
+    if paged || a.web.editing != id { return false }
+    let i = a.web_at(id) ?? return false
+    match k.key {
+        .Escape => a.web_unedit(),
+        .Enter => {
+            let u = web_address_of(a.web.pages[i].bar.text, a.set.str("searchEngine") ?? "", a.set.str("customSearchUrl") ?? "")
+            a.web.editing = ""
+            if u != "" { a.web_open(id, u) }
+        }
+        _ => {
+            let f = a.web.pages[i].bar.clone()
+            let w = f.press(k)
+            a.web.pages[i].bar = f
+            a.wants(w)
+        }
+    }
+    a.all = true
+    true
+}
+pub fn App.web_address(mut a: App, id: str) {
+    let i = a.web_at(id) ?? return
+    a.web.editing = id.clone()
+    a.web.pages[i].bar = Field.new(a.web.pages[i].url, true)
+    a.find = .None
+    a.all = true
+}
+/// Words in a page: the search goes on, back or from the start.
+pub fn App.web_seek(mut a: App, id: str, text: str, back: bool, next: bool) {
+    let i = a.web_at(id) ?? return
+    let p = a.web.pages[i].clone()
+    if p.line == "" || p.ctx == 0 { return }
+    let o = run_js("__tvFind(${js(text).write()}, ${back}, ${next})").obj()
+    o.set("contextId", .Num("${p.ctx}"))
+    a.web.ask(p.line, "Runtime.evaluate", .Map(o), "found", id, "")
+}

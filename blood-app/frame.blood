@@ -33,6 +33,23 @@ pub extern service FrameSys {
     /// The taskbar says that something is up.
     fn attention() = "tv_frame_attention"
     fn hold() = "tv_frame_hold"
+    /// Windows that the program `pid` makes are caught from now on; 0: no more.
+    fn web(pid: i32) = "tv_win_web"
+    /// Those that wait, each with the width it was given.
+    fn caught(mut out: [i32]) -> i32 = "tv_win_caught"
+    /// Those that nobody claimed are shown by themselves. How many still wait.
+    fn others() -> i32 = "tv_win_others"
+    fn slot() -> i32 = "tv_win_slot"
+    fn adopt(slot: i32, child: i32, w: i32, h: i32, on: i32) = "tv_win_adopt"
+    fn place(slot: i32, child: i32, x: i32, y: i32, w: i32, h: i32, on: i32) = "tv_win_place"
+    fn cut(slot: i32, w: i32, h: i32, holes: [i32], deaf: i32) = "tv_win_cut"
+    fn grab(slot: i32, w: i32, h: i32, mut px: [u32]) -> i32 = "tv_win_grab"
+    fn unslot(slot: i32, child: i32) = "tv_win_end"
+    /// The keyboard goes to a page, or comes back (0).
+    fn type_in(child: i32) = "tv_win_type"
+    /// A key that was typed in a page is the app's.
+    fn mine() = "tv_win_mine"
+    fn mouse(mut x: i32, mut y: i32) = "tv_win_mouse"
     fn pull(edge: i32) = "tv_frame_pull"
     fn icon(px: [u32]) = "tv_frame_icon"
     fn cursor(n: i32) = "tv_frame_cursor"
@@ -50,8 +67,8 @@ pub enum KeyIn { Tab, Enter, Escape, Backspace, Space, Insert, Delete, Home, End
 @derive(Eq, Copy)
 pub enum Button { Left, Middle, Right }
 /// One thing that happened in the window.
-pub enum Came { Down(Button, u32), Move, Up, Leave, Wheel(f32, f32), Key(KeyIn), Mods, Text(str), Focus, Blur, Size(i32, i32), Close, Files(Vec<str>), Over(bool) }
-pub struct Happened { pub what: Came, pub x: i32, pub y: i32, pub ctrl: bool, pub shift: bool, pub alt: bool, pub meta: bool }
+pub enum Came { Down(Button, u32), Move, Up, Leave, Wheel(f32, f32), Key(KeyIn), Mods, Text(str), Focus, Blur, Size(i32, i32), Close, Files(Vec<str>), Over(bool), Page(i32, i32) }
+pub struct Happened { pub what: Came, pub x: i32, pub y: i32, pub ctrl: bool, pub shift: bool, pub alt: bool, pub meta: bool, pub paged: bool }
 
 fn key_in(n: u32) -> KeyIn {
     if n < 0x110000 { return .Char { ch: n } }
@@ -89,9 +106,10 @@ pub fn next_of(mut room: Vec<u8>) -> Option<Happened> needs { FrameSys } {
             for p in std.text.split(text, "\n") { if p != "" { l.push(p.clone()) } }
             .Files(l)
         }
+        15 => .Page(w[3], w[4]),
         _ => .Over(w[3] == 1),
     }
-    .Some(Happened { what, x: w[0], y: w[1], ctrl: w[2] & 1 != 0, shift: w[2] & 2 != 0, alt: w[2] & 4 != 0, meta: w[2] & 8 != 0 })
+    .Some(Happened { what, x: w[0], y: w[1], ctrl: w[2] & 1 != 0, shift: w[2] & 2 != 0, alt: w[2] & 4 != 0, meta: w[2] & 8 != 0, paged: k == 6 && w[4] == 1 })
 }
 pub fn clip_kinds() -> i32 needs { FrameSys } { FrameSys.holds() }
 /// 2: paths of files, one a line; 3, 4, 5: a picture as PNG, JPEG, BMP.
@@ -133,6 +151,7 @@ pub fn App.pointed(a: App, cv: Canvas) -> i32 {
         .Word | .Select(_) => return 2,
         .Chat(_, 1) => return 2,
         .Window | .Frame(_) | .Thumb(_, _) => return 0,
+        .Tools(t) => return if a.web_docked(t) is .Some(d) { if d.0 == "bottom" { 4 } else { 3 } } else { 0 },
         _ => {}
     }
     match a.hover {
@@ -143,6 +162,7 @@ pub fn App.pointed(a: App, cv: Canvas) -> i32 {
         .Term(_) => if a.address_here() is .Some(_) { 1 } else { 2 },
         .Sheet(p) | .Ask(p) => if on_text(a, cv) { 2 } else if p == 0 { 0 } else { 1 },
         .Chat(t, on) => a.chat_cursor(t, on),
+        .Page(t, w) => if w == "url" || w == "past-field" { 2 } else if w == "body" || w == "past" { 0 } else if w == "sash" { if a.web_docked(t) is .Some(d) { if d.0 == "bottom" { 4 } else { 3 } } else { 3 } } else { 1 },
         .Shelf(.Edge) => if a.shelf_low() { 4 } else { 3 },
         .Shelf(.Body) => 0,
         .Shelf(.Find) => 2,

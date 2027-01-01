@@ -257,7 +257,7 @@ fn App.pal_pick(mut a: App, i: u64, ctrl: bool) needs { std.sys.Random, FrameSys
             }
         }
         .NewSnippet => a.ask(Dialog.line("Snippet name", "", .SnippetName)),
-        .Page(_) => a.later("The browser"),
+        .Page(u) => { let _ = a.add_web("", u) }
         .Thread(t) => a.open_thread(t),
         .In(d) => a.chat_in(d),
         .NewProject(d) => {

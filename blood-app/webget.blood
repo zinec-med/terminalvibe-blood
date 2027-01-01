@@ -1,0 +1,76 @@
+//! A Chromium of this program's own (Google's Chrome for Testing): downloaded from a tab that has no browser to show its page, or from the settings.
+namespace terminalvibe
+
+/// What is under way. `all` 0: it is not known yet.
+pub struct WebGet { pid: i32, to: i32, from: i32, said: str, pub got: u64, pub all: u64, part: str, zip: str, pub next: u64 }
+/// `$0`: the folder it goes to. It says: part FILE, all BYTES, unpack, ok VERSION, bad WHY.
+const GET_BROWSER: str = "d=$$0; mkdir -p \"$$d\" || { echo 'bad The folder for it could not be made.'; exit; }\ncase $$(uname -m) in x86_64) p=linux64;; aarch64) p=linux-arm64;; *) echo 'bad There is no Chromium to download for this kind of computer.'; exit;; esac\nl=\nfor u in https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json https://raw.githubusercontent.com/GoogleChromeLabs/chrome-for-testing/main/data/last-known-good-versions-with-downloads.json; do l=$$(curl -fsSL --max-time 15 \"$$u\" 2>/dev/null) && [ -n \"$$l\" ] && break; done\n[ -n \"$$l\" ] || { echo \"bad Google's list of versions can't be reached. Is this computer online?\"; exit; }\n# Only from Google's own place for them, whatever the list says.\nu=$$(printf %s \"$$l\" | tr -d ' \\n' | sed 's/\"Beta\":.*//' | grep -o \"https://storage.googleapis.com/chrome-for-testing-public/[0-9.]*/$$p/chrome-$$p.zip\" | head -n 1)\n[ -n \"$$u\" ] || { echo 'bad There is no Chromium to download for this kind of computer.'; exit; }\nv=$${u#*public/}; v=$${v%%/*}\nz=$$d/$$v.zip.part\nif ! [ -x \"$$d/$$v/chrome\" ]; then\necho \"part $$z\"\nn=$$(curl -fsSIL --max-time 15 \"$$u\" | tr -d '\\r' | awk 'tolower($$1)==\"content-length:\"{n=$$2} END{print n}')\n[ -n \"$$n\" ] && echo \"all $$n\"\ncurl -fsSL -C - -o \"$$z\" \"$$u\" || [ \"$$(stat -c %s \"$$z\" 2>/dev/null)\" = \"$$n\" ] || { echo 'bad The download was cut off. What came is kept: try again to go on from there.'; exit; }\necho unpack\nt=$$d/$$v.new\n{ unzip -qo \"$$z\" -d \"$$t\" || python3 -m zipfile -e \"$$z\" \"$$t\"; } >/dev/null 2>&1\n[ -f \"$$t/chrome-$$p/chrome\" ] || { echo 'bad Could not unpack it. Is the disk full?'; exit; }\nchmod 755 \"$$t/chrome-$$p/chrome\" \"$$t/chrome-$$p/chrome_crashpad_handler\" \"$$t/chrome-$$p/chrome_sandbox\" 2>/dev/null\nmv \"$$t/chrome-$$p\" \"$$d/$$v\"\nfi\nprintf %s \"$$v\" >\"$$d/current\"\necho \"ok $$v\""
+
+pub fn App.web_get(mut a: App) needs { FrameSys } {
+    if a.web.get is .Some(_) { return }
+    let words: Vec<u8> = []
+    for x in ["/bin/sh", "-c", GET_BROWSER.clone(), "${a.home}/chromium"] {
+        words.push_str(x)
+        words.push(0)
+    }
+    let to: i32 = -1
+    let from: i32 = -1
+    let pid = FrameSys.kid(words, mut to, mut from)
+    if pid > 0 { a.web.get = .Some(WebGet { pid, to, from, said: "", got: 0, all: 0, part: "", zip: "", next: 0 }) }
+    a.all = true
+}
+pub fn App.web_halt(mut a: App) needs { FrameSys } {
+    let g = a.web.get.clone() ?? return
+    FrameSys.kid_end(g.pid, g.to, 1)
+    FrameSys.kid_end(0, g.from, 0)
+    a.dying.push(g.pid)
+    a.web.get = .None
+    a.all = true
+}
+/// Words and how much of it is there.
+pub fn App.web_gets(a: App) -> Option<(str, f32)> {
+    let g = a.web.get.clone() ?? return .None
+    if g.all == 0 { return .Some(("Looking for the newest version…", 0.0)) }
+    if g.got >= g.all { return .Some(("Unpacking…", 1.0)) }
+    .Some(("${bytes_said(g.got)} of ${bytes_said(g.all)}", g.got.to_f32() / g.all.to_f32()))
+}
+fn bytes_said(n: u64) -> str { "${n / 1048576} MB" }
+pub fn App.web_get_tick(mut a: App) needs { FrameSys, std.sys.Fs } {
+    let g = a.web.get.clone() ?? return
+    if a.now < g.next { return }
+    g.next = a.now + 150
+    let b: Vec<u8> = Vec.filled(4096, 0)
+    let n = FrameSys.kid_read(g.from, mut b)
+    if n > 0 { g.said.push(std.text.from_utf8_lossy(b[0..n.to_u64()])) }
+    let end = ""
+    for l in std.text.split(g.said, "\n") {
+        if l.starts_with("part ") {
+            g.part = l[5..l.len()].clone()
+            g.zip = g.part.clone()
+        } else if l.starts_with("all ") { g.all = sum_num(l[4..l.len()].clone()).to_u64() } else if l == "unpack" { g.part = "" } else if l.starts_with("ok ") || l.starts_with("bad ") { end = l.clone() }
+    }
+    if g.part != "" { g.got = weight_of_file(g.part).to_u64() } else if g.all > 0 { g.got = g.all }
+    a.all = true
+    if n >= 0 && end == "" {
+        a.web.get = .Some(g)
+        return
+    }
+    FrameSys.kid_end(0, g.to, 0)
+    FrameSys.kid_end(0, g.from, 0)
+    a.dying.push(g.pid)
+    a.web.get = .None
+    if end.starts_with("ok ") {
+        let v = end[3..end.len()].clone()
+        // What was downloaded is unpacked: it isn't needed any more.
+        if g.zip == "${a.home}/chromium/${v}.zip.part" { std.sys.Fs.remove(g.zip) catch { _ => {} } }
+        a.toast(.Good, "Chromium ${v} is ready", "Web pages in tabs open in it from now on.", "")
+        a.choose("browserEngine", js("${a.home}/chromium/${v}/chrome"))
+        a.web_again()
+    } else { a.toast(.Bad, "Chromium could not be downloaded", if end == "" { "" } else { end[4..end.len()].clone() }, "") }
+}
+/// Pages without a browser try once more.
+pub fn App.web_again(mut a: App) { for i in 0..a.web.pages.len() { if a.web.pages[i].fault >= 3 {
+    a.web.pages[i].fault = 0
+    a.web.pages[i].loading = true
+    a.web.pages[i].retry()
+} } }

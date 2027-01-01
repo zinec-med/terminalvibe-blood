@@ -114,6 +114,7 @@ fn App.press(mut a: App, button: Button, clicks: u32) needs { std.sys.Random, Fr
             } else if button is .Middle { if !a.tell_mouse(t, .Middle, .Press) { a.from_mark = true } } else if !a.tell_mouse(t, .Right, .Press) { a.open_menu(h) }
         }
         .Chat(t, on) => a.chat_press(t, on, button),
+        .Page(t, w) => a.web_press(t, w, button),
         .Shelf(on) => a.shelf_press(on, button),
         .Thumb(t) => if left { if a.pane(t) is .Some(p) { if a.screen(t) is .Some(i) { if a.thumb(a.panes[p].area, a.screens[i]) is .Some(r) { a.drag = .Thumb(t.clone(), a.my - r.y) } } } },
         .Sash(i) => if left { a.drag = .Sash(i) },
@@ -150,7 +151,7 @@ fn App.click(mut a: App, h: Hit) needs { std.sys.Random, FrameSys } {
         .Tasks => a.open_tasks(),
         .Threads => a.toggle_shelf(),
         .Settings => a.open_settings("", ""),
-        .Globe(_) => a.later("The browser"),
+        .Globe(g) => { let _ = a.add_web(g, "") }
         .Flip(t) => a.flip(t),
         .Beside(_, n) => a.later(if n == 0 { "The terminal under a chat" } else { "The panel beside a chat" }),
         .Min => FrameSys.minimize(),
@@ -201,6 +202,7 @@ fn App.pull(mut a: App) needs { FrameSys } {
         .Sheet(p) => if a.sheet is .View { a.view_drag() } else { a.set_drag(p) },
         .Chat(t, n) => a.chat_pull(t, n),
         .Rack => a.shelf_drag(),
+        .Tools(t) => a.web_pull(t),
         .Word => {
             a.poke = .Some(Poke { x: a.mx, clicks: 1, more: true })
             a.all = true
@@ -299,6 +301,7 @@ fn App.roll(mut a: App, dy: f32) {
             a.all = true
         }
         .Chat(t, on) => a.chat_roll(t, on, dy),
+        .Page(t, w) => a.web_roll(t, w, dy),
         .Shelf(_) => a.glide(5, dy.to_f64()),
         .Bar(g) | .Plus(g) => a.slide(g, dy),
         .Tab(t) | .TabClose(t) => if a.model.now() is .Some(w) { a.slide(a.model.ws[w].holder(t), dy) },
@@ -352,7 +355,7 @@ fn App.shortcut(mut a: App, name: str) -> bool needs { std.sys.Random } {
             a.choose("streamer", v)
             a.say(if on { "Streamer mode on" } else { "Streamer mode off" })
         }
-        "browserTab" => a.later("The browser"),
+        "browserTab" => { let _ = a.add_web(g, "") }
         "taskManager" => a.open_tasks(),
         "threads" => a.toggle_shelf(),
         "pullRequests" | "issues" => a.chores.push((if name == "issues" { "issues" } else { "pulls" }, "hub")),
@@ -390,6 +393,7 @@ fn App.key_down(mut a: App, k: Press) needs { std.sys.Random, FrameSys } {
         a.sheet_key(k)
         return
     }
+    if a.is_web(a.active()) && !a.finding() { if a.web_key(k, false) { return } }
     if a.number_key(k) { return }
     if a.picked.len() > 1 && k.key is .Escape {
         a.picked = []
@@ -478,15 +482,19 @@ pub fn App.take(mut a: App, e: Happened) needs { std.sys.Random, FrameSys } {
         .Leave => a.leaves(),
         .Wheel(_, dy) => if dy != 0.0 { a.roll(dy) },
         .Text(text) => {
+            a.keyed = true
             a.typed_at = a.now
             let v: Vec<u8> = []
             v.push_str(text)
             a.untip()
-            if a.dialog is .Some(_) { a.ask_text(text) } else if a.menu is .Some(_) { a.menu_text(text) } else if !(a.sheet is .None) { a.sheet_text(text) } else if a.finding() { a.find_text(text) } else if a.shelf.typing > 0 { a.shelf_text(text) } else if a.chat_here() is .Some(i) { a.chat_text(i, text) } else if !a.reading_text(text) { a.typed(v) }
+            if a.dialog is .Some(_) { a.ask_text(text) } else if a.menu is .Some(_) { a.menu_text(text) } else if !(a.sheet is .None) { a.sheet_text(text) } else if a.finding() { a.find_text(text) } else if a.web_types() { a.web_text(text) } else if a.shelf.typing > 0 { a.shelf_text(text) } else if a.chat_here() is .Some(i) { a.chat_text(i, text) } else if !a.reading_text(text) { a.typed(v) }
         }
         .Key(key) => {
+            a.keyed = true
             a.typed_at = a.now
-            a.key_down(Press { key, ctrl: e.ctrl, shift: e.shift, alt: e.alt, meta: e.meta })
+            let k = Press { key, ctrl: e.ctrl, shift: e.shift, alt: e.alt, meta: e.meta }
+            if e.paged { return a.key_in_page(k) }
+            a.key_down(k)
         }
         .Mods => if !e.ctrl { let _ = a.turned(true) },
         .Blur => a.focus_window(false),
@@ -496,7 +504,21 @@ pub fn App.take(mut a: App, e: Happened) needs { std.sys.Random, FrameSys } {
             a.dropped(l)
         }
         .Over(_) => {}
+        .Page(s, b) => if s != 0 { a.web_pressed(s, b) },
     }
+}
+/// One that was typed in a page: what the app has no use for is the page's.
+fn App.key_in_page(mut a: App, k: Press) needs { std.sys.Random, FrameSys } {
+    if a.web_key(k, true) { return FrameSys.mine() }
+    let s = a.shortcut_of(k)
+    if s == "copy" || s == "paste" { return }
+    if s != "" || k.ctrl && !k.alt && (k.key is .Tab || k.key is .Char { ch: ',' }) {
+        FrameSys.mine()
+        a.key_down(k)
+        return
+    }
+    // The browser's own keys for its windows and tabs: it has none here.
+    if k.ctrl && !k.alt { if k.key is .Char { ch } { if ch == 'w' || ch == 'n' || ch == 't' || ch == 'q' || ch == 'W' || ch == 'N' || ch == 'T' || ch == 'Q' { FrameSys.mine() } } }
 }
 /// Files let go over the window: their paths are typed in the terminal there.
 fn App.dropped(mut a: App, l: Vec<str>) {

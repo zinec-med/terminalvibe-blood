@@ -1,0 +1,1013 @@
+//! Browser tabs: the browser that is installed draws the pages, as a program of its own. It is told what to do over a pipe, and its
+//! windows are put into the tabs (native/window.c): nothing is copied, and nothing of it is in this program's memory.
+namespace terminalvibe
+
+/// What a page is up to when nobody can see it. 1: the site doesn't answer, 2: it crashed, 3: there is no browser, 4: the browser failed.
+pub struct WebPage {
+    pub id: str, pub url: str = "", pub title: str = "", pub bar: Field = Field.new("", false),
+    /// The page this one shows the developer tools of.
+    pub of: str = "",
+    line: str = "", frame: str = "", pub slot: i32 = 0, pub win: i32 = 0, wid: i64 = -1,
+    /// Until when its window is looked for, and when next.
+    hunt: u64 = 0, next: u64 = 0, pub at: Rect = rect(0, 0, 0, 0), cut: Vec<i32> = [], deaf: bool = false, pub shown: bool = false, lit: bool = false,
+    pub loading: bool = false, pub back: i64 = -1, pub fwd: i64 = -1, pub zoom: f32 = 0.0, pub hand: bool = false, told: i32 = 999,
+    pub fault: i32 = 0, pub why: str = "", pub bad: str = "", goes: bool = false, retried: bool = false, pub said: bool = false,
+    /// How it looked when something came over the whole window.
+    pub still: Vec<u32> = [], pub still_at: Rect = rect(0, 0, 0, 0),
+    pub count: i64 = -1, pub nth: i64 = 0, looks: str = "", ctx: i64 = 0, pub spot: Option<(i32, i32)> = Option<(i32, i32)>.None,
+}
+struct WebWait { id: i64, what: str, page: str, more: str }
+/// A page that waits for an answer to what it said or asks.
+pub struct WebSays { pub page: str, pub line: str, pub kind: str, pub text: str, pub hold: str, pub from: str }
+pub struct Web {
+    pid: i32 = 0, to: i32 = -1, from: i32 = -1, out: std.bytes.Bytes = std.bytes.Bytes.new(), gone: u64 = 0, rest: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// (The developer tools count their own messages from one on.)
+    n: i64 = 1_000_000_000, waits: Vec<WebWait> = [], pub pages: Vec<WebPage> = [], lines: Vec<(str, str, bool)> = [], taken: Vec<(i64, str)> = [],
+    k: f32 = 1.0, began: u64 = 0, heard: bool = false, idle: u64 = 0, low: bool = false, engine: str = "", ends: Vec<i32> = [],
+    /// Whose page has the keyboard, whose address is typed, and where the picture of this moment has its pages.
+    pub typing: str = "", pub editing: str = "", pub dock: str = "", pub docks: Vec<(str, str, f32)> = [], pub says: Vec<WebSays> = [], pub asked: bool = false,
+    files: Vec<(str, str)> = [], others: u64 = 0, pub hush: bool = false, hushed: Vec<str> = [], spoke: Vec<(str, u64)> = [], opened: Vec<(str, str)> = [], pub behind: bool = false, pub past: Option<Past> = Option<Past>.None, pub get: Option<WebGet> = Option<WebGet>.None,
+}
+/// The browser as it is started. `$0`: where things are kept, 1 the browser that was chosen, 2 how large it draws, 3 whether memory is short, 4 its errors.
+const BROWSER: str = "[ -s \"$$0/shell-path\" ] && PATH=$$(cat \"$$0/shell-path\"):$$PATH\nfind_it() { for b in \"$$@\"; do e=$$(command -v \"$$b\" 2>/dev/null) && [ -x \"$$e\" ] && return 0; done; return 1; }\ne=$$1\n[ -n \"$$e\" ] && [ -x \"$$e\" ] || { e=$$0/chromium/$$(cat \"$$0/chromium/current\" 2>/dev/null)/chrome; [ -x \"$$e\" ]; } || find_it google-chrome-stable google-chrome google-chrome-beta chromium chromium-browser brave-browser brave-browser-stable brave microsoft-edge-stable microsoft-edge vivaldi-stable vivaldi || exit 44\nn=$$(basename \"$$e\")\nd=$$0/browsers/$$n\nr=$$(readlink -f \"$$e\")\ncase \"$$r\" in */snap|/snap/*) d=$$HOME/snap/chromium/common/terminalvibe;; esac\nmkdir -p \"$$d\" || exit 45\nl=$$(readlink \"$$d/SingletonLock\" 2>/dev/null); p=$${l##*-}\ncase \"$$p\" in ''|*[!0-9]*) ;; *) if tr '\\\\0' '\\\\n' <\"/proc/$$p/cmdline\" 2>/dev/null | grep -qxF -- \"--user-data-dir=$$d\"; then kill \"$$p\"; i=0; while [ -d \"/proc/$$p\" ] && [ $$i -lt 30 ]; do sleep 0.1; i=$$((i+1)); done; fi;; esac\nfind \"$$d/Default/Sessions\" \"$$d/Default/Sessions_Encrypted\" -type f -delete 2>/dev/null\nset -- \"$$2\" \"$$3\" \"$$4\"\nk=$$1; low=$$2; err=$$3\nset -- --kiosk --window-position=-32000,-32000 --disable-infobars --ozone-platform=x11 --remote-debugging-pipe --no-first-run --no-default-browser-check --no-startup-window --disable-backgrounding-occluded-windows --hide-crash-restore-bubble \"--simulate-outdated-no-au=Tue, 31 Dec 2099 23:59:59 GMT\" --disable-component-update --disable-background-networking --disable-sync --disable-domain-reliability --no-pings --disable-extensions --disable-features=BackForwardCache,SpareRendererForSitePerProcess,AutofillServerCommunication,AimServerEligibilityEnabled,AimServerRequestOnStartupEnabled,AimEnabled,NetworkTimeServiceQuerying,PreconnectToSearch,OptimizationHints,MediaRouter,Translate,CalculateNativeWinOcclusion,PreloadTopChromeWebUI,BraveWorkaroundNewWindowFlash,InitialWebUI,WebUIReloadButton,WebUIOmniboxPopup --disable-component-extensions-with-background-pages --disable-default-apps \"--user-data-dir=$$d\" \"--force-device-scale-factor=$$k\" --disable-blink-features=AutomationControlled\n[ \"$$low\" = 1 ] && set -- \"$$@\" --renderer-process-limit=1 --process-per-site --enable-low-end-device-mode\nexec 3<&0 4>&1\nexec \"$$e\" \"$$@\" </dev/null >/dev/null 2>\"$$err\""
+
+pub fn is_blank(u: str) -> bool { u.trim() == "" || u == "about:blank" }
+/// A page's site, which is what its tab is called.
+pub fn site_of(u: str) -> str {
+    let i = find_at(u, "://", 0) ?? return ""
+    let rest = u[i + 3..u.len()].clone()
+    if u.starts_with("file:") {
+        let l = std.text.split(rest, "/")
+        let n = l.len()
+        while n > 0 {
+            n -= 1
+            if l[n] != "" { return std.text.replace(l[n], "%20", " ") }
+        }
+        return ""
+    }
+    let h = std.text.split(std.text.split(std.text.split(rest, "/")[0].clone(), "?")[0].clone(), "#")[0].clone()
+    if find_at(h, "@", 0) is .Some(a) { h = h[a + 1..h.len()].clone() }
+    if h.starts_with("www.") { h[4..h.len()].clone() } else { h }
+}
+fn is_alpha(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+fn for_url(t: str, path: bool) -> str {
+    let hex = "0123456789ABCDEF"
+    let o = ""
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        let plain = is_alpha(c) || c >= '0' && c <= '9'
+        for x in std.bytes.of_str(if path { "-_.~!*'()/%:@+,;=&$$" } else { "-_.~!*'()" }) { if x == c { plain = true } }
+        if plain { o.push_byte(c) } else {
+            o.push_byte('%')
+            o.push_byte(hex.byte((c >> 4).to_u64()))
+            o.push_byte(hex.byte((c & 15).to_u64()))
+        }
+    }
+    o
+}
+/// What was typed in the address field, as an address: that itself, a file, or a search for it. "" for nothing.
+pub fn web_address_of(t0: str, engine: str, own: str) -> str {
+    let t = t0.trim().clone()
+    if is_blank(t) { return "" }
+    if t.starts_with("/") { return "file://${for_url(t, true)}" }
+    if find_at(t, ":", 0) is .Some(i) {
+        let s = std.text.ascii_lower_str(t[0..i].clone())
+        let good = i > 0 && is_alpha(s.byte(0))
+        for j in 0..s.len() {
+            let c = s.byte(j)
+            if !(is_alpha(c) || c >= '0' && c <= '9' || c == '+' || c == '-' || c == '.') { good = false }
+        }
+        if good && (t[i + 1..t.len()].starts_with("//") || ["data", "about", "view-source", "chrome", "blob"].to_vec().contains(s)) { return t }
+    }
+    let host = std.text.split(std.text.split(std.text.split(t, "/")[0].clone(), "?")[0].clone(), "#")[0].clone()
+    let name = host.clone()
+    let port = false
+    let l = std.text.split(host, ":")
+    if l.len() > 1 && digits_only(l[l.len() - 1]) {
+        port = true
+        name = host[0..host.len() - l[l.len() - 1].len() - 1].clone()
+    }
+    let parts = std.text.split(name, ".")
+    let ip = parts.len() == 4 || name.starts_with("[") && name.ends_with("]")
+    if parts.len() == 4 { for p in parts { if !digits_only(p) || p.len() > 3 { ip = false } } }
+    let low = std.text.ascii_lower_str(name)
+    let local = low == "localhost" || low.ends_with(".localhost") || ip
+    let last = parts[parts.len() - 1].clone()
+    let named = parts.len() > 1 && !name.starts_with(".") && !name.ends_with(".") && last.len() > 1
+    if named && !last.starts_with("xn--") { for i in 0..last.len() {
+        let c = last.byte(i)
+        if !(is_alpha(c) || c == '-' || c >= 0x80) { named = false }
+    } }
+    let spaced = false
+    for i in 0..t.len() { if t.byte(i) <= ' ' { spaced = true } }
+    if !spaced && (local || named || port && name != "") { return "${if local || port && !named { "http" } else { "https" }}://${t}" }
+    let by = match engine {
+        "custom" => if std.text.contains(own, "%s") { own } else { "https://www.google.com/search?q=%s" },
+        "duckduckgo" => "https://duckduckgo.com/?q=%s", "brave" => "https://search.brave.com/search?q=%s", "startpage" => "https://www.startpage.com/do/search?q=%s",
+        _ => "https://www.google.com/search?q=%s",
+    }
+    std.text.replace(by, "%s", for_url(t, false))
+}
+/// Sites on the internet are laid out for at least 1040 points, however narrow the pane: how much smaller they are drawn, in percent.
+pub fn fits_at(url: str, wide: f32) -> i32 {
+    if !(url.starts_with("http://") || url.starts_with("https://")) { return 100 }
+    let h = std.text.split(site_of(url), ":")[0].clone()
+    if h == "localhost" || h == "127.0.0.1" || h == "0.0.0.0" || h.ends_with(".localhost") || site_of(url).starts_with("[::1]") || wide >= 1040.0 { return 100 }
+    round_i(fmax(wide / 1040.0, 0.4) * 100.0)
+}
+/// How large a page is drawn, in percent: each level is a fifth more.
+pub fn WebPage.percent(p: WebPage) -> i32 { round_i(std.f32.pow(1.2, p.zoom) * 100.0) }
+pub fn WebPage.retry(mut p: WebPage) { p.goes = false }
+pub fn WebPage.zoomed(p: WebPage) -> bool { p.hand && p.percent() != 100 }
+
+pub fn App.web_at(a: App, id: str) -> Option<u64> {
+    for i in 0..a.web.pages.len() { if a.web.pages[i].id == id { return .Some(i) } }
+    .None
+}
+fn Web.page(w: Web, id: str) -> Option<u64> {
+    for i in 0..w.pages.len() { if w.pages[i].id == id { return .Some(i) } }
+    .None
+}
+fn Web.ask(mut w: Web, line: str, method: str, move with: Json, what: str, page: str, more: str) {
+    if w.pid == 0 { return }
+    w.n += 1
+    let o = Obj.new()
+    o.set("id", .Num("${w.n}"))
+    o.set("method", js(method))
+    o.set("params", with)
+    if line != "" { o.set("sessionId", js(line)) }
+    if what != "" { w.waits.push(WebWait { id: w.n, what: what.clone(), page: page.clone(), more: more.clone() }) }
+    w.out.push_bytes(std.bytes.of_str(Json.Map(o).write()))
+    let end: Vec<u8> = [0]
+    w.out.push_bytes(end)
+}
+fn Web.go(mut w: Web, line: str, method: str, move with: Json) { w.ask(line, method, with, "", "", "") }
+/// To a page, once it is there.
+pub fn App.web_go(mut a: App, id: str, method: str, move with: Json) {
+    let i = a.web_at(id) ?? return
+    let l = a.web.pages[i].line.clone()
+    if l != "" { a.web.go(l, method, with) }
+}
+pub fn nothing() -> Json { .Map(Obj.new()) }
+fn int_js(n: i64) -> Json { .Num("${n}") }
+fn run_js(code: str) -> Json { ob([("expression", js(code)), ("returnByValue", .Bool(true)), ("awaitPromise", .Bool(true)), ("userGesture", .Bool(true))]) }
+
+// ── The browser ──
+fn App.web_start(mut a: App) needs { FrameSys, std.sys.Fs } {
+    if a.web.pid != 0 { return }
+    let chosen = a.set.str("browserEngine") ?? ""
+    if chosen == "custom" { chosen = (a.set.str("browserPath") ?? "").trim().clone() }
+    a.web.engine = chosen.clone()
+    a.web.low = a.set.yes("browserLowMemory")
+    a.web.k = a.scale
+    if a.web.dock == "" {
+        let d = (std.sys.Fs.read_text("${a.home}/browser-tools") ?? "").trim().clone()
+        a.web.dock = if d == "right" || d == "left" || d == "external" { d } else { "bottom" }
+    }
+    let words: Vec<u8> = []
+    for x in ["/bin/sh", "-c", BROWSER.clone(), a.home.clone(), chosen, "${a.scale}", if a.web.low { "1" } else { "0" }, "${a.home}/browser.err"] {
+        words.push_str(x)
+        words.push(0)
+    }
+    let to: i32 = -1
+    let from: i32 = -1
+    let pid = FrameSys.kid(words, mut to, mut from)
+    if pid <= 0 { return }
+    FrameSys.web(pid)
+    a.web.pid = pid
+    a.web.to = to
+    a.web.from = from
+    a.web.out = std.bytes.Bytes.new()
+    a.web.rest = std.bytes.Bytes.new()
+    a.web.gone = 0
+    a.web.waits = []
+    a.web.lines = []
+    a.web.taken = []
+    a.web.began = a.now
+    a.web.heard = false
+    a.web.idle = 0
+    a.web.go("", "Target.setDiscoverTargets", ob([("discover", .Bool(true))]))
+    let dir = "${(std.text.split(a.home, "/.terminalvibe")[0].clone())}/Downloads"
+    if folder_here(dir) { a.web.go("", "Browser.setDownloadBehavior", ob([("behavior", js("allowAndName")), ("downloadPath", js(dir)), ("eventsEnabled", .Bool(true))])) }
+}
+/// It is gone: its windows went with it. `code`: how.
+fn App.web_over(mut a: App, code: i32) needs { FrameSys, std.sys.Fs } {
+    FrameSys.web(0)
+    FrameSys.kid_end(0, a.web.to, 0)
+    FrameSys.kid_end(0, a.web.from, 0)
+    a.web.pid = 0
+    let early = a.now < a.web.began + 15000 && !a.web.heard
+    let t = if code == 44 { "" } else if early {
+        let l: Vec<str> = []
+        for s in std.text.split(std.sys.Fs.read_text("${a.home}/browser.err") ?? "", "\n") { if s.trim() != "" { l.push(s.trim().clone()) } }
+        "The browser didn't start${if l.len() > 0 { ": ${first_letters(l[l.len() - 1], 200)}" } else { "." }}"
+    } else { "The browser was closed." }
+    for i in 0..a.web.pages.len() {
+        let p = a.web.pages[i].slot
+        if p != 0 { FrameSys.unslot(p, 0) }
+        a.web.pages[i].slot = 0
+        a.web.pages[i].win = 0
+        a.web.pages[i].line = ""
+        a.web.pages[i].frame = ""
+        a.web.pages[i].hunt = 0
+        a.web.pages[i].shown = false
+        a.web.pages[i].loading = false
+        a.web.pages[i].goes = false
+        a.web.pages[i].fault = if code == 44 { 3 } else { 4 }
+        a.web.pages[i].why = t.clone()
+    }
+    a.web.pages.retain({ p => p.of == "" })
+    a.web.docks = []
+    a.web.typing = ""
+    a.all = true
+}
+pub fn App.web_end(mut a: App) needs { FrameSys } {
+    if a.web.pid == 0 { return }
+    a.web.go("", "Browser.close", nothing())
+    let _ = FrameSys.kid_write(a.web.to, a.web.out.view_of()[a.web.gone..a.web.out.len()])
+}
+
+// ── Pages ──
+fn App.web_make(mut a: App, id: str) needs { FrameSys, std.sys.Fs } {
+    a.web_start()
+    let i = a.web_at(id) ?? return
+    if a.web.pid == 0 {
+        a.web.pages[i].fault = 4
+        a.web.pages[i].why = "The browser didn't start."
+        return
+    }
+    a.web.pages[i].goes = true
+    a.web.ask("", "Target.createTarget", ob([("url", js("about:blank")), ("newWindow", .Bool(true))]), "made", id, "")
+}
+fn App.web_join(mut a: App, id: str, target: str) {
+    let i = a.web_at(id) ?? return
+    a.web.pages[i].frame = target.clone()
+    a.web.ask("", "Target.attachToTarget", ob([("targetId", js(target)), ("flatten", .Bool(true))]), "joined", id, target)
+}
+/// What every page, and every frame that has a process of its own, is told at first.
+fn Web.settle(mut w: Web, l: str) {
+    for m in ["Page.enable", "Runtime.enable"] { w.go(l, m, nothing()) }
+    w.go(l, "Runtime.addBinding", ob([("name", js("__tv")), ("executionContextName", js("terminalvibe"))]))
+    w.go(l, "Page.addScriptToEvaluateOnNewDocument", ob([("source", js("${SOUND_JS}globalThis.__tvOwn = true;${WATCH_JS}")), ("worldName", js("terminalvibe")), ("runImmediately", .Bool(true))]))
+    w.go(l, "Page.addScriptToEvaluateOnNewDocument", ob([("source", js(OPEN_JS)), ("runImmediately", .Bool(true))]))
+    w.go(l, "Target.setAutoAttach", ob([("autoAttach", .Bool(true)), ("waitForDebuggerOnStart", .Bool(false)), ("flatten", .Bool(true)), ("filter", .List([ob([("type", js("iframe"))])]))]))
+}
+fn App.web_joined(mut a: App, id: str, line: str) {
+    let i = a.web_at(id) ?? return
+    a.web.pages[i].line = line.clone()
+    a.web.pages[i].hunt = a.now + 8000
+    a.web.pages[i].next = a.now
+    a.web.lines.push((line.clone(), id.clone(), true))
+    if a.web.pages[i].of == "" { a.web.settle(line) } else {
+        for m in ["Page.enable", "Runtime.enable"] { a.web.go(line, m, nothing()) }
+        a.web.go(line, "Runtime.addBinding", ob([("name", js("__tvSend"))]))
+        a.web.go(line, "Page.addScriptToEvaluateOnNewDocument", ob([("source", js(LINK_JS))]))
+    }
+    let url = if a.web.pages[i].of == "" { a.web.pages[i].url.clone() } else { "devtools://devtools/bundled/devtools_app.html?ws=page" }
+    // Not before our scripts are in it: loading an address doesn't wait for them.
+    if a.web.pages[i].said { a.web.pages[i].said = false } else if !is_blank(url) { a.web.ask(line, "Runtime.evaluate", ob([("expression", js("0"))]), "set", id, url) }
+    a.web_zoomed(id)
+}
+/// Which of the browser's windows is this page's? The one that is as wide as the browser says.
+fn App.web_hunts(mut a: App) {
+    for i in 0..a.web.pages.len() {
+        let p = a.web.pages[i].clone()
+        if p.hunt == 0 || a.now < p.next { continue }
+        a.web.pages[i].next = a.now + 400
+        if a.now > p.hunt {
+            a.web.pages[i].hunt = 0
+            a.web.pages[i].fault = 4
+            a.web.pages[i].why = "The browser's window was not found."
+            a.all = true
+            continue
+        }
+        a.web.ask("", "Browser.getWindowForTarget", ob([("targetId", js(p.frame))]), "window", p.id, "")
+    }
+}
+fn App.web_window(mut a: App, id: str, r: Json) needs { FrameSys } {
+    let i = a.web_at(id) ?? return
+    if a.web.pages[i].hunt == 0 { return }
+    let wid = r.num("windowId", -1.0).to_i64()
+    let b = r.of("bounds")
+    for t in a.web.taken { if t.0 == wid && t.1 != id && a.web_at(t.1) is .Some(_) {
+        // It opened as a tab in the window of another page: it gets one of its own.
+        let f = a.web.pages[i].frame.clone()
+        a.web.pages[i].frame = ""
+        a.web.pages[i].hunt = 0
+        a.web.lines.retain({ l => l.1 != id })
+        a.web.pages[i].line = ""
+        a.web.go("", "Target.closeTarget", ob([("targetId", js(f))]))
+        a.web.ask("", "Target.createTarget", ob([("url", js("about:blank")), ("newWindow", .Bool(true))]), "made", id, "")
+        return
+    } }
+    let l: [i32; 64] = [0; 64]
+    let n = FrameSys.caught(mut l).to_u64()
+    let wide = b.num("width", -9.0).to_f32() * a.web.k
+    let win: i32 = 0
+    for j in 0..n { if win == 0 && std.f32.abs(l[j * 2 + 1].to_f32() - wide) <= a.web.k + 0.5 { win = l[j * 2] } }
+    if win == 0 && n == 1 && a.web.pages[i].hunt - a.now < 7700 {
+        let more: i32 = 0
+        for p in a.web.pages { if p.hunt != 0 { more += 1 } }
+        if more == 1 { win = l[0] }
+    }
+    if win == 0 {
+        if b.text("windowState") != "normal" && b.text("windowState") != "" { a.web.go("", "Browser.setWindowBounds", ob([("windowId", int_js(wid)), ("bounds", ob([("windowState", js("normal"))]))])) }
+        a.web.pages[i].next = a.now + 12
+        return
+    }
+    a.web.taken.retain({ t => t.0 != wid })
+    a.web.taken.push((wid, id.clone()))
+    a.web.pages[i].hunt = 0
+    a.web.pages[i].wid = wid
+    a.web.pages[i].win = win
+    a.web.others = a.now + 1000
+    a.web.ask("", "Browser.setWindowBounds", ob([("windowId", int_js(wid)), ("bounds", ob([("windowState", js("fullscreen"))]))]), "full", id, "")
+}
+/// The window fills its place now: it goes into the tab.
+fn App.web_in(mut a: App, id: str) needs { FrameSys } {
+    let i = a.web_at(id) ?? return
+    if a.web.pages[i].win == 0 { return }
+    if a.web.pages[i].slot == 0 { a.web.pages[i].slot = FrameSys.slot() }
+    let r = a.web.pages[i].at
+    FrameSys.adopt(a.web.pages[i].slot, a.web.pages[i].win, if r.w > 0 { r.w } else { 800 }, if r.h > 0 { r.h } else { 600 }, 0)
+    a.web.pages[i].shown = false
+    a.web.typing = ""
+    a.all = true
+}
+/// As a browser zooms: the page is laid out in fewer or more pixels of its own, which are drawn that much bigger or smaller.
+pub fn App.web_zoomed(mut a: App, id: str) {
+    let i = a.web_at(id) ?? return
+    let p = a.web.pages[i].clone()
+    if p.line == "" || p.of != "" { return }
+    if !p.hand { a.web.pages[i].zoom = if p.at.w > 0 { std.f32.ln(fits_at(p.url, p.at.w.to_f32() / a.scale).to_f32() / 100.0) / std.f32.ln(1.2) } else { 0.0 } }
+    let n = a.web.pages[i].percent()
+    if n == p.told || p.told == 999 && n == 100 { return }
+    a.web.pages[i].told = n
+    if n == 100 { a.web.go(p.line, "Emulation.clearDeviceMetricsOverride", nothing()) } else {
+        a.web.go(p.line, "Emulation.setDeviceMetricsOverride", ob([("width", int_js(0)), ("height", int_js(0)), ("deviceScaleFactor", int_js(0)), ("scale", .Num("${n.to_f64() / 100.0}")), ("mobile", .Bool(false))]))
+    }
+}
+/// By a level up or down; 0: as it fits.
+pub fn App.web_zoom(mut a: App, id: str, by: i32) {
+    let i = a.web_at(id) ?? return
+    if is_blank(a.web.pages[i].url) { return }
+    if by == 0 { a.web.pages[i].hand = false } else {
+        a.web.pages[i].hand = true
+        a.web.pages[i].zoom = std.f32.clamp(a.web.pages[i].zoom + by.to_f32() * 0.5, -5.0, 5.0)
+    }
+    a.web_zoomed(id)
+    a.all = true
+}
+/// An address for a page; the tab keeps it.
+pub fn App.web_open(mut a: App, id: str, url: str) {
+    let i = a.web_at(id) ?? return
+    a.web.pages[i].url = url.clone()
+    a.web.pages[i].bar = Field.new(url, false)
+    a.web.pages[i].fault = 0
+    a.web.pages[i].loading = a.web.pid != 0 && !is_blank(url)
+    if a.web.editing == id { a.web.editing = "" }
+    a.web_kept(id)
+    let l = a.web.pages[i].line.clone()
+    if l != "" { a.web.ask(l, "Page.navigate", ob([("url", js(url))]), "went", id, url) }
+    a.web_zoomed(id)
+    a.all = true
+}
+fn App.web_kept(mut a: App, id: str) {
+    let i = a.web_at(id) ?? return
+    if a.web.pages[i].of != "" { return }
+    let url = a.web.pages[i].url.clone()
+    let title = a.web.pages[i].title.clone()
+    let name = first_letters(site_of(url), 28)
+    a.change_tab(id, { mut t =>
+        t.raw.set("url", js(url))
+        if title != "" { t.raw.set("title", js(title)) }
+        if name != "" && !t.raw.yes("pinLabel") { t.raw.set("label", js(name)) }
+    })
+}
+/// A tab with a page, in a group; "" for the one that is used.
+pub fn App.add_web(mut a: App, group: str, url: str) -> str needs { std.sys.Random } {
+    let i = a.model.now() ?? return ""
+    let at = group.clone()
+    if at == "" { if a.model.ws[i].focused() is .Some(g) { at = g.id.clone() } }
+    let n: u32 = 1
+    for g in a.model.ws[i].groups() { if g.id == at { n += g.tabs.len().to_u32() } }
+    let t = Tab.new("", "browser ${n}")
+    t.raw.set("type", js("browser"))
+    t.raw.set("url", js(url))
+    if site_of(url) != "" { t.raw.set("label", js(first_letters(site_of(url), 28))) }
+    let id = t.id.clone()
+    let put = a.model.ws[i].change(at, { mut g => {
+        g.active = id.clone()
+        g.tabs.push(t.clone())
+    } })
+    if !put { a.model.ws[i].layout = .Some(Node.group(t.clone())) }
+    a.model.ws[i].active = id.clone()
+    a.changed()
+    if url == "" { a.web.editing = id.clone() }
+    id
+}
+/// The address of a page that is to open beside the others, and nobody looks at it yet.
+fn App.web_beside(mut a: App, from: str, new: str, url: str, behind: bool) needs { std.sys.Random } {
+    let was = a.active()
+    let w = a.model.of_tab(from) ?? return
+    let g = a.model.ws[w].holder(from)
+    let n = Tab.new("", first_letters(site_of(url), 28))
+    n.raw.set("type", js("browser"))
+    n.raw.set("url", js(url))
+    if site_of(url) == "" { n.raw.set("label", js("browser")) }
+    if new != "" {
+        n.id = new.clone()
+        n.raw.set("id", js(new))
+    }
+    let id = n.id.clone()
+    let _ = a.model.ws[w].change(g, { mut x => {
+        let k = x.tabs.len()
+        for j in 0..x.tabs.len() { if x.tabs[j].id == from { k = j + 1 } }
+        x.tabs.insert(k, n.clone()) catch { _ => return }
+        if !behind { x.active = id.clone() }
+    } })
+    if !behind && was == from { a.model.ws[w].active = id }
+    a.changed()
+}
+
+// ── What the browser says ──
+fn App.web_got(mut a: App, v: Json) needs { FrameSys, std.sys.Random, std.sys.Fs } {
+    a.web.heard = true
+    let line = v.text("sessionId")
+    let n = v.num("id", -1.0).to_i64()
+    // What the developer tools asked for, or want to know.
+    for p in a.web.pages { if p.of != "" && p.looks != "" && p.looks == line && !(n >= 1_000_000_000) {
+        let o = v.obj()
+        o.drop("sessionId")
+        let l = p.line.clone()
+        a.web.go(l, "Runtime.evaluate", ob([("expression", js("__tvGot(${js(Json.Map(o).write()).write()})")), ("silent", .Bool(true))]))
+        return
+    } }
+    if n >= 0 {
+        for i in 0..a.web.waits.len() { if a.web.waits[i].id == n {
+            let w = a.web.waits.remove(i) catch { _ => return }
+            return a.web_answer(w, v)
+        } }
+        return
+    }
+    let p = v.of("params")
+    let id = ""
+    let main = false
+    for l in a.web.lines { if l.0 == line && line != "" {
+        id = l.1.clone()
+        main = l.2
+    } }
+    match v.text("method") {
+        "Runtime.bindingCalled" => a.web_told(id, line, p, main),
+        "Target.attachedToTarget" => {
+            let t = p.of("targetInfo")
+            if id != "" && t.text("type") == "iframe" {
+                a.web.lines.push((p.text("sessionId"), id, false))
+                a.web.settle(p.text("sessionId"))
+            }
+        }
+        "Target.detachedFromTarget" => {
+            let s = p.text("sessionId")
+            a.web.lines.retain({ l => l.0 != s })
+        }
+        "Target.targetCreated" => {
+            let t = p.of("targetInfo")
+            let from = ""
+            if t.text("type") != "page" || t.text("openerId") == "" { return }
+            for g in a.web.pages {
+                if g.frame == t.text("targetId") { return }
+                if g.frame == t.text("openerId") { from = g.id.clone() }
+            }
+            if from == "" { return }
+            let new = uuid()
+            let to = t.text("url")
+            for o in a.web.opened { if o.0 == from { to = o.1.clone() } }
+            a.web.opened = []
+            a.web.pages.push(WebPage { id: new.clone(), url: to.clone(), goes: true, said: true, bar: Field.new(to, false) })
+            a.web_beside(from, new, to, a.web.behind)
+            a.web_join(new, t.text("targetId"))
+        }
+        "Target.targetInfoChanged" => {
+            let t = p.of("targetInfo")
+            for i in 0..a.web.pages.len() { if a.web.pages[i].frame == t.text("targetId") && a.web.pages[i].of == "" && t.text("title") != "" && t.text("url") != "about:blank" && a.web.pages[i].title != t.text("title") {
+                a.web.pages[i].title = t.text("title")
+                a.web_kept(a.web.pages[i].id.clone())
+                a.web_visited(a.web.pages[i].url.clone(), t.text("title"))
+            } }
+        }
+        "Target.targetDestroyed" => {
+            let t = p.text("targetId")
+            for g in a.web.pages.clone() { if g.frame == t && t != "" {
+                if g.slot != 0 { FrameSys.unslot(g.slot, 0) }
+                a.web.pages.retain({ x => x.id != g.id })
+                a.web.taken.retain({ x => x.1 != g.id })
+                if g.of != "" { a.web.docks.retain({ d => d.0 != g.of }) } else if a.model.of_tab(g.id) is .Some(_) { a.drop_tab(g.id) }
+                a.all = true
+            } }
+        }
+        "Target.targetCrashed" => {
+            for i in 0..a.web.pages.len() { if a.web.pages[i].frame == p.text("targetId") {
+                a.web.pages[i].fault = 2
+                a.web.pages[i].loading = false
+                a.all = true
+            } }
+        }
+        "Page.frameNavigated" => {
+            let f = p.of("frame")
+            if !main || f.text("parentId") != "" { return }
+            let i = a.web_at(id) ?? return
+            if a.web.pages[i].of != "" { return }
+            a.web.pages[i].count = -1
+            if f.text("unreachableUrl") != "" {
+                a.web.pages[i].bad = f.text("unreachableUrl")
+                a.web.ask(line, "Runtime.evaluate", run_js("globalThis.loadTimeDataRaw?.errorCode || ''"), "fault", id, "")
+                return
+            }
+            if is_blank(f.text("url")) && !is_blank(a.web.pages[i].url) { return }
+            a.web.pages[i].fault = 0
+            a.web_moved(id, "${f.text("url")}${f.text("urlFragment")}")
+            a.web.pages[i].told = 999
+            a.web_zoomed(id)
+            a.web_state(id)
+        }
+        "Page.navigatedWithinDocument" => if main {
+            let i = a.web_at(id) ?? return
+            if p.text("frameId") != a.web.pages[i].frame || a.web.pages[i].of != "" { return }
+            a.web_moved(id, p.text("url"))
+            a.web_state(id)
+        },
+        "Page.frameStartedLoading" | "Page.frameStoppedLoading" | "Page.loadEventFired" => if main {
+            let i = a.web_at(id) ?? return
+            if p.text("frameId") != "" && p.text("frameId") != a.web.pages[i].frame || a.web.pages[i].of != "" { return }
+            a.web.pages[i].loading = v.text("method") == "Page.frameStartedLoading"
+            a.all = true
+            if !a.web.pages[i].loading { a.web_state(id) }
+        },
+        "Page.windowOpen" => a.web.opened = [(id, p.text("url"))],
+        "Page.javascriptDialogOpening" => if id != "" {
+            let from = site_of(p.text("url"))
+            let off = !(a.set.get("pageDialogs").yes_or(true)) || a.web.says.len() > 8
+            for h in a.web.hushed { if h == "${id} ${from}" { off = true } }
+            if p.text("type") == "beforeunload" { a.web_say_to(line, true, "") } else if off { a.web_say_to(line, false, "") } else {
+                a.web.says.push(WebSays { page: id.clone(), line: line.clone(), kind: p.text("type"), text: p.text("message"), hold: p.text("defaultPrompt"), from })
+            }
+        },
+        "Browser.downloadWillBegin" => a.web.files.push((p.text("guid"), p.text("suggestedFilename"))),
+        "Browser.downloadProgress" => if p.text("state") != "inProgress" {
+            let g = p.text("guid")
+            for f in a.web.files.clone() { if f.0 == g { if p.text("state") == "completed" { a.chores.push(("${f.0}\t${f.1}", "web-saved")) } else { a.say("${f.1} could not be downloaded") } } }
+            a.web.files.retain({ f => f.0 != g })
+        },
+        _ => {}
+    }
+}
+fn Json.yes_or(v: Json, or: bool) -> bool { if v is .Bool(b) { b } else { or } }
+fn App.web_moved(mut a: App, id: str, url: str) {
+    let i = a.web_at(id) ?? return
+    if url == a.web.pages[i].url || is_blank(url) && a.web.pages[i].url != "" && a.web.pages[i].loading { return }
+    a.web.pages[i].url = if is_blank(url) { "" } else { url.clone() }
+    if a.web.editing != id { a.web.pages[i].bar = Field.new(a.web.pages[i].url, false) }
+    a.web.pages[i].title = ""
+    a.web_kept(id)
+    a.web_visited(url, "")
+    a.all = true
+}
+fn App.web_state(mut a: App, id: str) {
+    let i = a.web_at(id) ?? return
+    let l = a.web.pages[i].line.clone()
+    if l != "" { a.web.ask(l, "Page.getNavigationHistory", nothing(), "state", id, "") }
+}
+fn App.web_answer(mut a: App, w: WebWait, v: Json) needs { FrameSys, std.sys.Random, std.sys.Fs } {
+    let r = v.of("result")
+    let id = w.page.clone()
+    match w.what {
+        "made" => {
+            let t = r.text("targetId")
+            if a.web_at(id) is .None { if t != "" { a.web.go("", "Target.closeTarget", ob([("targetId", js(t))])) } } else { a.web_join(id, t) }
+        }
+        "joined" => {
+            if a.web_at(id) is .None { a.web.go("", "Target.closeTarget", ob([("targetId", js(w.more))])) } else if r.text("sessionId") != "" { a.web_joined(id, r.text("sessionId")) }
+        }
+        "set" => if a.web_at(id) is .Some(i) { a.web.ask(a.web.pages[i].line.clone(), "Page.navigate", ob([("url", js(w.more))]), "went", id, w.more) },
+        "window" => a.web_window(id, r),
+        "full" => a.web_in(id),
+        "went" => {
+            let t = if r.text("errorText") != "" { r.text("errorText") } else { v.of("error").text("message") }
+            if t != "" && !std.text.contains(t, "ERR_ABORTED") {
+                let i = a.web_at(id) ?? return
+                a.web.pages[i].fault = 1
+                a.web.pages[i].why = t
+                a.web.pages[i].bad = w.more.clone()
+                a.web.pages[i].loading = false
+                a.all = true
+            }
+        }
+        "fault" => {
+            let i = a.web_at(id) ?? return
+            a.web.pages[i].fault = 1
+            a.web.pages[i].why = r.of("result").text("value")
+            a.web.pages[i].loading = false
+            a.all = true
+        }
+        "state" => {
+            let i = a.web_at(id) ?? return
+            let l = r.of("entries").items()
+            let n = r.num("currentIndex", 0.0).to_u64()
+            let back: i64 = -1
+            let fwd: i64 = -1
+            if n > 0 && n <= l.len() { if !is_blank(l[n - 1].text("url")) { back = l[n - 1].num("id", -1.0).to_i64() } }
+            if n + 1 < l.len() { fwd = l[n + 1].num("id", -1.0).to_i64() }
+            a.web.pages[i].back = back
+            a.web.pages[i].fwd = fwd
+            a.all = true
+        }
+        "found" => {
+            let i = a.web_at(id) ?? return
+            let x = r.of("result").of("value")
+            a.web.pages[i].count = x.num("count", 0.0).to_i64()
+            a.web.pages[i].nth = x.num("at", 0.0).to_i64()
+            if a.find.clone() is .Some(f) { if f.tab == id {
+                f.found = a.web.pages[i].count > 0
+                a.find = .Some(f)
+            } }
+            a.all = true
+        }
+        "spot" => if r.num("backendNodeId", 0.0) > 0.0 {
+            let j = a.web_at("${id}#tools") ?? return
+            let m = ob([("method", js("Overlay.inspectNodeRequested")), ("params", ob([("backendNodeId", r.of("backendNodeId"))]))])
+            a.web.go(a.web.pages[j].line.clone(), "Runtime.evaluate", ob([("expression", js("__tvGot(${js(m.write()).write()})")), ("silent", .Bool(true))]))
+        },
+        "tools" => {
+            let s = r.text("sessionId")
+            let i = a.web_at("${id}#tools") ?? return
+            if s != "" { a.web.pages[i].looks = s }
+            a.web_make("${id}#tools")
+        }
+        _ => {}
+    }
+}
+/// What our script saw in a page, or an order of the developer tools' page.
+fn App.web_told(mut a: App, id: str, line: str, p: Json, main: bool) needs { FrameSys, std.sys.Random } {
+    let i = a.web_at(id) ?? return
+    if p.text("name") == "__tvSend" {
+        let v = Json.parse(p.text("payload"))
+        if v.text("sessionId") == "" { v.set("sessionId", js(a.web.pages[i].looks)) }
+        a.web.out.push_bytes(std.bytes.of_str(v.write()))
+        let end: Vec<u8> = [0]
+        a.web.out.push_bytes(end)
+        // The last thing the tools ask for before they are ready to show an element.
+        if v.text("method") == "Overlay.setShowViewportSizeOnResize" { a.web_points(a.web.pages[i].of.clone()) }
+        return
+    }
+    let v = Json.parse(p.text("payload"))
+    if main { a.web.pages[i].ctx = p.num("executionContextId", 0.0).to_i64() }
+    match v.text("is") {
+        "follow" => a.web_beside(id, "", v.text("url"), v.yes("behind")),
+        "menu" => {
+            FrameSys.mouse(mut a.mx, mut a.my)
+            a.web_page_menu(id, v)
+        }
+        "pick" => {
+        }
+        "taken" | "copied" => if v.text("text") != "" { a.to_clip = .Some(v.text("text")) },
+        _ => {}
+    }
+}
+/// The element that is to be shown in the developer tools, once they are there.
+pub fn App.web_points(mut a: App, tab: str) {
+    let i = a.web_at(tab) ?? return
+    let j = a.web_at("${tab}#tools") ?? return
+    let l = a.web.pages[j].looks.clone()
+    let p = a.web.pages[i].spot ?? return
+    if l == "" { return }
+    a.web.pages[i].spot = .None
+    let z = a.web.k * a.web.pages[i].percent().to_f32() / 100.0
+    a.web.ask(l, "DOM.getNodeForLocation", ob([("x", int_js((p.0.to_f32() / z).to_i64())), ("y", int_js((p.1.to_f32() / z).to_i64())), ("includeUserAgentShadowDOM", .Bool(false))]), "spot", tab, "")
+}
+/// It was looked at, just now.
+fn App.web_visited(mut a: App, url: str, title: str) {
+    if !(url.starts_with("http://") || url.starts_with("https://") || url.starts_with("file://")) { return }
+    let t = title.clone()
+    let l: Vec<Json> = []
+    for h in Json.parse(a.store.str(WEB_PAST) ?? "").items() { if h.text("url") == url { if t == "" { t = h.text("title") } } else if l.len() < 999 { l.push(h.clone()) } }
+    l.insert(0, ob([("url", js(url)), ("title", js(t)), ("ts", .Num("${a.wall}"))])) catch { _ => return }
+    a.store.set(WEB_PAST, js(Json.List(l).write()))
+    a.chores.push(("", "store"))
+}
+pub const WEB_PAST: str = "terminalvibe.browserHistory"
+
+// ── Each turn ──
+/// Whether pages are behind something that lies over the whole window.
+pub fn App.web_covered(a: App) -> bool { a.dialog is .Some(_) || !(a.sheet is .None) || a.ghost is .Some(_) || a.turning is .Some(_) || a.drag is .Tab(_, true) }
+/// Before a picture with something over the pages: how they look now is part of it.
+pub fn App.web_freeze(mut a: App) needs { FrameSys } { if a.web_covered() { let _ = a.web_keep("") } }
+/// Something see-through at its edges lies over a page now: it needs how the page looks to lie on.
+pub fn App.web_laid(mut a: App, over: Vec<i32>, seen: Vec<(str, Rect, u64)>) -> bool needs { FrameSys } {
+    if a.web_covered() { return false }
+    let got = false
+    for s in seen {
+        let n = s.2
+        while n + 4 < over.len() {
+            let h = rect(over[n], over[n + 1], over[n + 2], over[n + 3]).cut(s.1)
+            if over[n + 4] < 0 && h.w > 0 && h.h > 0 && a.web_keep(s.0) { got = true }
+            n += 5
+        }
+    }
+    got
+}
+fn App.web_keep(mut a: App, id: str) -> bool needs { FrameSys } {
+    let got = false
+    for i in 0..a.web.pages.len() {
+        if id != "" && a.web.pages[i].id != id { continue }
+        let r = a.web.pages[i].at
+        if !a.web.pages[i].shown || a.web.pages[i].still.len() > 0 || r.w < 1 || r.h < 1 { continue }
+        let px: Vec<u32> = Vec.filled((r.w * r.h).to_u64(), 0)
+        if FrameSys.grab(a.web.pages[i].slot, r.w, r.h, mut px) == 1 {
+            a.web.pages[i].still = move px
+            a.web.pages[i].still_at = r
+            got = true
+        }
+    }
+    got
+}
+/// Where the pages are in the picture that was just painted. `over`: what was painted above them, 5 numbers each, and from where on for each page.
+pub fn App.web_places(mut a: App, over: Vec<i32>, seen: Vec<(str, Rect, u64)>) needs { FrameSys } {
+    let covered = a.web_covered()
+    for i in 0..a.web.pages.len() {
+        let p = a.web.pages[i].clone_light()
+        let at = rect(0, 0, 0, 0)
+        let from: u64 = 0
+        for s in seen { if s.0 == p.id {
+            at = s.1
+            from = s.2
+        } }
+        let on = at.w > 1 && at.h > 1 && !covered && p.fault == 0 && !is_blank(if p.of != "" { "x" } else { p.url })
+        if at.w > 1 && at.h > 1 && at != p.at {
+            a.web.pages[i].at = at
+            if p.at.w != at.w { a.web_zoomed(p.id) }
+        }
+        if p.slot == 0 || p.win == 0 { continue }
+        if !on {
+            if p.shown { FrameSys.place(p.slot, p.win, 0, 0, 1, 1, 0) }
+            a.web.pages[i].shown = false
+            if !covered { a.web.pages[i].still = [] }
+            continue
+        }
+        let cut: Vec<i32> = []
+        let n = from
+        while n + 4 < over.len() {
+            let h = rect(over[n], over[n + 1], over[n + 2], over[n + 3])
+            if h.cut(at).w > 0 && h.cut(at).h > 0 { for v in [h.x - at.x, h.y - at.y, h.w, h.h, over[n + 4]] { cut.push(v) } }
+            n += 5
+        }
+        // With Ctrl held the mouse is ours: a browser would zoom by itself with the wheel.
+        let deaf = a.ctrl && a.hover is .Page(_, _) || !(a.drag is .None)
+        let same = cut.len() == p.cut.len() && deaf == p.deaf
+        if same { for j in 0..cut.len() { if cut[j] != p.cut[j] { same = false } } }
+        if !same || !p.shown || at.w != p.at.w || at.h != p.at.h {
+            FrameSys.cut(p.slot, at.w, at.h, cut, if deaf { 1 } else { 0 })
+            a.web.pages[i].cut = cut.clone()
+            a.web.pages[i].deaf = deaf
+        }
+        if !p.shown || at != p.at { FrameSys.place(p.slot, p.win, at.x, at.y, at.w, at.h, 1) }
+        a.web.pages[i].shown = true
+        let laid = false
+        for j in 0..cut.len() { if j % 5 == 4 && cut[j] < 0 { laid = true } }
+        if !laid { a.web.pages[i].still = [] }
+    }
+}
+struct WebLight { id: str, url: str, of: str, at: Rect, slot: i32, win: i32, fault: i32, shown: bool, cut: Vec<i32>, deaf: bool }
+fn WebPage.clone_light(p: WebPage) -> WebLight { WebLight { id: p.id.clone(), url: p.url.clone(), of: p.of.clone(), at: p.at, slot: p.slot, win: p.win, fault: p.fault, shown: p.shown, cut: p.cut.clone(), deaf: p.deaf } }
+pub fn App.web_tick(mut a: App) needs { FrameSys, std.sys.Random, std.sys.Fs } {
+    // Pages whose tab is gone, and tabs that are looked at for the first time.
+    for p in a.web.pages.clone() {
+        let tab = if p.of != "" { p.of.clone() } else { p.id.clone() }
+        let here_ = a.model.of_tab(tab) is .Some(_) && (p.of == "" || a.web_docked(p.of) is .Some(_))
+        if here_ { continue }
+        if p.slot != 0 { FrameSys.unslot(p.slot, p.win) }
+        if p.frame != "" { a.web.go("", "Target.closeTarget", ob([("targetId", js(p.frame))])) }
+        if p.looks != "" { a.web.go("", "Target.detachFromTarget", ob([("sessionId", js(p.looks))])) }
+        a.web.pages.retain({ x => x.id != p.id })
+        a.web.taken.retain({ x => x.1 != p.id })
+        a.web.lines.retain({ x => x.1 != p.id })
+        if a.web.typing == p.id { a.web.typing = "" }
+    }
+    for q in a.panes.clone() { if q.tab != "" {
+        let w = a.model.of_tab(q.tab) ?? continue
+        let t = a.model.ws[w].tab(q.tab) ?? continue
+        if !t.web() { continue }
+        let i = a.web_at(q.tab) ?? {
+            let u = t.raw.str("url") ?? ""
+            a.web.pages.push(WebPage { id: q.tab.clone(), url: u.clone(), title: t.raw.str("title") ?? "", bar: Field.new(u, false), loading: !is_blank(u) })
+            a.all = true
+            a.web.pages.len() - 1
+        }
+        if !a.web.pages[i].goes && a.web.pages[i].fault == 0 && !is_blank(a.web.pages[i].url) { a.web_make(q.tab) }
+    } }
+    a.web_get_tick()
+    if a.web.pid == 0 { return }
+    // What is to be told and what it says.
+    let n = a.web.out.len()
+    if n > a.web.gone {
+        let k = FrameSys.kid_write(a.web.to, a.web.out.view_of()[a.web.gone..n])
+        if k > 0 { a.web.gone += k.to_u64() }
+        if a.web.gone >= n {
+            a.web.out = std.bytes.Bytes.new()
+            a.web.gone = 0
+        }
+    }
+    let b: Vec<u8> = Vec.filled(32768, 0)
+    let ended = false
+    for _i in 0..64 {
+        let n = FrameSys.kid_read(a.web.from, mut b)
+        if n == 0 { break }
+        if n < 0 {
+            ended = true
+            break
+        }
+        let from: u64 = 0
+        for i in 0..n.to_u64() { if b[i] == 0 {
+            a.web.rest.push_bytes(b[from..i])
+            from = i + 1
+            let t = std.text.from_utf8_lossy(a.web.rest.view_of())
+            a.web.rest = std.bytes.Bytes.new()
+            // (What pages write to their consoles is the developer tools' business.)
+            if t.starts_with("{\"method\":\"Runtime.") && !t.starts_with("{\"method\":\"Runtime.bindingCalled") && a.web.docks.len() == 0 { continue }
+            a.web_got(Json.parse(t))
+        } }
+        if from < n.to_u64() { a.web.rest.push_bytes(b[from..n.to_u64()]) }
+    }
+    if ended {
+        let code = FrameSys.kid_over(a.web.pid)
+        let tries: i32 = 0
+        while code < 0 && tries < 20 {
+            FrameSys.wait([], 10)
+            code = FrameSys.kid_over(a.web.pid)
+            tries += 1
+        }
+        if code < 0 { FrameSys.kid_end(a.web.pid, -1, 1) }
+        return a.web_over(if code < 0 { 0 } else { code })
+    }
+    a.web_hunts()
+    if a.web.others != 0 && a.now >= a.web.others { a.web.others = if FrameSys.others() > 0 { a.now + 300 } else { 0 } }
+    // A few seconds without a page: it goes, and its memory with it.
+    if a.web.pages.len() == 0 { if a.web.idle == 0 { a.web.idle = a.now + 5000 } else if a.now >= a.web.idle {
+        a.web.idle = a.now + 5000
+        a.web_end()
+    } } else { a.web.idle = 0 }
+    a.web_keys_go()
+    a.web_speaks()
+    a.fds.push(a.web.from)
+}
+/// When it has to be looked at again.
+pub fn App.web_due(a: App) -> u64 {
+    if a.web.get is .Some(g) { return g.next }
+    if a.web.pid == 0 { return 0 }
+    let by: u64 = 0
+    let times: Vec<u64> = [a.web.others, a.web.idle, if a.web.out.len() > a.web.gone { a.now + 4 } else { 0 }]
+    for p in a.web.pages {
+        if p.hunt != 0 { times.push(p.next) }
+        if p.loading && p.shown { times.push(a.now + 40) }
+    }
+    for t in times { if t != 0 && (by == 0 || t < by) { by = t } }
+    by
+}
+/// The keyboard is the page's while its tab is the one that is used and nothing else here is typed in.
+fn App.web_keys_go(mut a: App) needs { FrameSys } {
+    let id = a.active()
+    let want = ""
+    if a.focused && a.web.editing == "" && a.menu is .None && !a.web_covered() && !a.finding() && a.web.past is .None && a.shelf.typing == 0 {
+        if a.web.typing == "${id}#tools" { if a.web_at(a.web.typing) is .Some(_) { id = a.web.typing.clone() } }
+        if a.web_at(id) is .Some(i) { if a.web.pages[i].shown && a.web.pages[i].win != 0 { want = id } }
+    }
+    // The one that is used looks it, also while something else here is typed in.
+    for i in 0..a.web.pages.len() {
+        let p = a.web.pages[i].clone()
+        let on = a.focused && p.shown && (p.id == a.active() || p.of != "" && p.id == want)
+        if p.line == "" || on == p.lit { continue }
+        a.web.pages[i].lit = on
+        a.web.go(p.line, "Emulation.setFocusEmulationEnabled", ob([("enabled", .Bool(on))]))
+    }
+    if want == a.web.typing { return }
+    let was = a.web.typing.clone()
+    a.web.typing = want.clone()
+    if want != "" { if a.web_at(want) is .Some(i) { FrameSys.type_in(a.web.pages[i].win) } } else if was != "" && a.focused { FrameSys.type_in(0) }
+}
+/// Somebody clicked in a page.
+pub fn App.web_pressed(mut a: App, slot: i32, button: i32) {
+    a.web.behind = button == 2 || a.ctrl
+    for p in a.web.pages { if p.slot == slot {
+        let id = p.id.clone()
+        let tab = if p.of != "" { p.of.clone() } else { id.clone() }
+        a.menu = .None
+        a.untip()
+        a.web.past = .None
+        if a.web.editing != "" { a.web_unedit() }
+        if a.find.clone() is .Some(f) { if !f.field.off {
+            f.field.off = true
+            a.find = .Some(f)
+        } }
+        if a.active() != tab { a.focus(tab) }
+        a.web.typing = id
+        a.all = true
+        return
+    } }
+}
+/// What was typed in the address field and not followed is forgotten.
+pub fn App.web_unedit(mut a: App) {
+    if a.web_at(a.web.editing) is .Some(i) { a.web.pages[i].bar = Field.new(a.web.pages[i].url, false) }
+    a.web.editing = ""
+    a.all = true
+}
+/// Where the developer tools of a page are, and how much of it they take.
+pub fn App.web_docked(a: App, id: str) -> Option<(str, f32)> {
+    for d in a.web.docks { if d.0 == id { return .Some((d.1.clone(), d.2)) } }
+    .None
+}
+/// The next page that asks something gets its dialog, once its tab is looked at and nothing else is asked.
+fn App.web_speaks(mut a: App) {
+    if a.web.says.len() == 0 || a.dialog is .Some(_) || a.menu is .Some(_) || !(a.sheet is .None) { return }
+    // It was closed without an answer.
+    if a.web.asked { return a.web_reply(false, "") }
+    let n = a.web.says.len()
+    for i in 0..n {
+        let s = a.web.says[i].clone()
+        if a.web_at(s.page) is .None {
+            let _ = a.web.says.remove(i) catch { _ => return }
+            return
+        }
+        if a.pane(s.page) is .None { continue }
+        if i > 0 {
+            let _ = a.web.says.remove(i) catch { _ => return }
+            a.web.says.insert(0, s.clone()) catch { _ => return }
+        }
+        a.web.asked = true
+        a.web.hush = false
+        let who = if s.from == "" { "This page" } else { first_letters(s.from, 60) }
+        let text = cut_off(s.text, 1500)
+        // Whoever asks again right away may be told to stop.
+        let often = false
+        for l in a.web.spoke { if l.0 == "${s.page} ${s.from}" && a.now < l.1 + 60000 { often = true } }
+        a.web_spoken(s)
+        a.ask(Dialog {
+            title: "${who} ${if s.kind == "alert" { "says" } else { "asks" }}", label: text, mark: icon("globe"), ready: true, ok: "OK", act: .WebSaid, sole: s.kind == "alert",
+            again: if often { "page" } else { "" },
+            field: if s.kind == "prompt" { .Some(Field.new(std.text.replace(cut_off(s.hold, 2000), "\n", " "), true)) } else { .None },
+        })
+        return
+    }
+}
+fn cut_off(t: str, n: u64) -> str {
+    let s = first_letters(t, n)
+    if s.len() < t.len() { s.push("…") }
+    s
+}
+fn App.web_spoken(mut a: App, s: WebSays) {
+    let who = "${s.page} ${s.from}"
+    a.web.spoke.retain({ l => l.0 != who })
+    a.web.spoke.push((who, a.now))
+}
+pub fn App.web_reply(mut a: App, ok: bool, text: str) {
+    a.web.asked = false
+    if a.web.says.len() == 0 { return }
+    let s = a.web.says.remove(0) catch { _ => return }
+    a.web_spoken(s)
+    a.web_say_to(s.line, ok, text)
+    if !a.web.hush { return }
+    a.web.hush = false
+    a.web.hushed.push("${s.page} ${s.from}")
+    for l in a.web.says.clone() { if l.page == s.page && l.from == s.from { a.web_say_to(l.line, false, "") } }
+    a.web.says.retain({ l => l.page != s.page || l.from != s.from })
+}
+fn App.web_say_to(mut a: App, line: str, ok: bool, text: str) { a.web.go(line, "Page.handleJavaScriptDialog", ob([("accept", .Bool(ok)), ("promptText", js(text))])) }
+
+/// What came is called what it should be, beside what is there by that name already.
+pub fn App.web_saved(mut a: App, what: str) needs { std.sys.Fs } {
+    let p = std.text.split(what, "\t")
+    let dir = "${(std.text.split(a.home, "/.terminalvibe")[0].clone())}/Downloads"
+    let name = std.text.replace(p[1], "/", "_")
+    if name == "" || name == "." || name == ".." { name = "download" }
+    let dot = name.len()
+    for i in 1..name.len() { if name.byte(i) == '.' { dot = i } }
+    let to = "${dir}/${name}"
+    let n: u32 = 1
+    while std.sys.Fs.exists(to) ?? false {
+        to = "${dir}/${name[0..dot]} (${n})${name[dot..name.len()]}"
+        n += 1
+    }
+    std.sys.Fs.rename("${dir}/${p[0]}", to) catch { _ => return a.say("${name} could not be downloaded") }
+    a.say("Saved ${to}")
+}
+
+test "addresses" {
+    for (t, u) in [("example.com", "https://example.com"), ("localhost:3000/x", "http://localhost:3000/x"), ("127.0.0.1:8765/index.html", "http://127.0.0.1:8765/index.html"), ("http://a b", "http://a b"), ("rust lang", "https://duckduckgo.com/?q=rust%20lang"),
+        ("what is 1.5", "https://duckduckgo.com/?q=what%20is%201.5"), ("3.14", "https://duckduckgo.com/?q=3.14"), ("/tmp/a b.html", "file:///tmp/a%20b.html"), ("  ", ""), ("about:blank", ""), ("mybox:8080", "http://mybox:8080"), ("why: because", "https://duckduckgo.com/?q=why%3A%20because")] { assert web_address_of(t, "duckduckgo", "") == u }
+}
+test "how large pages are" {
+    assert fits_at("http://localhost:3000/x", 400.0) == 100
+    assert fits_at("https://a.org", 520.0) == 50
+    assert fits_at("https://a.org", 100.0) == 40
+    assert fits_at("https://a.org:81/", 1200.0) == 100
+    assert site_of("https://www.a.org/x?y") == "a.org"
+    assert site_of("file:///tmp/a%20b.html") == "a b.html"
+}

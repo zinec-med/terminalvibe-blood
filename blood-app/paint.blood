@@ -41,6 +41,8 @@ pub struct Spot { pub r: Rect, pub x: i32, pub skip: i32, pub size: f32, pub ste
 pub struct Copied { pub x: f32, pub y: f32, pub c: u32, pub until: u64 }
 
 pub struct Canvas {
+    /// What was painted over the rest, 5 numbers each, and where web pages go and how much of it was there before.
+    pub over: Vec<i32>, pub pages: Vec<(str, Rect, u64)>,
     pub px: Vec<u32>,
     pub w: i32,
     pub h: i32,
@@ -66,7 +68,7 @@ pub struct Canvas {
 }
 
 pub fn Canvas.new(w: i32, h: i32) -> Canvas {
-    Canvas { px: Vec.filled((w * h).to_u64(), 0), w, h, clip: rect(0, 0, w, h), fonts: Fonts.new(), pics: Pics.new(), typed: [], spot: .None, dark: false, beam: .None, areas: [], held: .None, copies: [], copied: .None, now: 0 }
+    Canvas { over: [], pages: [], px: Vec.filled((w * h).to_u64(), 0), w, h, clip: rect(0, 0, w, h), fonts: Fonts.new(), pics: Pics.new(), typed: [], spot: .None, dark: false, beam: .None, areas: [], held: .None, copies: [], copied: .None, now: 0 }
 }
 /// Ready for the next frame, `w` by `h`.
 pub fn Canvas.begin(mut cv: Canvas, w: i32, h: i32, now: u64) {
@@ -77,6 +79,8 @@ pub fn Canvas.begin(mut cv: Canvas, w: i32, h: i32, now: u64) {
     }
     cv.clip = rect(0, 0, w, h)
     cv.typed.clear()
+    cv.over.clear()
+    cv.pages.clear()
     cv.spot = .None
     cv.beam = .None
     cv.areas.clear()
@@ -289,7 +293,12 @@ pub fn Canvas.each(mut cv: Canvas, r: Rect, f: (i32, i32) -> u32) {
     let q = r.cut(cv.room())
     for y in q.y..q.y + q.h { for x in q.x..q.x + q.w { cv.px[(y * cv.w + x).to_u64()] = f(x - r.x, y - r.y) } }
 }
+/// This lies over what is there, a page too, which is no part of the picture.
+pub fn Canvas.covers(mut cv: Canvas, r: Rect, rad: f32) { for v in [r.x, r.y, r.w, r.h, round_i(rad)] { cv.over.push(v) } }
 pub fn Canvas.shadow(mut cv: Canvas, r: Rect, rad: f32, blur: f32, dy: i32, alpha: f32) {
+    let soft = ceil_i(blur)
+    let least = lo(r.y, r.y + dy - soft)
+    cv.covers(rect(r.x - soft, least, r.w + 2 * soft, hi(r.bottom(), r.bottom() + dy + soft) - least), -1.0)
     let b = ceil_i(blur)
     let s = rect(r.x, r.y + dy, r.w, r.h)
     let e = corner(s, rad, 4.0)

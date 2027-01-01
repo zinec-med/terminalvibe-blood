@@ -323,7 +323,7 @@ pub fn App.paint(mut a: App, mut cv: Canvas) {
             let p = a.panes[i].clone()
             if p.float { continue }
             for g in groups { if g.id == p.group { tab_bar(mut a, mut cv, mut hits, mut logos, g, p.rect, max || groups.len() > 1, max, g.holds(act)) } }
-            if a.is_chat(p.tab) { paint_chat(mut a, mut cv, mut hits, mut logos, p) } else { pane(a, mut cv, mut hits, p) }
+            if a.is_chat(p.tab) { paint_chat(mut a, mut cv, mut hits, mut logos, p) } else if a.is_web(p.tab) { paint_web(mut a, mut cv, mut hits, p) } else { pane(a, mut cv, mut hits, p) }
             if max { paint_maxed(a, mut cv, p) }
         }
     }
@@ -335,7 +335,7 @@ pub fn App.paint(mut a: App, mut cv: Canvas) {
     for i in 0..a.panes.len() { if a.panes[i].float {
         let p = a.panes[i].clone()
         paint_window(a, mut cv, mut hits, p.rect, p.tab)
-        if a.is_chat(p.tab) { paint_chat(mut a, mut cv, mut hits, mut logos, p) } else { pane(a, mut cv, mut hits, p) }
+        if a.is_chat(p.tab) { paint_chat(mut a, mut cv, mut hits, mut logos, p) } else if a.is_web(p.tab) { paint_web(mut a, mut cv, mut hits, p) } else { pane(a, mut cv, mut hits, p) }
     } }
     if a.peek || a.motion.peep is .Some(_) {
         let r = rect(0, a.z(TITLE), a.peep_px(), a.h - a.z(TITLE))

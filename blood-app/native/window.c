@@ -10,11 +10,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #include <locale.h>
 #include <malloc.h>
 #include <xcb/xcb.h>
 #include <xcb/randr.h>
+#include <xcb/xcbext.h>
 #define explicit explicit_
 #include <xcb/xkb.h>
 #undef explicit
@@ -22,7 +24,7 @@
 #include <xkbcommon/xkbcommon-compose.h>
 #include <xkbcommon/xkbcommon-x11.h>
 
-enum { DOWN = 1, MOVE, UP, LEAVE, WHEEL, KEY, MODS, TEXT, FOCUS, BLUR, SIZE, CLOSE, FILES, OVER };
+enum { DOWN = 1, MOVE, UP, LEAVE, WHEEL, KEY, MODS, TEXT, FOCUS, BLUR, SIZE, CLOSE, FILES, OVER, PAGE };
 typedef struct { int32_t kind, x, y, mods, a, b; char *text; } Event;
 
 static xcb_connection_t *C;
@@ -41,6 +43,8 @@ static int press_button, press_count, press_x, press_y, root_x, root_y;
 static uint32_t press_time;
 static struct { xcb_atom_t protocols, delete, ping, state, max_v, max_h, hidden, active, moveresize, change, hints, pid, name, utf8, icon, clipboard, targets, incr, plain, text, got, attention, stamp, xrm,
     dnd_aware, dnd_enter, dnd_position, dnd_status, dnd_leave, dnd_drop, dnd_finished, dnd_selection, dnd_copy, dnd_uris, png, jpeg, bmp; } A;
+static xcb_window_t typed_w; // the page that is typed in
+static xcb_window_t keys_w; // it has the keyboard while the app does: from the window itself, keys would go to the page under the mouse
 
 static int64_t now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000ll + t.tv_nsec / 1000000; }
 static Event *push(int kind) {
@@ -280,6 +284,232 @@ static void sized(int w, int h) {
 }
 static void forget_rows(int y, int h) { for (int i = y < 0 ? 0 : y; i < y + h && i < rows_n; i++) rows[i] = 0; }
 static bool stale; // some of what was sent is gone: to be sent again
+// ── A browser's windows ──
+// Chromium draws its pages in windows of its own, as in any browser: as soon as it makes one, and before anybody sees it, it goes
+// into a hidden one of ours, and from there into the page's place. Nothing is copied. Which window shows which page it only tells by
+// their sizes, so each one that waits has a width no other has.
+typedef struct { xcb_window_t w; int wide; int64_t at; bool small; } Guest;
+static Guest guests[64];
+static int guests_n;
+static xcb_window_t park;
+static uint32_t web_pid, wides;
+static xcb_atom_t full_screen;
+static xcb_extension_t SHAPE = {"SHAPE", 0}, RES = {"X-Resource", 0};
+static unsigned raw(xcb_extension_t *x, uint8_t op, bool quiet, void *head, size_t hn, const void *more, size_t mn) {
+    xcb_protocol_request_t q = {2, x, op, quiet};
+    struct iovec v[4] = {{0}, {0}, {head, hn}, {(void *)more, mn}};
+    return xcb_send_request(C, quiet ? 0 : XCB_REQUEST_CHECKED, v + 2, &q);
+}
+static bool key_waits;
+static uint32_t key_time;
+// The key that was typed in a page is the app's (or, without this, the page's).
+static void key_done(bool mine) { if (key_waits) { xcb_allow_events(C, mine ? XCB_ALLOW_ASYNC_KEYBOARD : XCB_ALLOW_REPLAY_KEYBOARD, key_time); key_waits = false; xcb_flush(C); } }
+void tv_win_mine(void) { key_done(true); }
+static bool comes_from(uint32_t p, uint32_t of) {
+    for (int i = 0; i < 8 && p > 1; i++) {
+        if (p == of) return true;
+        char n[40], t[512];
+        snprintf(n, sizeof n, "/proc/%u/stat", p);
+        FILE *f = fopen(n, "r");
+        if (!f) return false;
+        size_t k = fread(t, 1, sizeof t - 1, f);
+        fclose(f);
+        t[k] = 0;
+        char *e = strrchr(t, ')');
+        if (!e || sscanf(e + 1, " %*c %u", &p) != 1) return false;
+    }
+    return false;
+}
+static uint32_t whose(xcb_window_t w) {
+    struct { uint8_t a, b; uint16_t len; uint32_t n, client, mask; } q = {0, 0, 0, 1, w, 2};
+    xcb_generic_reply_t *r = xcb_wait_for_reply(C, raw(&RES, 4, false, &q, sizeof q, NULL, 0), NULL);
+    uint32_t p = 0, *v = (void *)r;
+    if (r && r->length >= 4 && v[2] > 0 && v[10] >= 4) p = v[11];
+    free(r);
+    return p;
+}
+static void fit(xcb_window_t w, int x, int y, int wide, int high) {
+    uint32_t v[] = {(uint32_t)x, (uint32_t)y, (uint32_t)(wide < 1 ? 1 : wide), (uint32_t)(high < 1 ? 1 : high)};
+    xcb_configure_window(C, w, XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y | XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, v);
+}
+static void take_in(Guest *g) {
+    // Not a window of its own any more: no window manager is asked when it is shown.
+    xcb_reparent_window(C, g->w, park, 0, 0);
+    g->small = false; g->at = now_ms(); g->wide = 520 + (int)(wides++ % 40) * 14;
+    push(PAGE);
+}
+static void web_made(const xcb_create_notify_event_t *e) {
+    if (!web_pid || e->parent != S->root || e->override_redirect || (e->width <= 60 && e->x <= -5000) || guests_n == 64 || !comes_from(whose(e->window), web_pid)) return;
+    uint32_t v[] = {1, XCB_EVENT_MASK_STRUCTURE_NOTIFY};
+    xcb_change_window_attributes(C, e->window, XCB_CW_OVERRIDE_REDIRECT | XCB_CW_EVENT_MASK, v);
+    Guest *g = &guests[guests_n++];
+    *g = (Guest){e->window, 0, 0, true};
+    // Some are tiny at first, and some stay so and are never seen.
+    if (e->width > 60 && e->height > 40) take_in(g);
+}
+static void web_sized(const xcb_configure_notify_event_t *e) {
+    if (e->width > 60 && e->height > 40) for (int i = 0; i < guests_n; i++) if (guests[i].w == e->window && guests[i].small) take_in(&guests[i]);
+}
+static void web_gone(xcb_window_t w) { for (int i = 0; i < guests_n; i++) if (guests[i].w == w) guests[i--] = guests[--guests_n]; }
+// A click in a page is the browser's, but the app must hear of it: it passes by here first. The window manager gives the keyboard to
+// the whole window on a click; the page has it back before the click reaches it.
+static void page_press(const xcb_button_press_event_t *e) {
+    xcb_window_t w = e->event;
+    for (int i = 0; i < 5; i++) {
+        xcb_query_tree_reply_t *r = xcb_query_tree_reply(C, xcb_query_tree(C, w), NULL);
+        int n = r ? xcb_query_tree_children_length(r) : 0;
+        if (n) w = xcb_query_tree_children(r)[n - 1];
+        free(r);
+        if (!n) break;
+    }
+    if (w != e->event) xcb_set_input_focus(C, XCB_INPUT_FOCUS_PARENT, w, e->time);
+    xcb_allow_events(C, XCB_ALLOW_REPLAY_POINTER, e->time);
+    xcb_flush(C);
+    Event *p = push(PAGE); p->a = (int32_t)e->event; p->b = e->detail;
+}
+// From now on windows of this program are caught; 0: no more.
+void tv_win_web(int32_t pid) {
+    web_pid = (uint32_t)pid; guests_n = 0;
+    if (!pid || park) return;
+    static const char n[] = "_NET_WM_STATE_FULLSCREEN";
+    xcb_intern_atom_reply_t *r = xcb_intern_atom_reply(C, xcb_intern_atom(C, 0, sizeof n - 1, n), NULL);
+    if (r) full_screen = r->atom;
+    free(r);
+    uint32_t one = 1, sub = XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY, typed = XCB_EVENT_MASK_KEY_PRESS | XCB_EVENT_MASK_KEY_RELEASE;
+    park = xcb_generate_id(C);
+    xcb_create_window(C, XCB_COPY_FROM_PARENT, park, S->root, -100, -100, 10, 10, 0, XCB_WINDOW_CLASS_INPUT_OUTPUT, XCB_COPY_FROM_PARENT, XCB_CW_OVERRIDE_REDIRECT, &one);
+    xcb_change_window_attributes(C, S->root, XCB_CW_EVENT_MASK, &sub);
+    keys_w = xcb_generate_id(C);
+    xcb_create_window(C, XCB_COPY_FROM_PARENT, keys_w, W, -2, -2, 1, 1, 0, XCB_WINDOW_CLASS_INPUT_OUTPUT, XCB_COPY_FROM_PARENT, XCB_CW_EVENT_MASK, &typed);
+    xcb_map_window(C, keys_w);
+    xcb_get_input_focus_reply_t *f = xcb_get_input_focus_reply(C, xcb_get_input_focus(C), NULL);
+    if (f && f->focus == W) xcb_set_input_focus(C, XCB_INPUT_FOCUS_PARENT, keys_w, XCB_CURRENT_TIME);
+    free(f);
+    xcb_flush(C);
+}
+// Those that wait to be claimed: each window and the width it was given.
+int32_t tv_win_caught(int32_t *out, uint64_t n) {
+    int k = 0;
+    for (int i = 0; i < guests_n; i++) if (!guests[i].small && (uint64_t)k * 2 + 1 < n) {
+        out[k * 2] = (int32_t)guests[i].w; out[k * 2 + 1] = guests[i].wide; k++;
+        fit(guests[i].w, 0, 0, guests[i].wide, 300);
+    }
+    xcb_flush(C);
+    return k;
+}
+// One that a page was not found for (a window to print, say) is the user's to see.
+int32_t tv_win_others(void) {
+    int left = 0;
+    for (int i = 0; i < guests_n; i++) {
+        if (guests[i].small) continue;
+        if (now_ms() - guests[i].at < 900) { left++; continue; }
+        xcb_window_t w = guests[i].w; uint32_t no = 0;
+        xcb_get_window_attributes_reply_t *a = xcb_get_window_attributes_reply(C, xcb_get_window_attributes(C, w), NULL);
+        xcb_unmap_window(C, w); xcb_reparent_window(C, w, S->root, 200, 120);
+        xcb_change_window_attributes(C, w, XCB_CW_OVERRIDE_REDIRECT, &no);
+        if (a && a->map_state != XCB_MAP_STATE_UNMAPPED) xcb_map_window(C, w);
+        free(a);
+        guests[i--] = guests[--guests_n];
+    }
+    xcb_flush(C);
+    return left;
+}
+// A place for a page in the window.
+int32_t tv_win_slot(void) {
+    xcb_window_t w = xcb_generate_id(C);
+    // What was there stays to be seen until the page has drawn: no background.
+    uint32_t v = XCB_GRAVITY_NORTH_WEST;
+    xcb_create_window(C, XCB_COPY_FROM_PARENT, w, W, 0, 0, 800, 600, 0, XCB_WINDOW_CLASS_INPUT_OUTPUT, XCB_COPY_FROM_PARENT, XCB_CW_BIT_GRAVITY, &v);
+    static const uint8_t b[] = {1, 2, 3, 8, 9};
+    for (int i = 0; i < 5; i++) xcb_grab_button(C, 1, w, XCB_EVENT_MASK_BUTTON_PRESS, XCB_GRAB_MODE_SYNC, XCB_GRAB_MODE_ASYNC, 0, 0, b[i], XCB_MOD_MASK_ANY);
+    // Keys with Ctrl, Alt or the system key, and those with an F: they may be the app's.
+    for (int m = 0; m < 64; m++) {
+        int held = (m & 1 ? XCB_MOD_MASK_CONTROL : 0) | (m & 2 ? XCB_MOD_MASK_1 : 0) | (m & 4 ? XCB_MOD_MASK_4 : 0);
+        if (held) xcb_grab_key(C, 1, w, (uint16_t)(held | (m & 8 ? XCB_MOD_MASK_SHIFT : 0) | (m & 16 ? XCB_MOD_MASK_LOCK : 0) | (m & 32 ? XCB_MOD_MASK_2 : 0)), XCB_GRAB_ANY, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_SYNC);
+    }
+    for (xcb_keycode_t k = 67; k < 97; k++) if (k < 77 || k > 94) xcb_grab_key(C, 1, w, XCB_MOD_MASK_ANY, k, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_SYNC);
+    return (int32_t)w;
+}
+// Where the mouse is now, whoever's window it is over.
+void tv_win_mouse(int32_t *x, int32_t *y) { xcb_query_pointer_reply_t *r = xcb_query_pointer_reply(C, xcb_query_pointer(C, W), NULL); if (r) { *x = r->win_x; *y = r->win_y; } free(r); }
+// Chromium draws nothing in a window that says it is hidden.
+static void awake(xcb_window_t w, bool on) { xcb_atom_t l[] = {full_screen, A.hidden}; xcb_change_property(C, XCB_PROP_MODE_REPLACE, w, A.state, XCB_ATOM_ATOM, 32, on ? 1 : 2, l); }
+// The browser's window is this page's from now on.
+void tv_win_adopt(int32_t slot, int32_t child, int32_t w, int32_t h, int32_t on) {
+    web_gone((xcb_window_t)child);
+    xcb_reparent_window(C, (xcb_window_t)child, (xcb_window_t)slot, 0, 0);
+    awake((xcb_window_t)child, on); fit((xcb_window_t)child, 0, 0, w, h);
+    xcb_flush(C);
+}
+// Where it is, and whether it is seen. `deaf`: the mouse there is the app's.
+void tv_win_place(int32_t slot, int32_t child, int32_t x, int32_t y, int32_t w, int32_t h, int32_t on) {
+    if (on) {
+        uint32_t top = XCB_STACK_MODE_ABOVE;
+        fit((xcb_window_t)slot, x, y, w, h);
+        if (child) { fit((xcb_window_t)child, 0, 0, w, h); awake((xcb_window_t)child, true); }
+        xcb_configure_window(C, (xcb_window_t)slot, XCB_CONFIG_WINDOW_STACK_MODE, &top);
+        xcb_map_window(C, (xcb_window_t)slot);
+    } else {
+        xcb_unmap_window(C, (xcb_window_t)slot);
+        if (child) awake((xcb_window_t)child, false);
+    }
+    xcb_flush(C);
+}
+// What of it is not its own: `holes` are x, y, width, height and how round, each. One sees what is painted beneath there.
+void tv_win_cut(int32_t slot, int32_t w, int32_t h, const int32_t *holes, uint64_t n, int32_t deaf) {
+    struct { uint8_t a, b; uint16_t len; uint8_t op, kind, order, none; uint32_t to; int16_t x, y; } q = {0, 0, 0, 0, 0, 0, 0, (uint32_t)slot, 0, 0};
+    struct { uint8_t a, b; uint16_t len; uint8_t op, kind; uint16_t none; uint32_t to; int16_t x, y; uint32_t from; } m = {0, 0, 0, 0, 0, 0, (uint32_t)slot, 0, 0, 0};
+    if (n < 5) raw(&SHAPE, 2, true, &m, sizeof m, NULL, 0);
+    else {
+        // Row by row what is left, and rows that are alike as one.
+        xcb_rectangle_t l[2048], row[32]; int k = 0, same = 0, last = 0;
+        for (int y = 0; y < h && k < 2000; y++) {
+            int rn = 0, x = 0;
+            while (x < w && rn < 32) {
+                int stop = w, next = w;
+                for (uint64_t i = 0; i + 4 < n; i += 5) {
+                    const int32_t *o = holes + i;
+                    int d = y - o[1], r = o[4];
+                    if (d < 0 || d >= o[3]) continue;
+                    int e = d < r ? r - d : d >= o[3] - r ? d - (o[3] - r) + 1 : 0, in = 0; // a row in the round part begins later
+                    while (e && in < r && (r - in) * (r - in) + (e - 1) * (e - 1) > r * r) in++;
+                    int a = o[0] + in, b = o[0] + o[2] - in;
+                    if (a <= x && b > x) { stop = x; next = b; break; }
+                    if (a > x && a < stop) { stop = a; next = b; }
+                }
+                if (stop > x) row[rn++] = (xcb_rectangle_t){(int16_t)x, (int16_t)y, (uint16_t)(stop - x), 1};
+                x = next;
+            }
+            bool alike = y > 0 && rn == last;
+            for (int i = 0; alike && i < rn; i++) alike = l[same + i].x == row[i].x && l[same + i].width == row[i].width;
+            if (alike) { for (int i = 0; i < rn; i++) l[same + i].height++; continue; }
+            same = k; last = rn;
+            for (int i = 0; i < rn; i++) l[k++] = row[i];
+        }
+        raw(&SHAPE, 1, true, &q, sizeof q, l, (size_t)k * sizeof *l);
+    }
+    q.kind = m.kind = 2;
+    if (deaf) raw(&SHAPE, 1, true, &q, sizeof q, NULL, 0); else raw(&SHAPE, 2, true, &m, sizeof m, NULL, 0);
+    xcb_flush(C);
+}
+// What one sees there now.
+int32_t tv_win_grab(int32_t slot, int32_t w, int32_t h, uint32_t *px, uint64_t n) {
+    if (w < 1 || h < 1 || n < (uint64_t)w * (uint64_t)h) return 0;
+    xcb_get_image_reply_t *r = xcb_get_image_reply(C, xcb_get_image(C, XCB_IMAGE_FORMAT_Z_PIXMAP, (xcb_window_t)slot, 0, 0, (uint16_t)w, (uint16_t)h, ~0u), NULL);
+    size_t size = (size_t)w * (size_t)h * 4;
+    bool ok = r && (size_t)xcb_get_image_data_length(r) >= size;
+    if (ok) { memcpy(px, xcb_get_image_data(r), size); for (size_t i = 0; i < size / 4; i++) px[i] &= 0xffffff; }
+    free(r);
+    return ok;
+}
+// The place goes, and the browser's window out of it before that, so that it isn't gone with it.
+void tv_win_end(int32_t slot, int32_t child) {
+    if (child) xcb_reparent_window(C, (xcb_window_t)child, park, 0, 0);
+    xcb_destroy_window(C, (xcb_window_t)slot);
+    xcb_flush(C);
+}
+// The keyboard goes to a page's window, or comes back (0).
+void tv_win_type(int32_t child) { typed_w = (xcb_window_t)child; if (keys_w) xcb_set_input_focus(C, XCB_INPUT_FOCUS_PARENT, child ? (xcb_window_t)child : keys_w, XCB_CURRENT_TIME); xcb_flush(C); }
 static void handle(xcb_generic_event_t *g) {
     uint8_t t = g->response_type & 0x7f;
     if (xkb_event && t == xkb_event) {
@@ -293,10 +523,24 @@ static void handle(xcb_generic_event_t *g) {
         return;
     }
     switch (t) {
-        case XCB_KEY_PRESS: { xcb_key_press_event_t *e = (void *)g; stamp = e->time; key(e->detail); break; }
+        case XCB_KEY_PRESS: {
+            xcb_key_press_event_t *e = (void *)g;
+            stamp = e->time;
+            bool page = e->event != W && e->event != keys_w;
+            if (ev_at == ev_n) ev_at = ev_n = 0;
+            size_t from = ev_n;
+            key(e->detail);
+            // One that was typed in a page: the page gets it when nobody here wants it.
+            if (page) {
+                if (ev_n == from + 1 && events[from].kind == KEY) { events[from].b = 1; key_waits = true; key_time = e->time; }
+                else { while (ev_n > from) free(events[--ev_n].text); xcb_allow_events(C, XCB_ALLOW_REPLAY_KEYBOARD, e->time); }
+            }
+            break;
+        }
         case XCB_BUTTON_PRESS: {
             xcb_button_press_event_t *e = (void *)g;
             stamp = e->time;
+            if (e->event != W) { page_press(e); break; }
             if (e->detail >= 4 && e->detail <= 7) {
                 Event *w = push(WHEEL); w->x = e->event_x; w->y = e->event_y; w->mods = held();
                 if (e->detail < 6) w->a = e->detail == 4 ? -120 : 120; else w->b = e->detail == 6 ? -120 : 120;
@@ -328,13 +572,20 @@ static void handle(xcb_generic_event_t *g) {
             xcb_focus_in_event_t *e = (void *)g;
             if (e->mode == XCB_NOTIFY_MODE_GRAB || e->mode == XCB_NOTIFY_MODE_UNGRAB || e->detail == XCB_NOTIFY_DETAIL_POINTER) break;
             if (compose) xkb_compose_state_reset(compose);
-            push(t == XCB_FOCUS_IN ? FOCUS : BLUR);
+            if (e->event == W && e->detail != XCB_NOTIFY_DETAIL_INFERIOR) push(t == XCB_FOCUS_IN ? FOCUS : BLUR);
+            if (e->event == W && t == XCB_FOCUS_IN && keys_w && e->detail != XCB_NOTIFY_DETAIL_VIRTUAL && e->detail != XCB_NOTIFY_DETAIL_NONLINEAR_VIRTUAL) {
+                // A click makes the window manager give the keyboard to the window: back to the page that had it.
+                if (e->detail != XCB_NOTIFY_DETAIL_INFERIOR) typed_w = 0;
+                xcb_set_input_focus(C, XCB_INPUT_FOCUS_PARENT, typed_w ? typed_w : keys_w, XCB_CURRENT_TIME);
+            }
             break;
         }
-        case XCB_CONFIGURE_NOTIFY: { xcb_configure_notify_event_t *e = (void *)g; if (e->window == W) sized(e->width, e->height); break; }
+        case XCB_CONFIGURE_NOTIFY: { xcb_configure_notify_event_t *e = (void *)g; if (e->window == W) sized(e->width, e->height); else web_sized(e); break; }
+        case XCB_CREATE_NOTIFY: web_made((void *)g); break;
+        case XCB_DESTROY_NOTIFY: web_gone(((xcb_destroy_notify_event_t *)g)->window); break;
         case XCB_EXPOSE: { xcb_expose_event_t *e = (void *)g; forget_rows(e->y, e->height); stale = true; break; }
-        case XCB_MAP_NOTIFY: shown = true; break;
-        case XCB_UNMAP_NOTIFY: shown = false; break;
+        case XCB_MAP_NOTIFY: if (((xcb_map_notify_event_t *)g)->window == W) shown = true; break;
+        case XCB_UNMAP_NOTIFY: if (((xcb_unmap_notify_event_t *)g)->window == W) shown = false; break;
         case XCB_CLIENT_MESSAGE: message((void *)g); break;
         case XCB_SELECTION_REQUEST: serve((void *)g); break;
         case XCB_SELECTION_CLEAR: {
@@ -457,7 +708,7 @@ void tv_win_wait(const int32_t *fds, uint64_t n, int32_t ms) {
 // has `size` bytes; where it has no room for them, it is called again with more.
 int32_t tv_win_next(int32_t *what, uint64_t what_n, uint8_t *said, uint64_t said_n, uint64_t *size) {
     *size = 0;
-    if (ev_at == ev_n || what_n < 5) return 0;
+    if (ev_at == ev_n || what_n < 5) { key_done(false); return 0; }
     Event *e = &events[ev_at];
     what[0] = e->x; what[1] = e->y; what[2] = e->mods; what[3] = e->a; what[4] = e->b;
     if (e->text) {

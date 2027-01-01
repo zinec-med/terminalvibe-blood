@@ -354,27 +354,25 @@ pub fn App.chip_remove(mut a: App, i: u64, n: u64) {
     a.chats[i].stale = true
     a.keep_draft(i)
 }
-/// What a chip looks like: its icon, the icon's colour and the words'.
-fn chip_look(f: Json, t: Theme) -> (str, u32, u32) {
-    let p = t.palette
-    if f.text("cite") != "" { return ("quotes", t.accent, t.accent) }
-    if f.text("url") != "" { return ("globe", t.muted, p[6]) }
-    if f.text("thread") != "" { return ("chats-circle", p[2], p[2]) }
-    if f.yes("image") { return ("image", t.accent, t.accent) }
-    if f.text("skill") != "" { return (if f.text("skill") == "command" { "terminal" } else { "lightning" }, p[3], p[3]) }
-    let (g, c) = file_look(if f.yes("dir") { "x/" } else { f.text("name") }, is_dark(t.bg))
-    (g, c, p[4])
+/// What a chip looks like: its icon, and its colour.
+fn chip_look(f: Json, t: Theme) -> (str, u32) {
+    if f.text("cite") != "" { return ("quotes", chip_ink("cite:", t, 0)) }
+    if f.text("url") != "" { return ("globe", chip_ink(f.text("url"), t, 0)) }
+    if f.text("thread") != "" { return ("chats-circle", chip_ink("thread:", t, 0)) }
+    if f.yes("image") { return ("image", chip_ink("a.png", t, 0)) }
+    if f.text("skill") != "" { return if f.text("skill") == "command" { ("terminal", chip_ink("skill:/", t, 0)) } else { ("lightning", chip_ink("skill:$$", t, 0)) } }
+    file_look(if f.yes("dir") { "x/" } else { f.text("name") }, is_dark(t.bg))
 }
 pub fn App.paint_chip(a: App, mut cv: Canvas, c: Chat, m: Token, x: i32, y: i32, base: i32, lh: f32, size: f32, hot: bool) {
     let k = a.scale
     let f = Json.Null
     for g in c.files { if g.text("mention") == c.edit.chips[m.n].0 { f = g.clone() } }
-    let (glyph, col, ink) = chip_look(f, a.theme)
+    let (glyph, col) = chip_look(f, a.theme)
     let s = a.z(14.0)
     let r = rect(x + a.z(1.0), y + round_i((lh - 14.0 * k) / 2.0), s, s)
     if !(f.yes("image") && f.text("path") != "" && cv.shown(r, ob([("file", js(f.text("path")))]), 4.0 * k, 4.0)) { cv.icon(x.to_f32() + 8.0 * k, y.to_f32() + lh / 2.0, icon(glyph), 13.0 * k, col, false) }
-    let n = cv.text(x + a.z(18.0), base, m.show, REGULAR, size, ink)
-    if hot { cv.fill(rect(x + a.z(18.0), base + a.z(3.0), n, hi(a.z(1.0), 1)), ink) }
+    let n = cv.text(x + a.z(18.0), base, m.show, REGULAR, size, col)
+    if hot { cv.fill(rect(x + a.z(18.0), base + a.z(3.0), n, hi(a.z(1.0), 1)), col) }
 }
 /// What was attached, above the text.
 pub fn App.paint_tiles(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, c: Chat, x: i32, y: i32, wide: i32) {
@@ -396,7 +394,7 @@ pub fn App.paint_tiles(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, c: Chat, x:
             continue
         }
         if !(f.yes("image") && cv.shown(r, ob([("file", js(f.text("path")))]), 13.0 * k, 4.0)) {
-            let (g, col) = if f.yes("image") { ("image", t.accent) } else { file_look(f.text("name"), is_dark(t.bg)) }
+            let (g, col) = if f.yes("image") { ("image", chip_ink("a.png", t, 0)) } else { file_look(f.text("name"), is_dark(t.bg)) }
             cv.icon(r.x.to_f32() + 32.0 * k, r.y.to_f32() + 24.0 * k, icon(g), 26.0 * k, col, false)
             cv.fit(r.x + a.z(5.0), r.y + a.z(55.0), side - a.z(10.0), f.text("name"), REGULAR, 10.0 * k, t.fg)
         }

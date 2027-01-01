@@ -357,8 +357,12 @@ pub fn Lay.rich(mut l: Lay, f: Fonts, bits: Vec<Bit>, x0: f32, w: f32, st: Style
     l.lined_up(f, mut runs, x0, st)
     for s in std.mem.replace(mut l.spots, []) { l.p.ops.push(.Links(s.0.clone(), s.1.clone())) }
 }
-/// The colour of a chip: files blue, skills yellow, threads green.
-fn chip_ink(to: str, t: Theme) -> u32 { if to.starts_with("skill:") { t.palette[3] } else if to.starts_with("thread:") { t.palette[2] } else { t.palette[4] } }
+/// The colour of a chip tells what it is: quotes the accent, pictures pink, links cyan, threads green, skills yellow, commands orange,
+/// and a file or a folder (`own`) has the colour of its kind.
+pub fn chip_ink(to: str, t: Theme, own: u32) -> u32 {
+    let p = t.palette
+    if to.starts_with("cite:") { t.accent } else if to.starts_with("skill:/") { mix(p[1], p[3], 0.5) } else if to.starts_with("skill:") { p[3] } else if to.starts_with("thread:") { p[2] } else if to.contains("://") { p[6] } else if picture_file(to) { p[5] } else if own != 0 { own } else { file_look(to, is_dark(t.bg)).1 }
+}
 fn Lay.lined_up(mut l: Lay, f: Fonts, mut runs: Vec<Spell>, x0: f32, st: Style) {
     let k = l.k
     let lh = st.lh * k
@@ -371,7 +375,7 @@ fn Lay.lined_up(mut l: Lay, f: Fonts, mut runs: Vec<Spell>, x0: f32, st: Style) 
         let to = r.d.link
         let web = to.starts_with("http")
         let t = l.t.clone()
-        let c = if r.d.chip != "" { if to.starts_with("cite:") || picture_file(to) { t.accent } else { chip_ink(to, t) } } else if to != "" { if st.sent && web { t.palette[6] } else { t.accent } } else if r.d.strike { t.muted } else { st.c }
+        let c = if r.d.chip != "" || r.whole == "" && r.d.small { chip_ink(to, t, r.d.ink) } else if to != "" { if st.sent && web { t.palette[6] } else { t.accent } } else if r.d.strike { t.muted } else { st.c }
         if r.d.code {
             let from = x - if r.a { 5.0 * k } else { 0.0 }
             let end = x + r.w + if r.b { 5.0 * k } else { 0.0 }
@@ -384,7 +388,7 @@ fn Lay.lined_up(mut l: Lay, f: Fonts, mut runs: Vec<Spell>, x0: f32, st: Style) 
         }
         if r.d.mark { l.p.ops.push(.Round(rect(round_i(x), y.to_i32() + l.z(2.0), round_i(r.w), lh.to_i32() - l.z(4.0)), 4.0 * k, mix(t.bg, warning(t), 0.3))) }
         if r.lead > 0.0 {
-            let (name, ink) = if r.d.chip != "" { (r.d.chip.clone(), if r.d.ink == 0 { chip_ink(to, t) } else { r.d.ink }) } else if web { ("globe", t.muted) } else { file_look(to, is_dark(t.bg)) }
+            let (name, ink) = if r.d.chip != "" { (r.d.chip.clone(), chip_ink(to, t, r.d.ink)) } else if web { ("globe", t.muted) } else { file_look(to, is_dark(t.bg)) }
             let n = l.z(14.0)
             l.icon(x - r.lead, y + lh / 2.0, name, if r.d.chip != "" { 13.0 } else { 14.0 }, ink)
             // Over its icon, as soon as it can be shown.
