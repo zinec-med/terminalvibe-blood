@@ -10,7 +10,7 @@ const VOICES: [(str, str, u32); 21] = [(WHISPER, "Auto · Whisper (99 languages)
     ("vosk-model-small-fr-0.22", "French", 40), ("vosk-model-small-es-0.42", "Spanish", 38), ("vosk-model-small-de-0.15", "German", 44), ("vosk-model-small-it-0.22", "Italian", 47), ("vosk-model-small-pt-0.3", "Portuguese", 31), ("vosk-model-small-nl-0.22", "Dutch", 39), ("vosk-model-small-ru-0.22", "Russian", 44),
     ("vosk-model-small-uk-v3-small", "Ukrainian", 137), ("vosk-model-small-pl-0.22", "Polish", 51), ("vosk-model-small-tr-0.3", "Turkish", 35), ("vosk-model-small-fa-0.42", "Persian", 51), ("vosk-model-small-hi-0.22", "Hindi", 42), ("vosk-model-small-cn-0.22", "Chinese", 42), ("vosk-model-small-ja-0.22", "Japanese", 47), ("vosk-model-small-ko-0.22", "Korean", 83), ("vosk-model-small-vn-0.4", "Vietnamese", 32)]
 /// How far a dictation is, and what follows it. `at` 1: it opens the microphone; 2: it listens; 3: it writes down the rest.
-pub struct MicRun { chat: str, at: u32, name: str, before: str, after: str, wrote: bool, level: f32, shown: f32, past: Vec<f32>, peak: f32, until: u64, then: bool }
+pub struct MicRun { chat: str, at: u32, name: str, before: str, after: str, wrote: bool, level: f32, shown: f32, past: Vec<f32>, peak: f32, until: u64, then: bool, later: bool = false }
 /// A download. `stop`: it was told to end.
 pub struct MicDown { name: str, label: str, tmp: str, stop: bool, pid: i32, to: i32, from: i32, said: str, part: str, had: u64, got: u64, all: u64, speed: f64, last: u64, since: u64, next: u64 }
 /// The page to add one from Hugging Face.
@@ -144,10 +144,11 @@ pub fn App.mic_stop(mut a: App, rest: bool) {
     a.mic.run = .Some(r)
 }
 /// Stop, and send once all is written.
-pub fn App.mic_then(mut a: App) {
+pub fn App.mic_then(mut a: App, later: bool) {
     let r = a.mic.run.clone() ?? return
     if r.at == 1 { return }
     r.then = true
+    r.later = later
     let live = r.at == 2
     a.mic.run = .Some(r)
     if live { a.mic_stop(true) }
@@ -159,7 +160,7 @@ fn App.mic_over(mut a: App) {
     a.all = true
     if a.chat_at(r.chat) is .Some(i) { a.keep_draft(i) }
     a.caret()
-    if r.then { a.chores.push((r.chat.clone(), "mic-send")) }
+    if r.then { a.chores.push((r.chat.clone(), if r.later { "mic-later" } else { "mic-send" })) }
 }
 fn App.mic_failed(mut a: App, denied: bool, why: str) {
     a.mic.run = .None

@@ -274,13 +274,16 @@ fn App.chat_word(mut a: App, i: u64, what: str, v: str) {
         }
         _ => {
             let text = ""
-            let at: i64 = 0
             let with_ = Json.Null
             let typed = ""
             let l: Vec<Json> = []
+            // Sent by hand: the round of the chat does it.
+            if what == "queue-send" {
+                a.chats[i].force = v.clone()
+                return
+            }
             for m in a.chat_of(id).of("queuedMessages").items() { if m.text("id") == v {
                 text = m.text("text")
-                at = m.num("at", 0.0).to_i64()
                 with_ = m.of("files")
                 typed = if m.text("typed") == "" { text.clone() } else { m.text("typed") }
             } else { l.push(m.clone()) } }
@@ -293,7 +296,6 @@ fn App.chat_word(mut a: App, i: u64, what: str, v: str) {
                 return a.chats[i].take_back(typed, with_)
             }
             a.chat_set(id, { mut o => o.set("queuedMessages", .List(l.clone())) })
-            if what == "queue-send" { a.chats[i].todo.push(Note { id: v.clone(), text, at, steer: a.chats[i].work() is .Some(_), files: with_.items() }) }
         }
     }
 }
@@ -584,7 +586,7 @@ pub fn App.chat_key(mut a: App, i: u64, k: Press) needs { std.sys.Random } {
     if mic == 3 { return }
     if mic == 2 {
         if k.key is .Escape { return a.mic_stop(true) }
-        if k.key is .Enter { if !k.shift { return a.mic_then() } }
+        if k.key is .Enter { if !k.shift { return a.mic_then(k.alt) } }
         if !(k.key is .Left | .Right | .Up | .Down | .Home | .End) { a.mic_stop(false) }
     }
     if a.hint_key(i, k) { return }

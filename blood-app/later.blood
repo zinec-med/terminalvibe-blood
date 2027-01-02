@@ -1,0 +1,547 @@
+//! "Schedule message": send what is written later, after a while or at a time of day, once or again and again.
+namespace terminalvibe
+
+/// `f`: hours, minutes and seconds of a countdown; the hour and the minute of the clock. `on`: the part the keys are
+/// at; `keys`: they were used last, so that part is ringed.
+pub struct SendLater {
+    pub chat: str, pub clock: bool, pub f: Vec<str>, pub whole: bool = false, pub pm: bool, pub minutes: bool = false,
+    pub on: u32 = 1, pub keys: bool = true, pub again: u32 = 0, pub bad: i32 = -1, pub why: str = "",
+}
+
+/// Tabs, the steps up and down of the fields, the fields, AM and PM, the clock's numbers, and the buttons.
+const SL_TAB: u32 = 1
+const SL_UP: u32 = 10
+const SL_DOWN: u32 = 20
+const SL_FIELD: u32 = 30
+const SL_HALF: u32 = 40
+const SL_TICK: u32 = 50
+const SL_CANCEL: u32 = 70
+const SL_SEND: u32 = 71
+const SL_AGAIN: u32 = 80
+const SL_LOW: [i64; 5] = [0, 0, 0, 1, 0]
+const SL_HIGH: [i64; 5] = [99999, 59, 59, 12, 59]
+/// How often it goes again: what is said, and what is kept.
+const OFTEN: [(str, str); 4] = [("Once", ""), ("Daily", "day"), ("Weekdays", "workday"), ("Weekly", "week")]
+
+fn pad2(v: i64) -> str { if v < 10 { "0${v}" } else { "${v}" } }
+/// The number there, or -1.
+fn number_in(s: str) -> i64 {
+    let t = s.trim()
+    if t.len() == 0 || t.len() > 9 { return -1 }
+    let n: i64 = 0
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' { return -1 }
+        n = n * 10 + (b - '0').to_u32().to_i64()
+    }
+    n
+}
+
+/// It starts as a countdown of 50 seconds; the clock at the next five minutes.
+pub fn SendLater.new(chat: str, now: i64, zone: i64) -> SendLater {
+    let at = now / 300000 * 300000 + 300000
+    let s = (at / 1000 + zone) % 86400
+    let h = s / 3600
+    SendLater { chat: chat.clone(), clock: false, f: ["00", "00", "50", pad2((h + 11) % 12 + 1), pad2(s % 3600 / 60)], pm: h >= 12 }
+}
+fn SendLater.value(s: SendLater, i: u64) -> i64 {
+    let v = number_in(s.f[i])
+    if v >= SL_LOW[i] && v <= SL_HIGH[i] { v } else { -1 }
+}
+/// A countdown starts over or it doesn't; a time of day has more ways.
+fn SendLater.often(s: SendLater) -> u32 { if s.clock || s.again < 1 { s.again } else { 1 } }
+/// The number of the clock next to the time.
+fn SendLater.near(s: SendLater) -> u32 {
+    let v = s.value(if s.minutes { 4 } else { 3 })
+    if v < 0 { 0 } else if s.minutes { (((v + 2) / 5) % 12).to_u32() } else { (v % 12).to_u32() }
+}
+/// What Tab goes through.
+fn SendLater.stops(s: SendLater) -> Vec<u32> {
+    let l: Vec<u32> = [SL_TAB + if s.clock { 1 } else { 0 }]
+    if s.clock {
+        l.push(SL_FIELD + 3)
+        l.push(SL_FIELD + 4)
+        l.push(SL_HALF + if s.pm { 1 } else { 0 })
+        l.push(SL_TICK + s.near())
+    } else {
+        for i in 0..3u32 {
+            l.push(SL_UP + i)
+            l.push(SL_FIELD + i)
+            l.push(SL_DOWN + i)
+        }
+    }
+    l.push(SL_AGAIN + s.often())
+    l.push(SL_CANCEL)
+    l.push(SL_SEND)
+    l
+}
+fn SendLater.typed_at(s: SendLater) -> i32 { if s.on >= SL_FIELD && s.on < SL_FIELD + 5 { (s.on - SL_FIELD).to_i32() } else { -1 } }
+fn SendLater.focus(mut s: SendLater, on: u32) {
+    let was = s.typed_at()
+    if was >= 0 {
+        let v = s.value(was.to_u32().to_u64())
+        if v >= 0 { s.f[was.to_u32().to_u64()] = pad2(v) }
+    }
+    s.on = on
+    s.whole = false
+    let i = s.typed_at()
+    if i >= 0 {
+        s.whole = s.f[i.to_u32().to_u64()] != ""
+        if i > 2 { s.minutes = i == 4 }
+    }
+}
+fn SendLater.step(mut s: SendLater, i: u64, by: i64) {
+    let v = std.num.max(number_in(s.f[i]), 0i64) + by
+    s.f[i] = pad2(std.num.max(std.num.min(v, SL_HIGH[i]), SL_LOW[i]))
+    s.bad = -1
+}
+fn SendLater.pick(mut s: SendLater, n: u32) {
+    let i: u64 = if s.minutes { 4 } else { 3 }
+    s.f[i] = pad2(if s.minutes { n.to_i64() * 5 } else if n == 0 { 12 } else { n.to_i64() })
+    s.whole = false
+    s.bad = -1
+    if !s.minutes {
+        s.minutes = true
+        s.on = SL_TICK + s.near()
+    } else { s.on = SL_TICK + n }
+}
+/// A press of a part. True: to be sent.
+fn SendLater.does(mut s: SendLater, part: u32) -> bool {
+    if part == 1 || part == 2 {
+        s.focus(part)
+        s.clock = part == 2
+        s.bad = -1
+    } else if part >= SL_UP && part < SL_UP + 3 {
+        s.focus(part)
+        s.step((part - SL_UP).to_u64(), 1)
+    } else if part >= SL_DOWN && part < SL_DOWN + 3 {
+        s.focus(part)
+        s.step((part - SL_DOWN).to_u64(), -1)
+    } else if part == SL_HALF || part == SL_HALF + 1 {
+        s.focus(part)
+        s.pm = part == SL_HALF + 1
+        s.bad = -1
+    } else if part >= SL_TICK && part < SL_TICK + 12 { s.pick(part - SL_TICK) } else if part >= SL_AGAIN && part < SL_AGAIN + 4 {
+        s.focus(part)
+        s.again = part - SL_AGAIN
+    }
+    part == SL_SEND
+}
+/// Which field is wrong and why: -1 when none is.
+fn SendLater.check(s: SendLater) -> (i32, str) {
+    let from: u64 = if s.clock { 3 } else { 0 }
+    let to: u64 = if s.clock { 5 } else { 3 }
+    for i in from..to {
+        if s.value(i) >= 0 { continue }
+        let v = number_in(s.f[i])
+        let why = if v < 0 { "Enter a number." } else if v < SL_LOW[i] { "Value must be greater than or equal to ${SL_LOW[i]}." } else { "Value must be less than or equal to ${SL_HIGH[i]}." }
+        return (i.to_u32().to_i32(), why)
+    }
+    if !s.clock && s.value(0) * 3600 + s.value(1) * 60 + s.value(2) == 0 { return (2, "Enter a countdown greater than zero.") }
+    (-1, "")
+}
+
+/// The next time it is that hour and minute.
+pub fn clock_after(h: i64, m: i64, now: i64) -> i64 needs { FrameSys } {
+    let day = day_start(now.to_f64()).to_i64()
+    let at = day + (h * 60 + m) * 60000
+    if at > now { at } else { day_start((day + 30 * 3600000).to_f64()).to_i64() + (h * 60 + m) * 60000 }
+}
+/// When a message that repeats goes the next time; 0: never.
+pub fn goes_next(how: str, at: i64, now: i64) -> i64 needs { FrameSys } {
+    if how.starts_with("every:") {
+        let n = number_in(how[6..how.len()])
+        return if n < 1000 { 0 } else { at + n * (std.num.max(now - at, 0i64) / n + 1) }
+    }
+    let was = here(at.to_f64())[6]
+    let time = at - day_start(at.to_f64()).to_i64()
+    let today = day_start(now.to_f64()).to_i64() + 12 * 3600000
+    for d in 0..9 {
+        let t = day_start((today + d.to_i64() * 86400000).to_f64()).to_i64() + time
+        if t <= now { continue }
+        let wd = here(t.to_f64())[6]
+        if how == "day" || how == "workday" && wd >= 1 && wd < 6 || how == "week" && wd == was { return t }
+    }
+    0
+}
+/// The same in words; "" for what goes once.
+pub fn goes_often(how: str) -> str {
+    if how == "day" { return "Every day" }
+    if how == "workday" { return "On weekdays" }
+    if how == "week" { return "Every week" }
+    if !how.starts_with("every:") { return "" }
+    let s = std.num.max(number_in(how[6..how.len()]), 0i64) / 1000
+    let out = "Every"
+    if s / 3600 > 0 { out.push(" ${s / 3600}h") }
+    if s / 60 % 60 > 0 { out.push(" ${s / 60 % 60}m") }
+    if s % 60 > 0 { out.push(" ${s % 60}s") }
+    out
+}
+/// What is left until then: hours, minutes, seconds.
+pub fn clock_left(at: i64, now: i64) -> str {
+    let s = (std.num.max(at - now, 0i64) + 999) / 1000
+    "${pad2(s / 3600)}:${pad2(s / 60 % 60)}:${pad2(s % 60)}"
+}
+/// A date and a time in full.
+pub fn full_time(at: i64, zone: i64) -> str {
+    let (y, m, d) = date_of((at / 1000 + zone) / 86400)
+    let s = (at / 1000 + zone) % 86400
+    let h = s / 3600
+    "${m}/${d}/${y}, ${(h + 11) % 12 + 1}:${pad2(s % 3600 / 60)}:${pad2(s % 60)} ${if h < 12 { "AM" } else { "PM" }}"
+}
+/// A message of a queue that goes now: one that repeats leaves a copy behind that waits for its next time.
+pub fn queue_again(mut l: Vec<Json>, n: u64, now: i64) needs { FrameSys, std.sys.Random } {
+    let how = l[n].text("repeat")
+    if how == "" { return }
+    let when = l[n].num("sendAt", now.to_f64()).to_i64()
+    let t = if when > now { when } else { goes_next(how, when, now) }
+    if t == 0 { return }
+    let y = l[n].clone()
+    y.set("id", js(uuid()))
+    y.set("sendAt", .Num("${t}"))
+    y.set("zone", .Num("${ahead(t)}"))
+    l.push(move y)
+}
+
+/// The round button was pressed with Alt.
+pub fn App.schedule_chat(mut a: App, id: str) {
+    let i = a.chat_at(id) ?? return
+    if a.chats[i].editing != "" || a.chats[i].edit.text.trim() == "" && a.chats[i].files.len() == 0 { return }
+    a.timed = [SendLater.new(id, a.wall, a.zone)]
+    a.sheet = .Timer
+    a.all = true
+}
+fn App.timer_shut(mut a: App) {
+    a.sheet = .None
+    a.timed = []
+    a.all = true
+}
+pub fn App.timer_click(mut a: App, part: u32) {
+    if a.timed.len() == 0 { return }
+    a.all = true
+    a.timed[0].keys = false
+    if part == 0 { return }
+    if part == SL_CANCEL { return a.timer_shut() }
+    if part >= SL_FIELD && part < SL_FIELD + 5 {
+        let had = a.timed[0].on == part
+        let whole = a.timed[0].whole
+        a.timed[0].focus(part)
+        a.timed[0].whole = !had && a.timed[0].whole && whole
+        if !had { a.timed[0].whole = a.timed[0].f[(part - SL_FIELD).to_u64()] != "" }
+        a.timed[0].bad = -1
+        a.caret()
+        return
+    }
+    if a.timed[0].does(part) { a.chores.push(("", "timer-send")) }
+}
+pub fn App.timer_text(mut a: App, t: str) {
+    if a.timed.len() == 0 { return }
+    let i = a.timed[0].typed_at()
+    if i < 0 { return }
+    let n = i.to_u32().to_u64()
+    for j in 0..t.len() {
+        let b = t.byte(j)
+        if b < '0' || b > '9' { continue }
+        if a.timed[0].whole {
+            a.timed[0].f[n] = ""
+            a.timed[0].whole = false
+        }
+        if a.timed[0].f[n].len() < 6 { a.timed[0].f[n].push("${(b - '0').to_u32()}") }
+        a.timed[0].bad = -1
+    }
+    a.caret()
+    a.all = true
+}
+pub fn App.timer_key(mut a: App, k: Press) {
+    if a.timed.len() == 0 { return }
+    a.all = true
+    if k.key is .Escape { return a.timer_shut() }
+    if a.timed[0].keyed(k) { a.chores.push(("", "timer-send")) }
+}
+/// True: to be sent.
+fn SendLater.keyed(mut s: SendLater, k: Press) -> bool {
+    s.keys = true
+    let by: i32 = if k.key is .Left { -1 } else if k.key is .Right { 1 } else if k.key is .Up { -2 } else if k.key is .Down { 2 } else { 0 }
+    if k.key is .Tab {
+        let l = s.stops()
+        let i: u64 = 0
+        for j in 0..l.len() { if l[j] == s.on { i = j } }
+        s.focus(l[(i + if k.shift { l.len() - 1 } else { 1 }) % l.len()])
+        s.bad = -1
+        return false
+    }
+    let i = s.typed_at()
+    if k.key is .Enter { return if i >= 0 { true } else { s.does(s.on) } }
+    if k.key is .Space && i < 0 { return s.does(s.on) }
+    let on = s.on
+    if (on == 1 || on == 2) && (by == 1 || by == -1 || k.key is .Home || k.key is .End) {
+        return s.does(if k.key is .Home { 1 } else if k.key is .End { 2 } else { 3 - on })
+    }
+    if (on == SL_HALF || on == SL_HALF + 1) && by != 0 { return s.does(2 * SL_HALF + 1 - on) }
+    if on >= SL_AGAIN && on < SL_AGAIN + 4 && by != 0 {
+        let n: u32 = if s.clock { 4 } else { 2 }
+        return s.does(SL_AGAIN + (on - SL_AGAIN + if by < 0 { n - 1 } else { 1 }) % n)
+    }
+    if on >= SL_TICK && on < SL_TICK + 12 && by != 0 {
+        s.on = SL_TICK + (on - SL_TICK + if by < 0 { 11 } else { 1 }) % 12
+        return false
+    }
+    if i < 0 { return false }
+    let n = i.to_u32().to_u64()
+    if by == 2 || by == -2 {
+        s.step(n, if by < 0 { 1 } else { -1 })
+        s.whole = false
+    } else if k.key is .Backspace || k.key is .Delete {
+        if s.whole { s.f[n] = "" } else if s.f[n].len() > 0 { s.f[n] = s.f[n][0..s.f[n].len() - 1].clone() }
+        s.whole = false
+        s.bad = -1
+    } else if by != 0 || k.key is .Home || k.key is .End { s.whole = false }
+    false
+}
+/// What is written waits in the chat's queue for its time.
+pub fn App.timer_send(mut a: App) needs { FrameSys, std.sys.Random } {
+    if a.timed.len() == 0 { return }
+    a.all = true
+    let (bad, why) = a.timed[0].check()
+    if bad >= 0 {
+        a.timed[0].focus(SL_FIELD + bad.to_u32())
+        a.timed[0].bad = bad
+        a.timed[0].why = why
+        return
+    }
+    let now = a.wall
+    let clock = a.timed[0].clock
+    let often = a.timed[0].often()
+    let send = if clock {
+        clock_after(a.timed[0].value(3) % 12 + if a.timed[0].pm { 12 } else { 0 }, a.timed[0].value(4), now)
+    } else { now + (a.timed[0].value(0) * 3600 + a.timed[0].value(1) * 60 + a.timed[0].value(2)) * 1000 }
+    let id = a.timed[0].chat.clone()
+    a.timer_shut()
+    let i = a.chat_at(id) ?? return
+    let typed = a.chats[i].edit.text.trim().clone()
+    let goods = a.chats[i].files.clone()
+    let text = message_of(typed, goods)
+    if text == "" { return }
+    let m = Obj.new()
+    m.set("id", js(uuid()))
+    m.set("text", js(text))
+    m.set("typed", js(typed))
+    if goods.len() > 0 { m.set("files", .List(goods.clone())) }
+    m.set("at", .Num("${now}"))
+    m.set("sendAt", .Num("${send}"))
+    m.set("zone", .Num("${ahead(send)}"))
+    m.set("scheduleMode", js(if clock { "clock" } else { "countdown" }))
+    if often > 0 { m.set("repeat", js(if clock { OFTEN[often.to_u64()].1.clone() } else { "every:${send - now}" })) }
+    a.chat_set(id, { mut o => {
+        let l = o.get("queuedMessages").items()
+        if l.len() == 0 { o.drop("queuePaused") }
+        l.push(.Map(m.clone()))
+        o.set("queuedMessages", .List(l))
+    } })
+    a.chat_clear(i)
+    a.chats[i].stick = true
+    a.chats[i].stale = true
+}
+
+// ── Painting ──
+/// Digits as in a terminal, in the middle of a place.
+fn middle_digits(mut cv: Canvas, cx: f32, cy: f32, s: str, sz: f32, k: f32, c: u32) {
+    let n = s.len().to_u32().to_f32() * 0.6 * sz * k
+    cv.mono(round_i(cx - n / 2.0), round_i(cy + 0.355 * sz * k), ceil_i(n) + round_i(4.0 * k), s, sz * k, c)
+}
+fn middle_word(mut cv: Canvas, cx: i32, base: i32, s: str, weight: u32, sz: f32, k: f32, c: u32) {
+    let n = cv.width(s, weight, sz * k)
+    let _ = cv.text(cx - n / 2, base, s, weight, sz * k, c)
+}
+fn App.on_part(a: App, n: u32) -> bool { a.hover is .Sheet(x) && x == n }
+pub fn paint_timer(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>) {
+    if a.timed.len() == 0 { return }
+    let t = a.theme.clone()
+    let k = a.scale
+    let one = hi(a.z(1.0), 1)
+    let clock = a.timed[0].clock
+    let keys = a.timed[0].keys
+    let on = a.timed[0].on
+    cv.frost(0.5)
+    let pad = a.z(16.0)
+    let cw = hi(lo(a.z(380.0), a.w - 2 * pad), 1)
+    let ch = hi(lo(a.z(if clock { 562.0 } else { 352.0 }), a.h - 2 * pad), 1)
+    let r = rect((a.w - cw) / 2, (a.h - ch) / 2, cw, ch)
+    add(mut hits, rect(0, 0, a.w, a.h), .Outside)
+    add(mut hits, r, .Sheet(0))
+    cv.round(r, 19.0 * k, t.bg, 1.0, 4.0)
+    let x = r.x + a.z(21.0)
+    let w = r.w - a.z(42.0)
+    let light = mix(t.bg, t.fg, 0.14)
+    let glow = mix(t.bg, t.accent, 0.6)
+    cv.icon(x.to_f32() + 8.0 * k, r.y.to_f32() + 31.0 * k, icon("clock"), 16.0 * k, t.muted, false)
+    let _ = cv.text(x + a.z(24.0), r.y + a.z(36.4), "Schedule message", SEMIBOLD, 15.0 * k, t.fg)
+    let tabs = rect(x, r.y + a.z(58.0), w, a.z(40.0))
+    cv.frame(tabs, 16.0 * k, k, t.border)
+    let half = (w - a.z(12.0)) / 2
+    for n in 0..2u32 {
+        let b = rect(x + a.z(4.0) + n.to_i32() * (half + a.z(4.0)), tabs.y + a.z(4.0), half, a.z(32.0))
+        let is_ = clock == (n == 1)
+        let part = SL_TAB + n
+        if keys && on == part { cv.frame(b.inset(-a.z(4.0)), 15.0 * k, 2.0 * k, glow) }
+        if is_ {
+            cv.round(b, 11.0 * k, t.surface, 1.0, 4.0)
+            cv.frame(b, 11.0 * k, k, t.border)
+        } else if a.on_part(part) { cv.round(b, 11.0 * k, t.hover, 1.0, 4.0) }
+        middle_word(mut cv, b.x + b.w / 2, b.y + a.z(20.4), if n == 0 { "Countdown" } else { "Clock time" }, MEDIUM, 13.0, k, if is_ || a.on_part(part) { t.fg } else { t.muted })
+        add(mut hits, b, .Sheet(part))
+    }
+    let y = r.y + a.z(114.0)
+    let fields: Vec<Rect> = [rect(0, 0, 0, 0), rect(0, 0, 0, 0), rect(0, 0, 0, 0), rect(0, 0, 0, 0), rect(0, 0, 0, 0)]
+    if !clock {
+        let q = rect(x, y, w, a.z(131.0))
+        cv.round(q, 16.0 * k, t.surface, 1.0, 4.0)
+        cv.frame(q, 16.0 * k, k, t.border)
+        let wide = (w.to_f32() - 22.0 * k - 2.0 * 22.7 * k) / 3.0
+        for i in 0..3u32 {
+            let bx = q.x.to_f32() + 11.0 * k + i.to_i32().to_f32() * (wide + 22.7 * k)
+            let b = rect(round_i(bx), q.y + a.z(37.0), round_i(wide), a.z(40.0))
+            let cx = b.x + b.w / 2
+            a.timer_field(mut cv, mut hits, i, b)
+            fields[i.to_u64()] = b
+            middle_word(mut cv, cx, b.y + a.z(53.4), if i == 0 { "Hours" } else if i == 1 { "Minutes" } else { "Seconds" }, MEDIUM, 12.0, k, t.muted)
+            if i > 0 { middle_digits(mut cv, bx - 11.35 * k, b.y.to_f32() + 18.5 * k, ":", 24.0, k, t.muted) }
+            for up in [true, false] {
+                let part = (if up { SL_UP } else { SL_DOWN }) + i
+                let s = rect(b.x, q.y + a.z(if up { 11.0 } else { 96.0 }), b.w, a.z(24.0))
+                if keys && on == part { cv.frame(s.inset(-a.z(2.0)), 11.0 * k, 2.0 * k, t.accent) }
+                if a.on_part(part) { cv.round(s, 10.0 * k, t.hover, 1.0, 4.0) }
+                cv.icon(cx.to_f32(), s.y.to_f32() + 12.0 * k, icon(if up { "caret-up" } else { "caret-down" }), 12.0 * k, if a.on_part(part) { t.fg } else { t.muted }, false)
+                add(mut hits, s, .Sheet(part))
+            }
+        }
+    } else {
+        let q = rect(x, y, w, a.z(81.0))
+        cv.round(q, 16.0 * k, t.surface, 1.0, 4.0)
+        cv.frame(q, 16.0 * k, k, t.border)
+        let wide = (w - a.z(92.0)) / 2
+        for i in 0..2u32 {
+            let b = rect(q.x + a.z(11.0) + i.to_i32() * (wide + a.z(22.0)), q.y + a.z(30.0), wide, a.z(40.0))
+            middle_word(mut cv, b.x + b.w / 2, q.y + a.z(23.2), if i == 0 { "Hour" } else { "Minute" }, MEDIUM, 12.0, k, t.muted)
+            a.timer_field(mut cv, mut hits, 3 + i, b)
+            fields[(3 + i).to_u64()] = b
+        }
+        middle_digits(mut cv, (q.x + a.z(11.0) + wide + a.z(11.0)).to_f32(), q.y.to_f32() + 50.0 * k, ":", 24.0, k, t.muted)
+        for i in 0..2u32 {
+            let part = SL_HALF + i
+            let b = rect(q.right() - a.z(47.0), q.y + a.z(15.5) + i.to_i32() * a.z(25.0), a.z(36.0), a.z(23.0))
+            let is_ = a.timed[0].pm == (i == 1)
+            if keys && on == part { cv.frame(b.inset(-a.z(2.0)), 11.0 * k, 2.0 * k, t.accent) }
+            if is_ { cv.round(b, 10.0 * k, mix(t.bg, t.accent, 0.15), 1.0, 4.0) } else if a.on_part(part) { cv.round(b, 10.0 * k, t.hover, 1.0, 4.0) }
+            middle_word(mut cv, b.x + b.w / 2, b.y + a.z(15.8), if i == 0 { "AM" } else { "PM" }, MEDIUM, 12.0, k, if is_ { t.accent } else { t.muted })
+            add(mut hits, b, .Sheet(part))
+        }
+        // The clock's face.
+        let f = rect(r.x + (r.w - a.z(216.0)) / 2, q.bottom() + a.z(14.0), a.z(216.0), a.z(216.0))
+        let cx = f.x.to_f32() + f.w.to_f32() / 2.0
+        let cy = f.y.to_f32() + f.h.to_f32() / 2.0
+        let d = f.w.to_f32()
+        cv.ring(f, fmax(k, 1.0), t.border)
+        let mins = a.timed[0].minutes
+        let v = a.timed[0].value(if mins { 4 } else { 3 })
+        if v >= 0 {
+            let turn = v.to_i32().to_f32() * (if mins { 6.0f32 } else { 30.0f32 }) * 0.017453293
+            let n = 0.39 * d
+            cv.stroke(cx, cy, cx + n * std.f32.sin(turn), cy - n * std.f32.cos(turn), 2.0 * k, mix(t.bg, t.accent, 0.7))
+        }
+        let s = a.z(6.0)
+        cv.round(rect(round_i(cx - s.to_f32() / 2.0), round_i(cy - s.to_f32() / 2.0), s, s), s.to_f32() / 2.0, t.accent, 1.0, 2.0)
+        for i in 0..12u32 {
+            let turn = i.to_i32().to_f32() * 0.5235988
+            let px = cx + 0.39 * d * std.f32.sin(turn)
+            let py = cy - 0.39 * d * std.f32.cos(turn)
+            let n = 0.158 * d
+            let part = SL_TICK + i
+            let b = rect(round_i(px - n / 2.0), round_i(py - n / 2.0), round_i(n), round_i(n))
+            let val: i64 = if mins { i.to_i64() * 5 } else if i == 0 { 12 } else { i.to_i64() }
+            let is_ = v == val
+            if keys && on == part { cv.ring(b.inset(-a.z(3.0)), 2.0 * k, t.accent) }
+            if is_ { cv.round(b, n / 2.0, t.accent, 1.0, 2.0) } else if a.on_part(part) { cv.round(b, n / 2.0, t.hover, 1.0, 2.0) }
+            middle_digits(mut cv, px, py, if mins { pad2(val) } else { "${val}" }, 12.5, k, if is_ { t.bg } else { t.fg })
+            add(mut hits, b, .Sheet(part))
+        }
+        let again = a.timed[0].again
+        middle_word(mut cv, r.x + r.w / 2, f.bottom() + a.z(26.3), if again == 0 { "Sends at the next occurrence of this time." } else if again == 1 { "Sends every day at this time." } else if again == 2 { "Sends at this time from Monday to Friday." } else { "Sends at this time every week, on that day." }, REGULAR, 12.0, k, t.muted)
+    }
+    // Once or again and again.
+    let row = rect(x, r.bottom() - a.z(91.0), w, a.z(32.0))
+    let n: i32 = if clock { 4 } else { 2 }
+    let wide = (w - a.z(6.0) * (n - 1)) / n
+    let often = a.timed[0].often()
+    for i in 0..n.to_u32() {
+        let l = if clock { OFTEN[i.to_u64()].0.clone() } else if i == 0 { "Once" } else { "Repeat" }
+        let part = SL_AGAIN + i
+        let b = rect(row.x + i.to_i32() * (wide + a.z(6.0)), row.y, wide, row.h)
+        let is_ = often == i
+        let over = a.on_part(part)
+        if keys && on == part { cv.frame(b.inset(-a.z(3.0)), 14.0 * k, 2.0 * k, glow) }
+        if is_ { cv.round(b, 11.0 * k, mix(t.bg, t.accent, 0.15), 1.0, 4.0) } else if over { cv.round(b, 11.0 * k, t.hover, 1.0, 4.0) }
+        cv.frame(b, 11.0 * k, k, if is_ { mix(t.bg, t.accent, 0.5) } else { t.border })
+        middle_word(mut cv, b.x + b.w / 2, b.y + a.z(20.4), l, MEDIUM, 12.0, k, if is_ { t.accent } else if over { t.fg } else { t.muted })
+        add(mut hits, b, .Sheet(part))
+    }
+    // The foot.
+    let foot = rect(r.x, r.bottom() - a.z(45.0), r.w, a.z(45.0))
+    let was = cv.clip
+    cv.clip = foot.cut(was)
+    cv.round(r, 19.0 * k, t.surface, 1.0, 4.0)
+    cv.fill(rect(foot.x, foot.y, foot.w, one), light)
+    cv.clip = was
+    cv.frame(r, 19.0 * k, k, light)
+    let right = r.right() - a.z(13.0)
+    for send in [true, false] {
+        let part = if send { SL_SEND } else { SL_CANCEL }
+        let l = if send { "Schedule" } else { "Cancel" }
+        let n = cv.width(l, MEDIUM, 13.0 * k) + a.z(22.0) + if send { a.z(20.0) } else { 0 }
+        let b = rect(right - n, foot.y + a.z(11.0), n, a.z(24.0))
+        if keys && on == part { cv.frame(b.inset(-a.z(4.0)), 12.0 * k, 2.0 * k, glow) }
+        if send {
+            cv.round(b, 10.0 * k, if a.on_part(part) { mix(t.accent, 0xffffff, 0.15) } else { t.accent }, 1.0, 4.0)
+            cv.icon(b.x.to_f32() + 18.0 * k, b.y.to_f32() + 12.0 * k, icon("clock"), 14.0 * k, 0x0d1017, false)
+        } else {
+            if a.on_part(part) { cv.round(b, 10.0 * k, t.hover, 1.0, 4.0) }
+            cv.frame(b, 10.0 * k, k, t.border)
+        }
+        let _ = cv.text(b.x + a.z(11.0) + if send { a.z(20.0) } else { 0 }, b.y + a.z(16.6), l, MEDIUM, 13.0 * k, if send { 0x0d1017 } else { t.fg })
+        add(mut hits, b, .Sheet(part))
+        right = b.x - a.z(8.0)
+    }
+    if a.timed[0].bad >= 0 {
+        let f = fields[a.timed[0].bad.to_u32().to_u64()]
+        let why = a.timed[0].why.clone()
+        let n = cv.width(why, REGULAR, 12.5 * k) + a.z(40.0)
+        let bx = hi(lo(f.x + f.w / 2 - n / 2, r.right() - n - a.z(8.0)), r.x + a.z(8.0))
+        let b = rect(bx, f.bottom() + a.z(8.0), n, a.z(32.0))
+        cv.shadow(b, 10.0 * k, 16.0 * k, a.z(4.0), 0.4)
+        cv.round(b, 10.0 * k, t.surface, 1.0, 4.0)
+        cv.frame(b, 10.0 * k, k, t.border)
+        cv.icon(b.x.to_f32() + 17.0 * k, b.y.to_f32() + 16.0 * k, icon("warning-circle"), 14.0 * k, t.error, false)
+        let _ = cv.text(b.x + a.z(30.0), b.y + a.z(20.4), why, REGULAR, 12.5 * k, t.fg)
+    }
+}
+fn App.timer_field(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, i: u32, b: Rect) {
+    if a.timed.len() == 0 { return }
+    let t = a.theme.clone()
+    let k = a.scale
+    let part = SL_FIELD + i
+    let now = a.timed[0].on == part
+    let face = i > 2 && a.timed[0].minutes == (i == 4)
+    entry(mut cv, b, t, k, 16.0, now, if a.on_part(part) { 1.0 } else { 0.0 }, false)
+    let s = a.timed[0].f[i.to_u64()].clone()
+    let cx = b.x.to_f32() + b.w.to_f32() / 2.0
+    let cy = b.y.to_f32() + b.h.to_f32() / 2.0
+    let step = 0.6 * 27.0 * k
+    let n = s.len().to_u32().to_f32() * step
+    let was = cv.clip
+    cv.clip = b.inset(a.z(2.0)).cut(was)
+    if now && a.timed[0].whole { cv.fill(rect((cx - n / 2.0).to_i32_sat(), (cy - 16.0 * k).to_i32_sat(), n.to_i32_sat(), a.z(32.0)), mix(t.bg, t.accent, 0.35)) }
+    middle_digits(mut cv, cx, cy, s, 27.0, k, if face { t.accent } else { t.fg })
+    if now && !a.timed[0].whole && a.blink_on { cv.fill(rect((cx + n / 2.0).to_i32_sat(), (cy - 14.0 * k).to_i32_sat(), hi(a.z(1.0), 1), a.z(28.0)), t.fg) }
+    cv.clip = was
+    add(mut hits, b, .Sheet(part))
+}

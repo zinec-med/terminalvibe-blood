@@ -183,6 +183,8 @@ pub fn App.do_chores(mut a: App) needs { FrameSys, std.sys.Fs, std.sys.Clock, st
             "review-stop" => a.review_stop(tab),
             "chat-hand" => a.chat_hand(tab),
             "mark-save" => a.mark_save(),
+            "timer-send" => a.timer_send(),
+            "mic-later" => a.schedule_chat(tab),
             "files-list" => a.files_list(tab),
             "files-all" => a.files_ask_all(tab),
             "files-read" => a.files_read(tab),

@@ -1,7 +1,7 @@
 //! One place to find things: open tabs, commands, snippets, pages visited, and what was copied before.
 namespace terminalvibe
 
-@derive(Eq, Copy) pub enum Sheet { None, Palette, Profiles, Settings, Tasks, Usage, Models, Hub, SignIn, View, Weigh, Html, Speech, Pick, Element, Voices, Sources, Mark }
+@derive(Eq, Copy) pub enum Sheet { None, Palette, Profiles, Settings, Tasks, Usage, Models, Hub, SignIn, View, Weigh, Html, Speech, Pick, Element, Voices, Sources, Mark, Timer }
 @derive(Eq, Copy) pub enum Mode { Tabs, Threads, Commands, Snippets, History, Clips, Projects }
 const MODES: [(Mode, str, str); 5] = [(.Tabs, "Tabs", "Search tabs…"), (.Threads, "Threads", "Search inside all threads…"), (.Commands, "Commands", "Type a command…"), (.Snippets, "Snippets", "Search snippets… (Ctrl+Enter runs)"), (.History, "History", "Search browser history…")]
 const MODE: u32 = 10
@@ -298,6 +298,7 @@ pub fn App.later(mut a: App, what: str) { a.toast(.Info, "${what} isn't in the B
 pub fn App.sheet_click(mut a: App, p: u32) needs { std.sys.Random, FrameSys } {
     a.all = true
     if a.sheet is .Mark { return a.mark_click(p) }
+    if a.sheet is .Timer { return a.timer_click(p) }
     if a.sheet is .Settings {
         a.set_click(p)
         return
@@ -346,6 +347,7 @@ pub fn App.sheet_text(mut a: App, t: str) {
     if a.sheet is .Hub | .SignIn { a.hub_text(t) }
     if a.sheet is .View { a.view_text(t) }
     if a.sheet is .Mark { a.mark_text(t) }
+    if a.sheet is .Timer { a.timer_text(t) }
     if a.sheet is .Models { a.picker_text(t) }
     if a.sheet is .Tasks { a.tasks_text(t) }
     if a.sheet is .Palette {
@@ -389,6 +391,7 @@ pub fn App.sheet_key(mut a: App, k: Press) needs { std.sys.Random, FrameSys } {
     if a.sheet is .Pick | .Element { return a.el_key(k) }
     if a.sheet is .View { return a.view_key(k) }
     if a.sheet is .Mark { return a.mark_key(k) }
+    if a.sheet is .Timer { return a.timer_key(k) }
     if a.sheet is .Html { return a.big_key(k) }
     if a.sheet is .Models { return a.picker_key(k) }
     if a.sheet is .Usage { return a.usage_key(k) }
