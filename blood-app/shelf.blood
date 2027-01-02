@@ -96,6 +96,10 @@ fn App.every_chat(a: App) -> Vec<Stored> {
         let d = if c.yes("scratch") || c.text("cwd") != "" { c.text("cwd") } else if (t.raw.str("cwd") ?? "") != "" { t.raw.str("cwd") ?? "" } else { w.raw.str("cwd") ?? "" }
         l.push(Stored { id: t.id.clone(), label: t.label(), chat: c, cwd: d, room: a.veil.clean_label(w.label()), open: true })
     } } }
+    for w in a.model.ws { for t in w.extras { if t.raw.is("chat") && !(t.raw.get("chat").of("side") is .Null) {
+        let c = t.raw.get("chat")
+        l.push(Stored { id: t.id.clone(), label: t.label(), chat: c, cwd: c.text("cwd"), room: a.veil.clean_label(w.label()), open: true })
+    } } }
     for t in a.closed {
         let c = t.of("chat")
         if !(c is .Map(_)) { continue }

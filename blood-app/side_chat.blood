@@ -91,6 +91,21 @@ pub fn App.show_side(mut a: App, tab: str) -> bool {
     a.all = true
     true
 }
+/// The side chats of a thread go with it.
+pub fn App.sides_go(mut a: App, host: str) {
+    let w = a.model.of_tab(host) ?? return
+    if a.model.ws[w].holder(host) == "" { return }
+    let key = key_of(host, a.chat_of(host))
+    let gone: Vec<str> = []
+    for x in a.model.ws[w].extras {
+        let of_ = x.raw.get("chat").of("side").text("parentId")
+        if of_ != "" && (of_ == host || of_ == key) { gone.push(x.id.clone()) }
+    }
+    for id in gone {
+        if a.inner == id { a.inner = "" }
+        a.extra_gone(id)
+    }
+}
 /// What is selected, to be asked about beside the thread.
 pub fn App.aside_sel(mut a: App, i: u64) needs { std.sys.Random, std.sys.Fs } {
     let quoted_ = a.chats[i].quotable()

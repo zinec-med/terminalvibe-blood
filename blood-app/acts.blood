@@ -127,6 +127,7 @@ pub fn App.full(mut a: App, group: str) {
     a.changed()
 }
 pub fn App.end_tab(mut a: App, id: str) {
+    a.sides_go(id)
     a.end_beside(id)
     a.keep_closed(id)
     a.cli.retain({ t => t != id })

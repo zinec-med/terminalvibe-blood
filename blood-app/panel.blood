@@ -68,6 +68,7 @@ fn App.extra(mut a: App, host: str, move t: Tab) -> str {
     id
 }
 fn App.extra_gone(mut a: App, id: str) {
+    a.keep_closed(id)
     for w in 0..a.model.ws.len() { a.model.ws[w].extras.retain({ t => t.id != id }) }
     a.end_tab(id)
 }

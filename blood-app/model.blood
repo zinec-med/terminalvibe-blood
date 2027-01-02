@@ -292,7 +292,11 @@ pub fn Model.read(v: Json) -> Model {
         if id == "" { continue }
         let raw = w.obj()
         for k in ["layout", "id", "activeTermId"] { raw.drop(k) }
-        let x = Ws { id, active: w.text("activeTermId"), layout: Node.read(w.of("layout")), raw, max: "", extras: [] }
+        raw.drop("sideTabs")
+        // Side chats stand in no bar, and are kept beside the layout.
+        let sides: Vec<Tab> = []
+        for t in w.of("sideTabs").items() { if t.text("id") != "" { sides.push(Tab { id: t.text("id"), raw: t.obj() }) } }
+        let x = Ws { id, active: w.text("activeTermId"), layout: Node.read(w.of("layout")), raw, max: "", extras: sides }
         if x.holder(x.active) == "" { x.active = if x.focused() is .Some(g) { g.active.clone() } else { "" } }
         m.ws.push(x)
     }
@@ -334,6 +338,9 @@ pub fn Model.write(m: Model, mut v: Obj) {
         o.set("activeTermId", js(w.active))
         o.set("layout", if w.layout is .Some(n) { n.write() } else { .Null })
         for i in 0..w.raw.keys.len() { o.set(w.raw.keys[i], w.raw.values[i].clone()) }
+        let sides: Vec<Json> = []
+        for t in w.extras { if t.raw.is("chat") && !(t.raw.get("chat").of("side") is .Null) { sides.push(.Map(t.raw.clone())) } }
+        if sides.len() > 0 { o.set("sideTabs", .List(sides)) }
         l.push(.Map(o))
     }
     v.set("workspaces", .List(l))
