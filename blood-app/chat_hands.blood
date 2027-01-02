@@ -33,6 +33,57 @@ pub fn Chat.marked(c: Chat) -> str {
     }
     std.text.join(l, "\n\n")
 }
+/// The part of the selection that is of replies, which can be quoted.
+fn Chat.quotable(c: Chat) -> str {
+    let (p, q) = ordered(c.sel ?? return "")
+    let l: Vec<str> = []
+    for i in p.0..q.0 + 1 {
+        if i >= c.slabs.len() { break }
+        if c.slabs[i].asks { continue }
+        let t = c.slabs[i].part.text.clone()
+        let e = if i == q.0 { std.num.min(q.1, t.len()) } else { t.len() }
+        let b = if i == p.0 { std.num.min(p.1, e) } else { 0 }
+        let s = t[b..e].trim().clone()
+        if s != "" { l.push(s) }
+    }
+    first_letters(std.text.join(l, "\n\n"), 4000)
+}
+/// The selected words go with the next message, as a quote.
+fn App.chat_cite(mut a: App, i: u64) {
+    let t = a.chats[i].quotable()
+    a.chats[i].sel = .None
+    a.chats[i].cite = .None
+    if t == "" { return }
+    let id = a.chats[i].id.clone()
+    a.chats[i].files.push(ob([("cite", js(t)), ("agent", js(a.maker(a.pick_of(id).harness).name))]))
+    a.keep_draft(i)
+    a.caret()
+    a.all = true
+}
+/// The buttons that float over selected words of a reply.
+pub fn App.cite_bar(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, c: Chat, area: Rect, low: i32) {
+    if c.sel is .None { return }
+    let at = c.cite ?? return
+    let k = a.scale
+    let t = a.theme.clone()
+    let from = area.y + at.1 - c.top
+    let to = area.y + at.2 - c.top
+    if to < area.y + a.z(8.0) || from > low { return }
+    let w = cv.width("Quote", MEDIUM, 12.5 * k) + a.z(48.0)
+    let h = a.z(34.0)
+    let x = held(c.col.0 + at.0 - w / 2, area.x + a.z(8.0), hi(area.right() - w - a.z(8.0), area.x + a.z(8.0)))
+    let y = if from - h - a.z(8.0) > area.y { from - h - a.z(8.0) } else { lo(to + a.z(8.0), low - h) }
+    let r = rect(x, y, w, h)
+    cv.round(r, 14.0 * k, t.bg, 1.0, 4.0)
+    cv.frame(r, 14.0 * k, k, t.border)
+    let q = r.inset(a.z(3.0))
+    let id = c.id.clone()
+    let hot = a.mx >= q.x && a.mx < q.right() && a.my >= q.y && a.my < q.bottom()
+    if hot { cv.round(q, 11.0 * k, t.hover, 1.0, 4.0) }
+    cv.icon((q.x + a.z(15.0)).to_f32(), q.cy(), icon("quotes"), 13.0 * k, t.muted, false)
+    let _ = cv.text(q.x + a.z(28.0), q.y + a.z(18.5), "Quote", MEDIUM, 12.5 * k, t.fg)
+    add(mut hits, r, .Chat(id, .Btn("cite")))
+}
 fn App.input_place(a: App, c: Chat) -> u64 { c.edit.place(a.faces, (a.mx - c.input.x).to_f32(), (a.my - c.input.y + c.edit.top).to_f32(), 21.7 * a.scale) }
 pub fn App.chat_press(mut a: App, id: str, on: On, button: Button) needs { std.sys.Random, FrameSys } {
     a.focus(id)
@@ -61,6 +112,7 @@ pub fn App.chat_press(mut a: App, id: str, on: On, button: Button) needs { std.s
             let in_tray = false
             if a.chats[i].tray is .Some(t) { in_tray = t.0.has(a.mx, a.my) }
             a.chats[i].sel = .None
+            a.chats[i].cite = .None
             if !in_tray { if p is .Some(at) {
                 if n < 2 { a.chats[i].sel = .Some((at, at)) } else if d is .None {
                     let t = a.chats[i].slabs[at.0].part.text.clone()
@@ -144,7 +196,12 @@ pub fn App.chat_release(mut a: App, id: str, what: i32) needs { std.sys.Random, 
     a.chats[i].down = .None
     if a.chats[i].moved {
         let t = a.chats[i].marked()
-        if t == "" { a.chats[i].sel = .None } else { a.to_mark = .Some(t) }
+        if t == "" { a.chats[i].sel = .None } else {
+            a.to_mark = .Some(t)
+            // Where the buttons to quote it stand, measured in the conversation.
+            let top = a.chats[i].top - a.chats[i].body.y
+            if a.chats[i].quotable() != "" { a.chats[i].cite = .Some((a.mx - a.chats[i].col.0, lo(a.press_y, a.my) + top - a.z(10.0), hi(a.press_y, a.my) + top + a.z(10.0))) }
+        }
         return
     }
     a.chats[i].sel = .None
@@ -244,6 +301,7 @@ fn App.chat_button(mut a: App, i: u64, b: str) needs { std.sys.Random, FrameSys 
     let id = a.chats[i].id.clone()
     match b {
         "send" => a.chat_submit(id),
+        "cite" => a.chat_cite(i),
         "end" => a.chats[i].stick = true,
         "unedit" => {
             a.chats[i].editing = ""
@@ -361,6 +419,7 @@ fn App.chat_right(mut a: App, i: u64, on: On) {
     } else if on is .Body | .Zone(_) {
         let t = a.chats[i].marked()
         if t != "" { l.push(chat_item(id, "copy", "Copy", "copy:${t}")) }
+        if a.chats[i].quotable() != "" { l.push(chat_item(id, "quotes", "Quote", "cite:")) }
         if On.spot(a.chats[i], a.mx, a.my) is .Some(d) { if d is .Link(x) { l.push(chat_item(id, "link", "Copy link", "copy:${x}")) } }
         l.push(chat_item(id, "arrows-in", "Compact context", "compact:"))
     }
@@ -430,6 +489,7 @@ pub fn App.chat_act(mut a: App, id: str, what: str) needs { std.sys.Random } {
             let t = a.active()
             a.change_tab(t, { mut x => x.raw.set("cwd", js(v)) })
         }
+        "cite" => a.chat_cite(i),
         "compact" => a.chats[i].todo.push(Note { id: uuid(), text: "/compact", at: a.wall, steer: false }),
         _ => {}
     }

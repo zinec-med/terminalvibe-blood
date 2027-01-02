@@ -11,7 +11,7 @@ pub struct Going { pub since: i64, pub sent: i64, pub awaiting: bool }
 pub struct Chat {
     pub id: str, pub edit: Quill, pub files: Vec<Json>, heavy: Vec<(str, str)>, weighed: u64, flash: Option<(str, u64, u64, u64)>, chip: Option<u64>, pub talks: Vec<Talk>, pub slabs: Vec<Slab>, lives: Vec<(Rect, str, str, str, u64)>, pub waits: Vec<(str, str, str, f32, u32)>, pan: Option<(str, i32, i32)>, rolled: u64, pub open: Vec<str>, slid: Vec<(str, i32, i32)>, pub pending: Vec<Pending>, pub live: Option<Kid>, pub going: Option<Going>, todo: Vec<Note>,
     most: u64, next: u64, seen: u64, pub loaded: bool, stale: bool, laid: (i32, i32, i64), top: i32, stick: bool, barred: bool, tall: i32, body: Rect, col: (i32, i32), input: Rect, bar: Rect, grab: i32,
-    zones: Vec<(Rect, Deed)>, tips: Vec<(Rect, str)>, tray: Option<(Rect, Sheaf)>, sel: Option<((u64, u64), (u64, u64))>, moved: bool, down: Option<Deed>, folded: bool, idea: str, recall: Option<(u64, str)>, editing: str,
+    zones: Vec<(Rect, Deed)>, tips: Vec<(Rect, str)>, tray: Option<(Rect, Sheaf)>, sel: Option<((u64, u64), (u64, u64))>, cite: Option<(i32, i32, i32)>, moved: bool, down: Option<Deed>, folded: bool, idea: str, recall: Option<(u64, str)>, editing: str,
     moves: bool, frame: u64, halt: bool, paths: str, pub branch: str, branch_at: u64, pub sums: Option<(i64, i64)>, sums_at: u64, over: i32,
 }
 pub fn Chat.new(id: str, draft: str) -> Chat {
@@ -19,7 +19,7 @@ pub fn Chat.new(id: str, draft: str) -> Chat {
     if draft != "" { q.set(draft) }
     Chat {
         id: id.clone(), edit: q, files: [], heavy: [], weighed: 0, flash: .None, chip: .None, talks: [], slabs: [], lives: [], waits: [], pan: .None, rolled: 0, open: [], slid: [], pending: [], live: .None, going: .None, todo: [], most: 20, next: 0, seen: 0, loaded: false, stale: true, laid: (0, 0, 0), top: 0, stick: true, barred: false, tall: 0,
-        body: rect(0, 0, 0, 0), col: (0, 0), input: rect(0, 0, 0, 0), bar: rect(0, 0, 0, 0), grab: 0, zones: [], tips: [], tray: .None, sel: .None, moved: false, down: .None, folded: false, idea: "", recall: .None, editing: "",
+        body: rect(0, 0, 0, 0), col: (0, 0), input: rect(0, 0, 0, 0), bar: rect(0, 0, 0, 0), grab: 0, zones: [], tips: [], tray: .None, sel: .None, cite: .None, moved: false, down: .None, folded: false, idea: "", recall: .None, editing: "",
         moves: false, frame: 0, halt: false, paths: "", branch: "", branch_at: 0, sums: .None, sums_at: 0, over: 0,
     }
 }
@@ -1021,6 +1021,7 @@ fn App.page(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, 
             if r.h > 0 { add(mut hits, r, .Live(id.clone())) }
         } }
         a.ticks(mut cv, mut hits, c, area, marks)
+        a.cite_bar(mut cv, mut hits, c, area, bx.y - risen)
         if c.tall > area.h {
             let len = area.h - a.z(8.0)
             let bh = hi((len.to_f32() * area.h.to_f32() / c.tall.to_f32()).to_i32(), a.z(24.0))
