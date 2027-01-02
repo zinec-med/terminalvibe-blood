@@ -212,6 +212,9 @@ pub fn App.do_chores(mut a: App) needs { FrameSys, std.sys.Fs, std.sys.Clock, st
             "diffs-pull" => a.pull_run(tab),
             "diffs-gather" => a.write_gather(tab),
             "url-out" => open_outside(tab),
+            "side-new" => { let _ = a.side_chat(tab, "", []) }
+            "side-ask" => a.side_asked(tab),
+            "aside" => if a.chat_at(tab) is .Some(i) { a.aside_sel(i) },
             "vscode" => a.errand("said", "", "command -v code >/dev/null || { echo 'VS Code was not found'; exit; }; code -- \"$$1\" 2>&1", [tab.clone()]),
             "reveal" => {
                 let d = tab.clone()

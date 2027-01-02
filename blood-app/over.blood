@@ -48,6 +48,7 @@ pub fn App.toast_click(mut a: App, id: u64, n: u32) {
     if n == 2 && show.starts_with("/") { a.chores.push((show, "reveal")) } else if n == 2 && show != "" { a.go_to(show) }
 }
 pub fn App.go_to(mut a: App, tab: str) {
+    if a.chat_over(tab) == "" && a.show_side(tab) { return }
     let i = a.model.of_tab(tab) ?? return
     let id = a.model.ws[i].id.clone()
     a.go(id)

@@ -170,6 +170,16 @@ pub fn App.chat_submit(mut a: App, id: str) needs { std.sys.Random } {
     let first = std.text.split(typed, " ")[0].clone()
     if first == "/clear" || first == "/compact" || first == "/login" { goods.retain({ f => f.text("skill") != "command" || f.text("mention") != first }) }
     if typed == "" && goods.len() == 0 { return }
+    let cut = at_of(typed, " ") ?? typed.len()
+    let word_ = std.text.ascii_lower_str(typed[0..cut].clone())
+    if word_ == "/side" || word_ == "/btw" {
+        let ask = typed[cut..typed.len()].trim().clone()
+        goods.retain({ f => f.text("skill") != "command" })
+        a.chat_clear(i)
+        a.chores.push(("${id}\n${Json.List(goods).write()}\n${ask}", "side-ask"))
+        return
+    }
+    if word_ == "/fork" { return a.fork_with(i, typed[cut..typed.len()].trim().clone()) }
     let whole = message_of(typed, goods)
     if a.chats[i].editing != "" {
         let q = a.chats[i].editing.clone()
@@ -623,6 +633,9 @@ fn App.deliver(mut a: App, mut c: Chat, n: Note) needs { FrameSys, std.sys.Proce
                 resume = !claude || (std.sys.Fs.exists(transcript_of(c.paths, cwd, sid)) ?? false)
             } else if s.text("harness") == p.harness && !s.yes("used") { let _ = l.pop() catch { _ => Json.Null } } else if s.yes("used") { note = a.hand_over(c, maker_name(s.text("harness"))) }
         }
+        // A side chat begins with a copy of its thread's talk, or is told of it.
+        let (fork, told) = if l.len() == 0 { side_start(v, claude) } else { ("", "") }
+        if told != "" { note = told }
         let e = l.len()
         if sid == "" {
             if claude { sid = uuid() }
@@ -638,7 +651,11 @@ fn App.deliver(mut a: App, mut c: Chat, n: Note) needs { FrameSys, std.sys.Proce
         if p.title != "" { l[e].set("title", js(p.title)) }
         l[e].set("used", .Bool(true))
         a.chat_set(id, { mut o => o.set("segments", .List(l.clone())) })
-        if claude { c.live = start_kid(a.home, a.env_file("claude", c.id), a.program_of("claude"), words_in(maker_config(a.home).of("claude").of("args")), cwd, sid, resume, p, now) } else {
+        if claude {
+            let more = words_in(maker_config(a.home).of("claude").of("args"))
+            if fork != "" { for x in ["--resume", fork.clone(), "--fork-session"] { more.push(x.clone()) } }
+            c.live = start_kid(a.home, a.env_file("claude", c.id), a.program_of("claude"), more, cwd, sid, resume, p, now)
+        } else {
             let w = a.words_for(p)
             if w.len() == 0 { return a.chat_wrong(mut c, "It is not ready: see Settings, Providers") }
             c.live = start_wire(a.home, a.env_file(p.harness, c.id), w, cwd, c.id, sid, p, now)
@@ -691,6 +708,11 @@ fn App.chat_reads(mut a: App, mut c: Chat, mut room: Vec<u8>, seen: bool) needs 
         let end = l[i].num("until", 0.0).to_i64()
         c.talks[i].items.retain({ m => m.at <= end })
     } }
+    // A side chat's copy of the thread's talk isn't shown again: what is older than the side chat itself.
+    if !(v.of("side") is .Null) {
+        let since = v.num("createdAt", 0.0).to_i64() - 2000
+        for i in 0..c.talks.len() { c.talks[i].items.retain({ m => m.at >= since }) }
+    }
     if !came { return }
     // How large the pictures are that were sent.
     let many = c.pending.len()

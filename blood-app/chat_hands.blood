@@ -69,20 +69,25 @@ pub fn App.cite_bar(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, c: Chat, a
     let from = area.y + at.1 - c.top
     let to = area.y + at.2 - c.top
     if to < area.y + a.z(8.0) || from > low { return }
-    let w = cv.width("Quote", MEDIUM, 12.5 * k) + a.z(48.0)
+    let words = [("aside", "chat-circle-dots", "Ask in side chat"), ("cite", "quotes", "Quote")]
+    let w = a.z(6.0)
+    for b in words { w += cv.width(b.2, MEDIUM, 12.5 * k) + a.z(42.0) }
     let h = a.z(34.0)
     let x = held(c.col.0 + at.0 - w / 2, area.x + a.z(8.0), hi(area.right() - w - a.z(8.0), area.x + a.z(8.0)))
     let y = if from - h - a.z(8.0) > area.y { from - h - a.z(8.0) } else { lo(to + a.z(8.0), low - h) }
     let r = rect(x, y, w, h)
     cv.round(r, 14.0 * k, t.bg, 1.0, 4.0)
     cv.frame(r, 14.0 * k, k, t.border)
-    let q = r.inset(a.z(3.0))
     let id = c.id.clone()
-    let hot = a.mx >= q.x && a.mx < q.right() && a.my >= q.y && a.my < q.bottom()
-    if hot { cv.round(q, 11.0 * k, t.hover, 1.0, 4.0) }
-    cv.icon((q.x + a.z(15.0)).to_f32(), q.cy(), icon("quotes"), 13.0 * k, t.muted, false)
-    let _ = cv.text(q.x + a.z(28.0), q.y + a.z(18.5), "Quote", MEDIUM, 12.5 * k, t.fg)
-    add(mut hits, r, .Chat(id, .Btn("cite")))
+    let left = r.x + a.z(3.0)
+    for b in words {
+        let q = rect(left, r.y + a.z(3.0), cv.width(b.2, MEDIUM, 12.5 * k) + a.z(42.0), h - a.z(6.0))
+        if a.mx >= q.x && a.mx < q.right() && a.my >= q.y && a.my < q.bottom() { cv.round(q, 11.0 * k, t.hover, 1.0, 4.0) }
+        cv.icon((q.x + a.z(15.0)).to_f32(), q.cy(), icon(b.1), 13.0 * k, t.muted, false)
+        let _ = cv.text(q.x + a.z(28.0), q.y + a.z(18.5), b.2, MEDIUM, 12.5 * k, t.fg)
+        add(mut hits, q, .Chat(id.clone(), .Btn(b.0.clone())))
+        left = q.right()
+    }
 }
 fn App.input_place(a: App, c: Chat) -> u64 { c.edit.place(a.faces, (a.mx - c.input.x).to_f32(), (a.my - c.input.y + c.edit.top).to_f32(), 21.7 * a.scale) }
 pub fn App.chat_press(mut a: App, id: str, on: On, button: Button) needs { std.sys.Random, FrameSys } {
@@ -304,6 +309,7 @@ fn App.chat_button(mut a: App, i: u64, b: str) needs { std.sys.Random, FrameSys 
     match b {
         "send" => a.chat_submit(id),
         "cite" => a.chat_cite(i),
+        "aside" => a.chores.push((a.chats[i].id.clone(), "aside")),
         "end" => a.chats[i].stick = true,
         "unedit" => {
             a.chats[i].editing = ""
@@ -494,6 +500,7 @@ pub fn App.chat_act(mut a: App, id: str, what: str) needs { std.sys.Random } {
             a.change_tab(t, { mut x => x.raw.set("cwd", js(v)) })
         }
         "cite" => a.chat_cite(i),
+        "aside" => a.chores.push((a.chats[i].id.clone(), "aside")),
         "compact" => a.chats[i].todo.push(Note { id: uuid(), text: "/compact", at: a.wall, steer: false }),
         _ => {}
     }

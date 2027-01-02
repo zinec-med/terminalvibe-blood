@@ -1,0 +1,138 @@
+//! Side chats: a question beside a thread, with all it knows, without adding to it. "/side" and "/btw" in the message
+//! box, "Ask in side chat" over selected words, and the panel's start page open one; it has a tab of its own in the
+//! thread's panel, and stays listed under its thread.
+namespace terminalvibe
+
+const PG_SIDE: i32 = 3
+const SIDE_LINE: str = "<terminalvibe_context side=\"true\">You are in a side chat beside the main thread. The main thread may still be running in the same folder. Answer my questions; do not continue or redo the main thread's task. Never mention this context.</terminalvibe_context>"
+
+/// The tab whose panel a side chat of `from` stands in.
+fn App.side_host(a: App, from: str) -> str {
+    let h = a.chat_over(from)
+    if h == "" { from.clone() } else { h }
+}
+/// A new one, asked `text` right away when there is any. Returns its tab, or "".
+pub fn App.side_chat(mut a: App, from: str, text: str, files: Vec<Json>) -> str needs { std.sys.Random, std.sys.Fs } {
+    let host = a.side_host(from)
+    let v = a.chat_of(from)
+    let seg = Json.Null
+    for s in v.of("segments").items() { if s.yes("used") && s.text("sessionId") != "" { seg = s.clone() } }
+    let p = a.pick_of(from)
+    let s = a.val("thread.sideModel").words()
+    let cut = at_of(s, "|") ?? s.len()
+    let h = s[0..cut].clone()
+    if h == "claude" || h == "codex" || h != "" && cut < s.len() {
+        p.harness = h
+        let m = if cut < s.len() { s[cut + 1..s.len()].clone() } else { "" }
+        p.model = if m == "" { "default" } else { m }
+        p.title = ""
+    }
+    let effort = a.val("thread.sideEffort").words()
+    if effort != "" { p.effort = effort }
+    let cwd = seg.text("cwd")
+    if cwd == "" { cwd = a.chat_cwd(from) }
+    let o = Obj.new()
+    o.set("createdAt", .Num("${a.wall}"))
+    o.set("segments", .List([]))
+    o.set("opts", p.json())
+    let side = Obj.new()
+    side.set("parentId", js(key_of(from, v)))
+    side.set("harness", js(seg.text("harness")))
+    side.set("sessionId", js(seg.text("sessionId")))
+    // Another agent than the thread's, or one whose talk can't be copied, reads what was said.
+    if seg.text("sessionId") != "" && !(seg.text("harness") == "claude" && p.harness == "claude") {
+        if a.chat_at(from) is .Some(i) { side.set("note", js(a.hand_over(a.chats[i], maker_name(seg.text("harness"))))) }
+    }
+    o.set("side", .Map(side))
+    if cwd == "" { o.set("scratch", .Bool(true)) } else { o.set("cwd", js(cwd)) }
+    let t = Tab.new(cwd, "Side chat")
+    t.raw.set("threadHistory", .Bool(true))
+    t.raw.set("chat", .Map(o))
+    let tab = a.extra(host, move t)
+    if tab == "" { return "" }
+    let c = Chat.new(tab, "")
+    if text != "" || files.len() > 0 {
+        c.todo.push(Note { id: uuid(), text: message_of(text, files), at: a.wall, steer: false, files: files.clone() })
+        c.stick = true
+        c.stale = true
+    }
+    a.chats.push(move c)
+    a.put_page(host, PG_SIDE, "s:${tab}", tab)
+    a.inner = tab.clone()
+    a.changed()
+    a.caret()
+    tab
+}
+/// "/side …" as it was typed: "tab, files, question" in three lines.
+pub fn App.side_asked(mut a: App, about: str) needs { std.sys.Random, std.sys.Fs } {
+    let first = at_of(about, "\n") ?? return
+    let rest = about[first + 1..about.len()].clone()
+    let second = at_of(rest, "\n") ?? return
+    let _ = a.side_chat(about[0..first].clone(), rest[second + 1..rest.len()].clone(), Json.parse(rest[0..second].clone()).items())
+}
+/// A side chat that is to be seen again: its page comes back beside its thread. False: it is none of these.
+pub fn App.show_side(mut a: App, tab: str) -> bool {
+    let side = a.chat_of(tab).of("side")
+    if side is .Null { return false }
+    let w = a.model.of_tab(tab) ?? return false
+    let there = false
+    for x in a.model.ws[w].extras { if x.id == tab { there = true } }
+    if !there { return false }
+    let want = side.text("parentId")
+    let host = ""
+    for t in a.model.ws[w].tabs() { if t.raw.is("chat") && (t.id == want || key_of(t.id, a.chat_of(t.id)) == want) { host = t.id.clone() } }
+    if host == "" {
+        a.say("Open its thread first")
+        return true
+    }
+    a.go_to(host)
+    a.put_page(host, PG_SIDE, "s:${tab}", tab)
+    a.inner = tab.clone()
+    a.all = true
+    true
+}
+/// What is selected, to be asked about beside the thread.
+pub fn App.aside_sel(mut a: App, i: u64) needs { std.sys.Random, std.sys.Fs } {
+    let quoted_ = a.chats[i].quotable()
+    a.chats[i].sel = .None
+    a.chats[i].cite = .None
+    if quoted_ == "" { return }
+    let id = a.chats[i].id.clone()
+    let who = a.maker(a.pick_of(id).harness).name.clone()
+    let tab = a.side_chat(id, "", [])
+    let j = a.chat_at(tab) ?? return
+    a.chats[j].attach(ob([("cite", js(quoted_)), ("agent", js(who))]), a.now)
+    a.keep_draft(j)
+    a.all = true
+}
+/// "/fork": a copy of the thread as it is now, which is asked `ask` right away.
+pub fn App.fork_with(mut a: App, i: u64, ask: str) needs { std.sys.Random } {
+    let seg: Option<u64> = .None
+    let at: i64 = 0
+    for s in 0..a.chats[i].talks.len() {
+        let n = a.chats[i].talks[s].items.len()
+        if n == 0 { continue }
+        seg = .Some(s)
+        at = a.chats[i].talks[s].items[n - 1].at
+    }
+    let s = seg ?? return a.say("There is nothing to fork yet")
+    let was = a.active()
+    a.chat_clear(i)
+    a.chat_fork(i, s, at)
+    let new = a.active()
+    if ask == "" || new == was { return }
+    let c = Chat.new(new, "")
+    c.todo.push(Note { id: uuid(), text: ask.clone(), at: a.wall, steer: false, files: [] })
+    c.stick = true
+    c.stale = true
+    a.chats.push(move c)
+}
+/// For the first message of a side chat: the talk to copy from the thread, and what is to be told along with it.
+pub fn side_start(v: Json, claude: bool) -> (str, str) {
+    let side = v.of("side")
+    if side is .Null { return ("", "") }
+    let fork = if claude && side.text("harness") == "claude" { side.text("sessionId") } else { "" }
+    let told = side.text("note")
+    let note = if fork == "" && told != "" { "${told}\n${SIDE_LINE}" } else { SIDE_LINE.clone() }
+    (fork, note)
+}

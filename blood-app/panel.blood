@@ -237,7 +237,8 @@ pub fn App.shut_page(mut a: App, host: str, p: u64) {
         a.besides[i].open = false
         a.besides[i].wide = false
     }
-    if tab != "" { a.extra_gone(tab) }
+    // A side chat only leaves the panel: it stays listed under its thread.
+    if tab != "" && kind != PG_SIDE { a.extra_gone(tab) }
     a.settle_inside(host)
     a.layout()
     a.keep_panel(host)
@@ -363,6 +364,13 @@ fn App.keep_panel(mut a: App, host: str) {
             l.push(.Map(o))
             continue
         }
+        if a.besides[i].pages[p].kind == PG_SIDE {
+            let o = Obj.new()
+            o.set("kind", js("side"))
+            o.set("id", js(a.besides[i].pages[p].tab))
+            l.push(.Map(o))
+            continue
+        }
         if a.besides[i].pages[p].kind != PG_WEB { continue }
         let tab = a.besides[i].pages[p].tab.clone()
         let w = a.model.of_tab(tab) ?? continue
@@ -412,6 +420,11 @@ pub fn App.beside_back(mut a: App, host: str) needs { std.sys.Random } {
                 for p in a.besides[i].pages { if p.key == "files" { had = true } }
                 if !had { a.besides[i].pages.push(BesidePage { kind: PG_FILES, key: "files", tab: "" }) }
             } }
+            continue
+        }
+        if x.text("kind") == "side" {
+            let tab = x.text("id")
+            if tab != "" && a.is_chat(tab) && !(a.chat_of(tab).of("side") is .Null) { a.besides[i].pages.push(BesidePage { kind: PG_SIDE, key: "s:${tab}", tab }) }
             continue
         }
         if x.text("kind") != "web" { continue }
@@ -501,7 +514,7 @@ fn App.show_page(mut a: App, host: str, p: u64) {
 }
 /// What can be opened there: its number, icon, name and the letter for it.
 fn App.starts(a: App, host: str) -> Vec<(i32, str, str, str)> {
-    let l: Vec<(i32, str, str, str)> = [(2, "globe", "Browser", "B"), (5, "terminal", "Terminal", "T")]
+    let l: Vec<(i32, str, str, str)> = [(0, "chat-circle-dots", "Side chat", "S"), (2, "globe", "Browser", "B"), (5, "terminal", "Terminal", "T")]
     if a.chat_cwd(host) != "" {
         l.push((1, "folder", "Files", "F"))
         l.push((4, "file-diff", "Uncommitted changes", "D"))
@@ -510,6 +523,7 @@ fn App.starts(a: App, host: str) -> Vec<(i32, str, str, str)> {
 }
 fn App.start_on(mut a: App, host: str, what: i32) needs { std.sys.Random } {
     match what {
+        0 => a.chores.push((host.clone(), "side-new")),
         2 => a.panel_web(host, "", "", false),
         1 => a.open_files(host, ""),
         4 => a.open_changes(host, "git"),
@@ -658,7 +672,7 @@ fn App.page_tab_menu(mut a: App, host: str, p: u64) {
     let i = a.beside_at(host) ?? return
     let n = a.besides[i].pages.len()
     if p >= n { return }
-    let web_ = a.besides[i].pages[p].kind == PG_WEB
+    let web_ = a.besides[i].pages[p].kind == PG_WEB || a.besides[i].pages[p].kind == PG_SIDE
     let l: Vec<Item> = []
     if web_ { l.push(item(icon("arrow-square-out"), "Open in tab", .Panel(host.clone(), "out|${p}"))) }
     l.push(Item { icon: icon("x"), label: "Close tab", keys: "Ctrl+W", sep: web_, act: .Panel(host.clone(), "shut|${p}") })
@@ -800,6 +814,7 @@ fn App.page_name(a: App, host: str, p: u64) -> (str, str, str) {
     let tab = a.besides[i].pages[p].tab.clone()
     let w = a.model.of_tab(tab) ?? return ("globe", "", "Page")
     let t = a.model.ws[w].tab(tab) ?? return ("globe", "", "Page")
+    if kind == PG_SIDE { return ("chat-circle-dots", "", t.label()) }
     ("globe", origin_of(t.raw.str("url") ?? ""), t.label())
 }
 /// The row of the panel's tabs.
@@ -964,7 +979,7 @@ pub fn App.paint_beside(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut lo
             if a.besides[i].pages[a.besides[i].at].kind == PG_FILES { a.paint_files(mut cv, mut hits, host, r) }
             if tab != "" { if a.pane(tab) is .Some(j) {
                 let p = a.panes[j].clone()
-                paint_web(mut a, mut cv, mut hits, mut logos, p)
+                if a.besides[i].pages[a.besides[i].at].kind == PG_SIDE { paint_chat(mut a, mut cv, mut hits, mut logos, p) } else { paint_web(mut a, mut cv, mut hits, mut logos, p) }
             } }
         }
         cv.clip = was
