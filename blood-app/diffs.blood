@@ -149,8 +149,12 @@ fn App.changed_by(a: App, host: str, key: str) -> Vec<DFile> {
             to = from + 1
             while to < n && !a.chats[c].talks[i].items[to].starts() { to += 1 }
         }
-        for j in from..to {
-            for f in a.chats[c].talks[i].items[j].files {
+        // As Git saw it, where it did.
+        let mine: Vec<Change> = []
+        if parts.len() > 2 { for g in a.chats[c].turned { if g.key == "${parts[1]}:${parts[2]}" { mine = copied_changes(g.files) } } }
+        if mine.len() == 0 { for j in from..to { for f in a.chats[c].talks[i].items[j].files { mine.push(f.clone()) } } }
+        {
+            for f in mine {
                 if f.patch == "" { continue }
                 let at = out.len()
                 for x in 0..out.len() { if out[x].path == f.path { at = x } }

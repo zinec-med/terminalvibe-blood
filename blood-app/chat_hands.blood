@@ -340,6 +340,7 @@ fn App.chat_word(mut a: App, i: u64, what: str, v: str) {
     a.chats[i].stale = true
     match what {
         "again" => a.chores.push(("${id}\t${v}", "rewind")),
+        "undo-turn" => a.turn_undo_ask(i, v),
         "askfold" => a.chats[i].folded = !a.chats[i].folded,
         "ask" => a.chat_answer(id, sum_num(v).to_u64(), ""),
         "queue-pause" => {
@@ -538,6 +539,7 @@ pub fn App.chat_act(mut a: App, id: str, what: str) needs { std.sys.Random, std.
             o.set("genui", js(v))
             a.chat_set(id, { mut c => c.set("opts", .Map(o.clone())) })
         }
+        "undo" => a.chores.push(("${id}\t${v}", "turn-undo")),
         "access" => {
             let p = a.pick_of(id)
             p.access = v

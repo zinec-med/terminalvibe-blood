@@ -329,6 +329,7 @@ fn run(state: str, temp: bool) needs { KeepSys, pty.PtySys, FrameSys, std.sys.Ne
         phone.watch(mut a.fds)
         control.tick(mut a)
         control.watch(mut a.fds)
+        a.turns_tick()
         a.chats_tick(mut room)
         a.blocks_tick()
         a.web_tick()

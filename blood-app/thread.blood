@@ -14,7 +14,7 @@ pub struct Slab { pub key: str, pub sig: u64, pub part: Sheaf, pub y: i32, pub a
 /// Everything the page shows.
 pub struct Scene {
     pub talks: Vec<Talk>, pub parts: Vec<Stint>, pub pending: Vec<Pending>, pub faults: Vec<Fault>, pub stops: Vec<Fault>, pub doing: Option<Doing>,
-    pub awaiting: bool, pub alive: bool, pub born: i64, pub deep: u32, pub open: Vec<str>, pub cwd: str, pub high: i32, pub now: i64, pub zone: i64, pub heavy: Vec<(str, str)>, pub known: Lore = Lore {}, pub asides: Vec<Aside> = [],
+    pub awaiting: bool, pub alive: bool, pub born: i64, pub deep: u32, pub open: Vec<str>, pub cwd: str, pub high: i32, pub now: i64, pub zone: i64, pub heavy: Vec<(str, str)>, pub known: Lore = Lore {}, pub asides: Vec<Aside> = [], pub gits: Vec<GitTurn> = [],
 }
 /// A line about a side chat: that it went along with a message here, or that this one was shared with another thread.
 pub struct Aside { pub at: i64, pub icon: str, pub text: str, pub name: str, pub key: str, pub more: str }
@@ -693,7 +693,7 @@ fn Page.steps(p: Page, mut l: Lay, f: Fonts, list: Vec<(u64, Said)>, base: str, 
         p.tools(mut l, f, run, "${base}:tools:${from}", done, w)
     }
 }
-fn Page.changes(p: Page, mut l: Lay, f: Fonts, files: Vec<Change>, key: str) {
+fn Page.changes(p: Page, mut l: Lay, f: Fonts, files: Vec<Change>, key: str, undo: bool) {
     let all: Vec<Change> = []
     for c in files {
         let at: i64 = -1
@@ -761,21 +761,27 @@ fn Page.changes(p: Page, mut l: Lay, f: Fonts, files: Vec<Change>, key: str) {
     l.p.ops[at + 1] = .Frame(r, 16.0 * k, t.line)
     l.p.ops[at + 2] = .Over(r, [.Round(head, 10.0 * k, t.hover)], [])
     // "Open diff" shows while the mouse is on the card.
-    let bw = f.measure("Open diff", REGULAR, 12.0 * k) + 35.0 * k
-    let q = rect((r.right().to_f32() - 9.0 * k - bw).to_i32(), (top + 8.0 * k).to_i32(), bw.to_i32(), l.z(26.0))
     l.apart()
-    for hot in [true, false] {
-        l.apart()
-        let c = if hot { t.fg } else { t.muted }
-        if hot { l.p.ops.push(.Round(q, 10.0 * k, mix(t.bg, t.fg, 0.16))) }
-        l.icon(q.x.to_f32() + 8.0 * k, q.cy(), "file-text", 13.0, c)
-        let b = l.base(q.y.to_f32(), 26.0, 12.0, false)
-        let _ = l.say(f, q.x.to_f32() + 27.0 * k, b, "Open diff", REGULAR, 12.0, c)
+    let end = r.right().to_f32() - 9.0 * k
+    let buttons: u64 = if undo { 2 } else { 1 }
+    for n in 0..buttons {
+        let (name, glyph) = if n == 0 { ("Open diff", "file-text") } else { ("Undo", "arrow-u-up-left") }
+        let bw = f.measure(name, REGULAR, 12.0 * k) + 35.0 * k
+        let q = rect((end - bw).to_i32(), (top + 8.0 * k).to_i32(), bw.to_i32(), l.z(26.0))
+        for hot in [true, false] {
+            l.apart()
+            let c = if hot { t.fg } else { t.muted }
+            if hot { l.p.ops.push(.Round(q, 10.0 * k, mix(t.bg, t.fg, 0.16))) }
+            l.icon(q.x.to_f32() + 8.0 * k, q.cy(), glyph, 13.0, c)
+            let b = l.base(q.y.to_f32(), 26.0, 12.0, false)
+            let _ = l.say(f, q.x.to_f32() + 27.0 * k, b, name, REGULAR, 12.0, c)
+        }
+        l.over(q)
+        l.p.hits.push((q, if n == 0 { .Diff(key.clone()) } else { .Say("undo-turn:${key[4..key.len()]}") }))
+        end -= bw + 2.0 * k
     }
-    l.over(q)
     l.apart()
     l.over(r)
-    l.p.hits.push((q, .Diff(key.clone())))
     l.y += 6.0 * k
 }
 fn Page.counts(p: Page, mut l: Lay, x: f32, base: i32, add: i64, del: i64) {
@@ -902,6 +908,9 @@ pub fn lay_thread(v: Scene, heads: Vec<str>, mut old: Vec<Slab>, f: Fonts, t: Th
             let next = if e < items { v.talks[i].items[e].at } else { 0x7fffffffffff }
             for s in v.stops { if s.at >= pts && s.at < next { stop = s.text.clone() } }
             sig = sig_str(sig, stop)
+            for g in v.gits { if g.key == "${i}:${pj}" {
+                sig = sig_add(sig_str(sig, g.range), g.files.len() * 4 + if g.undo { 1 } else { 0 } + if g.later { 2 } else { 0 })
+            } }
             while told < v.asides.len() && v.asides[told].at <= pts {
                 p.aside(mut out, mut old, f, v, told, ground)
                 told += 1
@@ -1102,16 +1111,22 @@ fn Page.turn(p: Page, mut l: Lay, f: Fonts, v: Scene, i: u64, u: u64, e: u64, ba
         l.y += 20.0 * k
     }
     let files: Vec<Change> = []
-    for m in rest { for c in m.1.files { files.push(c.clone()) } }
+    let (later, undo) = (false, false)
+    for g in v.gits { if g.key == base {
+        later = g.later
+        undo = g.undo
+        files = copied_changes(g.files)
+    } }
+    if files.len() == 0 && !later { for m in rest { for c in m.1.files { files.push(c.clone()) } } }
     if fin >= 0 {
         let m = rest[fin.to_u64()].1.clone()
         l.y += 8.0 * k
         let y0 = l.y
         p.reply(mut l, f, m.text, "${i}:${rest[fin.to_u64()].0}", trouble_in(m.text), p.w)
-        p.changes(mut l, f, files, "chg:${base}")
+        p.changes(mut l, f, files, "chg:${base}", undo)
         let zone = rect(0, y0.to_i32(), p.w.to_i32(), (l.y - y0 + 28.0 * k).to_i32())
         p.actions(mut l, f, zone, true, m.at, m.text, i)
-    } else { p.changes(mut l, f, files, "chg:${base}") }
+    } else { p.changes(mut l, f, files, "chg:${base}", undo) }
     let why = first.broke.clone()
     for m in rest { if m.1.broke != "" { why = m.1.broke.clone() } }
     if why == "" { why = stop.clone() }

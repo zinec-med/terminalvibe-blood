@@ -1,0 +1,338 @@
+//! What each turn of a chat changed in its folder, whatever changed it: a picture of the folder is taken, as a tree of
+//! Git's, before a message goes, and compared with the next one. The user's staging area is never touched. The last
+//! turn's changes can be taken back.
+namespace terminalvibe
+
+/// `$1`: the folder. Its tree, through an index of its own (a copy, so that what didn't change isn't read again).
+const TURN_SNAP: str = "cd \"$$1\" 2>/dev/null || exit\nd=$$(git rev-parse --absolute-git-dir 2>/dev/null) || exit\nt=$$(mktemp \"$${TMPDIR:-/tmp}/terminalvibe-index-XXXXXXXX\") || exit\nrm -f \"$$t\"\ncp \"$$d/index\" \"$$t\" 2>/dev/null\nexport GIT_INDEX_FILE=\"$$t\"\ngit add -A >/dev/null 2>&1 && git write-tree 2>/dev/null\nrm -f \"$$t\""
+/// `$1`: where the answers are kept (two trees always differ the same way); then folder, from, to, again and again.
+const TURN_DIFFS: str = "k=$$1; shift; mkdir -p \"$$k\"\nwhile [ $$# -ge 3 ]; do\n  f=$$k/$$2-$$3\n  printf '\\036%s..%s\\n' \"$$2\" \"$$3\"\n  if [ -f \"$$f\" ]; then cat \"$$f\"; else\n    r=$$(git -C \"$$1\" rev-parse --show-toplevel 2>/dev/null)\n    if [ -n \"$$r\" ]; then\n      { printf '%s\\n' \"$$r\"; git -C \"$$1\" -c core.quotepath=off diff --no-color --no-ext-diff --no-renames --src-prefix=a/ --dst-prefix=b/ --ignore-cr-at-eol \"$$2\" \"$$3\" 2>/dev/null; } >\"$$f.part\" && mv \"$$f.part\" \"$$f\"\n      cat \"$$f\"\n      [ \"$$(wc -c <\"$$f\")\" -lt 1048576 ] || rm -f \"$$f\"\n    fi\n  fi\n  shift 3\ndone"
+/// `$1`: the folder, `$2`, `$3`: the two trees, then the files. Says "ok", or why it couldn't. It is all or nothing:
+/// a file that was edited since keeps the whole turn as it is.
+const TURN_UNDO: str = "cd \"$$1\" 2>/dev/null || { echo 'The folder no longer exists.'; exit; }\na=$$2; b=$$3; shift 3\nr=$$(git rev-parse --show-toplevel 2>/dev/null) || { echo 'Not a git repository.'; exit; }\nd=$$(git rev-parse --absolute-git-dir)\ncd \"$$r\" || exit\nn=$$#\nwhile [ $$n -gt 0 ]; do\n  p=$$1; shift; n=$$((n-1))\n  case $$p in \"$$r\"/*) p=$${p#\"$$r\"/};; *) echo 'A file is outside the repository.'; exit;; esac\n  set -- \"$$@\" \":(top,literal)$$p\"\ndone\nt=$$d/terminalvibe-undo.patch\ne=$$(git diff --binary --no-color --no-ext-diff --no-renames --src-prefix=a/ --dst-prefix=b/ \"$$a\" \"$$b\" -- \"$$@\" 2>&1 >\"$$t\") || { rm -f \"$$t\"; e=$$(printf '%s' \"$$e\" | tail -n 1); echo \"$${e:-git diff failed}\"; exit; }\n[ -s \"$$t\" ] || { rm -f \"$$t\"; echo 'Nothing to undo.'; exit; }\ne=$$(git apply -R \"$$t\" 2>&1) && echo ok || { e=$$(printf '%s' \"$$e\" | head -n 1); echo \"$${e:-It could not be applied.}\"; }\nrm -f \"$$t\""
+/// So many lines of one file's changes are kept.
+const TURN_LINES: i32 = 400
+
+pub struct Snap { at: i64, cwd: str, from: str, to: str, end: i64 }
+/// What changed from one tree to another; not `known`: it was asked for.
+pub struct TreeDiff { pub key: str, pub files: Vec<Change>, pub known: bool }
+/// What is wanted of Git: the trees of `cwd`, or (`to` is "") the tree after the turn that began `at`.
+pub struct TreeWish { cwd: str, from: str, to: str, at: i64 }
+/// A turn as Git saw it. `key`: its talk and place. `later`: its changes show with the next message.
+pub struct GitTurn { pub key: str, pub files: Vec<Change>, pub range: str, pub later: bool, pub undo: bool }
+
+fn is_tree(t: str) -> bool {
+    if t.len() < 40 || t.len() > 64 { return false }
+    for i in 0..t.len() { if !(t.byte(i) >= '0' && t.byte(i) <= '9' || t.byte(i) >= 'a' && t.byte(i) <= 'f') { return false } }
+    true
+}
+fn snaps_of(v: Json) -> Vec<Snap> {
+    let l: Vec<Snap> = []
+    for s in v.of("snaps").items() { l.push(Snap { at: s.num("at", 0.0).to_i64(), cwd: s.text("cwd"), from: s.text("from"), to: s.text("to"), end: s.num("endAt", 0.0).to_i64() }) }
+    l
+}
+/// The picture taken before the message of that time.
+fn snap_near(l: Vec<Snap>, ts: i64) -> i64 {
+    let n = l.len()
+    while n > 0 {
+        n -= 1
+        if l[n].at <= ts { return n.to_i64() }
+    }
+    for i in 0..l.len() { if l[i].at <= ts + 5000 { return i.to_i64() } }
+    -1
+}
+/// The changes of one file, as a card shows them.
+fn tree_change(path: str, lines: Vec<str>) -> Change {
+    let c = Change { path: path.clone(), add: 0, del: 0, patch: "" }
+    let t = ""
+    for l in lines {
+        if l.starts_with("+") { c.add += 1 } else if l.starts_with("-") { c.del += 1 }
+    }
+    for i in 0..std.num.min(lines.len(), TURN_LINES.to_u64()) {
+        if i > 0 { t.push("\n") }
+        t.push(lines[i])
+    }
+    if lines.len() > TURN_LINES.to_u64() { t.push("\n… ${lines.len() - TURN_LINES.to_u64()} more lines") }
+    c.patch = t
+    c
+}
+/// Git's words: the repository's folder in the first line, then the changes.
+pub fn tree_changes(t: str) -> Vec<Change> {
+    let out: Vec<Change> = []
+    let root = ""
+    let path = ""
+    let body = false
+    let lines: Vec<str> = []
+    let first = true
+    for l in std.text.split(t, "\n") {
+        if first {
+            root = l.clone()
+            first = false
+            continue
+        }
+        if l.starts_with("diff --git a/") {
+            if path != "" { out.push(tree_change(path, lines)) }
+            lines = []
+            body = false
+            // (Without renames both names are the same: the second is the rest after the middle.)
+            let half = (l.len() - 13 - 3) / 2
+            path = if l.len() > 16 { "${root}/${l[l.len() - half..l.len()]}" } else { "" }
+            continue
+        }
+        if path == "" { continue }
+        if l.starts_with("@@") { body = true } else if !body && l.starts_with("Binary files") {
+            lines.push("(binary file changed)")
+            continue
+        }
+        if body && l != "" { lines.push(l.clone()) }
+    }
+    if path != "" { out.push(tree_change(path, lines)) }
+    out
+}
+fn copied_changes(l: Vec<Change>) -> Vec<Change> {
+    let out: Vec<Change> = []
+    for c in l { out.push(c.clone()) }
+    out
+}
+/// Of the files that changed, those of this chat: where another worked in the folder too, only the ones it edited or spoke of.
+fn own_changes(files: Vec<Change>, items: Vec<Said>, from: u64, to: u64, mixed: bool) -> Vec<Change> {
+    if !mixed { return copied_changes(files) }
+    let touched: Vec<str> = []
+    let said = ""
+    for j in from..to {
+        for f in items[j].files { touched.push(f.path.clone()) }
+        if items[j].detail != "" || items[j].sum != "" { said.push("${items[j].detail}\n${items[j].sum}\n") }
+    }
+    let out: Vec<Change> = []
+    for f in files { if touched.contains(f.path) || std.text.contains(said, end_of_path(f.path)) { out.push(f.clone()) } }
+    out
+}
+/// Is there a repository over a folder?
+fn in_repo(cwd: str) -> bool needs { std.sys.Fs } {
+    let d = cwd.clone()
+    while d.len() > 1 {
+        if std.sys.Fs.exists("${d}/.git") ?? false { return true }
+        d = folder_over(d)
+    }
+    false
+}
+fn folder_over(d: str) -> str {
+    let n = d.len()
+    while n > 0 && d.byte(n - 1) != '/' { n -= 1 }
+    if n <= 1 { "" } else { d[0..n - 1].clone() }
+}
+
+/// Before a message goes: it waits for the picture of its folder, a moment at most. True: it does.
+pub fn App.turn_begins(mut a: App, mut c: Chat, n: Note) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if n.steer || c.snapped == n.id { return false }
+    let cwd = a.chat_cwd(c.id)
+    if cwd == "" || !in_repo(cwd) { return false }
+    c.snapped = n.id.clone()
+    c.snap_at = a.now
+    c.held = [Note { id: n.id.clone(), text: n.text.clone(), at: n.at, steer: false, files: n.files.clone() }]
+    c.tree = "Starting ${maker_name(a.pick_of(c.id).harness)}"
+    c.going = .Some(Going { since: a.wall, sent: a.wall, awaiting: true })
+    c.stale = true
+    a.all = true
+    a.errand("turn-snap", "${c.id}\t${a.wall}\t${cwd}", TURN_SNAP, [cwd])
+    true
+}
+pub fn App.turn_snapped(mut a: App, about: str, t: str) {
+    let p = std.text.split(about, "\t")
+    if p.len() < 3 { return }
+    let i = a.chat_at(p[0]) ?? return
+    // (It took too long: the message went without.)
+    if a.chats[i].snap_at == 0 { return }
+    a.chats[i].snap_at = 0
+    let tree = t.trim().clone()
+    if is_tree(tree) {
+        let s = ob([("at", .Num(p[1].clone())), ("cwd", js(p[2])), ("from", js(tree))])
+        a.chat_set(p[0], { mut o =>
+            let l = o.get("snaps").items()
+            l.push(s.clone())
+            while l.len() > 100 { let _ = l.remove(0) catch { _ => Json.Null } }
+            o.set("snaps", .List(l))
+        })
+    }
+    if a.chats[i].tree != "" { a.tree_go(i) }
+}
+/// A picture that doesn't come holds nothing up.
+pub fn App.turns_tick(mut a: App) {
+    for i in 0..a.chats.len() { if a.chats[i].snap_at > 0 && a.now > a.chats[i].snap_at + 3000 {
+        a.chats[i].snap_at = 0
+        if a.chats[i].tree != "" { a.tree_go(i) }
+    } }
+}
+/// A turn is over: until then what changed in the folder may be its doing.
+pub fn App.turn_over(mut a: App, id: str) {
+    let at = a.wall
+    let l = a.chat_of(id).of("snaps").items()
+    if l.len() == 0 || l[l.len() - 1].num("endAt", 0.0) > 0.0 { return }
+    l[l.len() - 1].set("endAt", jnum(at))
+    a.chat_set(id, { mut o => o.set("snaps", .List(l.clone())) })
+}
+/// When the other chats worked in this folder: from, to.
+fn App.others_in(a: App, id: str, cwd: str) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    for s in a.every_chat() {
+        if s.id == id || s.chat.of("snaps") is .Null { continue }
+        let l = snaps_of(s.chat)
+        let works = false
+        if a.chat_at(s.id) is .Some(i) { works = a.chats[i].work() is .Some(_) }
+        for n in 0..l.len() { if l[n].cwd == cwd {
+            out.push((l[n].at, if l[n].end > 0 { l[n].end } else if n + 1 < l.len() { l[n + 1].at } else if works { 0x7fffffffffffi64 } else { l[n].at }))
+        } }
+    }
+    out
+}
+/// What Git knows of a chat's turns, for those that are laid out. What it doesn't yet is asked for.
+fn App.git_turns(a: App, mut c: Chat, v: Json, doing: bool, awaiting: bool) -> Vec<GitTurn> {
+    let out: Vec<GitTurn> = []
+    let l = snaps_of(v)
+    c.wishes = []
+    if l.len() == 0 { return out }
+    let cwd = a.chat_cwd(c.id)
+    let others = a.others_in(c.id, cwd)
+    let undone = v.of("undone").items()
+    for i in 0..c.talks.len() {
+        let n = c.talks[i].items.len()
+        let u: u64 = 0
+        while u < n {
+            let e = u + 1
+            while e < n && !c.talks[i].items[e].starts() { e += 1 }
+            let from = u
+            u = e
+            let ts = c.talks[i].items[from].at
+            let last = i + 1 == c.talks.len() && e == n
+            if !c.talks[i].items[from].starts() || ts <= 0 || last && doing && !awaiting { continue }
+            let j = snap_near(l, ts)
+            if j < 0 { continue }
+            let s = j.to_u64()
+            if l[s].at < ts - 60000 { continue }
+            let key = "${i}:${from + c.talks[i].gone}"
+            if e < n && snap_near(l, c.talks[i].items[e].at) == j {
+                out.push(GitTurn { key, files: [], range: "", later: true, undo: false })
+                continue
+            }
+            let to = if l[s].to != "" { l[s].to.clone() } else if s + 1 < l.len() { l[s + 1].from.clone() } else { "" }
+            let dir = if l[s].cwd == "" { cwd.clone() } else { l[s].cwd.clone() }
+            if to == "" {
+                if !doing { c.wishes.push(TreeWish { cwd: dir, from: l[s].from.clone(), to: "", at: l[s].at }) }
+                continue
+            }
+            if to == l[s].from { continue }
+            let range = "${l[s].from}..${to}"
+            let found = false
+            for d in c.trees { if d.key == range {
+                found = true
+                if d.known && d.files.len() > 0 {
+                    let end = ts
+                    for x in from..e { end = std.num.max(end, c.talks[i].items[x].at) }
+                    let mixed = false
+                    for o in others { if o.0 <= end && o.1 >= ts { mixed = true } }
+                    let gone = false
+                    for x in undone { if x.words() == range { gone = true } }
+                    out.push(GitTurn { key: key.clone(), files: own_changes(d.files, c.talks[i].items, from, e, mixed), range: range.clone(), later: false, undo: last && !doing && c.pending.len() == 0 && !gone })
+                }
+            } }
+            if !found { c.wishes.push(TreeWish { cwd: dir, from: l[s].from.clone(), to, at: 0 }) }
+        }
+    }
+    out
+}
+/// What a chat that is shown wants of Git is asked for, all of it at once.
+pub fn App.turns_ask(mut a: App, id: str) needs { std.sys.Process } {
+    let i = a.chat_at(id) ?? return
+    let args: Vec<str> = ["${a.home}/turn-diffs"]
+    for w in std.mem.replace(mut a.chats[i].wishes, []) {
+        if w.to == "" {
+            if a.chats[i].ending.contains(w.at) { continue }
+            a.chats[i].ending.push(w.at)
+            a.errand("turn-end", "${id}\t${w.at}\t${w.from}", TURN_SNAP, [w.cwd.clone()])
+            continue
+        }
+        let key = "${w.from}..${w.to}"
+        let known = !is_tree(w.from) || !is_tree(w.to) || args.len() > 180
+        for d in a.chats[i].trees { if d.key == key { known = true } }
+        if known { continue }
+        a.chats[i].trees.push(TreeDiff { key, files: [], known: false })
+        args.push(w.cwd.clone())
+        args.push(w.from.clone())
+        args.push(w.to.clone())
+    }
+    if args.len() > 1 { a.errand("turn-diffs", id, TURN_DIFFS, args) }
+}
+pub fn App.turn_ended(mut a: App, about: str, t: str) {
+    let p = std.text.split(about, "\t")
+    let tree = t.trim().clone()
+    if p.len() < 3 || !is_tree(tree) { return }
+    a.chat_set(p[0], { mut o =>
+        let l = o.get("snaps").items()
+        for n in 0..l.len() { if l[n].text("from") == p[2] && "${l[n].num("at", 0.0).to_i64()}" == p[1] { l[n].set("to", js(tree)) } }
+        o.set("snaps", .List(l))
+    })
+    if a.chat_at(p[0]) is .Some(i) { a.chats[i].stale = true }
+}
+pub fn App.turn_diffs_came(mut a: App, id: str, t: str) {
+    let i = a.chat_at(id) ?? return
+    for part in std.text.split(t, "\x1e") {
+        let n = at_of(part, "\n") ?? continue
+        for j in 0..a.chats[i].trees.len() { if a.chats[i].trees[j].key == part[0..n] {
+            a.chats[i].trees[j].files = tree_changes(part[n + 1..part.len()])
+            a.chats[i].trees[j].known = true
+        } }
+    }
+    a.chats[i].stale = true
+}
+/// "Undo" of a turn's card: asked first, then done.
+fn App.turn_undo_ask(mut a: App, i: u64, key: str) {
+    for g in a.chats[i].turned { if g.key == key && g.undo && g.files.len() > 0 {
+        let n = g.files.len()
+        return a.ask(Dialog { ready: true, label: "Undo this turn's changes to ${n} file${plural(n)}?", ok: "Undo", danger: true, act: .Chat(a.chats[i].id.clone(), "undo:${key}") })
+    } }
+}
+pub fn App.turn_undo(mut a: App, about: str) needs { std.sys.Process } {
+    let p = std.text.split(about, "\t")
+    if p.len() < 2 { return }
+    let i = a.chat_at(p[0]) ?? return
+    for g in a.chats[i].turned { if g.key == p[1] && g.files.len() > 0 {
+        let r = std.text.split(g.range, "..")
+        if r.len() < 2 { return }
+        let cwd = a.chat_cwd(p[0])
+        for s in snaps_of(a.chat_of(p[0])) { if s.from == r[0] && s.cwd != "" { cwd = s.cwd.clone() } }
+        let args: Vec<str> = [cwd, r[0].clone(), r[1].clone()]
+        for f in g.files { args.push(f.path.clone()) }
+        return a.errand("turn-undo", "${p[0]}\t${g.range}\t${g.files.len()}", TURN_UNDO, args)
+    } }
+}
+pub fn App.turn_undone(mut a: App, about: str, t: str) {
+    let p = std.text.split(about, "\t")
+    if p.len() < 3 { return }
+    if t.trim() != "ok" { return a.say("Couldn't undo: ${if t.trim() == "" { "unknown error" } else { t.trim() }}") }
+    a.chat_set(p[0], { mut o =>
+        let l = o.get("undone").items()
+        l.push(js(p[1]))
+        o.set("undone", .List(l))
+    })
+    a.say("Undid changes to ${p[2]} file${if p[2] == "1" { "" } else { "s" }}")
+    if a.chat_at(p[0]) is .Some(i) { a.chats[i].stale = true }
+}
+
+test "what Git says of two trees" {
+    let t = "/r\ndiff --git a/a b.txt b/a b.txt\nindex 1..2 100644\n--- a/a b.txt\n+++ b/a b.txt\n@@ -1,2 +1,2 @@\n one\n-two\n+2\ndiff --git a/p.png b/p.png\nBinary files a/p.png and b/p.png differ\n"
+    let l = tree_changes(t)
+    assert l.len() == 2
+    assert l[0].path == "/r/a b.txt"
+    assert l[0].add == 1 && l[0].del == 1
+    assert l[0].patch == "@@ -1,2 +1,2 @@\n one\n-two\n+2"
+    assert l[1].path == "/r/p.png" && l[1].patch == "(binary file changed)"
+    assert is_tree("0123456789abcdef0123456789abcdef01234567")
+    assert !is_tree("x")
+}
+test "which picture a message goes with" {
+    let l: Vec<Snap> = [Snap { at: 1000, cwd: "", from: "", to: "", end: 0 }, Snap { at: 50000, cwd: "", from: "", to: "", end: 0 }]
+    assert snap_near(l, 1500) == 0
+    assert snap_near(l, 60000) == 1
+    assert snap_near(l, 10) == 0
+    assert snap_near(l, -9000) == -1
+}

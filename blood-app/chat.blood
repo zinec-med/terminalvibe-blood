@@ -13,7 +13,7 @@ pub struct Chat {
     most: u64, next: u64, seen: u64, pub loaded: bool, stale: bool, laid: (i32, i32, i64), top: i32, stick: bool, barred: bool, tall: i32, body: Rect, col: (i32, i32), input: Rect, bar: Rect, grab: i32,
     zones: Vec<(Rect, Deed)>, tips: Vec<(Rect, str)>, tray: Option<(Rect, Sheaf)>, sel: Option<((u64, u64), (u64, u64))>, cite: Option<(i32, i32, i32)>,
     /// The messages that wait, each with its place and that of its bubble, and the one that is dragged, from where.
-    rows: Vec<(str, Rect, Rect)> = [], shift: Option<(str, i32, i32)> = Option<(str, i32, i32)>.None, moved: bool, down: Option<Deed>, folded: bool, idea: str, recall: Option<(u64, str)>, editing: str, pub force: str = "", wake: u64 = 0, pub held: Vec<Note> = [], pub tree: str = "",
+    rows: Vec<(str, Rect, Rect)> = [], shift: Option<(str, i32, i32)> = Option<(str, i32, i32)>.None, moved: bool, down: Option<Deed>, folded: bool, idea: str, recall: Option<(u64, str)>, editing: str, pub force: str = "", wake: u64 = 0, pub held: Vec<Note> = [], pub tree: str = "", snapped: str = "", snap_at: u64 = 0, pub trees: Vec<TreeDiff> = [], wishes: Vec<TreeWish> = [], ending: Vec<i64> = [], pub turned: Vec<GitTurn> = [],
     moves: bool, frame: u64, halt: bool, pub goal_at: u64 = 0, pub goal_since: i64 = 0, pub goal_tries: i32 = 0, pub goal_note: str = "", pub procs: Vec<Server> = [], procs_at: u64 = 0, pub runs: Vec<Json> = [], pub runs_at: u64 = 0, pub away: bool = false, away_at: u64 = 0, away_seen: Vec<(u64, f64, i64)> = [], bg_open: bool = false, paths: str, pub branch: str, branch_at: u64, pub sums: Option<(i64, i64)>, sums_at: u64, over: i32,
 }
 pub fn Chat.new(id: str, draft: str) -> Chat {
@@ -276,6 +276,8 @@ pub fn App.chat_stop(mut a: App, id: str) {
     for n in a.chats[i].held { lost.push(Pending { id: n.id.clone(), text: n.text.clone(), at: n.at, steer: false, head: "" }) }
     a.chats[i].held = []
     a.chats[i].tree = ""
+    a.chats[i].snap_at = 0
+    a.turn_over(id)
     a.chats[i].todo = []
     a.chats[i].pending = []
     a.chats[i].going = .None
@@ -349,6 +351,7 @@ pub fn App.chats_tick(mut a: App, mut room: Vec<u8>) needs { FrameSys, std.sys.F
         }
         let here_ = a.active() == c.id && a.focused
         let v = a.chat_of(c.id)
+        if busy && c.work() is .None { a.turn_over(c.id) }
         if busy && c.work() is .None && !here_ {
             a.chat_set(c.id, { mut o => o.set("unseenCompletion", .Bool(true)) })
             if a.pane(c.id) is .None { a.toast(.Good, "${if v.text("title") == "" { maker_name(a.pick_of(c.id).harness) } else { v.text("title") }} is done", "", c.id) }
@@ -374,6 +377,7 @@ fn App.let_kid_go(mut a: App, mut c: Chat) needs { FrameSys } {
 pub fn App.chats_due(a: App) -> u64 {
     let by: u64 = 0xffffffffffff
     for c in a.chats {
+        if c.snap_at > 0 { by = std.num.min(by, a.now + 15) }
         if c.todo.len() > 0 || c.halt || c.force != "" { return a.now }
         let seen = a.pane(c.id) is .Some(_) || a.phone_has(c.id)
         if c.live is .Some(k) {
@@ -646,6 +650,7 @@ fn App.deliver(mut a: App, mut c: Chat, n: Note) needs { FrameSys, std.sys.Proce
         return
     }
     if c.live is .None && a.chat_of(id).of("worktree") is .Bool(true) { return a.tree_make(mut c, n) }
+    if a.turn_begins(mut c, n) { return }
     // Another model or level: the same talk goes on with a new program.
     if c.live.clone() is .Some(k) { if k.pick.harness != p.harness || !n.steer && p.harness != "claude" && k.w.fixed(k.pick, p) { a.let_kid_go(mut c) } else if p.harness != "claude" {
         k.pick = p.clone()
@@ -981,12 +986,15 @@ fn lay_chat(a: App, f: Fonts, mut c: Chat, v: Json, w: i32, high: i32) {
         off = c.top - c.col.1 - s.y
     } } }
     let n = c.slabs.len()
+    let gits = a.git_turns(mut c, v, doing is .Some(_), if c.going is .Some(g) { g.awaiting } else { false })
     let s = Scene {
+        gits,
         talks: std.mem.replace(mut c.talks, []), parts, pending: c.pending.clone(), faults, stops, doing, awaiting: if c.going is .Some(g) { g.awaiting } else { false }, alive: c.live is .Some(_), born,
         deep: if detail == "all" { 2 } else if detail == "steps" { 1 } else { 0 }, open: c.open.clone(), cwd: a.chat_cwd(c.id), high, now: a.wall, zone: a.zone, heavy: c.heavy.clone(), known: a.blocks.known.clone(), asides,
     }
     let l = lay_thread(s, heads, mut c.slabs, f, a.theme, a.scale, w)
     c.talks = move s.talks
+    c.turned = move s.gits
     let q = v.of("queuedMessages").items()
     c.rows = []
     if q.len() > 0 {
@@ -1293,6 +1301,7 @@ fn App.page(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, 
     c.col = (area.x + left, a.z(16.0))
     let fly = area.bottom() - cy + a.z(40.0) + risen
     lay_chat(a, cv.fonts, mut c, v, cw, area.h)
+    if c.wishes.len() > 0 && !a.chores.contains((id.clone(), "turns")) { a.chores.push((id.clone(), "turns")) }
     c.tall = c.measure(fly)
     if (c.tall > area.h) != c.barred {
         c.barred = !c.barred
