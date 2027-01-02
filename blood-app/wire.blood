@@ -72,6 +72,7 @@ pub fn start_wire(home: str, env: str, words: Vec<str>, cwd: str, key: str, resu
     k.w = Wire.new(p.harness)
     k.w.cwd = cwd.clone()
     k.w.resume = resume.clone()
+    let _ = skill_write("${home}/skill/terminalvibe-orchestration")
     k.w.brief = ui_brief(home)
     let me = ob([("name", js("terminalvibe")), ("title", js("TerminalVibe")), ("version", js("1.0.0"))])
     if p.harness == "codex" { k.request("initialize", ob([("clientInfo", me)]), "init") } else {

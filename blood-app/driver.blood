@@ -131,7 +131,11 @@ pub fn transcript_of(dir: str, cwd: str, sid: str) -> str {
     }
     "${dir}/projects/${n}/${sid}.jsonl"
 }
-pub fn ui_brief(home: str) -> str { std.text.replace(unpack_text(ASSET_UI_BRIEF, ASSET_UI_BRIEF_LEN), "call openui_guide for their signatures", "read ${home}/openui-guide.md for their signatures") }
+/// What a chat's agent is told besides: what can be shown here, and where to read how the window is driven.
+pub fn ui_brief(home: str) -> str {
+    let d = "${home}/skill/terminalvibe-orchestration"
+    "${std.text.replace(unpack_text(ASSET_UI_BRIEF, ASSET_UI_BRIEF_LEN), "call openui_guide for their signatures", "read ${home}/openui-guide.md for their signatures")}\n\nTo open agents or browser tabs in TerminalVibe splits, work browser pages, arrange panes, read terminals, send them follow-ups or use secrets, first read ${d}/SKILL.md. Run its client as `node ${d}/scripts/tv.js <command>`."
+}
 pub fn start_kid(home: str, env: str, bin: str, more: Vec<str>, cwd: str, sid: str, resume: bool, p: Pick, now: i64) -> Option<Kid> needs { FrameSys, std.sys.Fs } {
     let err = "${home}/chat-${sid}.err"
     let l: Vec<str> = ["/bin/sh", "-c", START.clone(), "sh", home.clone(), env.clone(), err.clone(), cwd.clone(), if bin == "" { "claude" } else { bin.clone() },
@@ -152,10 +156,12 @@ pub fn start_kid(home: str, env: str, bin: str, more: Vec<str>, cwd: str, sid: s
     }
     // What can be shown in a chat here, and where the rest of it is written.
     std.sys.Fs.write("${home}/openui-guide.md", unpack(ASSET_UI_GUIDE, ASSET_UI_GUIDE_LEN)) catch { _ => {} }
+    let _ = skill_write("${home}/skill/terminalvibe-orchestration")
     l.push("--append-system-prompt")
     l.push(ui_brief(home))
     l.push("--allowedTools")
     l.push("Read(/${home}/openui-guide.md)")
+    l.push("Read(/${home}/skill/**)")
     l.push(if resume { "--resume" } else { "--session-id" })
     l.push(sid.clone())
     for x in more { l.push(x.clone()) }
