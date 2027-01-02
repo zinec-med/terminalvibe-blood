@@ -91,6 +91,12 @@ pub fn App.cite_bar(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, c: Chat, a
 }
 fn App.input_place(a: App, c: Chat) -> u64 { c.edit.place(a.faces, (a.mx - c.input.x).to_f32(), (a.my - c.input.y + c.edit.top).to_f32(), 21.7 * a.scale) }
 pub fn App.chat_press(mut a: App, id: str, on: On, button: Button) needs { std.sys.Random, FrameSys } {
+    // The list of suggestions over the bar of a page.
+    if id.starts_with("ask:") {
+        if on is .Hint(n) && button is .Left { a.ask_take(id[4..id.len()].clone(), n) }
+        a.all = true
+        return
+    }
     a.focus(id)
     a.caret()
     a.all = true
@@ -535,6 +541,11 @@ pub fn App.chat_scroll(mut a: App, i: u64, by: i32) {
     a.all = true
 }
 pub fn App.chat_roll(mut a: App, id: str, on: On, dy: f32) {
+    if id.starts_with("ask:") {
+        a.hints.top += round_i(dy * a.scale)
+        a.all = true
+        return
+    }
     let i = a.chat_at(id) ?? return
     let by = round_i(dy * a.scale)
     if on is .Hint(_) {

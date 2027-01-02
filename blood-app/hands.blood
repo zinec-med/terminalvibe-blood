@@ -11,7 +11,7 @@ const ASK_LINE: f32 = 21.7
 /// Which agents can be asked here, the first that is installed being the usual one.
 const ASK_AGENTS: [str; 9] = ["claude", "codex", "opencode", "antigravity", "cursor-agent", "copilot", "qwen", "amp", "aider"]
 
-pub struct PilotFile { pub path: str, pub name: str, pub image: bool }
+pub struct PilotFile { pub path: str, pub name: str, pub image: bool, pub skill: bool = false }
 pub struct PilotNote { pub text: str, pub files: Vec<PilotFile> }
 /// `kind`: 0 an answer, 1 what it is at, 2 it went wrong, 3 nothing was to be said.
 pub struct PilotBar {
@@ -67,6 +67,7 @@ pub fn App.pilot_shut(mut a: App, tab: str) {
     }
     a.pilots.typing = ""
     a.pilots.zones = []
+    if a.hints.chat == "ask:${tab}" { a.unhint() }
     a.all = true
 }
 fn App.pilot_load(mut a: App) {
@@ -198,6 +199,7 @@ pub fn App.pilot_do(mut a: App, tab: str, what: str) needs { std.sys.Random } {
             let q = a.pilots.bars[i].room
             let at = a.pilots.bars[i].edit.place(a.faces, (a.mx - q.x).to_f32(), (a.my - q.y + a.pilots.bars[i].edit.top).to_f32(), ASK_LINE * a.scale)
             a.pilots.bars[i].edit.take(at, a.clicks, a.shift)
+            a.ask_hint(tab)
         }
         "ask:attach" => a.chores.push((tab.clone(), "ask-attach")),
         "ask:past" => {
@@ -254,6 +256,7 @@ pub fn App.pilot_text(mut a: App, t: str) {
     a.pilots.bars[i].edit.put(clean, a.now)
     a.pilots.bars[i].recall = -1
     a.caret()
+    a.ask_hint(a.pilots.typing.clone())
 }
 pub fn App.pilot_paste(mut a: App, v: str) needs { std.sys.Fs } {
     let n = std.text.find(v, "\n") catch { _ => return }
@@ -288,12 +291,15 @@ pub fn App.pilot_key(mut a: App, k: Press) -> bool {
     let short = a.shortcut_of(k)
     if short != "" && short != "copy" && short != "paste" { return false }
     let plain = !k.ctrl && !k.alt && !k.meta
+    // The list of suggestions has some of them first.
+    if !k.shift && a.hint_press("ask:${tab}", k) { return true }
     match k.key {
         .Escape => {
             a.pilot_shut(tab)
             return true
         }
         .Enter => {
+            a.unhint()
             if k.shift { a.pilots.bars[i].edit.put("\n", a.now) } else { a.chores.push((tab.clone(), if k.ctrl { "ask-queue" } else { "ask-run" })) }
             a.caret()
             return true
@@ -314,7 +320,16 @@ pub fn App.pilot_key(mut a: App, k: Press) -> bool {
         _ => {}
     }
     a.caret()
+    a.ask_hint(tab)
     true
+}
+/// A skill that goes with the question.
+pub fn App.pilot_skill(mut a: App, tab: str, name: str, path: str) {
+    let i = a.pilot_at(tab) ?? return
+    if path == "" { return }
+    for f in a.pilots.bars[i].files { if f.path == path { return } }
+    if a.pilots.bars[i].files.len() < 40 { a.pilots.bars[i].files.push(PilotFile { path: path.clone(), name: name.clone(), image: false, skill: true }) }
+    a.all = true
 }
 /// Up from the first line, what was asked before; down, back to what was being written.
 fn App.pilot_recall(mut a: App, i: u64, up: bool) -> bool {
@@ -369,6 +384,7 @@ pub fn App.pilot_run(mut a: App, tab: str, wait: bool) needs { std.sys.Fs } {
         }
         return
     }
+    a.unhint()
     let files = std.mem.replace(mut a.pilots.bars[i].files, [])
     a.pilots.bars[i].edit.set("")
     a.pilots.bars[i].recall = -1
@@ -416,6 +432,12 @@ fn pilot_attached(files: Vec<PilotFile>) -> (str, Vec<Json>) needs { std.sys.Fs 
     let pictures: Vec<Json> = []
     let used: u64 = 0
     for f in files {
+        if f.skill {
+            let file = if folder_here(f.path) { "${f.path}/SKILL.md" } else { f.path.clone() }
+            let words = std.sys.Fs.read_text(file) catch { _ => "" }
+            out.push(if words == "" { "\n\nThe skill ${f.name} could not be read." } else { "\n\nFollow this skill (${f.name}) where it applies to the page:\n<skill>\n${pilot_cut(words, mut used)}\n</skill>" })
+            continue
+        }
         if folder_here(f.path) {
             let l: Vec<str> = []
             for e in std.sys.Fs.list(f.path) ?? no_names() { l.push(if folder_here("${f.path}/${e.name}") { "${e.name}/" } else { e.name.clone() }) }
@@ -1020,7 +1042,7 @@ pub fn paint_pilot(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: 
     let high = round_i(shown.to_f32() * lh)
     // What goes along: files, then questions that wait.
     let labels: Vec<(str, str)> = []
-    for f in a.pilots.bars[bi].files { labels.push((f.name.clone(), if f.image { "image" } else { "file-text" })) }
+    for f in a.pilots.bars[bi].files { labels.push((f.name.clone(), if f.skill { "lightning" } else if f.image { "image" } else { "file-text" })) }
     for q in a.pilots.bars[bi].queue { labels.push((std.text.replace(q.text, "\n", " "), "clock")) }
     let chips: Vec<(i32, i32, i32)> = []
     let cx: i32 = 0
@@ -1051,6 +1073,8 @@ pub fn paint_pilot(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: 
     add(mut hits, all, .Page(tab.clone(), "ask:body"))
     // What was said, above the bar.
     if !hid && (is_past || has_talk) { a.paint_tray(mut cv, mut hits, mut logos, bi, r, all) }
+    // What is suggested lies over that, its foot under the bar.
+    if a.pilot_types() && a.pilots.typing == tab { paint_hints(mut a, mut cv, mut hits, "ask:${tab}", all, r.y, r.h) }
     cv.covers(all, 26.0 * k)
     cv.shadow(all, 26.0 * k, 24.0 * k, a.z(8.0), 0.3)
     cv.round(all, 26.0 * k, t.surface, 1.0, 4.0)
@@ -1062,7 +1086,7 @@ pub fn paint_pilot(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: 
         let waits = n >= a.pilots.bars[bi].files.len()
         cv.round(b, 10.0 * k, mix(t.surface, t.fg, 0.05), 1.0, 4.0)
         cv.frame(b, 10.0 * k, k, t.border)
-        cv.icon(b.x.to_f32() + 14.0 * k, b.cy(), icon(labels[n].1), 14.0 * k, if waits { t.muted } else { t.accent }, false)
+        cv.icon(b.x.to_f32() + 14.0 * k, b.cy(), icon(labels[n].1), 14.0 * k, if waits { t.muted } else if labels[n].1 == "lightning" { t.palette[3] } else { t.accent }, false)
         cv.fit(b.x + a.z(29.0), b.y + a.z(18.2), b.w - a.z(54.0), labels[n].0, REGULAR, 12.0 * k, if waits { t.muted } else { t.fg })
         let gone = Hit.Page(tab.clone(), "ask:gone:${n}")
         let hot = a.hover == gone
@@ -1075,7 +1099,7 @@ pub fn paint_pilot(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: 
     add(mut hits, rect(all.x, all.y + above, all.w, y - all.y - above), .Page(tab.clone(), "ask:text"))
     let on = a.pilot_types() && a.pilots.typing == tab
     if a.pilots.bars[bi].edit.text == "" {
-        let say = if a.pilots.bars[bi].busy { "Say what it should do instead" } else { "Ask the browser" }
+        let say = if a.pilots.bars[bi].busy { "Say what it should do instead" } else if all.w < a.z(420.0) { "Ask the browser" } else { "Ask the browser. @ files, $$ skills" }
         cv.fit(text.x, text.y + floor_i((lh - 1.14 * size) / 2.0) + round_i(0.92 * size), text.w, say, REGULAR, size, t.dim)
     }
     let blink = on && a.focused && a.blink_on

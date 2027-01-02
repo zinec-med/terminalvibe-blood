@@ -4,7 +4,7 @@ namespace terminalvibe
 /// A folder's files: git's list when it is a repository, else a bounded walk. "F" before a file, "D" before a folder.
 const LIST_FILES: str = "cd \"$$1\" || exit; { if [ \"$$(git rev-parse --is-inside-work-tree 2>/dev/null)\" = true ]; then git ls-files -co --exclude-standard; else find . -type d \\( -name .git -o -name node_modules -o -name dist -o -name build -o -name out -o -name .next -o -name .cache -o -name target -o -name vendor -o -name __pycache__ -o -name .venv -o -name venv -o -name coverage -o -name '.?*' \\) -prune -o -type f -print 2>/dev/null | sed 's,^\\./,,'; fi; } | head -n 8000 | awk '{ print \"F\" $$0; n = split($$0, p, \"/\"); d = \"\"; for (i = 1; i < n; i++) { d = d (i > 1 ? \"/\" : \"\") p[i]; if (!(d in seen)) { seen[d] = 1; print \"D\" d } } }'"
 /// Commands and skills on the disk, a line for each: its name, where it is from, and what it does.
-const LIST_COMMANDS: str = "up() { d=$$(readlink -f \"$$1\"); while [ -n \"$$d\" ] && [ \"$$d\" != / ] && [ \"$$d\" != \"$$HOME\" ]; do printf '%s\\n' \"$$d\"; d=$$(dirname \"$$d\"); done; }\nmd() { [ -d \"$$1\" ] && ( cd \"$$1\" && find . -name '*.md' -type f | sort | sed 's,^\\./,,' ) | while IFS= read -r f; do n=$$(printf %s \"$${f%.md}\" | tr / :); printf '%s\\t%s\\t%s\\n' \"$$3$$n\" \"$$2\" \"$$1/$$f\"; done; }\nsk() { for f in \"$$1\"/*/SKILL.md; do [ -f \"$$f\" ] && { n=$${f%/SKILL.md}; printf '%s\\t%s\\t%s\\n' \"$$3$${n##*/}\" \"$$2\" \"$$f\"; }; done; }\ncwd=$$1; conf=$$2; shift 2\n{ up \"$$cwd\" | while IFS= read -r d; do md \"$$d/.claude/commands\" project; sk \"$$d/.claude/skills\" project; done\nmd \"$$conf/commands\" personal; sk \"$$conf/skills\" personal\nfor b in \"$$conf\"/skills/synced/*/; do sk \"$${b%/}\" account; done\nfor p in \"$$@\"; do md \"$${p#*=}/commands\" app \"$${p%%=*}:\"; sk \"$${p#*=}/skills\" app \"$${p%%=*}:\"; done\nup \"$$cwd\" | while IFS= read -r d; do sk \"$$d/.agents/skills\" project; done; up \"$$cwd\" | while IFS= read -r d; do sk \"$$d/.agent/skills\" project; done\nsk \"$$HOME/.agents/skills\" personal; sk \"$$HOME/.agent/skills\" personal; } | awk -F '\\t' '{\nif (tolower($$1) in seen || $$1 !~ /^[A-Za-z0-9_:.-]+$$/) next; seen[tolower($$1)] = 1; f = $$3; D = \"\"; P = \"\"; s = 0; b = 0; n = 0\nwhile ((getline l < f) > 0 && n++ < 80) { sub(/\\r$$/, \"\", l)\nif (n == 1 && l == \"---\") { s = 1; continue }\nif (s == 1 && l == \"---\") { if (D != \"\") break; s = 2; continue }\nif (s == 1) { if (b) { if (l ~ /^[ \\t]/ || l == \"\") { sub(/^[ \\t]+/, \"\", l); D = D (D == \"\" ? \"\" : \" \") l; continue } b = 0 }\nif (l ~ /^description:/) { sub(/^description:[ \\t]*/, \"\", l); sub(/[ \\t]+$$/, \"\", l); if (l ~ /^[>|][+-]?$$/) { b = 1; continue } gsub(/^[\"'\"'\"']|[\"'\"'\"']$$/, \"\", l); D = l } continue }\nif (l ~ /[^ \\t]/) { P = l; break } }\nclose(f); if (D == \"\") D = P; sub(/^#+[ \\t]*/, \"\", D); gsub(/\\t/, \" \", D); print $$1 \"\\t\" $$2 \"\\t\" substr(D, 1, 400) }'"
+const LIST_COMMANDS: str = "up() { d=$$(readlink -f \"$$1\"); while [ -n \"$$d\" ] && [ \"$$d\" != / ] && [ \"$$d\" != \"$$HOME\" ]; do printf '%s\\n' \"$$d\"; d=$$(dirname \"$$d\"); done; }\nmd() { [ -d \"$$1\" ] && ( cd \"$$1\" && find . -name '*.md' -type f | sort | sed 's,^\\./,,' ) | while IFS= read -r f; do n=$$(printf %s \"$${f%.md}\" | tr / :); printf '%s\\t%s\\t%s\\n' \"$$3$$n\" \"$$2\" \"$$1/$$f\"; done; }\nsk() { for f in \"$$1\"/*/SKILL.md; do [ -f \"$$f\" ] && { n=$${f%/SKILL.md}; printf '%s\\t%s\\t%s\\n' \"$$3$${n##*/}\" \"$$2\" \"$$f\"; }; done; }\ncwd=$$1; conf=$$2; shift 2\n{ up \"$$cwd\" | while IFS= read -r d; do md \"$$d/.claude/commands\" project; sk \"$$d/.claude/skills\" project; done\nmd \"$$conf/commands\" personal; sk \"$$conf/skills\" personal\nfor b in \"$$conf\"/skills/synced/*/; do sk \"$${b%/}\" account; done\nfor p in \"$$@\"; do md \"$${p#*=}/commands\" app \"$${p%%=*}:\"; sk \"$${p#*=}/skills\" app \"$${p%%=*}:\"; done\nup \"$$cwd\" | while IFS= read -r d; do sk \"$$d/.agents/skills\" project; done; up \"$$cwd\" | while IFS= read -r d; do sk \"$$d/.agent/skills\" project; done\nsk \"$$HOME/.agents/skills\" personal; sk \"$$HOME/.agent/skills\" personal; } | awk -F '\\t' '{\nif (tolower($$1) in seen || $$1 !~ /^[A-Za-z0-9_:.-]+$$/) next; seen[tolower($$1)] = 1; f = $$3; D = \"\"; P = \"\"; s = 0; b = 0; n = 0\nwhile ((getline l < f) > 0 && n++ < 80) { sub(/\\r$$/, \"\", l)\nif (n == 1 && l == \"---\") { s = 1; continue }\nif (s == 1 && l == \"---\") { if (D != \"\") break; s = 2; continue }\nif (s == 1) { if (b) { if (l ~ /^[ \\t]/ || l == \"\") { sub(/^[ \\t]+/, \"\", l); D = D (D == \"\" ? \"\" : \" \") l; continue } b = 0 }\nif (l ~ /^description:/) { sub(/^description:[ \\t]*/, \"\", l); sub(/[ \\t]+$$/, \"\", l); if (l ~ /^[>|][+-]?$$/) { b = 1; continue } gsub(/^[\"'\"'\"']|[\"'\"'\"']$$/, \"\", l); D = l } continue }\nif (l ~ /[^ \\t]/) { P = l; break } }\nclose(f); if (D == \"\") D = P; sub(/^#+[ \\t]*/, \"\", D); gsub(/\\t/, \" \", D); print $$1 \"\\t\" $$2 \"\\t\" substr(D, 1, 400) \"\\t\" f }'"
 const LIST_PULLS: str = "cd \"$$1\" && { gh pr list -L 50 --json number,title,url,isDraft | tr -d '\\n'; echo; gh issue list -L 50 --json number,title,url | tr -d '\\n'; echo; }"
 const CLAUDE_COMMANDS: str = "add-dir|Add a new working directory\nadvisor|Let Claude consult a stronger model at key moments\nartifact-capabilities|Runtime capabilities for published Artifacts\nartifact-diagramming|Diagramming guidance for Artifacts\nartifacts|Browse your published and shared artifacts\nauto-mode-setup|Teach auto mode about your environment, plus optional rule tweaks\nautocompact|Set how full the context gets before auto-summarizing\nautofix-pr|Monitor and autofix any issues with the current PR\nbackground|Send this session to the background and free the terminal\nbatch|Plan a large change; background agents each open a PR\nbranch|Create a branch of the current conversation at this point\nbtw|Ask a quick side question without interrupting the main conversation\nbug|Report a bug or share your conversation\ncd|Move this session to a new working directory\nchrome|Open Claude in Chrome settings\nclaude-api|Build and debug apps that use the Claude API\nclaude-in-chrome|Let Claude browse and interact with pages in your Chrome\nclear|Start a new session with empty context\ncode-review|Review the current diff or a PR for bugs and cleanups\ncolor|Set the prompt bar color for this session\ncompact|Free up context by summarizing the conversation so far\nconfig|Open settings\ncontext|Visualize current context usage as a colored grid\ncopy|Copy Claude's last response to clipboard\ndataviz|Chart and dashboard design guidance\ndebug|Turn on debug logging and investigate problems\ndesign|Make a new Design artifact from a brief\ndesign-login|Authorize design-system access for /design-sync\ndesign-sync|Push your design system components to claude.ai/design\ndiff|Toggle the diff panel showing uncommitted changes\ndoctor|Health-check your setup and fix issues\neffort|Set effort level for model usage\nexit|Exit the CLI\nexport|Export the current conversation to a file or clipboard\nfast|Toggle fast mode\nfeedback|Send feedback to Anthropic or report a bug\nfewer-permission-prompts|Pre-approve safe read-only commands based on your usage\nfocus|Toggle focus view: just your prompt, summary, and response\nfork|Copy this conversation into a new background session\ngoal|Set a goal Claude checks before stopping\nhelp|Show help and available commands\nhooks|View hook configurations for tool events\nide|Manage IDE integrations and show status\nimport|Import config from another AI coding agent\ninit|Initialize a new CLAUDE.md file with codebase documentation\ninsights|Generate a report analyzing your Claude Code sessions\ninstall-github-app|Set up Claude GitHub Actions for a repository\ninstall-slack-app|Install the Claude Slack app\nkeybindings|Open your keyboard shortcuts file\nlist-agents|List subagents, teammates, and other Claude sessions\nlogin|Sign in with your Anthropic account\nlogout|Sign out from your Anthropic account\nloop|Repeat a prompt or command on an interval\nmcp|Manage MCP servers\nmemory|Edit CLAUDE.md files and memory settings\nmobile|Show QR code to download the Claude mobile app\nmodel|Set the AI model for Claude Code\noutput-style|List output styles or switch to one\npermissions|Manage allow and deny tool permission rules\nplan|Enable plan mode or view the current session plan\nplugin|Manage Claude Code plugins\nplugin-authoring|Write a mod: a live pane, view or behaviour change in Claude Code\npowerup|Discover Claude Code features through quick interactive lessons\nprivacy-settings|View and update your privacy settings\nradio|Listen to Claude FM lo-fi radio\nrate-limit-options|Manage usage limits and upgrade options\nrecap|Generate a one-line session recap now\nrelease-notes|View release notes\nreload-plugins|Activate pending plugin changes in the current session\nreload-skills|Pick up skills added or changed on disk during this session\nremote-control|Control this session from your phone or claude.ai/code\nremote-env|Choose the default environment for cloud agents\nrename|Rename the current conversation\nrestart|Restart Claude Code and keep this session\nresume|Resume a previous conversation\nrewind|Restore the code and/or conversation to a previous point\nrun|Launch this project's app to see your change working\nrun-skill-generator|Create a skill that knows how to run this project's app\nsandbox|Configure sandboxing\nschedule|Create and manage routines: cloud agents on a schedule\nscroll-speed|Adjust mouse wheel scroll speed\nsecurity-review|Complete a security review of the pending changes on the current branch\nsend-to-project|Send this session's work to a Claude Project\nsimplify|Clean up the changed code without changing behavior\nskill-doctor|Show which loaded skills are unused and costing context\nskills|List available skills\nslides|Make a new Slides deck artifact from a brief\nstatus|Show Claude Code status: version, model, account, connectivity\nstatusline|Set up Claude Code's status line UI\nstickers|Check Claude Code sticker availability\nsubtask|Send a subagent off with your full context\ntasks|View and manage everything running in the background\nteam-onboarding|Help teammates ramp on Claude Code with a guide from your usage\nteleport|Send this session to the cloud, or resume one from claude.ai\nterminal-setup|Install Shift+Enter key binding for newlines\ntheme|Change the theme\ntui|Set the terminal UI renderer (default | fullscreen)\nultrareview|Find and verify bugs in your branch using a cloud session\nupdate-config|Change settings: hooks, permissions, environment variables\nupgrade|Upgrade your plan for higher rate limits and more Opus\nusage|Show session cost, plan usage, and activity stats\nusage-credits|Configure usage credits or request them from your admin\nverify|Try your change and report if it works\nvoice|Toggle voice mode\nweb-setup|Set up cloud sessions with your GitHub account\nwhiteboard|Make a new Whiteboard artifact from a brief"
 const STASH: str = "tv-prompt-stash"
@@ -15,7 +15,7 @@ fn is_bundled(n: str) -> bool {
 }
 
 struct Seeking { kind: u8, start: u64, end: u64, query: str }
-struct Nudge { glyph: str, ink: u32, name: str, more: str, end: str, put: str }
+struct Nudge { glyph: str, ink: u32, name: str, more: str, end: str, put: str, path: str = "" }
 /// A list that was asked for, and when it is asked for again.
 struct Known { key: str, text: str, until: u64, busy: bool }
 pub struct Hints { chat: str, ask: Seeking, rows: Vec<Nudge>, at: u64, top: i32, follow: bool, word: str, room: Rect, shut: i64, known: Vec<Known> }
@@ -105,7 +105,7 @@ pub fn App.hints_came(mut a: App, key: str, t: str) {
         a.hints.known[i].busy = false
         a.hints.known[i].until = a.now + 15000
     } }
-    if a.chat_here() is .Some(i) { a.hint(i) }
+    if a.hints.chat.starts_with("ask:") { a.ask_hint(a.hints.chat[4..a.hints.chat.len()].clone()) } else if a.pilot_types() { a.ask_hint(a.pilots.typing.clone()) } else if a.chat_here() is .Some(i) { a.hint(i) }
 }
 pub fn App.unhint(mut a: App) {
     if a.hints.chat == "" { return }
@@ -126,6 +126,29 @@ pub fn App.hint(mut a: App, i: u64) {
     a.all = true
     let id = a.chats[i].id.clone()
     let cwd = if a.chat_of(id).yes("scratch") { "" } else { a.chat_cwd(id) }
+    a.hint_fill(id, ask, cwd)
+}
+/// The same for the bar in a page: files, skills, and pull requests and issues, which are pages.
+pub fn App.ask_hint(mut a: App, tab: str) {
+    let i = a.pilot_at(tab) ?? return
+    let id = "ask:${tab}"
+    let (p, q) = a.pilots.bars[i].edit.span()
+    let s = if p == q { seeking(a.pilots.bars[i].edit.text, a.pilots.bars[i].edit.cur) } else { Option<Seeking>.None }
+    if s is .Some(x) { if x.kind != '/' {
+        if a.hints.shut == x.start.to_i64() { return }
+        a.hints.shut = -1
+        a.all = true
+        let host = a.host_of(tab)
+        let home = if host == "" { tab.clone() } else { host }
+        let cwd = if a.chat_of(home).yes("scratch") { "" } else { a.chat_cwd(home) }
+        if x.kind == '@' && cwd == "" { return a.unhint() }
+        return a.hint_fill(id, x, cwd)
+    } }
+    a.hints.shut = -1
+    if a.hints.chat == id { a.unhint() }
+}
+fn App.hint_fill(mut a: App, id: str, ask: Seeking, cwd: str) {
+    let bar = id.starts_with("ask:")
     let same = a.hints.chat == id && a.hints.ask.kind == ask.kind && a.hints.ask.query == ask.query
     let rows: Vec<Nudge> = []
     let word = ""
@@ -140,14 +163,14 @@ pub fn App.hint(mut a: App, i: u64) {
             }
             let t = a.known("@${cwd}/${up}") ?? {
                 a.hints.chat = id.clone()
-                a.hints.ask = ask
+                a.hints.ask = ask.clone()
                 return
             }
             for r in ranked(std.text.split(t, "\n"), rest) {
                 let b = last_of(r.text)
                 let (g, ink) = file_look(if r.dir { "x/" } else { b }, is_dark(a.theme.bg))
                 let rel = "${up}${r.text}"
-                rows.push(Nudge { glyph: g, ink, name: b.clone(), more: if rel.len() > b.len() { rel[0..rel.len() - b.len() - 1].clone() } else { "" }, end: "", put: if rel.contains(" ") { "@\"${rel}\"" } else { "@${rel}" } })
+                rows.push(Nudge { glyph: g, ink, name: b.clone(), more: if rel.len() > b.len() { rel[0..rel.len() - b.len() - 1].clone() } else { "" }, end: "", put: if rel.contains(" ") { "@\"${rel}\"" } else { "@${rel}" }, path: if cwd.ends_with("/") { "${cwd}${rel}" } else { "${cwd}/${rel}" } })
             }
         }
         // Projects that are called so come after the best files.
@@ -156,7 +179,7 @@ pub fn App.hint(mut a: App, i: u64) {
             let most: u64 = 0
             let low = std.text.ascii_lower_str(ask.query)
             for d in a.projects() { if d != cwd && most < 3 && std.text.ascii_lower_str(end_of_path(d)).starts_with(low) {
-                rows.insert(n + most, Nudge { glyph: "folder-open", ink: 0, name: end_of_path(d), more: a.veil.path(d), end: "Project", put: if d.contains(" ") { "@\"${d}\"" } else { "@${d}" } }) catch { _ => {} }
+                rows.insert(n + most, Nudge { glyph: "folder-open", ink: 0, name: end_of_path(d), more: a.veil.path(d), end: "Project", put: if d.contains(" ") { "@\"${d}\"" } else { "@${d}" }, path: d.clone() }) catch { _ => {} }
                 most += 1
             } }
         }
@@ -188,8 +211,11 @@ pub fn App.hint(mut a: App, i: u64) {
             if p.len() < 3 { continue }
             if seen.contains(p[0]) { continue }
             seen.push(p[0].clone())
+            let file = if p.len() > 3 { p[3].clone() } else { "" }
+            // Only what is a file can go along with a question about a page.
+            if bar && file == "" { continue }
             let end = match p[1] { "personal" => "Personal", "app" => "App", "system" => "System", "project" => "Project", "account" => "Account", _ => "" }
-            let o = Nudge { glyph: if slash && p[1] == "" { "terminal" } else { "lightning" }, ink: 0, name: "${if slash { "/" } else { "$$" }}${p[0]}", more: p[2].clone(), end, put: "/${p[0]}" }
+            let o = Nudge { glyph: if slash && p[1] == "" { "terminal" } else { "lightning" }, ink: 0, name: "${if slash { "/" } else { "$$" }}${p[0]}", more: p[2].clone(), end, put: "/${p[0]}", path: file }
             let n = std.text.ascii_lower_str(p[0])
             if n.starts_with(low) { rows.push(o) } else if n.contains(low) { then.push(o) }
         }
@@ -200,8 +226,8 @@ pub fn App.hint(mut a: App, i: u64) {
     if rows.len() == 0 && word == "" {
         a.hints.rows = []
         a.hints.word = ""
-        a.hints.chat = id
-        a.hints.ask = ask
+        a.hints.chat = id.clone()
+        a.hints.ask = ask.clone()
         return
     }
     if !same {
@@ -211,12 +237,13 @@ pub fn App.hint(mut a: App, i: u64) {
     a.hints.at = std.num.min(a.hints.at, if rows.len() > 0 { rows.len() - 1 } else { 0 })
     a.hints.word = if rows.len() == 0 { word } else { "" }
     a.hints.rows = move rows
-    a.hints.chat = id
-    a.hints.ask = ask
+    a.hints.chat = id.clone()
+    a.hints.ask = ask.clone()
 }
 /// A key while the list is open; false: not one of its own.
-pub fn App.hint_key(mut a: App, i: u64, k: Press) -> bool {
-    if a.hints.chat != a.chats[i].id || a.hints.rows.len() == 0 && a.hints.word == "" { return false }
+pub fn App.hint_key(mut a: App, i: u64, k: Press) -> bool { a.hint_press(a.chats[i].id.clone(), k) }
+pub fn App.hint_press(mut a: App, id: str, k: Press) -> bool {
+    if a.hints.chat != id || a.hints.rows.len() == 0 && a.hints.word == "" { return false }
     let n = a.hints.rows.len()
     if k.key is .Escape {
         let at = a.hints.ask.start.to_i64()
@@ -230,7 +257,7 @@ pub fn App.hint_key(mut a: App, i: u64, k: Press) -> bool {
         .Up => a.hints.at = (a.hints.at + n - 1) % n,
         .Enter | .Tab => {
             if k.shift { return false }
-            a.hint_take(i, a.hints.at)
+            if id.starts_with("ask:") { a.ask_take(id[4..id.len()].clone(), a.hints.at) } else if a.chat_at(id) is .Some(i) { a.hint_take(i, a.hints.at) }
             return true
         }
         _ => return false,
@@ -284,6 +311,27 @@ pub fn App.hint_take(mut a: App, i: u64, n: u64) {
     a.keep_draft(i)
     a.caret()
 }
+/// One of them is taken into the bar of a page: files and skills go with the question, the rest is its address.
+pub fn App.ask_take(mut a: App, tab: str, n: u64) {
+    if n >= a.hints.rows.len() { return }
+    let put = a.hints.rows[n].put.clone()
+    let name = a.hints.rows[n].name.clone()
+    let path = a.hints.rows[n].path.clone()
+    let s = a.hints.ask.start
+    let e = a.hints.ask.end
+    let kind = a.hints.ask.kind
+    a.unhint()
+    let i = a.pilot_at(tab) ?? return
+    if e > a.pilots.bars[i].edit.text.len() { return }
+    a.pilots.bars[i].edit.from = s
+    a.pilots.bars[i].edit.cur = e
+    a.pilots.bars[i].edit.put(if kind == '#' { "${put} " } else { "" }, a.now)
+    a.pilots.bars[i].recall = -1
+    if kind == '$' {
+        a.pilot_skill(tab, name, path)
+    } else if kind == '@' && path != "" { a.pilot_attach(tab, [path]) }
+    a.caret()
+}
 fn App.stashed(a: App) -> Vec<Json> { if Json.parse(a.store.str(STASH) ?? "") is .List(l) { l.clone() } else { [] } }
 fn App.keep_stash(mut a: App, l: Vec<Json>) {
     a.store.set(STASH, js(Json.List(l.clone()).write()))
@@ -330,6 +378,8 @@ pub fn paint_hints(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, id: str, bx
     let r = rect(bx.x + (bx.w - w) / 2, bx.y - one - high, w, high + a.z(26.0))
     let shown = rect(r.x, r.y, r.w, high)
     cv.clip = shown.cut(clip)
+    // Over a page, which would cover it.
+    if id.starts_with("ask:") { cv.covers(shown, 26.0 * k) }
     cv.round(r, 26.0 * k, t.surface, 1.0, 4.0)
     cv.frame(r, 26.0 * k, k, t.border)
     add(mut hits, shown, .Chat(id.clone(), .Hint(1000000)))
