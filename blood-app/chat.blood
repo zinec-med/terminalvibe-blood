@@ -127,7 +127,7 @@ fn queue_turn(q: Vec<Json>, now: i64) -> i32 {
 }
 /// A chat has something in its queue that waits for a time.
 fn waits_timed(v: Json) -> bool {
-    if v.of("quotaResume") is .Map(_) { return true }
+    if v.of("quotaResume") is .Map(_) || v.yes("prFix") || v.text("prMerge") != "" { return true }
     for m in v.of("queuedMessages").items() { if m.num("sendAt", 0.0) > 0.0 { return true } }
     false
 }
@@ -315,6 +315,7 @@ pub fn App.chats_tick(mut a: App, mut room: Vec<u8>) needs { FrameSys, std.sys.F
     a.dying = gone
     a.agents_tick()
     if a.born == 0 { a.born = a.wall }
+    a.checks_tick()
     // What waits for its time is watched in chats nobody has opened, too.
     if a.timed_seen == 0 || a.now >= a.timed_seen + 2000 {
         a.timed_seen = a.now + 1
@@ -338,7 +339,10 @@ pub fn App.chats_tick(mut a: App, mut room: Vec<u8>) needs { FrameSys, std.sys.F
         let busy = c.work() is .Some(_)
         let began = if c.going is .Some(g) { g.since } else { a.wall }
         a.chat_round(mut c, mut room)
-        if busy && c.work() is .None { a.goal_turned(mut c, began) }
+        if busy && c.work() is .None {
+            a.goal_turned(mut c, began)
+            a.checks_old(c.id)
+        }
         let here_ = a.active() == c.id && a.focused
         let v = a.chat_of(c.id)
         if busy && c.work() is .None && !here_ {
@@ -1677,6 +1681,8 @@ fn App.chat_foot(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, c: Chat, r: Rect,
         add(mut hits, b, .Chat(id.clone(), .Btn("branch")))
         right -= a.z(4.0)
     }
+    let pr = a.pr_chip(mut cv, mut hits, id, a.chat_cwd(id), right, r.x + a.z(150.0), r.y, v)
+    if pr > 0 { right -= pr + a.z(4.0) }
     let p = a.chat_full(c)
     let l = "${std.f64.round(p).to_i64()}%"
     let w = a.z(96.0) + cv.width(l, REGULAR, 11.5 * k)

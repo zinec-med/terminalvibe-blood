@@ -316,6 +316,7 @@ fn App.chat_button(mut a: App, i: u64, b: str) needs { std.sys.Random, FrameSys 
         "side-go" => a.chores.push((a.chats[i].id.clone(), "side-go")),
         "unbring" => a.chores.push((a.chats[i].id.clone(), "unbring")),
         "quota" => a.quota_press(a.chats[i].id.clone()),
+        "checks" => a.chores.push((a.chats[i].id.clone(), "checks-menu")),
         "goal-clear" => a.chores.push((a.chats[i].id.clone(), "goal-clear")),
         "goal-pause" => a.chores.push((a.chats[i].id.clone(), "goal-pause")),
         "goal-resume" => a.chores.push((a.chats[i].id.clone(), "goal-resume")),
@@ -472,6 +473,7 @@ pub fn App.chat_act(mut a: App, id: str, what: str) needs { std.sys.Random } {
                 a.chats[i].live = .Some(k)
             }
         }
+        "check-page" | "pr-look" | "pr-mend" | "pr-auto" | "pr-merge" => a.chores.push(("${id}\t${what}", "checks")),
         "jump" | "link" | "beside" | "outside" | "file" | "vscode" | "reveal" | "thread" | "pic" | "copypic" | "unchip" | "again" | "fork" => a.chip_does(i, what[0..n].clone(), v),
         "cwd" => {
             a.chat_set(id, { mut o => {
@@ -515,6 +517,7 @@ pub fn App.chat_act(mut a: App, id: str, what: str) needs { std.sys.Random } {
         "side-go" => a.chores.push((a.chats[i].id.clone(), "side-go")),
         "unbring" => a.chores.push((a.chats[i].id.clone(), "unbring")),
         "quota" => a.quota_press(a.chats[i].id.clone()),
+        "checks" => a.chores.push((a.chats[i].id.clone(), "checks-menu")),
         "goal-clear" => a.chores.push((a.chats[i].id.clone(), "goal-clear")),
         "goal-pause" => a.chores.push((a.chats[i].id.clone(), "goal-pause")),
         "goal-resume" => a.chores.push((a.chats[i].id.clone(), "goal-resume")),

@@ -273,6 +273,12 @@ pub fn App.do_chores(mut a: App) needs { FrameSys, std.sys.Fs, std.sys.Clock, st
             "goal-pause" => a.goal_does(tab, "pause"),
             "goal-resume" => a.goal_does(tab, "resume"),
             "goal-set" => if at_of(tab, "\n") is .Some(p) { a.goal_set(tab[0..p].clone(), tab[p + 1..tab.len()].clone(), []) },
+            "checks-menu" => a.checks_menu(tab),
+            "checks-logs" => if at_of(tab, "\n") is .Some(p) { a.checks_logs_came(tab[0..p].clone(), tab[p + 1..tab.len()].clone()) },
+            "checks" => {
+                let p = std.text.split(tab, "\t")
+                if p.len() == 2 { if at_of(p[1], ":") is .Some(x) { a.checks_does(p[0], p[1][0..x].clone(), p[1][x + 1..p[1].len()].clone()) } }
+            }
             "body-menu" => if a.chat_at(tab) is .Some(i) { a.body_right(i) },
             "hints" => a.hints_ask(tab),
             "goods" => {

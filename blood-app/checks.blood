@@ -1,0 +1,375 @@
+//! The pull request of the branch a chat works on: how its checks go, under the composer. What failed goes to the
+//! agent, by hand or by itself, and it can be merged once all is well. Through the user's own gh.
+namespace terminalvibe
+
+/// So often in a row an agent may try to mend the checks by itself.
+const PR_TRIES: i64 = 5
+const PR_VIEW: str = "cd \"$$1\" || exit; GH_PROMPT_DISABLED=1 NO_COLOR=1 timeout 20 gh pr view --json number,title,url,state,isDraft,mergeStateStatus,reviewDecision,statusCheckRollup,headRefOid,headRefName 2>&1; echo"
+/// For each address of a failed job of GitHub Actions: its address, then the end of what it wrote.
+const PR_LOGS: str = "cd \"$$1\" || exit; shift; for u in \"$$@\"; do printf '\\036%s\\n' \"$$u\"; r=$$(printf '%s' \"$$u\" | sed -n 's|^https://github\\.com/\\([A-Za-z0-9_.-]*/[A-Za-z0-9_.-]*\\)/actions/runs/[0-9]*/job/\\([0-9]*\\).*|\\1 \\2|p'); [ -n \"$$r\" ] && GH_PROMPT_DISABLED=1 NO_COLOR=1 timeout 40 gh run view --repo \"$${r% *}\" --job \"$${r#* }\" --log-failed 2>/dev/null | tail -c 20000; echo; done"
+const PR_MERGE: str = "cd \"$$1\" || exit; e=$$(GH_PROMPT_DISABLED=1 NO_COLOR=1 timeout 60 gh pr merge \"$$2\" \"$$3\" --match-head-commit \"$$4\" 2>&1) && echo OK || printf '%s\\n' \"$$e\" | grep . | head -n 1"
+
+/// What is known of a folder's pull request.
+pub struct Pr { pub cwd: str, pub v: Json, at: u64, busy: bool = false, old: bool = false }
+
+fn https_only(u: str) -> str { if u.starts_with("https://") { u.clone() } else { "" } }
+/// One check, whoever runs it: ok, bad, run or skip.
+fn check_of(c: Json) -> Option<(str, str, str, str, str)> {
+    let name = if c.text("name") != "" { c.text("name") } else { c.text("context") }
+    if name == "" { return .None }
+    let url = if c.text("detailsUrl") != "" { c.text("detailsUrl") } else { c.text("targetUrl") }
+    let s = c.text("state")
+    let how = if s != "" { if s == "SUCCESS" { "ok" } else if s == "FAILURE" || s == "ERROR" { "bad" } else { "run" } }
+        else if c.text("status") != "COMPLETED" { "run" }
+        else {
+            let e = c.text("conclusion")
+            if e == "SUCCESS" { "ok" } else if e == "NEUTRAL" || e == "SKIPPED" || e == "STALE" { "skip" } else { "bad" }
+        }
+    let at = if c.text("startedAt") != "" { c.text("startedAt") } else { c.text("createdAt") }
+    .Some((name, c.text("workflowName"), how, https_only(url), at))
+}
+/// What gh tells, in the app's words. A check that ran again counts once, as it went last.
+fn pr_shape(v: Json) -> Json {
+    let l: Vec<(str, str, str, str, str)> = []
+    for x in v.of("statusCheckRollup").items() {
+        let c = check_of(x) ?? continue
+        let found = false
+        for i in 0..l.len() { if l[i].0 == c.0 && l[i].1 == c.1 {
+            found = true
+            if !(std.text.cmp(c.4, l[i].4) is .Less) { l[i] = c.clone() }
+        } }
+        if !found { l.push(c.clone()) }
+    }
+    let ok: i64 = 0
+    let bad: i64 = 0
+    let run: i64 = 0
+    let checks: Vec<Json> = []
+    for c in l {
+        if c.2 == "ok" { ok += 1 } else if c.2 == "bad" { bad += 1 } else if c.2 == "run" { run += 1 }
+        checks.push(ob([("name", js(c.0)), ("group", js(c.1)), ("state", js(c.2)), ("url", js(c.3))]))
+    }
+    let state = v.text("state")
+    let how = v.text("mergeStateStatus")
+    let draft = v.yes("isDraft")
+    let review = v.text("reviewDecision")
+    let ready = state == "OPEN" && !draft && bad == 0 && run == 0 && (how == "CLEAN" || how == "HAS_HOOKS")
+    let why = if draft { "It is a draft" } else if how == "DIRTY" { "It has conflicts" } else if how == "BEHIND" { "It is behind its base" }
+        else if review == "CHANGES_REQUESTED" { "Changes are asked for" } else if review == "REVIEW_REQUIRED" { "It waits for a review" }
+        else if how == "BLOCKED" && run == 0 && bad == 0 { "GitHub doesn't allow it yet" } else { "" }
+    ob([("number", v.of("number").clone()), ("title", js(v.text("title"))), ("url", js(https_only(v.text("url")))), ("state", js(state)), ("sha", js(v.text("headRefOid"))), ("ok", .Num("${ok}")), ("bad", .Num("${bad}")), ("run", .Num("${run}")), ("checks", .List(checks)), ("ready", .Bool(ready)), ("why", js(why))])
+}
+fn count(v: Json, k: str) -> i64 { v.num(k, 0.0).to_i64() }
+/// What to do by itself now, of what a chat was told to: mend, merge.
+fn pr_due(chat: Json, v: Json) -> (bool, bool) {
+    let sha = v.text("sha")
+    let done = v.text("state") == "OPEN" && count(v, "run") == 0 && sha != ""
+    (done && count(v, "bad") > 0 && chat.yes("prFix") && chat.text("prFixed") != sha && count(chat, "prTries") < PR_TRIES, done && v.yes("ready") && chat.text("prMerge") != "" && chat.text("prMerged") != sha)
+}
+fn check_name(c: Json) -> str { if c.text("group") == "" { c.text("name") } else { "${c.text("group")} / ${c.text("name")}" } }
+/// Without what gh puts before every line, and only the last ones.
+fn log_tail(t: str) -> str {
+    let l: Vec<str> = []
+    for raw in std.text.split(t, "\n") {
+        let r = raw.clone()
+        if at_of(r, "\t") is .Some(a1) {
+            let rest = r[a1 + 1..r.len()].clone()
+            if at_of(rest, "\t") is .Some(a2) { r = rest[a2 + 1..rest.len()].clone() }
+        }
+        r = std.text.replace(r, "\u{feff}", "")
+        if r.len() > 28 && r.byte(4) == '-' && r.byte(10) == 'T' { if at_of(r, " ") is .Some(p) { r = r[p + 1..r.len()].clone() } }
+        if r.trim() != "" { l.push(r) }
+    }
+    let from = l.len()
+    let size: u64 = 0
+    while from > 0 && l.len() - from < 100 {
+        size += l[from - 1].len() + 1
+        if size > 6000 { break }
+        from -= 1
+    }
+    let out: Vec<str> = []
+    for i in from..l.len() { out.push(l[i].clone()) }
+    std.text.join(out, "\n")
+}
+/// What the agent is told of the failed checks; `logs` are the lines each wrote, by its address.
+fn mend_words(v: Json, logs: Vec<(str, str)>) -> str {
+    let bad: Vec<Json> = []
+    for c in v.of("checks").items() { if c.text("state") == "bad" { bad.push(c.clone()) } }
+    let names: Vec<str> = []
+    for c in bad { names.push("\u{201c}${check_name(c)}\u{201d}") }
+    let sha = v.text("sha")
+    let t = "${if bad.len() == 1 { "A check" } else { "Checks" }} of pull request #${count(v, "number")} failed at commit ${sha[0..(if sha.len() < 7 { sha.len() } else { 7u64 })]}: ${std.text.join(names, ", ")}. Find out why, fix it, then commit and push to the same branch."
+    for c in bad {
+        let log = ""
+        for x in logs { if x.0 == c.text("url") { log = x.1.clone() } }
+        if log != "" {
+            let fence = if log.contains("```") { "~~~~" } else { "```" }
+            t = "${t}\n\nThe end of what \u{201c}${check_name(c)}\u{201d} wrote:\n\n${fence}\n${log}\n${fence}"
+        } else if c.text("url") != "" { t = "${t}\n\n${check_name(c)}: ${c.text("url")}" }
+    }
+    t
+}
+pub fn App.pr_of(a: App, cwd: str) -> Option<u64> {
+    for i in 0..a.checks.len() { if a.checks[i].cwd == cwd && a.checks[i].v.of("number").number() is .Some(_) { return .Some(i) } }
+    .None
+}
+fn App.look_checks(mut a: App, cwd: str) needs { std.sys.Process } {
+    let found = false
+    for i in 0..a.checks.len() { if a.checks[i].cwd == cwd {
+        found = true
+        a.checks[i].busy = true
+        a.checks[i].old = false
+        a.checks[i].at = a.now
+    } }
+    if !found { a.checks.push(Pr { cwd: cwd.clone(), v: .Null, at: a.now, busy: true }) }
+    a.errand("checks", cwd.clone(), PR_VIEW, [cwd.clone()])
+}
+/// The chats that work in a folder: those that asked for something first.
+fn App.pr_chats(a: App, cwd: str) -> Vec<str> {
+    let first: Vec<str> = []
+    let rest: Vec<str> = []
+    for c in a.chats {
+        if a.chat_cwd(c.id) != cwd { continue }
+        let v = a.chat_of(c.id)
+        if v.yes("prFix") || v.text("prMerge") != "" { first.push(c.id.clone()) } else { rest.push(c.id.clone()) }
+    }
+    for x in rest { first.push(x.clone()) }
+    first
+}
+/// Now and then: the folders of the chats in sight, and of those that asked for something.
+pub fn App.checks_tick(mut a: App) needs { std.sys.Process } {
+    if a.checks_at > a.now { return }
+    a.checks_at = a.now + 5000
+    let l: Vec<str> = []
+    for c in a.chats {
+        let v = a.chat_of(c.id)
+        let wants = v.yes("prFix") || v.text("prMerge") != ""
+        if !(a.pane(c.id) is .Some(_) || wants) || v.yes("scratch") || c.branch == "" { continue }
+        let d = a.chat_cwd(c.id)
+        if d != "" && !l.contains(d) { l.push(d) }
+    }
+    for d in l {
+        let due = true
+        for i in 0..a.checks.len() { if a.checks[i].cwd == d {
+            let p = a.checks[i].v
+            let next: u64 = if !(p.of("number").number() is .Some(_)) { 300000 } else if count(p, "run") > 0 { 20000 } else { 90000 }
+            due = !a.checks[i].busy && (a.checks[i].old || a.now >= a.checks[i].at + next)
+        } }
+        if due { a.look_checks(d) }
+    }
+    // One that waits for its checks is looked at with nothing else going on.
+    for i in 0..a.chats.len() {
+        let v = a.chat_of(a.chats[i].id)
+        if v.yes("prFix") || v.text("prMerge") != "" { if a.chats[i].wake == 0 || a.chats[i].wake > a.now + 20000 { a.chats[i].wake = a.now + 20000 } }
+    }
+}
+/// The agent is done, it may have pushed: looked at again soon.
+pub fn App.checks_old(mut a: App, id: str) {
+    let d = a.chat_cwd(id)
+    for i in 0..a.checks.len() { if a.checks[i].cwd == d { a.checks[i].old = true } }
+    a.checks_at = 0
+}
+/// It is merged: nothing is left to do by itself.
+fn App.pr_over(mut a: App, cwd: str) {
+    for id in a.pr_chats(cwd) {
+        let c = a.chat_of(id)
+        if c.text("prMerge") != "" || c.yes("prFix") { a.chat_set(id, { mut o => for k in ["prMerge", "prMerged", "prFix", "prFixed", "prTries"] { o.drop(k) } }) }
+    }
+}
+/// What gh said of a folder.
+pub fn App.checks_came(mut a: App, cwd: str, t: str) needs { std.sys.Process } {
+    let text = t.trim().clone()
+    let new = Json.Null
+    let failed = false
+    if text.starts_with("{") {
+        let v = Json.parse(text)
+        if !(v is .Null) { new = pr_shape(v) }
+    } else if !std.text.contains(text, "no pull requests found") { failed = true }
+    let old = Json.Null
+    for i in 0..a.checks.len() { if a.checks[i].cwd == cwd {
+        old = a.checks[i].v.clone()
+        a.checks[i].busy = false
+        a.checks[i].at = a.now
+        // A look that failed says nothing about what was known.
+        if !failed { a.checks[i].v = new.clone() }
+    } }
+    a.all = true
+    if failed || new is .Null { return }
+    let chats = a.pr_chats(cwd)
+    if old.text("sha") == new.text("sha") && count(old, "run") > 0 && count(new, "run") == 0 && new.text("state") == "OPEN" && chats.len() > 0 {
+        let bad = count(new, "bad")
+        a.toast(if bad == 0 { .Good } else { .Bad }, "PR #${count(new, "number")} ${if bad == 0 { "has passed its checks" } else { "has ${bad} failed check${if bad == 1 { "" } else { "s" }}" }}", "", chats[0])
+    }
+    if count(new, "bad") == 0 && count(new, "run") == 0 && count(new, "ok") > 0 {
+        for c in chats { if count(a.chat_of(c), "prTries") > 0 { a.chat_set(c, { mut o => o.drop("prTries") }) } }
+    }
+    if new.text("state") == "MERGED" { a.pr_over(cwd) }
+    // One chat is enough for each.
+    for c in chats { if pr_due(a.chat_of(c), new).0 {
+        a.mend(c, true)
+        break
+    } }
+    for c in chats { if pr_due(a.chat_of(c), new).1 {
+        a.merge_pr(c)
+        break
+    } }
+}
+/// The failed checks go to the agent, with what they wrote.
+fn App.mend(mut a: App, id: str, own: bool) needs { std.sys.Process } {
+    let cwd = a.chat_cwd(id)
+    let i = a.pr_of(cwd) ?? return
+    let v = a.checks[i].v.clone()
+    let sha = v.text("sha")
+    let tries = count(a.chat_of(id), "prTries") + (if own { 1 } else { 0 })
+    a.chat_set(id, { mut o => {
+        o.set("prFixed", js(sha))
+        if own { o.set("prTries", .Num("${tries}")) }
+    } })
+    if own && tries >= PR_TRIES { a.say("This is the last time that the checks are mended by themselves") }
+    let args: Vec<str> = [cwd.clone()]
+    for c in v.of("checks").items() { if c.text("state") == "bad" && c.text("url") != "" && args.len() < 5 { args.push(c.text("url")) } }
+    a.errand("checks-logs", id.clone(), PR_LOGS, args)
+}
+pub fn App.checks_logs_came(mut a: App, id: str, t: str) needs { std.sys.Random } {
+    let i = a.pr_of(a.chat_cwd(id)) ?? return
+    let logs: Vec<(str, str)> = []
+    let url = ""
+    let lines = ""
+    for l in std.text.split(t, "\n") {
+        if l.starts_with("\x1e") {
+            if url != "" { logs.push((url.clone(), log_tail(lines))) }
+            url = l[1..l.len()].clone()
+            lines = ""
+        } else { lines = "${lines}${l}\n" }
+    }
+    if url != "" { logs.push((url.clone(), log_tail(lines))) }
+    // A message of the app's own words: now, or once the agent is done.
+    a.chat_sends(id, mend_words(a.checks[i].v, logs))
+}
+fn App.merge_pr(mut a: App, id: str) needs { std.sys.Process } {
+    let cwd = a.chat_cwd(id)
+    let i = a.pr_of(cwd) ?? return
+    let v = a.checks[i].v.clone()
+    let way = a.chat_of(id).text("prMerge")
+    let sha = v.text("sha")
+    if sha == "" { return }
+    a.chat_set(id, { mut o => o.set("prMerged", js(sha)) })
+    let flag = if way == "squash" { "--squash" } else if way == "rebase" { "--rebase" } else { "--merge" }
+    a.errand("checks-merge", "${id}\t${cwd}\t${count(v, "number")}", PR_MERGE, [cwd.clone(), "${count(v, "number")}", flag, sha])
+}
+pub fn App.checks_merged(mut a: App, about: str, t: str) needs { std.sys.Process } {
+    let p = std.text.split(about, "\t")
+    if p.len() < 3 { return }
+    if t.trim() == "OK" {
+        a.toast(.Good, "PR #${p[2]} is merged", "", p[0])
+        a.pr_over(p[1])
+    } else {
+        a.chat_set(p[0], { mut o => o.drop("prMerge") })
+        a.toast(.Bad, "PR #${p[2]} wasn't merged", t.trim(), p[0])
+    }
+    a.look_checks(p[1])
+    a.all = true
+}
+/// Its chip under the composer, ending at `right`. How wide it is.
+pub fn App.pr_chip(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, id: str, cwd: str, right: i32, left: i32, y: i32, v: Json) -> i32 {
+    let i = a.pr_of(cwd) ?? return 0
+    let p = a.checks[i].v.clone()
+    let state = p.text("state")
+    if state != "OPEN" && state != "MERGED" { return 0 }
+    let t = a.theme.clone()
+    let k = a.scale
+    let (ok, bad, run) = (count(p, "ok"), count(p, "bad"), count(p, "run"))
+    let merged = state == "MERGED"
+    let n = count(p, "number")
+    let l = if merged { "#${n} merged" } else if bad > 0 { "#${n} ${bad} failed" } else if run > 0 { "#${n} ${ok}/${ok + run}" } else if v.text("prMerge") != "" { "#${n} waits to merge" } else { "PR #${n}" }
+    let w = a.z(31.0) + cv.width(l, REGULAR, 12.0 * k)
+    if right - w < left { return 0 }
+    let b = rect(right - w, y, w, a.z(24.0))
+    let hot = on_it(a, id, .Btn("checks"))
+    if hot { cv.round(b, 10.0 * k, t.hover, 1.0, 4.0) }
+    let (glyph, c) = if merged { ("git-merge", t.accent) } else if bad > 0 { ("x-circle", t.error) } else if run > 0 { ("circle-notch", warning(t)) } else if ok > 0 { ("check-circle", success(t)) } else { ("git-pull-request", if hot { t.fg } else { t.muted }) }
+    cv.icon(b.x.to_f32() + 12.5 * k, b.cy(), icon(glyph), 13.0 * k, c, false)
+    cv.fit(b.x + a.z(25.0), y + a.z(16.2), w - a.z(28.0), l, REGULAR, 12.0 * k, if hot { t.fg } else { t.muted })
+    add(mut hits, b, .Chat(id.clone(), .Btn("checks")))
+    w
+}
+/// What the chip opens.
+pub fn App.checks_menu(mut a: App, id: str) {
+    let i = a.pr_of(a.chat_cwd(id)) ?? return
+    let v = a.checks[i].v.clone()
+    let c = a.chat_of(id)
+    let url = v.text("url")
+    let l: Vec<Item> = [chat_item(id, "git-pull-request", "#${count(v, "number")} ${first_letters(v.text("title"), 60)}", "check-page:${url}")]
+    let all = v.of("checks").items()
+    let shown: u64 = 0
+    for rank in ["bad", "run", "ok", "skip"] {
+        for x in all {
+            if x.text("state") != rank || shown >= 10 { continue }
+            let m = chat_item(id, if rank == "bad" { "x-circle" } else if rank == "run" { "circle-notch" } else if rank == "ok" { "check-circle" } else { "dots-three" }, check_name(x), "check-page:${x.text("url")}")
+            m.tint = .Some(if rank == "bad" { a.theme.error } else if rank == "run" { warning(a.theme) } else if rank == "ok" { success(a.theme) } else { a.theme.dim })
+            m.off = x.text("url") == ""
+            m.sep = shown == 0
+            l.push(move m)
+            shown += 1
+        }
+    }
+    if all.len() > 10 { l.push(chat_item(id, "dots-three", "${all.len() - 10} more", "check-page:${url}/checks")) }
+    if v.text("state") == "OPEN" {
+        let bad = count(v, "bad") > 0
+        if bad { l.push(chat_item(id, "wrench", "Ask the agent to fix it", "pr-mend:").ruled()) }
+        let auto_ = chat_item(id, "magic-wand", "Fix failed checks by itself", "pr-auto:")
+        auto_.check = if c.yes("prFix") { 2 } else { 1 }
+        auto_.sep = !bad
+        auto_.tip = "When checks fail, the agent gets what they wrote and is asked to fix it"
+        l.push(move auto_)
+        let ready = v.yes("ready")
+        if c.text("prMerge") != "" {
+            let m = chat_item(id, "git-merge", "Merge when ready", "pr-merge:")
+            m.check = 2
+            m.tip = v.text("why")
+            l.push(move m)
+        } else {
+            let m = item(icon("git-merge"), if ready { "Merge" } else { "Merge when ready" }, .Nothing)
+            m.sub = [chat_item(id, "git-merge", "Merge commit", "pr-merge:merge"), chat_item(id, "git-merge", "Squash", "pr-merge:squash"), chat_item(id, "git-merge", "Rebase", "pr-merge:rebase")]
+            if !ready { m.tip = v.text("why") }
+            l.push(move m)
+        }
+    }
+    l.push(chat_item(id, "arrow-clockwise", "Look again", "pr-look:").ruled())
+    a.open_over(id, "checks", move l)
+}
+/// What that menu says.
+pub fn App.checks_does(mut a: App, id: str, k: str, v: str) needs { std.sys.Process, std.sys.Random } {
+    let cwd = a.chat_cwd(id)
+    match k {
+        "check-page" => if v != "" { a.open_link(id, v, false) },
+        "pr-look" => a.look_checks(cwd),
+        "pr-mend" => a.mend(id, false),
+        "pr-auto" => {
+            let on = !a.chat_of(id).yes("prFix")
+            a.chat_set(id, { mut o => {
+                for x in ["prFix", "prTries", "prFixed"] { o.drop(x) }
+                if on { o.set("prFix", .Bool(true)) }
+            } })
+            if on && a.pr_of(cwd) is .Some(i) { if pr_due(a.chat_of(id), a.checks[i].v).0 { a.mend(id, true) } }
+        }
+        "pr-merge" => {
+            let way = v.clone()
+            a.chat_set(id, { mut o => {
+                o.drop("prMerge")
+                o.drop("prMerged")
+                if way != "" { o.set("prMerge", js(way)) }
+            } })
+            if v != "" && a.pr_of(cwd) is .Some(i) {
+                if a.checks[i].v.yes("ready") { a.merge_pr(id) } else { a.say("It is merged once its checks pass and GitHub allows it, while the app is open") }
+            }
+        }
+        _ => {}
+    }
+    a.all = true
+}
+
+test "checks as gh tells them" {
+    let v = pr_shape(Json.parse("{\"number\":5,\"url\":\"https://github.com/a/b/pull/5\",\"state\":\"OPEN\",\"mergeStateStatus\":\"BLOCKED\",\"headRefOid\":\"abc\",\"statusCheckRollup\":[{\"name\":\"build\",\"status\":\"COMPLETED\",\"conclusion\":\"FAILURE\",\"startedAt\":\"1\"},{\"name\":\"build\",\"status\":\"COMPLETED\",\"conclusion\":\"SUCCESS\",\"startedAt\":\"2\"},{\"context\":\"deploy\",\"state\":\"PENDING\",\"targetUrl\":\"javascript:x\"}]}"))
+    assert count(v, "ok") == 1 && count(v, "bad") == 0 && count(v, "run") == 1 && !v.yes("ready") && v.of("checks").items()[1].text("url") == ""
+    assert log_tail("build\tRun\t2026-12-25T04:22:26.2272840Z error: no\nplain\n") == "error: no\nplain"
+}
