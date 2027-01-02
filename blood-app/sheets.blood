@@ -1,0 +1,551 @@
+//! Tables in the files page: .csv and .tsv, and .xlsx / .xlsm read here from the XML parts inside them. Each sheet
+//! has its name, its rows and columns in a grid of its own, numbers to the right, and days written as days.
+namespace terminalvibe
+
+const SHEET_ROWS: u64 = 2000
+const SHEET_COLS: u64 = 100
+/// No part of a workbook is unpacked beyond this, so no zip bombs.
+const PART_MOST: u64 = 20000000
+
+pub struct TableRow { pub no: u32, pub cells: Vec<(str, bool)> }
+pub struct Table {
+    pub name: str, pub rows: Vec<TableRow>, pub cols: u64 = 0, pub cut: bool = false,
+    pub wide: Vec<i32> = [], pub top: i32 = 0, pub left: i32 = 0, pub room: Rect = Rect { x: 0, y: 0, w: 0, h: 0 },
+}
+/// Up to sixty rows, so that a small table still looks like one.
+fn sheet_of(name: str, move rows: Vec<TableRow>, cut: bool) -> Table {
+    let cols: u64 = 0
+    for r in rows { if r.cells.len() > cols { cols = r.cells.len() } }
+    if rows.len() > 0 {
+        let n = rows[rows.len() - 1].no
+        while rows.len() < 60 {
+            n += 1
+            rows.push(TableRow { no: n, cells: [] })
+        }
+    }
+    Table { name: name.clone(), rows, cols, cut }
+}
+fn is_number(v: str) -> bool {
+    let t = v.trim()
+    let i: u64 = if t.starts_with("-") { 1 } else { 0 }
+    let digits: i32 = 0
+    let dots: i32 = 0
+    while i < t.len() {
+        let c = t.byte(i)
+        if c >= '0' && c <= '9' { digits += 1 } else if c == '.' && digits > 0 && dots == 0 {
+            dots = 1
+            digits = 0
+        } else { return false }
+        i += 1
+    }
+    digits > 0
+}
+fn full(cells: Vec<(str, bool)>) -> bool {
+    for c in cells { if c.0 != "" { return true } }
+    false
+}
+fn cell_end(mut row: Vec<(str, bool)>, mut cell: str, mut cut: bool) {
+    if row.len() < SHEET_COLS {
+        let n = is_number(cell)
+        row.push((cell.clone(), n))
+    } else if cell != "" { cut = true }
+    cell = ""
+}
+/// A table that is written with `by` between its cells.
+pub fn table_sheet(t: str, by: u8, name: str) -> Table {
+    let rows: Vec<TableRow> = []
+    let row: Vec<(str, bool)> = []
+    let cell = ""
+    let quoted = false
+    let cut = false
+    let n = t.len()
+    let i: u64 = 0
+    while i < n && rows.len() < SHEET_ROWS {
+        let c = t.byte(i)
+        let plain = i
+        while plain < n {
+            let d = t.byte(plain)
+            if d == '"' || !quoted && (d == by || d == '\n' || d == '\r') { break }
+            plain += 1
+        }
+        if plain > i {
+            cell = "${cell}${t[i..plain]}"
+            i = plain
+            continue
+        }
+        if quoted {
+            if c == '"' {
+                if i + 1 < n && t.byte(i + 1) == '"' {
+                    cell.push_byte('"')
+                    i += 1
+                } else { quoted = false }
+            }
+        } else if c == '"' && cell == "" { quoted = true }
+        else if c == '"' { cell.push_byte(c) }
+        else if c == by { cell_end(mut row, mut cell, mut cut) }
+        else {
+            if c == '\r' && i + 1 < n && t.byte(i + 1) == '\n' { i += 1 }
+            cell_end(mut row, mut cell, mut cut)
+            if full(row) { rows.push(TableRow { no: rows.len().to_u32() + 1, cells: row.clone() }) }
+            row = []
+        }
+        i += 1
+    }
+    if i < n { cut = true } else if cell != "" || row.len() > 0 {
+        cell_end(mut row, mut cell, mut cut)
+        if full(row) { rows.push(TableRow { no: rows.len().to_u32() + 1, cells: row.clone() }) }
+    }
+    sheet_of(name.clone(), move rows, cut)
+}
+
+// ── Inside a workbook ──
+/// The next tag of an XML part: what stood before it, its name without a prefix, what it says of itself.
+struct Tag { before: str, name: str, attrs: str, close: bool, empty: bool, next: u64 }
+fn next_tag(s: str, at: u64) -> Option<Tag> {
+    let from = at
+    loop {
+        let open = find_at(s, "<", from) ?? return .None
+        let high = find_at(s, ">", open) ?? return .None
+        let c = if open + 1 < s.len() { s.byte(open + 1) } else { ' ' }
+        if c == '?' || c == '!' {
+            from = high + 1
+            continue
+        }
+        let close = c == '/'
+        let b = open + (if close { 2u64 } else { 1u64 })
+        let e = b
+        while e < high {
+            let d = s.byte(e)
+            if d == ' ' || d == '/' || d == '\t' || d == '\r' || d == '\n' { break }
+            e += 1
+        }
+        let full_ = s[b..e].clone()
+        let name = if at_of(full_, ":") is .Some(p) { full_[p + 1..full_.len()].clone() } else { full_.clone() }
+        let empty = high > open && s.byte(high - 1) == '/'
+        return .Some(Tag { before: s[at..open].clone(), name, attrs: s[e..high].clone(), close, empty, next: high + 1 })
+    }
+}
+/// One of a tag's words about itself. A key that begins with ":" is any prefix's.
+fn attr(attrs: str, key: str) -> str {
+    let i: u64 = 0
+    let n = attrs.len()
+    while i < n {
+        while i < n && (attrs.byte(i) == ' ' || attrs.byte(i) == '\t' || attrs.byte(i) == '\r' || attrs.byte(i) == '\n' || attrs.byte(i) == '/') { i += 1 }
+        let eq = find_at(attrs, "=", i) ?? return ""
+        let name = attrs[i..eq].trim().clone()
+        let q = eq + 1
+        while q < n && attrs.byte(q) != '"' && attrs.byte(q) != '\'' { q += 1 }
+        if q >= n { return "" }
+        let mark = if attrs.byte(q) == '"' { "\"" } else { "'" }
+        let high = find_at(attrs, mark, q + 1) ?? return ""
+        if name == key || key.starts_with(":") && name.ends_with(key) && !name.starts_with("xmlns") { return unescape(attrs[q + 1..high].clone()) }
+        i = high + 1
+    }
+    ""
+}
+fn unescape(s: str) -> str {
+    if at_of(s, "&") is .None { return s.clone() }
+    let out = ""
+    let from: u64 = 0
+    loop {
+        let amp = find_at(s, "&", from) ?? break
+        let semi = find_at(s, ";", amp) ?? break
+        let w = s[amp + 1..semi].clone()
+        let c = if w == "amp" { "&" } else if w == "lt" { "<" } else if w == "gt" { ">" } else if w == "quot" { "\"" } else if w == "apos" { "'" } else if w.starts_with("#") { std.text.from_scalar(scalar_of(w)) } else { "&${w};" }
+        out = "${out}${s[from..amp]}${c}"
+        from = semi + 1
+    }
+    "${out}${s[from..s.len()]}"
+}
+/// "#65" or "#x41".
+fn scalar_of(w: str) -> u32 {
+    let hex = w.starts_with("#x") || w.starts_with("#X")
+    let base: u32 = if hex { 16 } else { 10 }
+    let n: u32 = 0
+    let i: u64 = if hex { 2 } else { 1 }
+    while i < w.len() && n < 0x110000 {
+        let c = w.byte(i)
+        let d: u32 = if c >= '0' && c <= '9' { (c - '0').to_u32() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u32() + 10 } else { 0 }
+        n = n * base + d
+        i += 1
+    }
+    if n >= 0x110000 || n >= 0xD800 && n < 0xE000 { 0xFFFD } else { n }
+}
+fn xml_count(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' || n > 100000000 { break }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    n
+}
+/// The words that many cells have in common.
+fn shared_of(s: str) -> Vec<str> {
+    let l: Vec<str> = []
+    let now = ""
+    let sounds = false
+    let at: u64 = 0
+    loop {
+        let g = next_tag(s, at) ?? break
+        at = g.next
+        if g.name == "si" {
+            if g.empty { l.push("") } else if g.close { l.push(now.clone()) }
+            now = ""
+        } else if g.name == "rPh" { sounds = !g.close && !g.empty }
+        else if g.name == "t" && g.close && !sounds { now = "${now}${unescape(g.before)}" }
+    }
+    l
+}
+/// Whether a way of writing a number says a day (1), a time (2), both (3) or neither.
+fn day_kind(code: str) -> i32 {
+    let quoted = false
+    let bracket = false
+    let i: u64 = 0
+    let out: i32 = 0
+    let day_ = false
+    let time_ = false
+    while i < code.len() {
+        let c = code.byte(i)
+        if bracket { bracket = c != ']' }
+        else if c == '"' { quoted = !quoted }
+        else if c == '\\' { i += 1 }
+        else if c == '[' && !quoted { bracket = true }
+        else if !quoted {
+            if c == 'y' || c == 'Y' || c == 'd' || c == 'D' { day_ = true }
+            if c == 'h' || c == 'H' || c == 's' || c == 'S' { time_ = true }
+        }
+        i += 1
+    }
+    if day_ { out += 1 }
+    if time_ { out += 2 }
+    out
+}
+/// For each style of a cell, what day_kind says.
+fn days_of(s: str) -> Vec<i32> {
+    let own: Vec<(u64, str)> = []
+    let l: Vec<i32> = []
+    let inside = false
+    let at: u64 = 0
+    loop {
+        let g = next_tag(s, at) ?? break
+        at = g.next
+        if g.name == "numFmt" && !g.close { own.push((xml_count(attr(g.attrs, "numFmtId")), attr(g.attrs, "formatCode"))) }
+        else if g.name == "cellXfs" { inside = !g.close && !g.empty }
+        else if g.name == "xf" && inside && !g.close {
+            let id = xml_count(attr(g.attrs, "numFmtId"))
+            let kind = if id >= 14 && id <= 17 { 1 } else if id == 22 { 3 } else if id >= 18 && id <= 21 || id >= 45 && id <= 47 { 2 } else { 0 }
+            for f in own { if f.0 == id { kind = day_kind(f.1) } }
+            l.push(kind)
+        }
+    }
+    l
+}
+fn two_figures(n: i64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+/// A day of Excel's, and a time when it has one. "" when the number is no day.
+fn excel_day(v: f64, kind: i32, old: bool) -> str {
+    let w = if old { v + 1462.0 } else { v }
+    if !(w >= 0.0 && w < 3000000.0) { return "" }
+    let secs = (w * 86400.0).to_i64()
+    if (w * 86400.0) - secs.to_f64() >= 0.9995 { secs += 1 }
+    let s = secs % 86400
+    let t = "${two_figures(s / 3600)}:${two_figures(s / 60 % 60)}"
+    if kind == 2 { return t }
+    let z = secs / 86400 - 25569 + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let dd = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    let d = "${y}-${two_figures(m)}-${two_figures(dd)}"
+    if kind == 3 && s > 0 { "${d} ${t}" } else { d }
+}
+/// The rows of one sheet.
+fn sheet_rows(s: str, shared: Vec<str>, days: Vec<i32>, old: bool, mut cut: bool) -> Vec<TableRow> {
+    let rows: Vec<TableRow> = []
+    let cells: Vec<(str, bool)> = []
+    let no: u64 = 0
+    let seen: u64 = 0
+    let col: u64 = 0
+    let next_col: u64 = 0
+    let kind = ""
+    let style: u64 = 0
+    let value = ""
+    let words = ""
+    let inline_ = false
+    let sounds = false
+    let wanted = false
+    let at: u64 = 0
+    loop {
+        let g = next_tag(s, at) ?? break
+        at = g.next
+        if g.name == "row" {
+            if !g.close {
+                seen += 1
+                if seen > SHEET_ROWS {
+                    cut = true
+                    break
+                }
+                let r = attr(g.attrs, "r")
+                no = if r == "" { no + 1 } else { xml_count(r) }
+                cells = []
+                next_col = 0
+            }
+            if g.close || g.empty { if full(cells) { rows.push(TableRow { no: no.to_u32(), cells: cells.clone() }) } }
+        } else if g.name == "c" && !g.close {
+            let r = attr(g.attrs, "r")
+            let n: u64 = 0
+            for i in 0..r.len() {
+                let c = r.byte(i)
+                if c < 'A' || c > 'Z' || n > 100000 { break }
+                n = n * 26 + (c - 'A').to_u64() + 1
+            }
+            col = if n == 0 { next_col } else { n - 1 }
+            next_col = col + 1
+            wanted = col < SHEET_COLS && !g.empty
+            if col >= SHEET_COLS { cut = true }
+            kind = attr(g.attrs, "t")
+            style = xml_count(attr(g.attrs, "s"))
+            value = ""
+            words = ""
+        } else if g.name == "is" { inline_ = !g.close && !g.empty }
+        else if g.name == "rPh" { sounds = !g.close && !g.empty }
+        else if g.name == "v" && g.close { value = unescape(g.before) }
+        else if g.name == "t" && g.close && inline_ && !sounds { words = "${words}${unescape(g.before)}" }
+        else if g.name == "c" && g.close && wanted {
+            wanted = false
+            let number = (kind == "" || kind == "n") && value != ""
+            let text = if kind == "s" {
+                let i = xml_count(value)
+                if value != "" && i < shared.len() { shared[i].clone() } else { "" }
+            } else if kind == "inlineStr" { words.clone() } else if kind == "b" { if value == "1" { "TRUE" } else { "FALSE" } } else { value.clone() }
+            if number && style < days.len() && days[style] != 0 {
+                if Json.Num(value.clone()).number() is .Some(x) {
+                    let d = excel_day(x, days[style], old)
+                    if d != "" { text = d }
+                }
+            }
+            while cells.len() <= col { cells.push(("", false)) }
+            cells[col] = (text, number)
+        }
+    }
+    rows
+}
+/// One part of a zip as words, or "". Stored and deflated only, as Office writes them.
+fn zip_part(b: Vec<u8>, want: str) -> str {
+    if b.len() < 22 { return "" }
+    let end = b.len() - 22
+    while end > 0 && le(b, end, 4) != 0x06054b50 && b.len() - end < 65558 { end -= 1 }
+    if le(b, end, 4) != 0x06054b50 { return "" }
+    let at = le(b, end + 16, 4)
+    for _ in 0..le(b, end + 10, 2) {
+        if le(b, at, 4) != 0x02014b50 { return "" }
+        let (method, size, all, n, local) = (le(b, at + 10, 2), le(b, at + 20, 4), le(b, at + 24, 4), le(b, at + 28, 2), le(b, at + 42, 4))
+        if at + 46 + n > b.len() { return "" }
+        let name = std.text.from_utf8_lossy(b[at + 46..at + 46 + n])
+        at += 46 + n + le(b, at + 30, 2) + le(b, at + 32, 2)
+        if name != want || method != 0 && method != 8 { continue }
+        let start = local + 30 + le(b, local + 26, 2) + le(b, local + 28, 2)
+        if start + size > b.len() || all > PART_MOST { return "" }
+        let data: Vec<u8> = if method == 0 { b[start..start + size].to_vec() } else { std.compress.deflate.inflate_raw(b[start..start + size], all) ?? return "" }
+        return std.text.from_utf8_lossy(data.view_of())
+    }
+    ""
+}
+/// The sheets of a workbook, or none when it can't be read.
+pub fn book_sheets(b: Vec<u8>) -> Vec<Table> {
+    let out: Vec<Table> = []
+    let book = zip_part(b, "xl/workbook.xml")
+    let links = zip_part(b, "xl/_rels/workbook.xml.rels")
+    if book == "" || links == "" { return out }
+    let to: Vec<(str, str)> = []
+    let at: u64 = 0
+    loop {
+        let g = next_tag(links, at) ?? break
+        at = g.next
+        if g.name != "Relationship" || g.close { continue }
+        let t = attr(g.attrs, "Target")
+        if t.starts_with("/") { t = t[1..t.len()].clone() }
+        if t.starts_with("xl/") { t = t[3..t.len()].clone() }
+        to.push((attr(g.attrs, "Id"), "xl/${t}"))
+    }
+    let shared = shared_of(zip_part(b, "xl/sharedStrings.xml"))
+    let days = days_of(zip_part(b, "xl/styles.xml"))
+    let old = false
+    at = 0
+    loop {
+        let g = next_tag(book, at) ?? break
+        at = g.next
+        if g.name == "workbookPr" {
+            let v = attr(g.attrs, "date1904")
+            old = v == "1" || v == "true"
+        }
+        if g.name != "sheet" || g.close || out.len() >= 50 { continue }
+        let name = attr(g.attrs, "name")
+        let id = attr(g.attrs, ":id")
+        let part = ""
+        for x in to { if x.0 == id { part = x.1.clone() } }
+        let cut = false
+        let rows = if part == "" { Vec<TableRow>.new() } else { sheet_rows(zip_part(b, part), shared, days, old, mut cut) }
+        out.push(sheet_of(if name == "" { "Sheet" } else { name }, move rows, cut))
+    }
+    out
+}
+
+// ── Painting ──
+/// Sideways in the table under the pointer. False: there is none there.
+pub fn App.files_across(mut a: App, host: str, by: i32) -> bool {
+    let i = a.files_shown(host) ?? return false
+    if a.explorers[i].file == "" || a.explorers[i].shown != 4 { return false }
+    for j in 0..a.explorers[i].sheets.len() {
+        if !a.explorers[i].sheets[j].room.has(a.mx, a.my) { continue }
+        a.explorers[i].sheets[j].left = hi(a.explorers[i].sheets[j].left + by, 0)
+        a.all = true
+        return true
+    }
+    false
+}
+/// Up and down: the table under the pointer, else the page that holds them.
+pub fn App.sheets_wheel(mut a: App, i: u64, by: i32) -> bool {
+    if a.explorers[i].file == "" || a.explorers[i].shown != 4 { return false }
+    for j in 0..a.explorers[i].sheets.len() {
+        if !a.explorers[i].sheets[j].room.has(a.mx, a.my) { continue }
+        a.explorers[i].sheets[j].top = hi(a.explorers[i].sheets[j].top + by, 0)
+        a.all = true
+        return true
+    }
+    false
+}
+pub fn App.files_grid_paint(mut a: App, mut cv: Canvas, i: u64, r: Rect) {
+    let t = a.theme.clone()
+    let n = a.explorers[i].sheets.len()
+    if n == 0 { return a.files_empty(mut cv, r, "file-csv", "Empty sheet") }
+    let h = hi(r.h / n.to_u32().to_i32(), a.z(240.0))
+    a.explorers[i].tall = h * n.to_u32().to_i32()
+    a.explorers[i].top = held(a.explorers[i].top, 0, hi(a.explorers[i].tall - r.h, 0))
+    let was = cv.clip
+    for j in 0..n {
+        let q = rect(r.x, r.y + j.to_u32().to_i32() * h - a.explorers[i].top, r.w, h)
+        if q.bottom() < r.y || q.y > r.bottom() {
+            a.explorers[i].sheets[j].room = rect(0, 0, 0, 0)
+            continue
+        }
+        cv.clip = r.cut(was)
+        if j > 0 { cv.fill(rect(q.x, q.y, q.w, hi(a.z(1.0), 1)), t.line) }
+        a.sheet_paint(mut cv, i, j, q, r)
+    }
+    cv.clip = was
+    cv.bar(r, a.explorers[i].top, a.explorers[i].tall, a.scale, t.fg)
+}
+fn App.sheet_paint(mut a: App, mut cv: Canvas, i: u64, j: u64, r: Rect, page: Rect) {
+    let t = a.theme.clone()
+    let k = a.scale
+    let one = hi(a.z(1.0), 1)
+    let was = cv.clip
+    let h = a.z(33.0)
+    cv.fit(r.x + a.z(12.0), r.y + a.z(21.0), hi(r.w - a.z(24.0), 0), a.explorers[i].sheets[j].name, MEDIUM, 13.0 * k, t.fg)
+    let y0 = r.y + h
+    cv.fill(rect(r.x, y0 - one, r.w, one), t.line)
+    let rows = a.explorers[i].sheets[j].rows.len()
+    if rows == 0 {
+        cv.fit(r.x + a.z(12.0), y0 + a.z(21.0), hi(r.w - a.z(24.0), 0), "Empty sheet", REGULAR, 12.0 * k, t.muted)
+        a.explorers[i].sheets[j].room = rect(0, 0, 0, 0)
+        return
+    }
+    let foot = if a.explorers[i].sheets[j].cut { a.z(28.0) } else { 0 }
+    let room = rect(r.x, y0, r.w, hi(r.bottom() - y0 - foot, 0))
+    if foot > 0 { cv.fit(r.x + a.z(12.0), room.bottom() + a.z(18.0), hi(r.w - a.z(24.0), 0), "Showing the first 2,000 rows and 100 columns \u{2014} the rest is not shown.", REGULAR, 11.5 * k, t.muted) }
+    let size = 12.5 * k
+    let cols = a.explorers[i].sheets[j].cols
+    if a.explorers[i].sheets[j].wide.len() != cols {
+        let wide: Vec<i32> = Vec.filled(cols, a.z(34.0))
+        for q in 0..(if rows < 400 { rows } else { 400u64 }) {
+            for c in 0..a.explorers[i].sheets[j].rows[q].cells.len() {
+                let s = a.explorers[i].sheets[j].rows[q].cells[c].0.clone()
+                if s == "" || wide[c] >= a.z(320.0) { continue }
+                let line_ = if at_of(s, "\n") is .Some(p) { s[0..p].clone() } else { first_letters(s, 60) }
+                let w = cv.width(line_, REGULAR, size) + a.z(17.0)
+                if w > wide[c] { wide[c] = lo(w, a.z(320.0)) }
+            }
+        }
+        a.explorers[i].sheets[j].wide = wide
+    }
+    let first = hi(cv.width("${a.explorers[i].sheets[j].rows[rows - 1].no}", MEDIUM, 11.0 * k) + a.z(17.0), a.z(30.0))
+    let sum = 0
+    for w in a.explorers[i].sheets[j].wide { sum += w }
+    let more = hi(room.w - first - sum, 0)
+    let count = hi(cols.to_u32().to_i32(), 1)
+    let line = a.z(29.0)
+    let top = a.z(27.0)
+    let high = rows.to_u32().to_i32() * line + top
+    a.explorers[i].sheets[j].room = room.cut(page)
+    a.explorers[i].sheets[j].top = held(a.explorers[i].sheets[j].top, 0, hi(high - room.h, 0))
+    a.explorers[i].sheets[j].left = held(a.explorers[i].sheets[j].left, 0, hi(first + sum - room.w, 0))
+    let down = a.explorers[i].sheets[j].top
+    let across = a.explorers[i].sheets[j].left
+    // What room is left over is shared among the columns.
+    let wide: Vec<i32> = []
+    for c in 0..cols { wide.push(a.explorers[i].sheets[j].wide[c] + more * (c.to_u32().to_i32() + 1) / count - more * c.to_u32().to_i32() / count) }
+    let body = rect(room.x + first, room.y + top, room.w - first, hi(room.h - top, 0))
+    let from = (down / hi(line, 1)).to_u32().to_u64()
+    for q in from..rows {
+        let y = body.y + q.to_u32().to_i32() * line - down
+        if y > body.bottom() { break }
+        cv.clip = body.cut(was)
+        let x = body.x - across
+        for c in 0..cols {
+            let w = wide[c]
+            if x + w > body.x && x < body.right() {
+                if c < a.explorers[i].sheets[j].rows[q].cells.len() {
+                    let s = a.explorers[i].sheets[j].rows[q].cells[c].0.clone()
+                    if s != "" {
+                        if at_of(s, "\n") is .Some(p) { s = s[0..p].clone() }
+                        let left_ = x + a.z(8.0)
+                        let fits = hi(w - a.z(16.0), 0)
+                        if a.explorers[i].sheets[j].rows[q].cells[c].1 { left_ += hi(fits - cv.width(s, REGULAR, size), 0) }
+                        cv.fit(left_, y + a.z(19.0), fits + one, s, REGULAR, size, t.fg)
+                    }
+                }
+                cv.fill(rect(x + w - one, y, one, line), t.line)
+            }
+            x += w
+        }
+        cv.fill(rect(body.x, y + line - one, body.w, one), t.line)
+        cv.clip = rect(room.x, body.y, first, body.h).cut(was)
+        cv.fill(rect(room.x, y, first, line), t.sidebar)
+        cv.fill(rect(room.x, y + line - one, first, one), t.line)
+        cv.fill(rect(room.x + first - one, y, one, line), t.line)
+        let s = "${a.explorers[i].sheets[j].rows[q].no}"
+        cv.mono(room.x + (first - round_i(s.len().to_f32() * 6.6 * k)) / 2, y + a.z(19.0), first, s, 11.0 * k, t.dim)
+    }
+    cv.clip = rect(room.x, room.y, room.w, top).cut(was)
+    cv.fill(rect(room.x, room.y, room.w, top), t.sidebar)
+    cv.clip = rect(body.x, room.y, body.w, top).cut(was)
+    let x = body.x - across
+    for c in 0..cols {
+        let w = wide[c]
+        if x + w > body.x && x < body.right() {
+            let l = column_name(c)
+            cv.mono(x + (w - round_i(l.len().to_f32() * 6.6 * k)) / 2, room.y + a.z(18.0), w, l, 11.0 * k, t.dim)
+            cv.fill(rect(x + w - one, room.y, one, top), t.line)
+        }
+        x += w
+    }
+    cv.clip = room.cut(was)
+    cv.fill(rect(room.x, room.y + top - one, room.w, one), t.line)
+    cv.fill(rect(room.x + first - one, room.y, one, top), t.line)
+    cv.bar(rect(room.x, room.y + top, room.w, hi(room.h - top, 0)), down, high - top, k, t.fg)
+    cv.clip = was
+}
+
+test "a table with quotes" {
+    let s = table_sheet("a,\"b,\"\"c\"\"\"\r\n1,-2.5\n", ',', "t.csv")
+    assert s.cols == 2 && s.rows.len() == 60 && s.rows[0].cells[1].0 == "b,\"c\"" && s.rows[1].cells[1].1
+}
+test "days of a workbook" {
+    assert excel_day(45658.0, 1, false) == "2025-01-01" && excel_day(45658.5, 3, false) == "2025-01-01 12:00" && excel_day(0.25, 2, false) == "06:00"
+    assert day_kind("yyyy\\-mm\\-dd") == 1 && day_kind("#,##0.00 \"days\"") == 0 && day_kind("[$$-409]h:mm") == 2
+}

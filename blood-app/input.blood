@@ -289,7 +289,7 @@ fn App.roll(mut a: App, dy: f32) {
         return
     }
     match a.at(a.mx, a.my) {
-        .Beside(host, part) => a.beside_wheel(host, part, round_i(-dy * a.scale)),
+        .Beside(host, part) => if !(a.shift && a.files_across(host, round_i(-dy * a.scale))) { a.beside_wheel(host, part, round_i(-dy * a.scale)) },
         .Term(t) | .Thumb(t) => {
             let i = a.screen(t) ?? return
             let told = a.screens[i].hears_mouse() && !a.shift
@@ -499,7 +499,7 @@ pub fn App.take(mut a: App, e: Happened) needs { std.sys.Random, FrameSys } {
             a.drag = .None
         }
         .Leave => a.leaves(),
-        .Wheel(dx, dy) => if dy != 0.0 { a.roll(dy) } else if dx != 0.0 && a.hover is .Live(_) { a.block_wheel(dx) },
+        .Wheel(dx, dy) => if dy != 0.0 { a.roll(dy) } else if dx != 0.0 { if a.hover is .Live(_) { a.block_wheel(dx) } else if a.hover is .Beside(h, _) { let _ = a.files_across(h.clone(), round_i(dx * a.scale)) } },
         .Text(text) => {
             a.keyed = true
             a.typed_at = a.now

@@ -17,7 +17,7 @@ pub struct Files {
     pub top: i32 = 0, pub tall: i32 = 0, pub room: Rect = Rect { x: 0, y: 0, w: 0, h: 0 }, pub text_x: i32 = 0,
     /// 0 nothing, 1 text, 2 a picture, 3 words about why not, 4 a table, 5 being read.
     pub shown: i32 = 0, pub lines: Vec<str> = [], pub note: str = "", pub outside: bool = false,
-    pub pic: Option<Pic> = Option<Pic>.None, pub fit: Option<Pic> = Option<Pic>.None, pub grid: Vec<Vec<str>> = [],
+    pub pic: Option<Pic> = Option<Pic>.None, pub fit: Option<Pic> = Option<Pic>.None, pub sheets: Vec<Table> = [],
     pub a_: TextPlace = TextPlace { line: 0, at: 0 }, pub b: TextPlace = TextPlace { line: 0, at: 0 }, pub marked: bool = false,
     /// The rows of the text as they were drawn last: line, and the letter each begins with.
     pub rows: Vec<(u32, u32)> = [], pub cols: u64 = 0, pub seek: bool = false,
@@ -135,7 +135,7 @@ fn App.files_leave(mut a: App, i: u64) {
     a.explorers[i].lines = []
     a.explorers[i].pic = .None
     a.explorers[i].fit = .None
-    a.explorers[i].grid = []
+    a.explorers[i].sheets = []
     a.explorers[i].rows = []
     a.explorers[i].marked = false
     a.explorers[i].shown = 0
@@ -295,9 +295,16 @@ pub fn App.files_read(mut a: App, host: str) needs { std.sys.Fs, std.sys.Random,
         a.panel_web(host, "file://${p}", "", false)
         return
     }
-    if ext == "xlsx" || ext == "xlsm" || ext == "xlsb" || ext == "xls" || ext == "ods" || ext == "numbers" || ext == "doc" || ext == "docx" || ext == "docm" || ext == "odt" || ext == "rtf" || ext == "pages" || ext == "ppt" || ext == "pptx" || ext == "pptm" || ext == "odp" || ext == "key" { return a.files_note(i, ".${ext} files can\u{2019}t be previewed here", true) }
+    if ext == "xlsb" || ext == "xls" || ext == "ods" || ext == "numbers" || ext == "doc" || ext == "docx" || ext == "docm" || ext == "odt" || ext == "rtf" || ext == "pages" || ext == "ppt" || ext == "pptx" || ext == "pptm" || ext == "odp" || ext == "key" { return a.files_note(i, ".${ext} files can\u{2019}t be previewed here", true) }
     if size > 20000000.0 { return a.files_note(i, "File is too large to preview (20 MB limit)", true) }
     let b = std.sys.Fs.read(p) catch { _ => return a.files_note(i, "Couldn\u{2019}t read this file", false) }
+    if ext == "xlsx" || ext == "xlsm" {
+        let l = book_sheets(b)
+        if l.len() == 0 { return a.files_note(i, "Couldn\u{2019}t preview this .${ext} file", true) }
+        a.explorers[i].sheets = l
+        a.explorers[i].shown = 4
+        return
+    }
     if ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "gif" || ext == "bmp" || ext == "ico" || ext == "webp" {
         if decode_pic(b.clone()) is .Some(pic) {
             a.explorers[i].pic = .Some(pic)
@@ -314,7 +321,7 @@ pub fn App.files_read(mut a: App, host: str) needs { std.sys.Fs, std.sys.Random,
     for l in std.text.split(text, "\n") { lines.push(if l.ends_with("\r") { l[0..l.len() - 1].clone() } else { l.clone() }) }
     if lines.len() > 1 && lines[lines.len() - 1] == "" { lines.truncate(lines.len() - 1) }
     if ext == "csv" || ext == "tsv" {
-        a.explorers[i].grid = table_of(text, if ext == "tsv" { '\t' } else { ',' })
+        a.explorers[i].sheets = [table_sheet(text, if ext == "tsv" { '\t' } else { ',' }, end_of_path(a.explorers[i].file))]
         a.explorers[i].shown = 4
         return
     }
@@ -327,42 +334,6 @@ fn App.files_note(mut a: App, i: u64, words: str, outside: bool) {
     a.explorers[i].note = words.clone()
     a.explorers[i].outside = outside
     a.all = true
-}
-/// Rows and cells of a table that is written with `by` between its cells.
-fn table_of(t: str, by: u8) -> Vec<Vec<str>> {
-    let rows: Vec<Vec<str>> = []
-    let row: Vec<str> = []
-    let cell = ""
-    let quoted = false
-    let n = t.len()
-    let i: u64 = 0
-    while i < n && rows.len() < 2000 {
-        let c = t.byte(i)
-        if quoted {
-            if c == '"' {
-                if i + 1 < n && t.byte(i + 1) == '"' {
-                    cell.push_byte('"')
-                    i += 1
-                } else { quoted = false }
-            } else { cell.push_byte(c) }
-        } else if c == '"' && cell == "" { quoted = true } else if c == by {
-            if row.len() < 100 { row.push(cell) }
-            cell = ""
-        } else if c == '\n' {
-            if row.len() < 100 { row.push(cell) }
-            cell = ""
-            let any = false
-            for x in row { if x != "" { any = true } }
-            if any { rows.push(row.clone()) }
-            row = []
-        } else if c != '\r' { cell.push_byte(c) }
-        i += 1
-    }
-    if cell != "" || row.len() > 0 {
-        row.push(cell)
-        rows.push(row)
-    }
-    rows
 }
 
 // ── What is done with files ──
@@ -571,6 +542,7 @@ fn App.files_scroll(mut a: App, i: u64, by: i32) {
 }
 pub fn App.files_wheel(mut a: App, host: str, by: i32) {
     let i = a.files_shown(host) ?? return
+    if a.sheets_wheel(i, by) { return }
     a.files_scroll(i, by)
 }
 /// The menu of what was pressed with the other button.
@@ -938,65 +910,6 @@ fn column_name(i: u64) -> str {
         n = (n - 1) / 26
     }
     s
-}
-fn App.files_grid_paint(mut a: App, mut cv: Canvas, i: u64, r: Rect) {
-    let t = a.theme.clone()
-    let k = a.scale
-    let one = hi(a.z(1.0), 1)
-    let rows = a.explorers[i].grid.len()
-    if rows == 0 { return a.files_empty(mut cv, r, "file-csv", "Empty sheet") }
-    let line = a.z(29.0)
-    let top = a.z(27.0)
-    let cols: u64 = 0
-    for x in a.explorers[i].grid { if x.len() > cols { cols = x.len() } }
-    let wide: Vec<i32> = Vec.filled(cols, a.z(34.0))
-    let size = 12.5 * k
-    for j in 0..(if rows < 200 { rows } else { 200u64 }) {
-        for c in 0..a.explorers[i].grid[j].len() {
-            if a.explorers[i].grid[j][c] == "" || wide[c] >= a.z(320.0) { continue }
-            let w = cv.width(first_letters(a.explorers[i].grid[j][c], 60), REGULAR, size) + a.z(17.0)
-            if w > wide[c] { wide[c] = lo(w, a.z(320.0)) }
-        }
-    }
-    let first = hi(cv.width("${rows}", MEDIUM, 11.0 * k) + a.z(17.0), a.z(30.0))
-    a.explorers[i].tall = rows.to_i32() * line + top
-    a.explorers[i].top = held(a.explorers[i].top, 0, hi(a.explorers[i].tall - r.h, 0))
-    let was = cv.clip
-    let body = rect(r.x + first, r.y + top, r.w - first, r.h - top)
-    let from = (a.explorers[i].top / hi(line, 1)).to_u64()
-    for j in from..rows {
-        let y = body.y + j.to_i32() * line - a.explorers[i].top
-        if y > body.bottom() { break }
-        cv.clip = body.cut(was)
-        let x = body.x
-        for c in 0..cols {
-            if x < body.right() {
-                if c < a.explorers[i].grid[j].len() { cv.fit(x + a.z(8.0), y + a.z(19.0), hi(wide[c] - a.z(16.0), 0), a.explorers[i].grid[j][c], REGULAR, size, t.fg) }
-                cv.fill(rect(x + wide[c] - one, y, one, line), t.line)
-            }
-            x += wide[c]
-        }
-        cv.fill(rect(body.x, y + line - one, body.w, one), t.line)
-        cv.clip = rect(r.x, body.y, first, body.h).cut(was)
-        cv.fill(rect(r.x, y, first, line), t.sidebar)
-        cv.fill(rect(r.x, y + line - one, first, one), t.line)
-        let s = "${j + 1}"
-        cv.mono(r.x + (first - round_i(s.len().to_f32() * 6.6 * k)) / 2, y + a.z(19.0), first, s, 11.0 * k, t.dim)
-    }
-    cv.clip = rect(r.x, r.y, r.w, top).cut(was)
-    cv.fill(rect(r.x, r.y, r.w, top), t.sidebar)
-    let x = body.x
-    for c in 0..cols {
-        let l = column_name(c)
-        cv.mono(x + (wide[c] - round_i(l.len().to_f32() * 6.6 * k)) / 2, r.y + a.z(18.0), wide[c], l, 11.0 * k, t.dim)
-        cv.fill(rect(x + wide[c] - one, r.y, one, top), t.line)
-        x += wide[c]
-        if x > body.right() { break }
-    }
-    cv.clip = was
-    cv.fill(rect(r.x, r.y + top - one, r.w, one), t.line)
-    cv.fill(rect(r.x + first - one, r.y, one, r.h), t.line)
-    cv.bar(body, a.explorers[i].top, a.explorers[i].tall, k, t.fg)
 }
 /// All of the page, in the room under the panel's tabs.
 pub fn App.paint_files(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, host: str, whole: Rect) {
