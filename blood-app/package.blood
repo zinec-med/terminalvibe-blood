@@ -3,8 +3,8 @@ Package {
     version: "0.1.0"
     entry: "terminalvibe.main"
     ffi: Ffi {
-        symbols: ["tv_frame_*", "tv_win_*", "tv_kid_*", "tv_part", "tv_ear_*", "tv_say_*", "tv_keep_*"]
-        linux: Link { c_sources: ["native/window.c", "native/hear.c", "native/speak.c", "native/keep.c"], c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra"], libs: ["xcb", "xcb-xkb", "xcb-randr", "xkbcommon", "xkbcommon-x11"] }
+        symbols: ["tv_frame_*", "tv_win_*", "tv_kid_*", "tv_part", "tv_ear_*", "tv_say_*", "tv_keep_*", "tv_mcp_*"]
+        linux: Link { c_sources: ["native/window.c", "native/hear.c", "native/speak.c", "native/keep.c", "native/mcp.c"], c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra"], libs: ["xcb", "xcb-xkb", "xcb-randr", "xkbcommon", "xkbcommon-x11"] }
     }
     deps: [Dep { name: "terminalvibe_core", source: .Path { path: "../blood-core" } }, Dep { name: "ui.tokens", source: .Blood }, Dep { name: "image", source: .Blood }, Dep { name: "brotli", source: .Blood }, Dep { name: "vt", source: .Blood }, Dep { name: "svg", source: .Blood }, Dep { name: "syntax", source: .Blood }, Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }, Dep { name: "pty", source: .Blood, allow_ffi: true }]
 }

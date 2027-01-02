@@ -1,0 +1,582 @@
+//! What agents read of a page: the same facts in far fewer tokens. Links and controls become one line each, what is empty,
+//! default or unchanged is left out, and after an act only what changed is told: every later model call pays for it again.
+namespace terminalvibe
+
+/// What was seen last, per page.
+pub struct SeenList { key: str, page: str, order: Vec<str>, ids: Vec<str>, lines: Vec<str>, words: Vec<str> }
+pub struct SeenPage { key: str, page: str, text: str }
+pub struct ViewSeen { lists: Vec<SeenList> = [], pages: Vec<SeenPage> = [], small: u32 = 0 }
+
+fn strings(v: Json) -> Vec<str> {
+    let l: Vec<str> = []
+    for x in v.items() { if x is .Str(s) { l.push(s.clone()) } }
+    l
+}
+fn str_list(l: Vec<str>) -> Json {
+    let out: Vec<Json> = []
+    for x in l { out.push(js(x)) }
+    .List(out)
+}
+/// The first `n` letters.
+fn view_cut(t: str, n: u64) -> str { first_letters(t, n) }
+fn one_line(t: str) -> str {
+    let l: Vec<str> = []
+    for w in std.text.split(std.text.replace(std.text.replace(std.text.replace(t, "\n", " "), "\t", " "), "\r", " "), " ") { if w != "" { l.push(w.clone()) } }
+    std.text.join(l, " ")
+}
+fn outline_opts(find: bool, more: Json) -> Obj {
+    let o = Obj.new()
+    o.set("outline", .Bool(true))
+    o.set("noText", .Bool(true))
+    o.set("maxLinks", .Num("0"))
+    o.set("maxControls", .Num("0"))
+    o.set("maxChars", .Num("9000"))
+    let m = more.obj()
+    for i in 0..m.keys.len() { o.set(m.keys[i], m.values[i].clone()) }
+    if find { o.set("whole", .Bool(true)) }
+    o
+}
+fn long_read(o: Obj) -> bool {
+    if o.get("outline") is .Bool(true) { return true }
+    for k in ["rects", "full", "offset", "noText", "noRects", "viewportOnly", "maxLinks", "maxControls"] { if truthy(o.get(k)) { return true } }
+    false
+}
+fn as_view(read: Json, verbose: bool) -> Json {
+    if !truthy(read) || verbose || read is .Map(_) && long_read(read.obj()) { return read.clone() }
+    .Map(outline_opts(truthy(read.of("find")), read))
+}
+/// A tool's arguments as the app takes them. Why not, or "".
+pub fn view_prepare(method: str, mut p: Obj) -> str needs { std.sys.Env } {
+    let own = mcp_env("TERMINALVIBE_PANE_ID")
+    if !p.has("paneId") && own != "" { p.set("paneId", js(own)) }
+    if !truthy(p.get("paneId")) { return "paneId is required (TERMINALVIBE_PANE_ID is not set)" }
+    // Whose cursor it is: the page may live in another pane than the agent's own.
+    if own != "" && (method == "act" || method == "navigate" || method == "run") { p.set("callerPaneId", js(own)) }
+    let verbose = p.get("verbose") is .Bool(true)
+    if method == "read" {
+        p.set("browser", .Bool(true))
+        if !verbose && !long_read(p) {
+            let most = p.get("maxChars")
+            let o = outline_opts(truthy(p.get("find")), .Null)
+            for i in 0..o.keys.len() { p.set(o.keys[i], o.values[i].clone()) }
+            if !(most is .Null) { p.set("maxChars", most) }
+        }
+        if !p.has("maxChars") && !(p.get("full") is .Bool(true)) { p.set("maxChars", .Num("4000")) }
+    } else if p.has("read") { p.set("read", as_view(p.get("read"), verbose)) }
+    if method == "act" {
+        for k in ["steps", "actions"] {
+            let l = p.get(k)
+            if !(l is .List(_)) { continue }
+            let out: Vec<Json> = []
+            for s in l.items() {
+                let c = s.of("checkpoint")
+                if c is .Map(_) && c.obj().has("read") {
+                    let co = c.obj()
+                    co.set("read", as_view(co.get("read"), verbose))
+                    let so = s.obj()
+                    so.set("checkpoint", .Map(co))
+                    out.push(.Map(so))
+                } else { out.push(s.clone()) }
+            }
+            p.set(k, .List(out))
+        }
+    }
+    ""
+}
+
+fn snapshot_like(s: Json) -> bool { s.of("links") is .List(_) && s.of("controls") is .List(_) }
+fn placed(r: Json) -> str {
+    if !(r is .List(_)) { return "" }
+    let l: Vec<str> = []
+    for x in r.items() { l.push(as_words(x)) }
+    " [${std.text.join(l, ",")}]"
+}
+fn control_line(c: Json) -> str {
+    let tag = as_words(c.of("tag"))
+    let kind = as_words(c.of("type"))
+    let k = if tag == "input" { if kind == "" { "text" } else { kind.clone() } } else if tag == "button" || kind == "" || tag == "textarea" || tag == "select" { tag.clone() } else { "${tag}:${kind}" }
+    // An editable area's label is often its whole content, which the text already has.
+    let field = tag == "input" || tag == "textarea" || tag == "select"
+    let full = one_line(as_words(c.of("label")))
+    let label = full.clone()
+    if !field && view_cut(label, 160).len() != label.len() { label = "${view_cut(label, 160)}…" }
+    let o = "${as_words(c.of("ref"))} ${k}${placed(c.of("rect"))}"
+    if label != "" { o.push(" ${js(label).write()}") }
+    if truthy(c.of("name")) { o.push(" name=${as_words(c.of("name"))}") }
+    // A button's value is empty, and a checkbox's "on" is the HTML default: noise.
+    let v = as_words(c.of("value"))
+    if truthy(c.of("value")) && !(v == "on" && (kind == "checkbox" || kind == "radio")) {
+        let flat = one_line(v)
+        if !field && view_cut(flat, 160).len() != flat.len() { flat = "${view_cut(flat, 160)}…" }
+        if field || flat != label {
+            let shown = v.clone()
+            if !field && view_cut(v, 160).len() != v.len() { shown = "${view_cut(v, 160)}…" }
+            o.push(" value=${js(shown).write()}")
+        }
+    }
+    if !(c.of("options") is .Null) {
+        let l: Vec<Json> = []
+        for x in c.of("options").items() { l.push(if x.of("value").write() == x.of("label").write() { x.of("value") } else { js("${as_words(x.of("value"))}: ${as_words(x.of("label"))}") }) }
+        o.push(" options=${Json.List(l).write()}")
+    }
+    for f in ["disabled", "readonly", "checked", "pressed", "selected", "expanded", "draggable", "multiple", "redacted"] { if truthy(c.of(f)) { o.push(" ${f}") } }
+    o
+}
+fn link_line(l: Json, origin: str) -> str {
+    let u = as_words(l.of("url"))
+    let h = u.clone()
+    if origin != "" && u.starts_with(origin) && u[origin.len()..u.len()].starts_with("/") { h = u[origin.len()..u.len()].clone() }
+    "${as_words(l.of("ref"))}${placed(l.of("rect"))} ${one_line(as_words(l.of("text")))} → ${h}"
+}
+fn view_origin(url: str) -> str {
+    let p = std.text.split(url, "/")
+    if p.len() > 2 && p[0].ends_with(":") && p[1] == "" && p[2] != "" { "${p[0]}//${p[2]}" } else { "" }
+}
+fn link_lines(v: Json, origin: str) -> Json {
+    let out: Vec<Json> = []
+    for x in v.items() { out.push(js(link_line(x, origin))) }
+    .List(out)
+}
+fn control_lines(v: Json) -> Json {
+    let out: Vec<Json> = []
+    for x in v.items() { out.push(js(control_line(x))) }
+    .List(out)
+}
+fn compact(s: Json) -> Json {
+    if !snapshot_like(s) { return s.clone() }
+    let origin = view_origin(s.text("url"))
+    let o = s.obj()
+    let links = o.get("links")
+    let controls = o.get("controls")
+    let frames = o.get("frames")
+    let more_l = o.get("linksTruncated")
+    let more_c = o.get("controlsTruncated")
+    let offset = o.get("offset")
+    let truncated = o.get("truncated")
+    let focused = o.get("focused")
+    let ready = o.get("readyState")
+    for k in ["links", "controls", "frames", "linksTruncated", "controlsTruncated", "limitations", "storedUrl", "via", "offset", "truncated", "focused", "readyState"] { o.drop(k) }
+    if truthy(ready) && ready.words() != "complete" { o.set("readyState", ready) }
+    if truthy(focused) {
+        let f = focused.obj()
+        let kept = Obj.new()
+        for i in 0..f.keys.len() { if !(f.values[i] is .Str(x) && x == "") { kept.set(f.keys[i], f.values[i].clone()) } }
+        o.set("focused", .Map(kept))
+    }
+    if truthy(offset) { o.set("offset", offset) }
+    if truthy(truncated) { o.set("truncated", truncated) }
+    o.set("links", link_lines(links, origin))
+    if truthy(more_l) { o.set("linksTruncated", more_l) }
+    o.set("controls", control_lines(controls))
+    if frames.items().len() > 0 {
+        let l: Vec<Json> = []
+        for f in frames.items() {
+            let x = ob([("url", js(view_cut(one_line(as_words(f.of("url"))), 160))), ("rect", f.of("rect")), ("text", f.of("text")), ("controls", control_lines(f.of("controls")))]).obj()
+            if f.of("links").items().len() > 0 { x.set("links", link_lines(f.of("links"), origin)) }
+            l.push(.Map(x))
+        }
+        o.set("frames", .List(l))
+    }
+    if truthy(more_c) { o.set("controlsTruncated", more_c) }
+    .Map(o)
+}
+fn view_page(s: Json) -> str {
+    let u = as_words(s.of("url"))
+    std.text.split(u, "#")[0].clone()
+}
+/// A line without where it stands: " [1,2,3,4]".
+fn no_rect(l: str) -> (str, str) {
+    let i: u64 = 0
+    while i + 2 < l.len() {
+        if l.byte(i) == ' ' && l.byte(i + 1) == '[' {
+            let j = i + 2
+            let commas: u32 = 0
+            while j < l.len() {
+                let c = l.byte(j)
+                if c == ',' { commas += 1 } else if !(c >= '0' && c <= '9' || c == '-') { break }
+                j += 1
+            }
+            if j < l.len() && l.byte(j) == ']' && commas == 3 { return ("${l[0..i]}${l[j + 1..l.len()]}", l[i..j + 1].clone()) }
+        }
+        i += 1
+    }
+    (l.clone(), "")
+}
+fn view_ref(l: str) -> str { std.text.split(l, " ")[0].clone() }
+/// Of a list, only what is new since the last look. Refs are permanent, so the unchanged rest stays usable.
+fn changes(mut m: ViewSeen, key: str, s: Json, diff: bool) -> Json {
+    let was: Option<SeenList> = .None
+    let i: u64 = 0
+    while i < m.lists.len() {
+        if m.lists[i].key == key {
+            was = .Some(m.lists.remove(i) catch { _ => return s.clone() })
+        } else { i += 1 }
+    }
+    if !snapshot_like(s) || truthy(s.of("frames")) || truthy(s.of("offset")) { return s.clone() }
+    let all = strings(s.of("links"))
+    for x in strings(s.of("controls")) { all.push(x.clone()) }
+    let words: Vec<str> = []
+    for t in std.text.split(as_words(s.of("text")), "\n") {
+        let w = t.trim().clone()
+        if w != "" && !words.contains(w) { words.push(w) }
+    }
+    let order: Vec<str> = []
+    for l in all { order.push(view_ref(l)) }
+    let out = s.clone()
+    if was is .Some(w) { if diff && w.page == view_page(s) {
+        let fresh: Vec<str> = []
+        let moved: Vec<str> = []
+        for n in 0..order.len() {
+            let l = all[n].clone()
+            let old = ""
+            let had = false
+            for k in 0..w.ids.len() { if w.ids[k] == order[n] {
+                old = w.lines[k].clone()
+                had = true
+            } }
+            if had && old == l { continue }
+            if had && no_rect(old).0 == no_rect(l).0 { moved.push("${order[n]}${no_rect(l).1}") } else { fresh.push(l) }
+        }
+        // Another view: the whole list is the news.
+        if !(fresh.len() * 2 > all.len() && all.len() > 20) {
+            // A list cut at its limit says nothing about what is gone.
+            let gone: Vec<str> = []
+            if !truthy(s.of("linksTruncated")) && !truthy(s.of("controlsTruncated")) { for r in w.order { if !order.contains(r) { gone.push(r.clone()) } } }
+            let new: Vec<str> = []
+            for t in words { if !w.words.contains(t) { new.push(t.clone()) } }
+            let old: Vec<str> = []
+            if !truthy(s.of("truncated")) { for t in w.words { if !words.contains(t) { old.push(t.clone()) } } }
+            let o = s.obj()
+            for k in ["links", "controls", "text", "totalChars"] { o.drop(k) }
+            o.set("onlyChanges", js("since your last look; all other refs still work (browser_read lists everything)"))
+            o.set("new", str_list(fresh))
+            if new.len() > 0 { o.set("newText", js(std.text.join(new, "\n"))) }
+            if gone.len() > 0 { o.set("gone", js(std.text.join(gone, " "))) }
+            if old.len() > 0 {
+                old.truncate(20)
+                o.set("goneText", js(view_cut(std.text.join(old, "\n"), 800)))
+            }
+            if moved.len() > 0 { o.set("moved", str_list(moved)) }
+            out = .Map(o)
+        }
+    } }
+    let ids = order.clone()
+    if m.lists.len() >= 16 { let _ = m.lists.remove(0) catch { _ => return out } }
+    m.lists.push(SeenList { key: key.clone(), page: view_page(s), order, ids, lines: all, words })
+    out
+}
+/// What differs between two outlines, and how many lines do.
+fn page_diff(before: str, after: str) -> (str, u64) {
+    let a = std.text.split(before, "\n")
+    let b = std.text.split(after, "\n")
+    let from: u64 = 0
+    while from < a.len() && from < b.len() && a[from] == b[from] { from += 1 }
+    let tail: u64 = 0
+    while tail < a.len() - from && tail < b.len() - from && a[a.len() - 1 - tail] == b[b.len() - 1 - tail] { tail += 1 }
+    let n = a.len() - from - tail
+    let mm = b.len() - from - tail
+    // Another page, really.
+    if n * mm > 1000000 { return (after.clone(), n + mm) }
+    // The longest common run, in order: a card moved to another column is a change even if its line is the same.
+    let w = mm + 1
+    let len: Vec<u16> = Vec.filled((n + 1) * w, 0u16)
+    let i = n
+    while i > 0 {
+        i -= 1
+        let j = mm
+        while j > 0 {
+            j -= 1
+            len[i * w + j] = if a[from + i] == b[from + j] { len[(i + 1) * w + j + 1] + 1 } else { std.num.max(len[(i + 1) * w + j], len[i * w + j + 1]) }
+        }
+    }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    let changed: u64 = 0
+    let gone: u64 = 0
+    let inside = false
+    while i < n || j < mm {
+        if i < n && j < mm && a[from + i] == b[from + j] {
+            i += 1
+            j += 1
+            inside = false
+            continue
+        }
+        // Where it is: the line above it, unless that one is new or gone too.
+        if !inside && from + j > 0 { out.push("  after: ${view_cut(b[from + j - 1], 90)}") }
+        inside = true
+        changed += 1
+        if j < mm && (i >= n || len[i * w + j + 1] > len[(i + 1) * w + j]) {
+            out.push("+ ${b[from + j]}")
+            j += 1
+        } else {
+            if !a[from + i].starts_with("…") {
+                gone += 1
+                if gone <= 25 { out.push("- ${view_cut(a[from + i], 100)}") }
+            }
+            i += 1
+        }
+    }
+    if gone > 25 { out.push("- … ${gone - 25} more lines gone") }
+    (std.text.join(out, "\n"), changed)
+}
+fn outline_view(mut m: ViewSeen, key: str, s: Json, diff: bool, part: bool, keep: bool) -> Json {
+    let o = s.obj()
+    let t = as_words(o.get("outline"))
+    let hidden = o.get("hiddenLines")
+    let found = o.get("found")
+    let ready = o.get("readyState")
+    for k in ["outline", "hiddenLines", "found", "readyState", "links", "controls", "linksTruncated", "controlsTruncated", "limitations", "storedUrl", "text", "offset", "totalChars", "truncated", "focused", "frames", "iframes"] { o.drop(k) }
+    let page = view_page(s)
+    let d = ""
+    let n: u64 = 0
+    let have = false
+    if diff && !part { for x in m.pages { if x.key == key && x.page == page {
+        let got = page_diff(x.text, t)
+        if got.0.len().to_f64() <= t.len().to_f64() * 0.7 {
+            d = got.0.clone()
+            n = got.1
+            have = true
+        }
+    } } }
+    if keep {
+        m.pages.retain({ x => x.key != key })
+        if m.pages.len() >= 16 { let _ = m.pages.remove(0) catch { _ => return s.clone() } }
+        m.pages.push(SeenPage { key: key.clone(), page, text: t.clone() })
+    }
+    if truthy(ready) && ready.words() != "complete" { o.set("readyState", ready) }
+    // In JSON every " costs a \ as well.
+    if have { o.set("changes", js(if n > 0 { std.text.replace(d, "\"", "'") } else { "none" })) }
+    else { o.set("page", js(if t != "" { std.text.replace(t, "\"", "'") } else if as_words(found) == "0" { "(no line has these words)" } else { "(empty)" })) }
+    if truthy(hidden) { o.set("more", js("${as_words(hidden)} lines not shown: browser_read with find:'words' or selector")) }
+    .Map(o)
+}
+/// Reads of a part of the page can't be compared with the whole.
+fn partial(o: Json) -> bool {
+    for k in ["selector", "viewportOnly", "noText", "noRects", "maxLinks", "maxControls", "offset"] { if truthy(o.of(k)) { return true } }
+    false
+}
+fn looked(mut m: ViewSeen, key: str, read: Json, s: Json, diff: bool) -> Json {
+    if s.of("outline") is .Str(_) {
+        let part = truthy(read.of("selector")) || truthy(read.of("find"))
+        return outline_view(mut m, key, s, diff, part, !part)
+    }
+    if partial(read) { compact(s) } else { changes(mut m, key, compact(s), diff) }
+}
+/// The answer of the app without what is empty, default or known. `read`: the options the page was read with.
+pub fn view_result(mut m: ViewSeen, method: str, r: Json, read: Json) -> Json {
+    if !(r is .Map(_)) || method != "read" && method != "act" && method != "navigate" { return r.clone() }
+    let key = "${as_words(r.of("paneId"))}|${as_words(r.of("tabId"))}"
+    if method == "read" { return looked(mut m, key, read, r, false) }
+    let act = method == "act"
+    let o = r.obj()
+    let snap = o.get("snapshot")
+    let results = o.get("results")
+    let had_results = o.has("results")
+    o.drop("snapshot")
+    o.drop("results")
+    // What the page looks like now goes first: agents that cut long results would lose it at the end.
+    let steps: Vec<Json> = []
+    for s in results.items() {
+        let c = s.of("checkpoint")
+        let shot = c.of("snapshot")
+        if truthy(shot) {
+            let co = c.obj()
+            co.set("snapshot", if shot.of("outline") is .Str(_) { outline_view(mut m, key, shot, true, false, false) } else { compact(shot) })
+            let so = s.obj()
+            so.set("checkpoint", .Map(co))
+            steps.push(.Map(so))
+        } else { steps.push(s.clone()) }
+    }
+    if truthy(snap) { o.set("snapshot", looked(mut m, key, read, snap, act)) }
+    let known = Obj.new()
+    if had_results {
+        if results is .List(_) {
+            let l: Vec<Json> = []
+            for s in steps { l.push(plainer(s, true, mut known)) }
+            o.set("results", .List(l))
+        } else { o.set("results", results) }
+        return .Map(o)
+    }
+    if act { return plainer(.Map(o), false, mut known) }
+    .Map(o)
+}
+fn plainer(s: Json, batch: bool, mut known: Obj) -> Json {
+    if !(s is .Map(_)) { return s.clone() }
+    let o = s.obj()
+    // acted:true already means trusted events were sent.
+    if truthy(o.get("acted")) {
+        o.drop("dispatched")
+        o.drop("trusted")
+    }
+    let target = o.get("target")
+    let hit = o.get("hit")
+    if truthy(target) && truthy(hit) && target.of("tag").write() == hit.of("tag").write() { o.drop("target") }
+    if o.get("hit") is .Map(_) {
+        let h = o.get("hit").obj()
+        h.drop("stack")
+        h.drop("rect")
+        o.set("hit", .Map(h))
+    }
+    if batch { for k in ["viewport", "zoom", "revision"] { if o.has(k) {
+        if known.has(k) && known.get(k).write() == o.get(k).write() { o.drop(k) } else { known.set(k, o.get(k)) }
+    } } }
+    .Map(o)
+}
+/// A step that simply worked is one line; anything out of the ordinary keeps its details.
+fn lean_step(r: Json, seen: bool) -> Json {
+    if !(r is .Map(_)) { return r.clone() }
+    let o = r.obj()
+    let plain = r.of("acted") is .Bool(true)
+    let usual = " action acted trusted dispatched hit target viewport viewportChanged zoom revision sceneChanged url title valueLength waitedMs selected checked changed scrollX scrollY prevented x y rect dragFrom dragTo stroke mode found "
+    for i in 0..o.keys.len() { if !std.text.contains(usual, " ${o.keys[i]} ") && !(o.keys[i] == "gone" && o.values[i] is .Bool(true)) { plain = false } }
+    if plain {
+        let a = as_words(r.of("action"))
+        let h = r.of("hit")
+        let t = a.clone()
+        if truthy(h) {
+            if truthy(h.of("tag")) && h.of("tag").words() != a { t.push(" ${as_words(h.of("tag"))}") }
+            if truthy(h.of("label")) { t.push(" '${view_cut(one_line(as_words(h.of("label"))), 40)}'") }
+        }
+        if r.of("selected") is .List(_) {
+            let l: Vec<str> = []
+            for x in r.of("selected").items() { l.push(as_words(x.of("label"))) }
+            t.push(" → ${std.text.join(l, ", ")}")
+        } else if o.has("checked") { t.push(if truthy(r.of("checked")) { " → on" } else { " → off" }) }
+        if !seen && r.of("sceneChanged") is .Bool(false) && a.contains("click") { t.push(" (page unchanged so far)") }
+        return js(t)
+    }
+    let view = o.get("viewport")
+    for k in ["viewport", "trusted", "dispatched", "target", "zoom", "revision", "title"] { o.drop(k) }
+    if truthy(r.of("outOfViewport")) && truthy(view) { o.set("viewport", view) }
+    let c = o.get("checkpoint")
+    if truthy(c.of("snapshot")) {
+        let co = c.obj()
+        co.set("snapshot", lean_snapshot(co.get("snapshot"), false))
+        o.set("checkpoint", .Map(co))
+    }
+    .Map(o)
+}
+/// "text" in a line as 'text', where that loses nothing.
+fn quieter(l: str) -> str {
+    let parts = std.text.split(l, "\"")
+    if parts.len() < 3 || l.contains("\\") { return l.clone() }
+    let out = parts[0].clone()
+    let i: u64 = 1
+    while i < parts.len() {
+        if i + 1 < parts.len() && !parts[i].contains("'") {
+            out.push("'${parts[i]}'${parts[i + 1]}")
+            i += 2
+        } else {
+            out.push("\"${parts[i]}")
+            i += 1
+        }
+    }
+    out
+}
+fn quiet_lines(v: Json, rects: bool) -> Json {
+    let out: Vec<Json> = []
+    for l in strings(v) {
+        // A canvas is drawn on by position; everything else is reached by its ref.
+        let x = if rects || l.contains(" canvas [") { l.clone() } else { no_rect(l).0 }
+        out.push(js(quieter(x)))
+    }
+    .List(out)
+}
+fn lean_snapshot(s: Json, rects: bool) -> Json {
+    if !(s is .Map(_)) { return s.clone() }
+    let o = s.obj()
+    for k in ["paneId", "type", "via", "tabId", "storedUrl"] { o.drop(k) }
+    let total = o.get("totalChars")
+    let view = o.get("viewport")
+    let scroll = o.get("scroll")
+    let focused = o.get("focused")
+    let links = o.get("links")
+    let controls = o.get("controls")
+    let only = o.get("onlyChanges")
+    let moved = o.get("moved")
+    let gone = o.get("goneText")
+    for k in ["totalChars", "viewport", "scroll", "focused", "links", "controls", "onlyChanges", "moved", "goneText"] { o.drop(k) }
+    if s.of("accessible") is .Bool(false) { return .Map(o) }
+    o.drop("accessible")
+    if truthy(s.of("truncated")) { o.set("totalChars", total) }
+    if truthy(view) { o.set("viewport", js("${as_words(view.of("w"))}x${as_words(view.of("h"))}")) }
+    if truthy(scroll) && (scroll.num("x", 0.0) != 0.0 || scroll.num("y", 0.0) != 0.0 || truthy(view) && (scroll.num("h", 0.0) > view.num("h", 0.0) || scroll.num("w", 0.0) > view.num("w", 0.0))) {
+        o.set("scroll", js("${as_words(scroll.of("x"))},${as_words(scroll.of("y"))} of ${as_words(scroll.of("w"))}x${as_words(scroll.of("h"))}"))
+    }
+    if truthy(focused) { o.set("focused", if truthy(focused.of("ref")) { focused.of("ref") } else { focused.clone() }) }
+    if truthy(only) { o.set("onlyChanges", .Bool(true)) }
+    if o.get("new") is .List(_) { o.set("new", quiet_lines(o.get("new"), rects)) }
+    if links.items().len() > 0 { o.set("links", quiet_lines(links, rects)) }
+    if controls.items().len() > 0 { o.set("controls", quiet_lines(controls, rects)) }
+    if !(moved is .Null) { o.set("moved", .Num("${moved.items().len()}")) }
+    if truthy(gone) { o.set("goneText", js(view_cut(as_words(gone), 300))) }
+    .Map(o)
+}
+/// Last thing before an answer goes out.
+pub fn view_lean(tool: str, a: Json, r: Json) -> Json {
+    if a.of("verbose") is .Bool(true) || !(r is .Map(_)) || tool != "read" && tool != "act" && tool != "navigate" { return r.clone() }
+    if tool == "read" { return lean_snapshot(r, true) }
+    let m = r.obj()
+    for k in ["paneId", "type", "via", "timings"] { m.drop(k) }
+    let loaded = m.get("loaded")
+    let count = m.get("count")
+    let total = m.get("total")
+    let snap = m.get("snapshot")
+    let results = m.get("results")
+    let tab = m.get("tabId")
+    for k in ["loaded", "count", "total", "snapshot", "results", "tabId"] { m.drop(k) }
+    let o = Obj.new()
+    if tool == "navigate" && truthy(a.of("newTab")) { o.set("tabId", tab) }
+    for i in 0..m.keys.len() { o.set(m.keys[i], m.values[i].clone()) }
+    if loaded is .Bool(false) { o.set("loaded", .Bool(false)) }
+    if truthy(results) {
+        if count.write() != total.write() { o.set("stopped", js("after ${as_words(count)} of ${as_words(total)}")) }
+        let l: Vec<Json> = []
+        let all = true
+        let words: Vec<str> = []
+        for x in results.items() {
+            let y = lean_step(x, truthy(snap))
+            if y is .Str(s) { words.push(s.clone()) } else { all = false }
+            l.push(y)
+        }
+        o.set("done", if all { js(std.text.join(words, "; ")) } else { .List(l) })
+    } else if tool == "act" && truthy(o.get("action")) {
+        for k in ["trusted", "dispatched", "target"] { o.drop(k) }
+        if !truthy(o.get("outOfViewport")) { o.drop("viewport") }
+        if (o.get("zoom").number() ?? 0.0f64) == 1.0 { o.drop("zoom") }
+    }
+    if truthy(snap) {
+        // The newer ones are in there.
+        if !(snap.of("accessible") is .Bool(false)) { for k in ["url", "title", "revision"] { if snap.obj().has(k) { o.drop(k) } } }
+        o.set("snapshot", lean_snapshot(snap, false))
+    }
+    .Map(o)
+}
+/// Said in the results too: a chat that has been going for long never reads the tool descriptions again.
+pub fn view_hint(mut m: ViewSeen, tool: str, a: Json, r: Json, only: bool) -> Json {
+    if tool != "read" && tool != "act" && tool != "navigate" && tool != "run" || !(r is .Map(_)) { return r.clone() }
+    let l = if !(a.of("steps") is .Null) { a.of("steps") } else { a.of("actions") }
+    let steps: u64 = 0
+    for s in l.items() { if s.text("action") != "wait" { steps += 1 } }
+    m.small = if tool == "act" && steps > 5 { 0 } else { m.small + 1 }
+    if truthy(a.of("finish")) || m.small % 6 != if only { 4 } else { 1 } { return r.clone() }
+    let batch = "send all that is left as ONE browser_act steps[] with read:true; targets by text/label/role wait to appear."
+    let t = if only { "Many small calls: ${batch}" } else { "More than about 5 calls to go? delegate_task {harness: yours, browser: true, prompt: the goal, every value, the URL} is about 3x faster and keeps this chat small. Else ${batch}" }
+    let o = r.obj()
+    let n = Obj.new()
+    n.set("tip", js(t))
+    for i in 0..o.keys.len() { n.set(o.keys[i], o.values[i].clone()) }
+    .Map(n)
+}
+
+test "compacts a page and then says only what changed" {
+    let m = ViewSeen {}
+    let page = Json.parse("{\"url\":\"https://a.b/x\",\"paneId\":\"p\",\"links\":[{\"ref\":\"l1\",\"url\":\"https://a.b/y\",\"text\":\"Go\",\"rect\":[1,2,3,4]}],\"controls\":[{\"ref\":\"c1\",\"tag\":\"button\",\"label\":\"Add\"}],\"text\":\"Hello\"}")
+    let first = view_result(mut m, "read", page, ob([("noRects", .Bool(true))]))
+    assert first.of("links").items()[0].words() == "l1 [1,2,3,4] Go → /y"
+    assert first.of("controls").items()[0].words() == "c1 button \"Add\""
+    let (d, n) = page_diff("a\nb\nc", "a\nd\nc")
+    assert n == 2
+    assert d.contains("+ d")
+}

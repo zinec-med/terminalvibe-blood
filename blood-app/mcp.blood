@@ -1,0 +1,419 @@
+//! TerminalVibe's MCP server for chat agents (`terminalvibe mcp-tools`): subagents, the browser beside the chat,
+//! secrets, and the guides to panes and to UI in the chat. One JSON message per line on stdin and stdout.
+namespace terminalvibe
+
+pub extern service ToolSys {
+    fn wait(list: [u8], ms: i32) -> i32 = "tv_mcp_wait"
+    fn ask(port: i32, request: [u8]) -> i32 = "tv_mcp_ask"
+    fn exe(mut b: [u8]) -> i64 = "tv_mcp_exe"
+    fn stop(pid: i32) = "tv_mcp_kill"
+}
+
+pub const MCP_WORD: str = "mcp-tools"
+
+/// A request on its way to the app.
+pub struct McpAsk { pub fd: i32, pub id: Json, pub tool: str, pub args: Json, got: std.bytes.Bytes, until: i64, secret: bool }
+/// The server of one agent.
+pub struct Mcp {
+    pub home: str, pub pane: str, pub own: str, pub folder: str, pub only: bool,
+    pub asks: Vec<McpAsk> = [], pub runs: Vec<Sub> = [], pub seen: ViewSeen = ViewSeen {}, pub made: u64 = 0
+}
+
+pub fn mcp_env(k: str) -> str needs { std.sys.Env } { std.sys.Env.var(k) ?? "" }
+pub fn mcp_wall() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+pub fn mcp_text(t: str, error: bool) -> Json { ob([("content", .List([ob([("type", js("text")), ("text", js(t))])])), ("isError", .Bool(error))]) }
+/// Whether a value says something: not null, false, zero, "" or empty.
+pub fn truthy(v: Json) -> bool {
+    match v {
+        .Null => false,
+        .Bool(b) => b,
+        .Str(s) => s != "",
+        .Num(n) => n != "0" && n != "0.0",
+        _ => true,
+    }
+}
+/// A value as words: a string as it is, else as JSON.
+pub fn as_words(v: Json) -> str { if v is .Str(s) { s.clone() } else if v is .Null { "" } else { v.write() } }
+
+fn mcp_send(v: Json) needs { std.sys.Stdio } {
+    let o = v.obj()
+    let m = Obj.new()
+    m.set("jsonrpc", js("2.0"))
+    for i in 0..o.keys.len() { m.set(o.keys[i], o.values[i].clone()) }
+    std.sys.Stdio.write_out("${Json.Map(m).write()}\n") catch { _ => {} }
+}
+pub fn mcp_answer(id: Json, r: Json) needs { std.sys.Stdio } { mcp_send(ob([("id", id.clone()), ("result", r.clone())])) }
+
+/// The chat's permission pick right now (the app rewrites the file when it changes), else the one at the start.
+pub fn mcp_access() -> str needs { std.sys.Fs, std.sys.Env } {
+    let f = mcp_env("TERMINALVIBE_DELEGATE_ACCESS_FILE")
+    if f != "" {
+        let now = (std.sys.Fs.read_text(f) catch { _ => "" }).trim().clone()
+        if now == "full" || now == "read-only" || now == "edits" { return now }
+    }
+    let at_start = mcp_env("TERMINALVIBE_DELEGATE_ACCESS")
+    if at_start == "full" || at_start == "read-only" || at_start == "edits" { at_start } else { "read-only" }
+}
+
+// ── The app this server's tools act on ──
+struct Live { file: str, port: i32, token: str }
+fn live_at(f: str) -> Option<Live> needs { std.sys.Fs } {
+    let v = Json.parse(std.sys.Fs.read_text(f) catch { _ => return .None })
+    let url = v.text("url")
+    if !url.starts_with("http://127.0.0.1:") || !url.ends_with("/rpc") { return .None }
+    let port = sum_num(url[17..url.len() - 4].clone())
+    let pid = v.num("pid", 0.0).to_i64()
+    if port <= 0 || port > 65535 || v.text("token") == "" || pid > 0 && !(std.sys.Fs.exists("/proc/${pid}") ?? true) { return .None }
+    .Some(Live { file: f.clone(), port: port.to_i32(), token: v.text("token") })
+}
+fn the_app(m: Mcp) -> Option<Live> needs { std.sys.Fs, std.sys.Env } {
+    let own = mcp_env("TERMINALVIBE_CONTROL_FILE")
+    if own != "" { if live_at(own) is .Some(a) { return .Some(a) } }
+    // A browser worker acts on the app its chat runs in, and on no other.
+    if m.only { return .None }
+    let found: Vec<str> = []
+    for e in std.sys.Fs.list("${m.home}/control") catch { _ => [] } {
+        let f = "${m.home}/control/${e.name}"
+        if e.name.starts_with("instance-") && e.name.ends_with(".json") && live_at(f) is .Some(_) { found.push(f) }
+    }
+    if found.len() == 1 { live_at(found[0]) } else { .None }
+}
+pub fn mcp_control_file(m: Mcp) -> str needs { std.sys.Fs, std.sys.Env } { if the_app(m) is .Some(a) { a.file.clone() } else { "" } }
+/// Sends a request to the app. The descriptor of its answer, or why there is none.
+fn call_app(m: Mcp, method: str, params: Json) -> (i32, str) needs { std.sys.Fs, std.sys.Env, ToolSys } {
+    let a = the_app(m) ?? return (-1, "No live TerminalVibe instance found.")
+    let body = ob([("method", js(method)), ("params", params.clone())]).write()
+    let request = "POST /rpc HTTP/1.1\r\nHost: 127.0.0.1:${a.port}\r\nAuthorization: Bearer ${a.token}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    let fd = ToolSys.ask(a.port, std.bytes.of_str(request))
+    (fd, if fd < 0 { "TerminalVibe is no longer reachable" } else { "" })
+}
+/// What the app said: the result, or why not.
+fn app_said(raw: str) -> (Json, str) {
+    let parts = std.text.split(raw, "\r\n\r\n")
+    if parts.len() < 2 { return (.Null, "TerminalVibe gave no answer") }
+    let body = raw[parts[0].len() + 4..raw.len()].clone()
+    let v = Json.parse(body)
+    if truthy(v.of("error")) { return (.Null, as_words(v.of("error"))) }
+    if !raw.starts_with("HTTP/1.1 200") { return (.Null, "TerminalVibe refused the request") }
+    (v.of("result"), "")
+}
+
+// ── Tools ──
+const NOTE: str = "Pick the harness the user names, else any installed one."
+fn noted(t: str, own: str) -> str {
+    if own == "codex" || own == "claude" || own == "opencode" { std.text.replace(t, NOTE, "Your own harness is \"${own}\": use it unless the user names another.") } else { t.clone() }
+}
+pub fn mcp_rules(own: str) -> str {
+    if own == "claude" { unpack_text(ASSET_MCP_RULES_CLAUDE, ASSET_MCP_RULES_CLAUDE_LEN) } else { noted(unpack_text(ASSET_MCP_RULES, ASSET_MCP_RULES_LEN), own) }
+}
+fn skill_at(home: str) -> str needs { std.sys.Fs } {
+    let d = "${home}/skill/terminalvibe-orchestration"
+    if std.sys.Fs.exists("${d}/SKILL.md") ?? false { d } else { "" }
+}
+fn tool_list(m: Mcp) -> Vec<Json> needs { std.sys.Fs, std.sys.Env } {
+    let own = if m.only { "" } else { m.own.clone() }
+    let read_only = !m.only && mcp_access() == "read-only"
+    let guide = skill_at(m.home) != ""
+    let out: Vec<Json> = []
+    for t in Json.parse(unpack_text(ASSET_MCP_TOOLS, ASSET_MCP_TOOLS_LEN)).items() {
+        let o = t.obj()
+        let name = o.str("name") ?? ""
+        if m.only && !name.starts_with("browser_") { continue }
+        if !m.only && !guide && name == "orchestration_guide" { continue }
+        if name == "delegate_task" {
+            o.set("description", js(noted(o.str("description") ?? "", own)))
+            let notes = o.get("annotations").obj()
+            notes.set("readOnlyHint", .Bool(read_only))
+            notes.set("destructiveHint", .Bool(!read_only))
+            o.set("annotations", .Map(notes))
+        }
+        if name == "browser_navigate" && own == "claude" {
+            let d = o.str("description") ?? ""
+            let p = std.text.split(d, "Opens")
+            if p.len() > 1 { o.set("description", js("For a single look or click; a task of several steps goes to delegate_task browser:true instead. Opens${d[p[0].len() + 5..d.len()]}")) }
+        }
+        out.push(.Map(o))
+    }
+    out
+}
+fn guide_text(m: Mcp) -> Option<str> needs { std.sys.Fs } {
+    let d = skill_at(m.home)
+    if d == "" { return .None }
+    let t = std.text.replace(std.sys.Fs.read_text("${d}/SKILL.md") catch { _ => return .None }, "\r\n", "\n")
+    let body = t.clone()
+    if t.starts_with("---\n") {
+        let rest = t[4..t.len()].clone()
+        let parts = std.text.split(rest, "\n---\n")
+        if parts.len() > 1 { body = t[4 + parts[0].len() + 5..t.len()].clone() }
+    }
+    .Some("Skill directory: ${d}\nRun its client as: node ${js("${d}/scripts/tv.js").write()} <command> (paths like scripts/tv.js below are relative to the skill directory).\n\n${body}")
+}
+
+fn browser_tool(name: str) -> str {
+    match name {
+        "browser_navigate" => "navigate", "browser_read" => "read", "browser_act" => "act", "browser_evaluate" => "evaluate", "browser_run" => "run",
+        "browser_screenshot" => "screenshot", "browser_close_tab" => "closeTab", _ => "",
+    }
+}
+/// The arguments of a page call as they are meant.
+fn straightened(tool: str, given: Json) -> Obj {
+    let a = given.obj()
+    // A URL says where to go; an action filled in beside it would win and go somewhere else.
+    if tool == "navigate" && truthy(a.get("url")) && truthy(a.get("action")) { a.drop("action") }
+    if tool == "act" {
+        // A comment without a place is only a remark: not worth failing the whole call.
+        for k in ["steps", "actions"] {
+            let l = a.get(k)
+            if !(l is .List(_)) { continue }
+            let kept: Vec<Json> = []
+            for s in l.items() {
+                let t = s.of("target")
+                if s.text("action") != "comment" || t is .Map(_) && t.obj().keys.len() > 0 || s.of("x") is .Num(_) { kept.push(s.clone()) }
+            }
+            if kept.len() > 0 || truthy(a.get("finish")) { a.set(k, .List(kept)) }
+        }
+        // finish:true on its own is a whole call.
+        if a.get("finish") is .Bool(true) && !truthy(a.get("action")) && a.get("steps").items().len() == 0 && a.get("actions").items().len() == 0 {
+            a.drop("steps")
+            a.drop("actions")
+            a.set("action", js("release"))
+        }
+    }
+    if tool == "screenshot" { a.drop("show") }
+    // The page's own parser turns statements into what it takes.
+    if tool == "evaluate" || tool == "run" && a.has("code") { a.set("script", .Bool(true)) }
+    a
+}
+fn browser_call(mut m: Mcp, id: Json, tool: str, given: Json) -> Option<Json> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ToolSys } {
+    let a = straightened(tool, given)
+    let no = view_prepare(tool, mut a)
+    if no != "" { return .Some(mcp_text(no, true)) }
+    let (fd, why) = call_app(m, tool, .Map(a.clone()))
+    if fd < 0 { return .Some(mcp_text(why, true)) }
+    let secs: i64 = if tool == "screenshot" || tool == "evaluate" || tool == "run" || tool == "act" || tool == "navigate" { 95 } else { 20 }
+    m.asks.push(McpAsk { fd, id: id.clone(), tool: tool.clone(), args: given.clone(), got: std.bytes.Bytes.new(), until: mcp_wall() + secs * 1000, secret: false })
+    .None
+}
+fn secret_call(mut m: Mcp, id: Json, name: str, given: Json) -> Option<Json> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ToolSys } {
+    // The pane is always this chat's own: secrets are scoped to it.
+    if m.pane == "" { return .Some(mcp_text("${name} needs a TerminalVibe chat or terminal (TERMINALVIBE_PANE_ID is not set)", true)) }
+    let a = given.obj()
+    let run = name == "run_with_secret"
+    if run {
+        // The app runs the command, outside the agent's sandbox, and only Claude Code asks the user before an MCP call.
+        let may = mcp_access()
+        if may != "full" && !(may == "edits" && mcp_env("TERMINALVIBE_DELEGATE_HARNESS") == "claude") {
+            let d = skill_at(m.home)
+            let how = if d == "" { "Ask the user to switch it to full access." } else { "Run it with your own shell tool instead, so the user can approve it: node ${js("${d}/scripts/tv.js").write()} secret-exec '{\"secrets\":[\"NAME\"],\"argv\":[\"program\",\"arg\"]}'" }
+            return .Some(mcp_text("This chat's permission mode does not let run_with_secret run commands. ${how}", true))
+        }
+        if a.get("cwd") is .Null { a.set("cwd", js(m.folder)) }
+    }
+    a.set("paneId", js(m.pane))
+    let (fd, why) = call_app(m, if run { "secret-exec" } else { "secret-request" }, .Map(a))
+    if fd < 0 { return .Some(mcp_text(why, true)) }
+    m.asks.push(McpAsk { fd, id: id.clone(), tool: name.clone(), args: given.clone(), got: std.bytes.Bytes.new(), until: mcp_wall() + 310000, secret: true })
+    .None
+}
+/// A screenshot also lands on disk (where the chat's pasted images live), so that the chat can show it under the call.
+fn save_shot(mut m: Mcp, data: str, mime: str, pane: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let ext = match mime { "image/jpeg" => "jpg", "image/gif" => "gif", "image/webp" => "webp", _ => "png" }
+    let d = m.home.clone()
+    let plain = pane != "" && pane.len() <= 64
+    for c in std.text.chars(pane) { let u: u32 = c; if u > 127 || !wordy(u, "-_") { plain = false } }
+    if plain { d = "${d}/threads/${pane}" }
+    m.made += 1
+    let at = std.text.replace(std.text.replace(iso_of(mcp_wall()), ":", "-"), ".", "-")
+    let f = "${d}/images/screenshot-${at}-${mcp_wall() % 100000}${m.made}.${ext}"
+    std.sys.Fs.make_dir_all("${d}/images") catch { _ => return "" }
+    let b = data_bytes("data:${mime};base64,${data}")
+    if b.len() == 0 { return "" }
+    std.sys.Fs.write(f, b) catch { _ => return "" }
+    f
+}
+/// A picture in an answer: its bytes and its kind, and what else was said with it.
+fn pictured(v: Json) -> Option<(str, str, Obj)> {
+    let o = v.obj()
+    let d = o.str("data") ?? return .None
+    let t = o.str("mimeType") ?? return .None
+    o.drop("data")
+    o.drop("mimeType")
+    .Some((d, t, o))
+}
+fn pic_reply(d: str, t: str, meta: Json) -> Json {
+    ob([("content", .List([ob([("type", js("image")), ("data", js(d)), ("mimeType", js(t))]), ob([("type", js("text")), ("text", js(meta.write()))])])), ("isError", .Bool(false))])
+}
+/// Where a point of the picture is on the page.
+fn click_at(v: str, scale: str, cut_: Json) -> str {
+    let base = if scale == "" { v.clone() } else { "${v} / ${scale}" }
+    if truthy(cut_) { "${base} + ${as_words(cut_.of(v))}" } else { base }
+}
+fn browser_answer(mut m: Mcp, tool: str, given: Json, raw: Json) -> Json needs { std.sys.Fs, std.sys.Clock } {
+    let a = straightened(tool, given)
+    let show = tool == "screenshot" && given.of("show") is .Bool(true)
+    let r = raw.clone()
+    if !(a.get("verbose") is .Bool(true)) { r = view_result(mut m.seen, tool, raw, if tool == "read" { .Map(a.clone()) } else { a.get("read") }) }
+    r = view_hint(mut m.seen, tool, .Map(a.clone()), view_lean(tool, .Map(a.clone()), r), m.only)
+    if tool == "screenshot" {
+        if pictured(r) is .Some(p) {
+            let (d, t, rest) = p
+            let pane = rest.str("paneId") ?? ""
+            if pane == "" { pane = given.text("paneId") }
+            rest.drop("paneId")
+            rest.drop("type")
+            rest.drop("via")
+            let s = rest.get("scale").number()
+            let cut_ = rest.get("rect")
+            if truthy(cut_) || (s ?? 0.0) != 1.0 {
+                let scale = if (s ?? 0.0) == 1.0 { "" } else if s is .Some(_) { as_words(rest.get("scale")) } else { "undefined" }
+                rest.set("clickAt", js("x = ${click_at("x", scale, cut_)}, y = ${click_at("y", scale, cut_)} (x, y = position in this picture)"))
+            }
+            if !(given.of("save") is .Bool(false)) || show {
+                let f = save_shot(mut m, d, t, pane)
+                if f != "" {
+                    rest.set("savedTo", js(f))
+                    if show { rest.set("show", .Bool(true)) }
+                }
+            }
+            return pic_reply(d, t, .Map(rest))
+        }
+    }
+    if tool == "act" || tool == "navigate" || tool == "run" {
+        if pictured(r.of("screenshot")) is .Some(p) {
+            let (d, t, rest) = p
+            if given.of("screenshot").of("save") is .Bool(true) {
+                let pane = if given.text("paneId") == "" { m.pane.clone() } else { given.text("paneId") }
+                let f = save_shot(mut m, d, t, pane)
+                if f != "" { rest.set("savedTo", js(f)) }
+            }
+            let o = r.obj()
+            o.set("screenshot", .Map(rest))
+            return pic_reply(d, t, .Map(o))
+        }
+    }
+    mcp_text(r.write(), false)
+}
+
+// ── Messages ──
+fn call_tool(mut m: Mcp, id: Json, p: Json) -> Option<Json> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, ToolSys, FrameSys } {
+    let name = p.text("name")
+    let a = if p.of("arguments") is .Map(_) { p.of("arguments") } else { ob([]) }
+    let tool = browser_tool(name)
+    if tool != "" { return browser_call(mut m, id, tool, a) }
+    match name {
+        "request_secret" | "run_with_secret" => if m.only { .Some(mcp_text("Unknown tool: ${name}", true)) } else { secret_call(mut m, id, name, a) },
+        "list_models" => .Some(models_text(m, a.of("harness"))),
+        "list_subagents" => .Some(mcp_text(runs_list(m, a), false)),
+        "subagent_status" | "get_subagent_result" | "cancel_subagent" => runs_about(mut m, id, name, a),
+        "openui_guide" => .Some(ob([("content", .List([ob([("type", js("text")), ("text", js(unpack_text(ASSET_UI_GUIDE, ASSET_UI_GUIDE_LEN)))])]))])),
+        "orchestration_guide" => .Some(if guide_text(m) is .Some(t) { mcp_text(t, false) } else { mcp_text("The TerminalVibe orchestration skill is not available in this build.", true) }),
+        "delegate_task" => delegate(mut m, id, a),
+        _ => .Some(.Null),
+    }
+}
+fn handle(mut m: Mcp, msg: Json) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, ToolSys, FrameSys } {
+    let method = msg.text("method")
+    let p = msg.of("params")
+    // The agent stopped the call (the user pressed Stop): stop what it does.
+    if method == "notifications/cancelled" {
+        let gone = p.of("requestId").write()
+        for i in 0..m.asks.len() { if m.asks[i].id.write() == gone && (m.asks[i].tool == "act" || m.asks[i].tool == "run") {
+            let pane = if m.asks[i].args.text("paneId") == "" { m.pane.clone() } else { m.asks[i].args.text("paneId") }
+            // Stop lets go of held keys and buttons instead of finishing the batch.
+            let (fd, _) = call_app(m, "actAbort", ob([("paneId", js(pane))]))
+            if fd >= 0 { m.asks.push(McpAsk { fd, id: .Null, tool: "actAbort", args: .Null, got: std.bytes.Bytes.new(), until: mcp_wall() + 20000, secret: false }) }
+            break
+        } }
+        runs_cancelled(mut m, gone)
+        return
+    }
+    let o = msg.obj()
+    if !o.has("id") { return }
+    let id = o.get("id")
+    match method {
+        "initialize" => {
+            let says = ""
+            if !m.only {
+                if skill_at(m.home) != "" { says = "${unpack_text(ASSET_MCP_INSTRUCTIONS, ASSET_MCP_INSTRUCTIONS_LEN).trim()}\n\n" }
+                says.push(unpack_text(ASSET_UI_BRIEF, ASSET_UI_BRIEF_LEN))
+            }
+            let v = if truthy(p.of("protocolVersion")) { p.of("protocolVersion") } else { js("2025-06-18") }
+            mcp_answer(id, ob([("protocolVersion", v), ("capabilities", ob([("tools", ob([]))])), ("serverInfo", ob([("name", js("terminalvibe")), ("version", js("1.0.0"))])), ("instructions", js(says))]))
+        }
+        "ping" => mcp_answer(id, ob([])),
+        "tools/list" => mcp_answer(id, ob([("tools", .List(tool_list(m)))])),
+        "tools/call" => if call_tool(mut m, id, p) is .Some(r) {
+            if r is .Null { mcp_send(ob([("id", id.clone()), ("error", ob([("code", .Num("-32602")), ("message", js("Unknown tool: ${p.text("name")}"))]))])) }
+            else { mcp_answer(id, r) }
+        },
+        _ => mcp_send(ob([("id", id.clone()), ("error", ob([("code", .Num("-32601")), ("message", js("Method not found: ${method}"))]))])),
+    }
+}
+/// The answers of the app that have come.
+fn hear_app(mut m: Mcp) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, FrameSys } {
+    let room: Vec<u8> = Vec.filled(65536, 0u8)
+    let i: u64 = 0
+    while i < m.asks.len() {
+        let done = false
+        for _ in 0..256 {
+            let n = FrameSys.kid_read(m.asks[i].fd, mut room)
+            if n == 0 { break }
+            if n < 0 {
+                done = true
+                break
+            }
+            m.asks[i].got.push_bytes(room[0..n.to_u64()])
+        }
+        let late = !done && mcp_wall() > m.asks[i].until
+        if !done && !late {
+            i += 1
+            continue
+        }
+        FrameSys.kid_end(0, m.asks[i].fd, 0)
+        let x = m.asks.remove(i) catch { _ => return }
+        if x.id is .Null { continue }
+        if late {
+            mcp_answer(x.id, mcp_text(if x.secret { "TerminalVibe did not answer" } else { "Browser request timed out" }, true))
+            continue
+        }
+        let (r, why) = app_said(std.text.from_utf8_lossy(x.got.view_of()))
+        if why != "" { mcp_answer(x.id, mcp_text(why, true)) }
+        else if x.secret { mcp_answer(x.id, mcp_text(r.write(), false)) }
+        else { mcp_answer(x.id, browser_answer(mut m, x.tool, x.args, r)) }
+    }
+}
+
+pub fn run_tools() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, ToolSys, FrameSys } {
+    let user = std.sys.Env.var("HOME") ?? "/"
+    let data = std.sys.Env.var_non_empty("TERMINALVIBE_DATA_DIR") ?? std.sys.Env.var_non_empty("TERMINALVIBE_DIR") ?? "${user}/.terminalvibe"
+    let folder = mcp_env("TERMINALVIBE_DELEGATE_CWD")
+    if folder == "" { folder = std.sys.Env.var("PWD") ?? "/" }
+    let m = Mcp { home: data, pane: mcp_env("TERMINALVIBE_PANE_ID"), own: mcp_env("TERMINALVIBE_DELEGATE_HARNESS"), folder, only: mcp_env("TERMINALVIBE_BROWSER_ONLY") == "1" }
+    runs_clean(m)
+    let line = std.bytes.Bytes.new()
+    let room: Vec<u8> = Vec.filled(65536, 0u8)
+    loop {
+        let list = "0"
+        for x in m.asks { list.push(" ${x.fd}") }
+        for r in m.runs { if r.from >= 0 { list.push(" ${r.from}") } }
+        let busy = m.asks.len() > 0 || runs_going(m)
+        if ToolSys.wait(std.bytes.of_str(list), if busy { 250 } else { -1 }) == 1 {
+            let n = FrameSys.kid_read(0, mut room)
+            if n < 0 { break }
+            let from: u64 = 0
+            for i in 0..n.to_u64() { if room[i] == 10 {
+                line.push_bytes(room[from..i])
+                from = i + 1
+                let msg = Json.parse(std.text.from_utf8_lossy(line.view_of()))
+                line = std.bytes.Bytes.new()
+                if msg is .Map(_) { handle(mut m, msg) }
+            } }
+            if from < n.to_u64() { line.push_bytes(room[from..n.to_u64()]) }
+        }
+        hear_app(mut m)
+        runs_round(mut m)
+    }
+    // The agent went away: its subagents go too.
+    runs_quit(mut m)
+    0
+}

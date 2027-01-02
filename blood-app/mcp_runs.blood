@@ -1,0 +1,797 @@
+//! Subagents: delegate_task runs one on a harness, headless, in the chat's folder. A file per run
+//! (~/.terminalvibe/subagents) tells the chat which session it is, and lets it be asked about after this process is gone.
+namespace terminalvibe
+
+/// A call that waits for a run to end. `first`: the call that started it.
+pub struct Waiter { id: Json, first: bool, until: i64 }
+/// One run of this server's, kept after it ends so that its result can still be asked for.
+pub struct Sub {
+    pub id: str, h: str, file: str, state: Obj, pid: i32, pub from: i32, eof: bool, rest: std.bytes.Bytes,
+    report: str, failed: str, err: str, prompt: str, request: str, saved_at: i64, dirty: bool, waits: Vec<Waiter>
+}
+
+fn harness_title(h: str) -> str { match h { "codex" => "Codex", "claude" => "Claude Code", "opencode" => "OpenCode", _ => h.clone() } }
+fn runs_dir(m: Mcp) -> str { "${m.home}/subagents" }
+fn short_id(id: str) -> str {
+    let p = std.text.split(id, ".")
+    if p.len() > 2 { "${p[0]}.${p[1]}" } else { id.clone() }
+}
+fn running(s: Sub) -> bool { (s.state.str("status") ?? "") == "running" }
+pub fn runs_going(m: Mcp) -> bool {
+    for s in m.runs { if running(s) { return true } }
+    false
+}
+fn delegate_key(h: str, prompt: str) -> str {
+    let all = "${h}\x00${prompt}"
+    let out: Vec<u8> = Vec.filled(20, 0u8)
+    std.crypto.sha1_into(std.bytes.of_str(all).view_of(), mut out)
+    let digits = "0123456789abcdef"
+    let t = ""
+    for i in 0..10 {
+        let x = out[i]
+        t.push(digits[(x >> 4).to_u64()..(x >> 4).to_u64() + 1])
+        t.push(digits[(x & 15).to_u64()..(x & 15).to_u64() + 1])
+    }
+    t
+}
+fn span(ms: i64) -> str {
+    let s = (std.num.max(ms, 0i64) + 500) / 1000
+    if s < 60 { "${s}s" } else if s < 3600 { "${s / 60}m ${s % 60}s" } else { "${s / 3600}h ${s / 60 % 60}m" }
+}
+fn stamp(o: Obj, k: str) -> i64 { o.num(k, 0.0).to_i64() }
+
+fn save_run(mut s: Sub, now: i64) needs { std.sys.Fs } {
+    s.saved_at = now
+    s.dirty = false
+    let f = s.file.clone()
+    std.sys.Fs.write_atomic(f, std.bytes.of_str(Json.Map(s.state.clone()).write()).view_of()) catch { _ => {} }
+}
+/// What it is doing, for the chat's Background tray.
+fn note_step(mut s: Sub, t: str) {
+    let flat = first_letters(std.text.replace(std.text.replace(first_letters(t, 4000), "\n", " "), "\r", " ").trim(), 160)
+    if flat == "" || (s.state.str("last") ?? "") == flat || !running(s) { return }
+    s.state.set("last", js(flat))
+    s.dirty = true
+}
+
+// ── Starting one ──
+/// The resolved program of an enabled harness, and its first arguments.
+fn launch_of(h: str) -> Option<Vec<str>> needs { std.sys.Env } {
+    let v = Json.parse(mcp_env("TERMINALVIBE_DELEGATE_LAUNCH")).of(h)
+    if v.text("file") == "" { return .None }
+    let l: Vec<str> = [v.text("file")]
+    for a in v.of("args").items() { l.push(as_words(a)) }
+    .Some(l)
+}
+/// Starts a program: what it is told, what it says. The pid, or 0.
+fn spawn_child(home: str, env: str, err: str, cwd: str, words: Vec<str>, mut to: i32, mut from: i32) -> i32 needs { FrameSys } {
+    let l: Vec<str> = ["/bin/sh", "-c", START.clone(), "sh", home.clone(), env.clone(), err.clone(), cwd.clone()]
+    for w in words { l.push(w.clone()) }
+    let bytes: Vec<u8> = []
+    for x in l {
+        bytes.push_str(x)
+        bytes.push(0)
+    }
+    let pid = FrameSys.kid(bytes, mut to, mut from)
+    std.num.max(pid, 0)
+}
+/// The harness's own settings (its env, its config folder) over this one's, read here so that no key passes through
+/// another agent's env or command line.
+fn child_env_lines(home: str, h: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let t = "unset TERMINALVIBE_DELEGATE_HARNESS TERMINALVIBE_DELEGATE_LAUNCH TERMINALVIBE_DELEGATE_ACCESS TERMINALVIBE_DELEGATE_ACCESS_FILE TERMINALVIBE_DELEGATE_CWD\n"
+    let c = maker_config(home).of(h)
+    let e = c.of("env").obj()
+    // An OpenCode chat's config carries this server and its rules: a subagent has neither.
+    if h == "opencode" {
+        let own = e.str("OPENCODE_CONFIG_CONTENT") ?? mcp_env("OPENCODE_CONFIG_CONTENT")
+        if own != "" {
+            let o = Json.parse(own).obj()
+            let servers = o.get("mcp").obj()
+            servers.drop("terminalvibe")
+            o.set("mcp", .Map(servers))
+            if o.get("instructions") is .List(_) {
+                let l: Vec<Json> = []
+                for f in o.get("instructions").items() { if !as_words(f).ends_with("opencode-rules.md") { l.push(f.clone()) } }
+                o.set("instructions", .List(l))
+            }
+            e.set("OPENCODE_CONFIG_CONTENT", js(Json.Map(o).write()))
+        }
+    }
+    for i in 0..e.keys.len() {
+        let k = e.keys[i].clone()
+        let plain = env_name(k)
+        if plain { t.push("export ${k}=${quoted(e.values[i].words())}\n") }
+    }
+    let d = c.text("configDir").trim().clone()
+    let var = if h == "claude" { "CLAUDE_CONFIG_DIR" } else if h == "codex" { "CODEX_HOME" } else { "" }
+    if var != "" && d != "" { t.push("export ${var}=${quoted(d)}\ncase $$${var} in '~/'*) ${var}=$$HOME/$${${var}#??};; esac\n") }
+    t
+}
+/// The model the chat runs on right now.
+fn chat_model(h: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let f = mcp_env("TERMINALVIBE_DELEGATE_ACCESS_FILE")
+    if f == "" { return "" }
+    let stem = if f.ends_with(".access") { f[0..f.len() - 7].clone() } else { f.clone() }
+    let t = (std.sys.Fs.read_text("${stem}.model") catch { _ => "" }).trim().clone()
+    let p = std.text.split(t, " ")
+    if p.len() == 2 && p[0] == h { p[1].clone() } else { "" }
+}
+
+// ── Models ──
+fn claude_ids() -> Vec<(str, str)> {
+    let l: Vec<(str, str)> = []
+    for x in Json.parse(unpack_text(ASSET_CLAUDE_MODELS, ASSET_CLAUDE_MODELS_LEN)).items() { l.push((x.text("id"), x.text("name"))) }
+    l
+}
+fn codex_home(m: Mcp) -> str needs { std.sys.Fs, std.sys.Env } {
+    let d = maker_config(m.home).of("codex").text("configDir").trim().clone()
+    let user = std.sys.Env.var("HOME") ?? "/"
+    if d.starts_with("~/") { "${user}${d[1..d.len()]}" } else if d != "" { d } else { std.sys.Env.var_non_empty("CODEX_HOME") ?? "${user}/.codex" }
+}
+/// What a program says within eight seconds.
+fn asked_of(m: Mcp, words: Vec<str>, cwd: str) -> str needs { std.sys.Clock, ToolSys, FrameSys } {
+    let to: i32 = -1
+    let from: i32 = -1
+    let pid = spawn_child(m.home, "/dev/null", "/dev/null", cwd, words, mut to, mut from)
+    if pid == 0 { return "" }
+    FrameSys.kid_end(0, to, 0)
+    let got = std.bytes.Bytes.new()
+    let room: Vec<u8> = Vec.filled(16384, 0u8)
+    let until = mcp_wall() + 8000
+    let whole = false
+    while mcp_wall() < until && got.len() < 1048576 {
+        let list = "${from}"
+        let _ = ToolSys.wait(std.bytes.of_str(list), 200)
+        let n = FrameSys.kid_read(from, mut room)
+        if n < 0 {
+            whole = true
+            break
+        }
+        if n > 0 { got.push_bytes(room[0..n.to_u64()]) }
+    }
+    FrameSys.kid_end(if whole { 0 } else { pid }, from, if whole { 0 } else { 2 })
+    let _ = FrameSys.kid_over(pid)
+    if whole { std.text.from_utf8_lossy(got.view_of()) } else { "" }
+}
+/// The ids of a harness, from its own source: none when that can't be read.
+fn model_list(m: Mcp, h: str) -> (Vec<(str, str)>, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ToolSys, FrameSys } {
+    if h == "claude" { return (claude_ids(), "") }
+    let l: Vec<(str, str)> = []
+    if h == "codex" {
+        let f = "${codex_home(m)}/models_cache.json"
+        for x in Json.parse(std.sys.Fs.read_text(f) catch { _ => "" }).of("models").items() {
+            let s = x.text("slug")
+            if x.text("visibility") == "list" && s != "" { l.push((s.clone(), if x.text("display_name") == "" { s } else { x.text("display_name") })) }
+        }
+        return (l, f)
+    }
+    if launch_of("opencode") is .Some(words) {
+        words.push("models")
+        for line in std.text.split(asked_of(m, words, m.folder), "\n") {
+            let x = line.trim().clone()
+            let p = std.text.split(x, "/")
+            if p.len() >= 2 && p[0] != "" && !x.contains(" ") {
+                let have = false
+                for y in l { if y.0 == x { have = true } }
+                if !have { l.push((x.clone(), x.clone())) }
+            }
+        }
+    }
+    (l, "`opencode models`")
+}
+pub fn models_text(m: Mcp, h: Json) -> Json needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ToolSys, FrameSys } {
+    let which: Vec<str> = if h is .Null { ["codex", "claude", "opencode"] } else if h.words() == "codex" || h.words() == "claude" || h.words() == "opencode" { [h.words()] } else { [] }
+    if which.len() == 0 { return mcp_text("harness must be one of: codex, claude, opencode (or omitted for all)", true) }
+    let out: Vec<str> = []
+    for x in which {
+        let (l, source) = model_list(m, x)
+        if l.len() == 0 {
+            out.push("${harness_title(x)}: model list unavailable (source: ${source}); delegate_task will pass the model through unchecked — use a provider/model id for OpenCode, a gpt-… id for Codex.")
+            continue
+        }
+        out.push(if x == "claude" { "Claude Code aliases (each is the latest model of its family; a full claude-* id also works):" } else { "${harness_title(x)} models (source: ${source}):" })
+        for e in l { out.push(if e.1 == e.0 { "- ${e.0}" } else { "- ${e.0} (${e.1})" }) }
+    }
+    mcp_text(std.text.join(out, "\n"), false)
+}
+fn choices(all: Vec<str>) -> str {
+    let l = all.clone()
+    if l.len() > 40 {
+        let n = l.len()
+        l.truncate(40)
+        return "${std.text.join(l, ", ")}, … (${n} total — call list_models)"
+    }
+    std.text.join(l, ", ")
+}
+/// The id meant, with the case as listed.
+fn hit_id(ids: Vec<str>, b: str) -> str {
+    for i in ids { if i == b { return i.clone() } }
+    let low = std.text.ascii_lower_str(b)
+    for i in ids { if std.text.ascii_lower_str(i) == low { return i.clone() } }
+    ""
+}
+fn unknown_model(h: str, x: str, have: Vec<str>) -> str { "Unknown ${harness_title(h)} model \"${x}\". Valid models: ${choices(have)}. Call list_models for the current list, or omit model for the harness default." }
+/// The model as the harness takes it ("": its default), or why it can't be.
+fn normalized(m: Mcp, h: str, raw: str) -> (str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ToolSys, FrameSys } {
+    let x = raw.trim().clone()
+    if x == "" || std.text.ascii_lower_str(x) == "default" { return ("", "") }
+    if x.contains(" ") || x.contains("\t") || x.contains("\n") { return ("", "Invalid ${harness_title(h)} model \"${x}\": model ids contain no spaces. Call list_models for the valid models.") }
+    let (l, _) = model_list(m, h)
+    let ids: Vec<str> = []
+    for e in l { ids.push(e.0.clone()) }
+    let low = std.text.ascii_lower_str(x)
+    if h == "claude" {
+        let i = hit_id(ids, x)
+        if i != "" { return (i, "") }
+        if low.starts_with("claude-") && low.len() > 7 { return (low, "") }
+        let have = ids.clone()
+        have.push("claude-<full model id, e.g. claude-opus-4-5-20250929>")
+        return ("", unknown_model(h, x, have))
+    }
+    if h == "codex" {
+        if ids.len() == 0 { return (x, "") }
+        let i = hit_id(ids, x)
+        return if i != "" { (i, "") } else { ("", unknown_model(h, x, ids.clone())) }
+    }
+    // provider/model[#variant]
+    let p = std.text.split(x, "#")
+    let base = p[0].clone()
+    let variant = x[base.len()..x.len()].clone()
+    if !base.contains("/") {
+        let want = std.text.ascii_lower_str(base)
+        let found: Vec<str> = []
+        for i in ids { let q = std.text.split(i, "/"); if q.len() > 1 && std.text.ascii_lower_str(q[q.len() - 1]) == want { found.push(i.clone()) } }
+        if found.len() == 0 { for i in ids { let q = std.text.split(i, "/"); if q.len() > 1 && std.text.ascii_lower_str(q[q.len() - 1]).starts_with(want) { found.push(i.clone()) } } }
+        if found.len() == 1 { return ("${found[0]}${variant}", "") }
+        if found.len() == 0 { return ("", "OpenCode model \"${x}\" needs a provider: pass provider/model as listed by list_models (for example opencode/hy4-flash-free), or omit model for the harness default.") }
+        return ("", "\"${x}\" matches several OpenCode models: ${choices(found)}. Pass the full provider/model id.")
+    }
+    if ids.len() == 0 { return (x, "") }
+    let i = hit_id(ids, base)
+    if i != "" { ("${i}${variant}", "") } else { ("", unknown_model(h, x, ids.clone())) }
+}
+
+fn child_args(h: str, prompt: str, model: str, access: str) -> Vec<str> {
+    let a: Vec<str> = []
+    if h == "codex" {
+        // exec never asks: the parent's permissions pick the sandbox.
+        a = ["exec", "--json", "--skip-git-repo-check"]
+        if access == "full" { a.push("--dangerously-bypass-approvals-and-sandbox") } else {
+            a.push("-s")
+            a.push(if access == "read-only" { "read-only" } else { "workspace-write" })
+        }
+    } else if h == "opencode" { a = ["run", "--format", "json"] }
+    else { a = ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", if access == "full" { "bypassPermissions" } else if access == "read-only" { "plan" } else { "acceptEdits" }] }
+    if model != "" {
+        a.push(if h == "claude" { "--model" } else { "-m" })
+        a.push(model.clone())
+    }
+    // "-": the prompt comes on stdin.
+    if h == "codex" { a.push("-") }
+    if h == "opencode" {
+        if access == "full" { a.push("--auto") }
+        if access == "read-only" {
+            a.push("--agent")
+            a.push("plan")
+        }
+        // Not to be read as a flag.
+        a.push(if prompt.starts_with("-") { " ${prompt}" } else { prompt.clone() })
+    }
+    a
+}
+/// browser:true: the browser tools and nothing else, in an empty folder, with hardly any context: every call is fast.
+/// The arguments, and what the environment gets besides.
+fn browser_args(m: Mcp, h: str, prompt: str, model: str, control: str) -> (Vec<str>, str) needs { std.sys.Env, ToolSys } {
+    let room: Vec<u8> = Vec.filled(4096, 0u8)
+    let n = ToolSys.exe(mut room)
+    let cmd = if n > 0 { std.text.from_utf8_lossy(room[0..n.to_u64()]) } else { "terminalvibe" }
+    let env = Obj.new()
+    env.set("TERMINALVIBE_BROWSER_ONLY", js("1"))
+    env.set("TERMINALVIBE_CONTROL_FILE", js(control))
+    for k in ["TERMINALVIBE_PANE_ID", "TERMINALVIBE_DATA_DIR"] { if mcp_env(k) != "" { env.set(k, js(mcp_env(k))) } }
+    let args = js_list([MCP_WORD])
+    let more = ""
+    let a: Vec<str> = []
+    if h == "codex" {
+        a = ["exec", "--json", "--skip-git-repo-check", "-s", "read-only"]
+        let pairs: Vec<str> = []
+        for i in 0..env.keys.len() { pairs.push("${env.keys[i]}=${env.values[i].write()}") }
+        for c in ["command=${js(cmd).write()}", "args=${args.write()}", "env={${std.text.join(pairs, ",")}}", "tool_timeout_sec=600", "default_tools_approval_mode=\"approve\""] {
+            a.push("-c")
+            a.push("mcp_servers.terminalvibe.${c}")
+        }
+        if model != "" {
+            a.push("-m")
+            a.push(model.clone())
+        }
+        a.push("-")
+    } else if h == "opencode" {
+        // --standalone: the shared background service would not see this config. Its own tools stay on 'ask', where nobody
+        // says yes: its free models refuse sessions whose tools were taken out.
+        let server = ob([("type", js("local")), ("command", js_list([cmd, MCP_WORD])), ("environment", .Map(env)), ("enabled", .Bool(true)), ("timeout", .Num("600000")), ("codemode", .Bool(false))])
+        let conf = ob([("mcp", ob([("terminalvibe", server)])), ("permission", ob([("*", js("ask")), ("terminalvibe_*", js("allow"))]))])
+        a = ["run", "--standalone", "--format", "json"]
+        if model != "" {
+            a.push("-m")
+            a.push(model.clone())
+        }
+        a.push(prompt.clone())
+        more = "export OPENCODE_CONFIG_CONTENT=${quoted(conf.write())}\n"
+    } else {
+        let conf = ob([("mcpServers", ob([("terminalvibe", ob([("type", js("stdio")), ("command", js(cmd)), ("args", args), ("env", .Map(env))]))]))])
+        a = ["-p", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--mcp-config", conf.write(), "--tools", "", "--allowedTools", "mcp__terminalvibe"]
+        if model != "" {
+            a.push("--model")
+            a.push(model.clone())
+        }
+        more = "export ENABLE_TOOL_SEARCH=false\n"
+    }
+    (a, more)
+}
+pub fn js_list(l: Vec<str>) -> Json {
+    let out: Vec<Json> = []
+    for x in l { out.push(js(x)) }
+    .List(out)
+}
+
+fn failed_to(e: str) -> Option<Json> { .Some(mcp_text("The subagent failed: ${e}", true)) }
+pub fn delegate(mut m: Mcp, id: Json, a: Json) -> Option<Json> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, ToolSys, FrameSys } {
+    let h = a.text("harness")
+    if h != "codex" && h != "claude" && h != "opencode" { return failed_to("harness must be one of: codex, claude, opencode") }
+    let prompt = a.text("prompt").trim().clone()
+    if prompt == "" { return failed_to("prompt is required") }
+    let first = launch_of(h) ?? return failed_to("${harness_title(h)} is not installed or is disabled in TerminalVibe (Settings > Providers)")
+    let browser = a.of("browser") is .Bool(true)
+    if browser && m.pane == "" { return failed_to("browser:true needs a TerminalVibe chat") }
+    let cwd = if browser { "${m.home}/scratch/browser-task" } else { m.folder.clone() }
+    if browser { std.sys.Fs.make_dir_all(cwd) catch { _ => {} } }
+    if !(std.sys.Fs.exists(cwd) ?? false) { return failed_to("The project folder no longer exists: ${cwd}") }
+    let asked = a.text("model").trim().clone()
+    let want = if asked == "" && browser { chat_model(h) } else { asked.clone() }
+    // A wrong model is refused here, with the valid ones, instead of failing late inside the child.
+    let (model, wrong) = normalized(m, h, want)
+    if wrong != "" { return failed_to(wrong) }
+    // None asked for, on the chat's own harness: the chat's model, as its built-in subagents would use.
+    if want == "" {
+        let mine = chat_model(h)
+        if mine != "" {
+            let (x, no) = normalized(m, h, mine)
+            if no == "" { model = x }
+        }
+    }
+    let env = child_env_lines(m.home, h)
+    let words = first.clone()
+    let said = prompt.clone()
+    if browser {
+        said = "${unpack_text(ASSET_MCP_BROWSER_BRIEF, ASSET_MCP_BROWSER_BRIEF_LEN)}${prompt}"
+        let control = mcp_control_file(m)
+        if control == "" { return failed_to("No live TerminalVibe instance found.") }
+        let (more_args, more_env) = browser_args(m, h, said, model, control)
+        for x in more_args { words.push(x.clone()) }
+        env.push(more_env)
+    } else { for x in child_args(h, prompt, model, mcp_access()) { words.push(x.clone()) } }
+
+    let now = mcp_wall()
+    let request = as_words(id)
+    let run_id = "${delegate_key(h, prompt)}.${now}.${std.sys.Process.pid()}.${std.text.replace(request, "/", "_")}"
+    std.sys.Fs.make_dir_all(runs_dir(m)) catch { _ => {} }
+    let head = a.text("description").trim().clone()
+    let flat: Vec<str> = []
+    for w in std.text.split(std.text.replace(std.text.replace(prompt, "\n", " "), "\t", " "), " ") { if w != "" { flat.push(w.clone()) } }
+    let state = ob([("id", js(run_id)), ("harness", js(h)), ("sessionId", .Null), ("status", js("running")), ("model", if model == "" { .Null } else { js(model) }), ("pid", .Null),
+        ("startedAt", .Num("${now}")), ("endedAt", .Null), ("pane", if m.pane == "" { .Null } else { js(m.pane) }), ("background", .Bool(a.of("background") is .Bool(true))), ("last", .Null),
+        ("description", if head == "" { .Null } else { js(first_letters(head, 200)) }), ("promptHead", js(first_letters(std.text.join(flat, " "), 300))), ("report", .Null), ("error", .Null)]).obj()
+    m.made += 1
+    let env_path = "${m.home}/env-sub-${now}-${m.made}"
+    if !private_text(env_path, env) { return failed_to("Could not write its environment") }
+    let s = Sub {
+        id: run_id.clone(), h: h.clone(), file: "${runs_dir(m)}/${run_id}.json", state, pid: 0, from: -1, eof: false, rest: std.bytes.Bytes.new(),
+        report: "", failed: "", err: "${m.home}/sub-${now}-${m.made}.err", prompt: prompt.clone(), request: id.write(), saved_at: 0, dirty: false, waits: []
+    }
+    let to: i32 = -1
+    let from: i32 = -1
+    let pid = spawn_child(m.home, env_path, s.err, cwd, words, mut to, mut from)
+    if pid == 0 { return failed_to("${harness_title(h)} could not be started") }
+    // Codex and Claude Code read the prompt from stdin: no limit on its length, and never taken for a flag.
+    if h != "opencode" {
+        let b = std.bytes.of_str(said)
+        let at: u64 = 0
+        let tries = 0u32
+        while at < b.len() && tries < 2000u32 {
+            let n = FrameSys.kid_write(to, b.view_of()[at..b.len()])
+            if n < 0 { break }
+            if n == 0 {
+                tries += 1
+                let nothing = ""
+                let _ = ToolSys.wait(std.bytes.of_str(nothing), 5)
+            }
+            at += n.to_u64()
+        }
+    }
+    FrameSys.kid_end(0, to, 0)
+    s.pid = pid
+    s.from = from
+    s.state.set("pid", .Num("${pid}"))
+    save_run(mut s, now)
+    let background = a.of("background") is .Bool(true)
+    if !background { s.waits.push(Waiter { id: id.clone(), first: true, until: 0 }) }
+    let short = short_id(run_id)
+    // Those that are over make room.
+    if m.runs.len() > 100 {
+        let i: u64 = 0
+        while i < m.runs.len() && m.runs.len() > 100 {
+            if !running(m.runs[i]) { let _ = m.runs.remove(i) catch { _ => break } } else { i += 1 }
+        }
+    }
+    m.runs.push(s)
+    if !background { return .None }
+    // In the background: answered now with the run's id. It goes on in this server and can be asked about.
+    .Some(mcp_text("[terminalvibe subagent ${short} started]\n${harness_title(h)} subagent ${short} is running in the background. Check it with subagent_status, fetch its report with get_subagent_result (wait:true blocks until done), stop it with cancel_subagent, or list every run with list_subagents.", false))
+}
+
+// ── What the child says ──
+fn step_of(name: Json, input: Json) -> str {
+    let what = if input is .Str(s) { s.clone() } else {
+        let found = ""
+        for k in ["command", "file_path", "filePath", "path", "pattern", "url", "query", "description"] { if found == "" { found = as_words(input.of(k)) } }
+        found
+    }
+    "${if truthy(name) { as_words(name) } else { "tool" }} ${what}"
+}
+fn session_is(mut s: Sub, sid: Json, now: i64) needs { std.sys.Fs } {
+    s.state.set("sessionId", sid.clone())
+    save_run(mut s, now)
+}
+/// OpenCode keeps no transcript we can read: the run is recorded the way its chats are, so its thread shows every step.
+fn record_row(home: str, s: Sub, what: Obj, at: i64) needs { std.sys.Fs } {
+    let sid = s.state.str("sessionId") ?? ""
+    if sid.len() < 8 || sid.len() > 64 { return }
+    let row = what.clone()
+    row.set("ts", js(iso_of(at)))
+    keep_rows(home, sid, "${Json.Map(row).write()}\n")
+}
+fn hear_run(home: str, mut s: Sub, e: Json, now: i64) needs { std.sys.Fs } {
+    let kind = e.text("type")
+    if s.h == "codex" {
+        if kind == "thread.started" && truthy(e.of("thread_id")) { session_is(mut s, e.of("thread_id"), now) }
+        if kind == "item.completed" && e.of("item").text("type") == "agent_message" && e.of("item").text("text") != "" {
+            s.report = e.of("item").text("text")
+            let t = s.report.clone()
+            note_step(mut s, t)
+        }
+        if kind == "item.started" {
+            let i = e.of("item")
+            let t = ""
+            for k in ["command", "query", "tool"] { if t == "" { t = i.text(k) } }
+            if t == "" && i.of("changes").items().len() > 0 { t = "Edit ${i.of("changes").items()[0].text("path")}" }
+            note_step(mut s, t)
+        }
+        if kind == "turn.failed" || kind == "error" {
+            let why = as_words(e.of("error").of("message"))
+            if why == "" { why = as_words(e.of("message")) }
+            s.failed = if why == "" { "Codex failed" } else { why }
+        }
+        return
+    }
+    if s.h == "opencode" {
+        if truthy(e.of("sessionID")) && !truthy(s.state.get("sessionId")) {
+            session_is(mut s, e.of("sessionID"), now)
+            // The prompt is stamped with the run's start: its own messages older than the first line go before it.
+            record_row(home, s, ob([("role", js("user")), ("text", js(s.prompt))]).obj(), stamp(s.state, "startedAt"))
+        }
+        let p = e.of("part")
+        let st = p.of("state")
+        let said = as_words(p.of("text")).trim().clone()
+        if kind == "text" && said != "" {
+            record_row(home, s, ob([("role", js("assistant")), ("text", js(said))]).obj(), now)
+            note_step(mut s, said)
+            s.report = said
+        } else if kind == "reasoning" && said != "" {
+            record_row(home, s, ob([("role", js("thinking")), ("text", js(said))]).obj(), now)
+        } else if kind == "tool_use" && truthy(st) {
+            let i = if st.of("input") is .Null { ob([]) } else { st.of("input") }
+            note_step(mut s, step_of(p.of("tool"), i))
+            let sum = as_words(st.of("title"))
+            for k in ["command", "filePath", "path", "pattern", "url", "description"] { if sum == "" { sum = as_words(i.of(k)) } }
+            let row = ob([("role", js("tool")), ("name", js(if truthy(p.of("tool")) { as_words(p.of("tool")) } else { "tool" })), ("summary", js(first_letters(sum, 200))), ("detail", js(first_letters(call_detail(i), 4000)))]).obj()
+            if st.text("status") == "error" {
+                row.set("error", .Bool(true))
+                row.set("output", js(as_words(st.of("error"))))
+            } else {
+                let out = as_words(st.of("output"))
+                if st.of("output") is .Null {
+                    let l: Vec<str> = []
+                    for c in st.of("content").items() { if c.text("text") != "" { l.push(c.text("text")) } }
+                    out = std.text.join(l, "\n")
+                }
+                row.set("output", js(first_letters(out, 64000)))
+            }
+            record_row(home, s, row, now)
+        } else if kind == "error" {
+            let why = as_words(e.of("error").of("data").of("message"))
+            if why == "" { why = as_words(e.of("error").of("message")) }
+            if why == "" { why = as_words(e.of("error").of("name")) }
+            s.failed = if why == "" { "OpenCode failed" } else { why }
+        }
+        return
+    }
+    if kind == "system" && e.text("subtype") == "init" && truthy(e.of("session_id")) { session_is(mut s, e.of("session_id"), now) }
+    if kind == "assistant" && !truthy(e.of("parent_tool_use_id")) {
+        for c in e.of("message").of("content").items() {
+            if c.text("type") == "tool_use" { note_step(mut s, step_of(c.of("name"), c.of("input"))) }
+            else if c.text("type") == "text" { note_step(mut s, c.text("text")) }
+        }
+    }
+    if kind == "result" {
+        s.report = as_words(e.of("result"))
+        if truthy(e.of("is_error")) {
+            let why = as_words(e.of("result"))
+            if why == "" { why = e.text("subtype") }
+            s.failed = if why == "" { "Claude Code failed" } else { why }
+        }
+    }
+}
+
+// ── Its end ──
+fn foreground_text(s: Sub) -> Json {
+    let name = harness_title(s.h)
+    let short = short_id(s.id)
+    let status = s.state.str("status") ?? ""
+    let bad = truthy(s.state.get("error"))
+    let body = if bad { "The subagent failed: ${as_words(s.state.get("error"))}" } else { as_words(s.state.get("report")) }
+    let sid = as_words(s.state.get("sessionId"))
+    mcp_text(if sid != "" { "[${name} session ${sid} · run ${short}]\n${body}" } else { "${body}\n[terminalvibe subagent ${short} · ${status}]" }, bad)
+}
+/// Its end, once: later ones don't count.
+fn finish_run(mut m: Mcp, i: u64, why: str, status: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if !running(m.runs[i]) { return }
+    let error = why.clone()
+    let st = status.clone()
+    let stop_file = "${runs_dir(m)}/${m.runs[i].id}.stop"
+    // Stop pressed in the chat.
+    if std.sys.Fs.exists(stop_file) ?? false {
+        std.sys.Fs.remove(stop_file) catch { _ => {} }
+        error = "Stopped by the user"
+        st = "stopped"
+    }
+    let now = mcp_wall()
+    let report = if m.runs[i].report == "" { "(no reply)" } else { first_letters(m.runs[i].report, 64000) }
+    m.runs[i].state.set("status", js(st))
+    m.runs[i].state.set("endedAt", .Num("${now}"))
+    m.runs[i].state.set("error", if error == "" { .Null } else { js(error) })
+    m.runs[i].state.set("report", if error == "" { js(report) } else { .Null })
+    save_run(mut m.runs[i], now)
+    std.sys.Fs.remove(m.runs[i].err) catch { _ => {} }
+    let waits = std.mem.replace(mut m.runs[i].waits, [])
+    for w in waits {
+        if w.first { mcp_answer(w.id, foreground_text(m.runs[i])) } else {
+            let r = report_of(row_of(m.runs[i], i))
+            mcp_answer(w.id, mcp_text(r.0, r.1))
+        }
+    }
+}
+fn cancel_run(mut m: Mcp, i: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, ToolSys, FrameSys } {
+    if !running(m.runs[i]) { return }
+    ToolSys.stop(m.runs[i].pid)
+    if m.runs[i].from >= 0 {
+        FrameSys.kid_end(0, m.runs[i].from, 0)
+        m.runs[i].from = -1
+    }
+    let _ = FrameSys.kid_over(m.runs[i].pid)
+    finish_run(mut m, i, "Stopped", "stopped")
+}
+pub fn runs_cancelled(mut m: Mcp, request: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, ToolSys, FrameSys } {
+    for i in 0..m.runs.len() {
+        // One that waits for a report only stops waiting.
+        m.runs[i].waits.retain({ w => w.first || w.id.write() != request })
+        if m.runs[i].request == request {
+            m.runs[i].waits = []
+            cancel_run(mut m, i)
+        }
+    }
+}
+pub fn runs_quit(mut m: Mcp) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, ToolSys, FrameSys } {
+    for i in 0..m.runs.len() {
+        m.runs[i].waits = []
+        cancel_run(mut m, i)
+    }
+}
+pub fn runs_round(mut m: Mcp) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, FrameSys } {
+    let room: Vec<u8> = Vec.filled(65536, 0u8)
+    let now = mcp_wall()
+    for i in 0..m.runs.len() {
+        if !running(m.runs[i]) { continue }
+        for _ in 0..64 {
+            if m.runs[i].from < 0 { break }
+            let n = FrameSys.kid_read(m.runs[i].from, mut room)
+            if n == 0 { break }
+            if n < 0 {
+                FrameSys.kid_end(0, m.runs[i].from, 0)
+                m.runs[i].from = -1
+                m.runs[i].eof = true
+                break
+            }
+            let from: u64 = 0
+            for k in 0..n.to_u64() { if room[k] == 10 {
+                m.runs[i].rest.push_bytes(room[from..k])
+                from = k + 1
+                let t = std.text.from_utf8_lossy(m.runs[i].rest.view_of())
+                m.runs[i].rest = std.bytes.Bytes.new()
+                let e = Json.parse(t)
+                if e is .Map(_) { hear_run(m.home, mut m.runs[i], e, now) }
+            } }
+            if from < n.to_u64() { m.runs[i].rest.push_bytes(room[from..n.to_u64()]) }
+        }
+        if m.runs[i].eof {
+            let code = FrameSys.kid_over(m.runs[i].pid)
+            if code >= 0 {
+                let why = m.runs[i].failed.clone()
+                if why == "" && code != 0 {
+                    for l in std.text.split((std.sys.Fs.read_text(m.runs[i].err) catch { _ => "" }).trim(), "\n") { if l != "" { why = l.clone() } }
+                    if why == "" { why = "${harness_title(m.runs[i].h)} exited with code ${code}" }
+                }
+                let status = if why == "" { "completed" } else { "failed" }
+                finish_run(mut m, i, why, status)
+                continue
+            }
+        }
+        if m.runs[i].dirty && now >= m.runs[i].saved_at + 1000 { save_run(mut m.runs[i], now) }
+        // Those that waited long enough.
+        let keep: Vec<Waiter> = []
+        let waits = std.mem.replace(mut m.runs[i].waits, [])
+        for w in move waits {
+            if w.until != 0 && now >= w.until {
+                mcp_answer(w.id, mcp_text("Subagent ${short_id(m.runs[i].id)} is still running; it was not stopped. Check subagent_status, or call get_subagent_result again with wait:true.", false))
+            } else { keep.push(w) }
+        }
+        m.runs[i].waits = keep
+    }
+}
+
+// ── Every run: this server's and other chats' ──
+struct RunRow { id: str, state: Obj, live: Option<u64> }
+fn row_of(s: Sub, i: u64) -> RunRow { RunRow { id: s.id.clone(), state: s.state.clone(), live: .Some(i) } }
+fn all_runs(m: Mcp) -> Vec<RunRow> needs { std.sys.Fs } {
+    let l: Vec<RunRow> = []
+    for e in std.sys.Fs.list(runs_dir(m)) catch { _ => [] } {
+        if !e.name.ends_with(".json") { continue }
+        let state = Json.parse(std.sys.Fs.read_text("${runs_dir(m)}/${e.name}") catch { _ => "" }).obj()
+        if !truthy(state.get("harness")) { continue }
+        let id = state.str("id") ?? ""
+        if id == "" { id = e.name[0..e.name.len() - 5].clone() }
+        l.push(RunRow { id, state, live: .None })
+    }
+    for i in 0..m.runs.len() {
+        let there = false
+        for k in 0..l.len() { if l[k].id == m.runs[i].id {
+            l[k] = row_of(m.runs[i], i)
+            there = true
+        } }
+        if !there { l.push(row_of(m.runs[i], i)) }
+    }
+    l
+}
+fn row_status(r: RunRow) -> str needs { std.sys.Fs } {
+    let s = r.state.str("status") ?? ""
+    let pid = r.state.num("pid", 0.0).to_i64()
+    if s == "running" && r.live is .None && pid > 0 && !(std.sys.Fs.exists("/proc/${pid}") ?? true) { "stopped" } else { s }
+}
+fn row_label(r: RunRow) -> str {
+    for k in ["description", "promptHead"] { if as_words(r.state.get(k)) != "" { return as_words(r.state.get(k)) } }
+    "subagent"
+}
+fn row_harness(r: RunRow) -> str { harness_title(r.state.str("harness") ?? "") }
+fn row_session(r: RunRow) -> str { r.state.str("sessionId") ?? "" }
+/// One run by full or short id, id prefix, or session id (or a session prefix of at least four characters).
+fn find_run(m: Mcp, q0: Json) -> (Option<RunRow>, str) needs { std.sys.Fs } {
+    let q = as_words(q0).trim().clone()
+    if q == "" { return (.None, "id is required: pass a run id from delegate_task or list_subagents (a session id works too).") }
+    let l = all_runs(m)
+    let hits: Vec<u64> = []
+    for i in 0..l.len() { if l[i].id == q || short_id(l[i].id) == q || row_session(l[i]) == q { hits.push(i) } }
+    if hits.len() == 0 { for i in 0..l.len() { if l[i].id.starts_with(q) || q.len() >= 4 && row_session(l[i]).starts_with(q) { hits.push(i) } } }
+    if hits.len() == 0 { return (.None, "No subagent run matches \"${q}\". Call list_subagents for the current runs.") }
+    if hits.len() > 1 {
+        let ids: Vec<str> = []
+        for i in hits { ids.push(short_id(l[i].id)) }
+        return (.None, "\"${q}\" matches several subagents: ${std.text.join(ids, ", ")}. Pass a full run id.")
+    }
+    let r = l.swap_remove(hits[0]) catch { _ => return (.None, "gone") }
+    (.Some(r), "")
+}
+pub fn runs_list(m: Mcp, a: Json) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let want = a.text("status")
+    if truthy(a.of("status")) && want == "" || want != "" && want != "running" && want != "completed" && want != "failed" && want != "stopped" { return "status must be one of: running, completed, failed, stopped." }
+    let cap = a.num("limit", 0.0).to_i64()
+    if cap == 0 { cap = 20 }
+    cap = std.num.max(1i64, std.num.min(cap, 100i64))
+    let l: Vec<RunRow> = []
+    let every = all_runs(m)
+    for r in move every { if want == "" || row_status(r) == want { l.push(r) } }
+    if l.len() == 0 { return "No subagents yet: delegate_task runs show up here while they run and after they finish." }
+    // Those that run first, then by their start, the latest first.
+    let order: Vec<u64> = []
+    for i in 0..l.len() {
+        let mine: i64 = stamp(l[i].state, "startedAt") + if row_status(l[i]) == "running" { 1000000000000000 } else { 0 }
+        let at: u64 = 0
+        while at < order.len() {
+            let theirs: i64 = stamp(l[order[at]].state, "startedAt") + if row_status(l[order[at]]) == "running" { 1000000000000000 } else { 0 }
+            if theirs < mine { break }
+            at += 1
+        }
+        order.insert(at, i) catch { _ => {} }
+    }
+    let now = mcp_wall()
+    let rows: Vec<str> = []
+    for i in order {
+        if rows.len().to_i64() >= cap { break }
+        let began = stamp(l[i].state, "startedAt")
+        let ended = stamp(l[i].state, "endedAt")
+        let since = if began > 0 { iso_of(began) } else { "unknown" }
+        let timing = if ended > 0 { "started ${since}, took ${span(ended - if began > 0 { began } else { ended })}" } else { "running since ${since} (${span(now - if began > 0 { began } else { now })})" }
+        let model = as_words(l[i].state.get("model"))
+        let sid = row_session(l[i])
+        rows.push("- ${short_id(l[i].id)} · ${row_harness(l[i])}${if model != "" { " (${model})" } else { "" }} · ${row_status(l[i])} · ${timing}${if sid != "" { " · session ${sid}" } else { "" }} — \"${first_letters(row_label(l[i]), 120)}\"")
+    }
+    "Subagents (run id · harness · status · timing · task). Ask about one with subagent_status, fetch its report with get_subagent_result, stop it with cancel_subagent:\n${std.text.join(rows, "\n")}"
+}
+fn status_text(r: RunRow) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let model = as_words(r.state.get("model"))
+    let l: Vec<str> = ["Run ${r.id}", "Harness: ${row_harness(r)}${if model != "" { ", model ${model}" } else { "" }}", "Status: ${row_status(r)}"]
+    let s = stamp(r.state, "startedAt")
+    let e = stamp(r.state, "endedAt")
+    l.push(if s == 0 { "Started: unknown" } else if e == 0 { "Started: ${iso_of(s)} (${span(mcp_wall() - s)} so far)" } else { "Started: ${iso_of(s)}, ended ${iso_of(e)} (took ${span(e - s)})" })
+    l.push(if row_session(r) == "" { "Session: not started yet" } else { "Session: ${row_session(r)} (shown as a subagent thread in the chat)" })
+    l.push("Task: ${row_label(r)}")
+    if truthy(r.state.get("promptHead")) { l.push("Prompt: ${as_words(r.state.get("promptHead"))}") }
+    if row_status(r) == "failed" && truthy(r.state.get("error")) { l.push("Error: ${as_words(r.state.get("error"))}") }
+    if r.live is .Some(_) && row_status(r) == "running" { l.push("Live in this chat session: get_subagent_result with wait:true blocks until it finishes.") }
+    std.text.join(l, "\n")
+}
+/// A finished run's report, or why it failed. Whether that is an error.
+fn report_of(r: RunRow) -> (str, bool) {
+    let id = short_id(r.id)
+    let sid = row_session(r)
+    let s = if sid == "" { "" } else { " (session ${sid})" }
+    match r.state.str("status") ?? "" {
+        "running" => ("Subagent ${id} is still running in another chat session${s}; its report lands in that chat. Its live thread is openable there.", false),
+        "failed" => ("The subagent failed: ${if as_words(r.state.get("error")) == "" { "failed" } else { as_words(r.state.get("error")) }}", true),
+        "stopped" => ("The subagent failed: Stopped", true),
+        _ => if as_words(r.state.get("report")) != "" { (as_words(r.state.get("report")), false) } else { ("Subagent ${id} completed${s}, but no report was stored for it (it finished before reports were kept). Ask its own thread for the outcome.", false) },
+    }
+}
+pub fn runs_about(mut m: Mcp, id: Json, name: str, a: Json) -> Option<Json> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, ToolSys, FrameSys } {
+    let (found, why) = find_run(m, a.of("id"))
+    let r = found ?? return .Some(mcp_text(why, true))
+    let short = short_id(r.id)
+    if name == "subagent_status" { return .Some(mcp_text(status_text(r), false)) }
+    let mine = r.live is .Some(_) && (r.state.str("status") ?? "") == "running"
+    if name == "cancel_subagent" {
+        if !mine {
+            return .Some(if row_status(r) == "running" { mcp_text("Subagent ${short} is running in another chat session, so it cannot be cancelled from here; stop it there (its chat's Stop).", true) } else { mcp_text("Subagent ${short} already finished (${row_status(r)}); nothing to cancel.", false) })
+        }
+        if r.live is .Some(i) { cancel_run(mut m, i) }
+        let sid = row_session(r)
+        return .Some(mcp_text("Stopped subagent ${short} (${row_harness(r)}${if sid == "" { "" } else { ", session ${sid}" }}).", false))
+    }
+    if mine { if r.live is .Some(i) {
+        if !truthy(a.of("wait")) { return .Some(mcp_text("Subagent ${short} is still running (${span(mcp_wall() - stamp(r.state, "startedAt"))}). Call again with wait:true to block until it finishes, or subagent_status to check progress.", false)) }
+        let cap = a.num("timeoutMs", 0.0).to_i64()
+        if cap == 0 { cap = 600000 }
+        cap = std.num.max(1000i64, std.num.min(cap, 1800000i64))
+        m.runs[i].waits.push(Waiter { id: id.clone(), first: false, until: mcp_wall() + cap })
+        return .None
+    } }
+    let out = report_of(r)
+    .Some(mcp_text(out.0, out.1))
+}
+/// Run files are only needed to show a subagent's row: those older than 30 days go.
+pub fn runs_clean(m: Mcp) needs { std.sys.Fs, std.sys.Clock } {
+    let now = mcp_wall()
+    for e in std.sys.Fs.list(runs_dir(m)) catch { _ => [] } {
+        let p = std.text.split(e.name, ".")
+        if p.len() < 2 { continue }
+        let at = sum_num(p[1].clone())
+        if at > 0 && now - at > 2592000000 { std.sys.Fs.remove("${runs_dir(m)}/${e.name}") catch { _ => {} } }
+    }
+}
