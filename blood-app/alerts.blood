@@ -277,6 +277,8 @@ pub fn App.do_chores(mut a: App) needs { FrameSys, std.sys.Fs, std.sys.Clock, st
             "goal-set" => if at_of(tab, "\n") is .Some(p) { a.goal_set(tab[0..p].clone(), tab[p + 1..tab.len()].clone(), []) },
             "checks-menu" => a.checks_menu(tab),
             "rewind" => if at_of(tab, "\t") is .Some(p) { a.rewind(tab[0..p].clone(), tab[p + 1..tab.len()].clone()) },
+            "about-menu" => a.about_menu(tab),
+            "editor" => if at_of(tab, ":") is .Some(n) { a.errand("quiet", "", "command -v \"$$1\" >/dev/null && (\"$$1\" \"$$2\" >/dev/null 2>&1 &)", [tab[0..n].clone(), tab[n + 1..tab.len()].clone()]) },
             "edge" => if at_of(tab, "\t") is .Some(p) { a.edge_does(tab[0..p].clone(), tab[p + 1..tab.len()].clone()) },
             "checks-logs" => if at_of(tab, "\n") is .Some(p) { a.checks_logs_came(tab[0..p].clone(), tab[p + 1..tab.len()].clone()) },
             "checks" => {

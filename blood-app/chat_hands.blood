@@ -365,10 +365,7 @@ fn App.chat_button(mut a: App, i: u64, b: str) needs { std.sys.Random, FrameSys 
         "sum" => a.open_changes(id, "git"),
         "cwd" => a.cwd_menu(i),
         "branch" => a.chores.push((id.clone(), "branches")),
-        "about" => {
-            let d = a.chat_cwd(id)
-            a.open_items([chat_item(id, "folder-open", "Open in file manager", "open:${d}"), chat_item(id, "copy", "Copy path", "copy:${d}"), chat_item(id, "terminal", "Terminal", "term:${d}")])
-        }
+        "about" => a.chores.push((id.clone(), "about-menu")),
         _ => {}
     }
 }
@@ -500,6 +497,11 @@ pub fn App.chat_act(mut a: App, id: str, what: str) needs { std.sys.Random } {
         }
         "copy" => a.to_clip = .Some(v),
         "open" => a.chores.push((v, "open")),
+        // `v`: the editor and the folder.
+        "editor" => if at_of(v, ":") is .Some(n) {
+            a.keep_store("tv-editor", v[0..n].clone())
+            a.chores.push((v.clone(), "editor"))
+        },
         "paste" => a.from_clip = true,
         "term" => {
             a.add_tab("")
@@ -793,3 +795,48 @@ pub fn App.cwd_came(mut a: App, id: str, dir: str) {
 }
 /// Files for the message.
 pub fn App.files_came(mut a: App, id: str, l: Vec<str>) { a.chores.push(("${id}\n${std.text.join(l, "\n")}", "goods")) }
+
+const EDITORS: str = "code:VS Code|cursor:Cursor|windsurf:Windsurf|zed:Zed|codium:VSCodium|subl:Sublime Text|idea:IntelliJ IDEA|webstorm:WebStorm|fleet:Fleet"
+/// The editors that are here, as command and name, the one used last first.
+fn App.editors(a: App) -> Vec<(str, str)> needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let dirs = std.text.split("${std.sys.Env.var("PATH") ?? ""}:${home}/.local/bin:/usr/local/bin", ":")
+    let last = a.store.str("tv-editor") ?? ""
+    let l: Vec<(str, str)> = []
+    for e in std.text.split(EDITORS.clone(), "|") {
+        let n = at_of(e, ":") ?? continue
+        let cmd = e[0..n].clone()
+        let here_ = false
+        for d in dirs { if !here_ && d != "" && (std.sys.Fs.exists("${d}/${cmd}") ?? false) { here_ = true } }
+        if !here_ { continue }
+        let x = (cmd.clone(), e[n + 1..e.len()].clone())
+        if cmd == last { l.insert(0, x) catch { _ => {} } } else { l.push(x) }
+    }
+    l
+}
+/// What the folder of a chat can be opened in, and what of it can be looked at.
+pub fn App.about_menu(mut a: App, id: str) needs { std.sys.Fs, std.sys.Env } {
+    let i = a.chat_at(id) ?? return
+    let d = a.chat_cwd(id)
+    if d == "" { return }
+    let over = a.chat_over(id)
+    let host = if over == "" { id.clone() } else { over }
+    let l: Vec<Item> = [chat_item(id, "folder-open", "Open in file manager", "open:${d}")]
+    let found = a.editors()
+    let more: Vec<Item> = []
+    for n in 0..found.len() {
+        let m = chat_item(id, "code", "Open in ${found[n].1}", "editor:${found[n].0}:${d}")
+        if found.len() > 2 && n > 0 { more.push(move m) } else { l.push(move m) }
+    }
+    if more.len() > 0 { l.push(Item { icon: icon("code"), label: "Open in another editor", sub: move more }) }
+    l.push(chat_item(id, "copy", "Copy path", "copy:${d}"))
+    l.push(Item { icon: icon("folder"), label: "Files", sep: true, act: .Panel(host.clone(), "start|1") })
+    l.push(Item { icon: icon("terminal"), label: "Terminal", keys: "Ctrl+J", act: .Panel(host.clone(), "start|5") })
+    if a.chats[i].branch != "" {
+        l.push(Item { icon: icon("git-branch"), label: "Switch branch", keys: first_letters(a.chats[i].branch, 22), sep: true, act: .Panel(host.clone(), "branches|") })
+        let sum = if a.chats[i].sums is .Some(s) { "+${s.0} −${s.1}" } else { "" }
+        l.push(Item { icon: icon("file-diff"), label: "Uncommitted changes", keys: sum, act: .Panel(host.clone(), "start|4") })
+        l.push(Item { icon: icon("git-diff"), label: "All of this branch", act: .Panel(host.clone(), "branchdiff|") })
+    }
+    a.open_items(move l)
+}

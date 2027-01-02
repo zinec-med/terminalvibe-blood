@@ -548,7 +548,7 @@ pub fn App.diff_tip(a: App, host: str, n: u64) -> str {
         2 => "Read again",
         3 => "View options",
         4 => "Fold or unfold all",
-        5 => if f == 0 { "Side by side" } else if f == 1 { "Break long lines" } else if f == 2 { "Hide whitespace changes" } else if f == 3 { "Hide test files" } else { "List of files" },
+        5 => if f == 0 { if a.diff_how("split") { "One column" } else { "Side by side" } } else if f == 1 { if a.diff_how("nowrap") { "Break long lines" } else { "Don't break long lines" } } else if f == 2 { if a.diff_how("space") { "Show whitespace changes" } else { "Hide whitespace changes" } } else if f == 3 { if a.diff_how("notests") { "Show test files" } else { "Hide test files" } } else if a.diff_how("tree") { "Hide the list of files" } else { "List of files" },
         40 => "What it is compared with",
         41 => "The chat's agent writes it from the changes",
         42 => "Push the branch and open a pull request (Ctrl+Enter)",

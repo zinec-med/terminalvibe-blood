@@ -711,6 +711,8 @@ pub fn App.panel_does(mut a: App, host: str, what: str) needs { std.sys.Random }
     if k == "dir" || k == "file" || k == "at" || k == "askfile" || k == "askdir" || k == "askrename" || k == "trash" || k == "bin" || k == "code" || k == "reveal" || k == "copy" || k == "copysel" || k == "allsel" || k == "find" || k == "redo" { return a.files_does(host, k, rest_of(what), "") }
     match k {
         "start" => a.start_on(host, p.to_i32()),
+        "branches" => a.chores.push((host.clone(), "branches")),
+        "branchdiff" => a.open_changes(host, "base"),
         "shut" => a.shut_page(host, p),
         "others" | "rights" => {
             let n = a.besides[i].pages.len()
