@@ -1,0 +1,299 @@
+//! What sits on the edge of a chat's message box: its side chats, and what runs in the background — helpers and
+//! commands its agent left at work, and servers they started, with their addresses.
+namespace terminalvibe
+
+/// A server that something of a chat left listening.
+pub struct Server { pub pid: u64, pub pids: Vec<u64>, pub command: str, pub started: i64, pub urls: Vec<str> }
+
+/// The servers among the processes that carry a chat's mark, its agent aside.
+fn servers_of(pane: str, agent: i32, now: i64) -> Vec<Server> needs { std.sys.Fs } {
+    let all = all_procs()
+    let kept: Vec<u64> = []
+    for i in 0..all.len() {
+        if all[i].pane != pane || all[i].pid.to_i64() == agent.to_i64() { continue }
+        if one_of(all[i].name, "claude codex agy opencode") { continue }
+        kept.push(i)
+    }
+    if kept.len() == 0 { return [] }
+    let pids: Vec<u64> = []
+    for i in kept { pids.push(all[i].pid) }
+    let ears = listeners_of(pids)
+    let boot: i64 = 0
+    for l in std.text.split(std.sys.Fs.read_text("/proc/stat") catch { _ => "" }, "\n") { if l.starts_with("btime ") { boot = count_of(l[6..l.len()].clone()).to_i64() } }
+    // One row per tree: npm, node and what they start.
+    let out: Vec<Server> = []
+    for e in ears {
+        let at: u64 = all.len()
+        for i in kept { if all[i].pid == e.pid { at = i } }
+        if at == all.len() { continue }
+        for _ in 0..64 {
+            let up = all.len()
+            for i in kept { if all[i].pid == all[at].ppid { up = i } }
+            if up == all.len() { break }
+            at = up
+        }
+        let top = all[at].pid
+        let found = false
+        for i in 0..out.len() { if out[i].pid == top {
+            found = true
+            if !out[i].urls.contains(e.url) { out[i].urls.push(e.url.clone()) }
+            if !out[i].pids.contains(e.pid) { out[i].pids.push(e.pid) }
+        } }
+        if found { continue }
+        let started = boot * 1000 + all[at].start.to_i64() * 10
+        if now - started < 3000 { continue }
+        let tree: Vec<u64> = [top]
+        if e.pid != top { tree.push(e.pid) }
+        out.push(Server { pid: top, pids: tree, command: all[at].command.clone(), started, urls: [e.url.clone()] })
+    }
+    out
+}
+/// Looked at now and then while its agent's process is there, or one of its servers was.
+pub fn App.procs_round(a: App, mut c: Chat) needs { std.sys.Fs } {
+    if c.live is .None && c.procs.len() == 0 { return }
+    if a.now < c.procs_at { return }
+    c.procs_at = a.now + 5000
+    let agent: i32 = if c.live is .Some(k) { k.pid } else { 0 }
+    let l = servers_of(c.id, agent, a.wall)
+    let same = l.len() == c.procs.len()
+    if same { for i in 0..l.len() { if l[i].pid != c.procs[i].pid || l[i].urls.len() != c.procs[i].urls.len() { same = false } } }
+    if !same {
+        c.procs = move l
+        c.stale = true
+    }
+    if c.wake == 0 || c.wake > c.procs_at { c.wake = c.procs_at }
+}
+/// The side chats of a thread: their tabs, titles and whether each is at work, the oldest first.
+fn App.side_kids(a: App, id: str) -> Vec<(str, str, bool)> {
+    let v = a.chat_of(id)
+    let l: Vec<(str, str, bool)> = []
+    if v.of("side") is .Map(_) || v.of("subagent") is .Map(_) { return l }
+    let key = key_of(id, v)
+    let when: Vec<f64> = []
+    for e in a.every_chat() {
+        if e.chat.of("side").text("parentId") != key { continue }
+        let busy = if a.chat_at(e.id) is .Some(i) { a.chats[i].work() is .Some(_) || a.chats[i].pending.len() > 0 } else { false }
+        let at = e.chat.num("createdAt", 0.0)
+        let n: u64 = 0
+        while n < when.len() && when[n] <= at { n += 1 }
+        when.insert(n, at) catch { _ => {} }
+        let title = e.chat.text("title")
+        l.insert(n, (e.id.clone(), if title == "" { "Side chat" } else { title }, busy)) catch { _ => {} }
+    }
+    l
+}
+/// What runs for a chat, the helpers first.
+fn Chat.tasks_of(c: Chat) -> Vec<Json> {
+    let l: Vec<Json> = []
+    if c.live is .Some(k) {
+        for t in k.tasks { if t.text("kind") == "subagent" { l.push(t.clone()) } }
+        for t in k.tasks { if t.text("kind") != "subagent" { l.push(t.clone()) } }
+    }
+    l
+}
+fn ran_for(since: i64, now: i64) -> str {
+    let s = std.num.max(now - since, 0i64) / 1000
+    if s < 60 { "${s}s" } else if s < 3600 { "${s / 60}m ${s % 60}s" } else { "${s / 3600}h ${s / 60 % 60}m" }
+}
+fn counted(n: u64, w: str) -> str { "${n} ${w}${if n == 1 { "" } else { "s" }}" }
+fn App.sides_listed(a: App) -> bool { (a.store.str("tv-side-list") ?? "") != "" }
+/// How tall what sits on the edge is.
+pub fn App.edge_high(a: App, c: Chat, v: Json) -> i32 {
+    let tasks = c.tasks_of()
+    let kids = a.side_kids(c.id)
+    let runs = tasks.len() + c.procs.len()
+    if c.bg_open && runs > 0 { return a.z(38.0 + 34.0 * lo(runs.to_i32(), 7).to_f32()) }
+    if a.sides_listed() && kids.len() > 0 { return a.z(38.0 + 32.0 * lo(kids.len().to_i32(), 5).to_f32()) }
+    if kids.len() > 0 || runs > 0 { a.z(27.0) } else { 0 }
+}
+fn App.edge_button(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, id: str, q: Rect, glyph: str, what: str, ink: u32) {
+    let hot = on_it(a, id, .Btn(what.clone()))
+    let t = a.theme
+    if hot { cv.round(q, 9.0 * a.scale, mix(t.surface, ink, 0.14), 1.0, 4.0) }
+    cv.icon(q.cx(), q.cy(), icon(glyph), 14.0 * a.scale, if hot { ink } else { t.muted }, false)
+    add(mut hits, q, .Chat(id.clone(), .Btn(what.clone())))
+}
+/// Drawn with its lower edge at `base`.
+pub fn App.edge_paint(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, c: Chat, bx: Rect, base: i32) {
+    let high = a.edge_high(c, a.chat_of(c.id))
+    if high == 0 { return }
+    let id = c.id.clone()
+    let t = a.theme.clone()
+    let k = a.scale
+    let tasks = c.tasks_of()
+    let kids = a.side_kids(c.id)
+    let runs = tasks.len() + c.procs.len()
+    let helpers: u64 = 0
+    for x in tasks { if x.text("kind") == "subagent" { helpers += 1 } }
+    let bg = c.bg_open && runs > 0
+    if bg || a.sides_listed() && kids.len() > 0 {
+        let r = rect(bx.x + a.z(7.0), base - high, bx.w - a.z(14.0), high - a.z(6.0))
+        cv.round(r, 18.0 * k, mix(t.bg, t.fg, 0.03), 1.0, 4.0)
+        cv.frame(r, 18.0 * k, k, t.border)
+        let head = rect(r.x, r.y + a.z(4.0), r.w, a.z(24.0))
+        let what = if bg { "edge-bg" } else { "edge-sides" }
+        let hot = on_it(a, id, .Btn(what.clone()))
+        let ty = head.y + a.z(16.0)
+        if bg {
+            let x = r.x + a.z(12.0)
+            x += cv.text(x, ty, "Running in the background", REGULAR, 12.0 * k, t.muted) + a.z(8.0)
+            let sum: Vec<str> = []
+            if helpers > 0 { sum.push(counted(helpers, "subagent")) }
+            if tasks.len() > helpers { sum.push(counted(tasks.len() - helpers, "command")) }
+            if c.procs.len() > 0 { sum.push(counted(c.procs.len(), "server")) }
+            cv.fit(x, ty, hi(r.right() - x - a.z(34.0), 0), std.text.join(sum, ", "), REGULAR, 11.5 * k, t.dim)
+        } else {
+            cv.icon(r.x.to_f32() + 14.0 * k, head.cy(), icon("chats-circle"), 13.0 * k, if hot { t.fg } else { t.dim }, false)
+            let _ = cv.text(r.x + a.z(27.0), ty, "Side chats", REGULAR, 12.0 * k, if hot { t.fg } else { t.dim })
+        }
+        cv.icon(r.right().to_f32() - 18.5 * k, head.cy(), icon("caret-down"), 13.0 * k, if hot { t.fg } else { t.muted }, false)
+        add(mut hits, head, .Chat(id.clone(), .Btn(what)))
+        let y = head.bottom() + a.z(2.0)
+        if !bg {
+            let shown: u64 = 0
+            for x in kids {
+                if shown >= 5 { break }
+                shown += 1
+                let row = rect(r.x + a.z(4.0), y, r.w - a.z(8.0), a.z(30.0))
+                let open = "edge-side:${x.0}"
+                let bin = "edge-bin:${x.0}"
+                let over = on_it(a, id, .Btn(open.clone())) || on_it(a, id, .Btn(bin.clone()))
+                if over { cv.round(row, 10.0 * k, t.hover, 1.0, 4.0) }
+                cv.icon(row.x.to_f32() + 12.0 * k, row.cy(), icon("chat-circle-dots"), 13.0 * k, if over { t.fg } else { t.muted }, false)
+                cv.fit(row.x + a.z(27.0), y + a.z(19.0), hi(row.w - a.z(if x.2 { 84.0 } else { 63.0 }), 0), x.1, MEDIUM, 12.0 * k, if over { t.fg } else { t.muted })
+                if x.2 { cv.icon(row.right().to_f32() - 40.0 * k, row.cy(), icon("circle-notch"), 11.0 * k, t.muted, false) }
+                add(mut hits, row, .Chat(id.clone(), .Btn(open)))
+                if over { a.edge_button(mut cv, mut hits, id, rect(row.right() - a.z(27.0), y + a.z(3.0), a.z(24.0), a.z(24.0)), "trash", bin, t.error) }
+                y += a.z(32.0)
+            }
+            return
+        }
+        let shown: i32 = 0
+        for x in tasks {
+            if shown >= 7 { break }
+            shown += 1
+            let right = r.right() - a.z(8.0)
+            a.edge_button(mut cv, mut hits, id, rect(right - a.z(28.0), y + a.z(2.0), a.z(28.0), a.z(28.0)), "stop-circle", "edge-stop:${x.text("id")}", t.error)
+            right -= a.z(36.0)
+            if x.text("output") != "" {
+                a.edge_button(mut cv, mut hits, id, rect(right - a.z(28.0), y + a.z(2.0), a.z(28.0), a.z(28.0)), "file-text", "edge-out:${x.text("output")}", t.fg)
+                right -= a.z(36.0)
+            }
+            let since = x.num("startedAt", 0.0).to_i64()
+            if since > 0 {
+                let s = ran_for(since, a.wall)
+                right -= cv.width(s, REGULAR, 11.5 * k) + a.z(8.0)
+                let _ = cv.text(right, y + a.z(20.0), s, REGULAR, 11.5 * k, t.dim)
+            }
+            cv.icon(r.x.to_f32() + 18.0 * k, y.to_f32() + 16.0 * k, icon(if x.text("kind") == "subagent" { "robot" } else { "terminal" }), 14.0 * k, t.muted, false)
+            cv.fit(r.x + a.z(36.0), y + a.z(20.5), hi(right - r.x - a.z(40.0), 0), x.text("description"), REGULAR, 12.5 * k, t.fg)
+            y += a.z(34.0)
+        }
+        for p in c.procs {
+            if shown >= 7 { break }
+            shown += 1
+            let right = r.right() - a.z(8.0)
+            a.edge_button(mut cv, mut hits, id, rect(right - a.z(28.0), y + a.z(2.0), a.z(28.0), a.z(28.0)), "stop-circle", "edge-pid:${p.pid}", t.error)
+            right -= a.z(36.0)
+            let s = ran_for(p.started, a.wall)
+            right -= cv.width(s, REGULAR, 11.5 * k) + a.z(8.0)
+            let _ = cv.text(right, y + a.z(20.0), s, REGULAR, 11.5 * k, t.dim)
+            cv.icon(r.x.to_f32() + 18.0 * k, y.to_f32() + 16.0 * k, icon("hard-drives"), 14.0 * k, t.muted, false)
+            let x = r.x + a.z(36.0)
+            let n = lo(cv.width(p.command, REGULAR, 12.0 * k), (r.w - a.z(50.0)) * 3 / 5)
+            cv.fit(x, y + a.z(20.5), n + 1, p.command, REGULAR, 12.0 * k, t.fg)
+            x += n + a.z(8.0)
+            for u in p.urls {
+                let shown_u = a.veil.path(u)
+                let w = cv.width(shown_u, REGULAR, 11.5 * k)
+                if x + w > right - a.z(4.0) { break }
+                let q = rect(x, y + a.z(6.0), w, a.z(20.0))
+                let what = "edge-url:${u}"
+                let over = on_it(a, id, .Btn(what.clone()))
+                let _ = cv.text(x, y + a.z(20.0), shown_u, REGULAR, 11.5 * k, t.accent)
+                if over { cv.fill(rect(x, y + a.z(22.0), w, hi(a.z(1.0), 1)), t.accent) }
+                add(mut hits, q, .Chat(id.clone(), .Btn(what)))
+                x += w + a.z(8.0)
+            }
+            y += a.z(34.0)
+        }
+        return
+    }
+    // Bubbles over the box's edge, from the right.
+    let right = bx.right() - a.z(16.0)
+    let bubbles: Vec<(str, Vec<(str, u64)>, str)> = []
+    if kids.len() > 0 { bubbles.push(("edge-sides", [("chat-circle-dots", kids.len())], "")) }
+    if runs > 0 {
+        let parts: Vec<(str, u64)> = []
+        if helpers > 0 { parts.push(("robot", helpers)) }
+        if tasks.len() > helpers { parts.push(("terminal", tasks.len() - helpers)) }
+        if c.procs.len() > 0 { parts.push(("hard-drives", c.procs.len())) }
+        let old: i64 = 0
+        for x in tasks {
+            let s = x.num("startedAt", 0.0).to_i64()
+            if s > 0 && (old == 0 || s < old) { old = s }
+        }
+        for p in c.procs { if old == 0 || p.started < old { old = p.started } }
+        bubbles.push(("edge-bg", move parts, if old > 0 { ran_for(old, a.wall) } else { "" }))
+    }
+    for b in bubbles {
+        let w = a.z(31.0)
+        for p in b.1 { w += a.z(23.0) + cv.width("${p.1}", MEDIUM, 12.0 * k) }
+        if b.2 != "" { w += cv.width(b.2, REGULAR, 11.0 * k) + a.z(6.0) }
+        right -= w
+        let r = rect(right, base - a.z(27.0), w, a.z(27.0))
+        let hot = on_it(a, id, .Btn(b.0.clone()))
+        let clip = cv.clip
+        cv.clip = rect(r.x, r.y, r.w, r.h).cut(clip)
+        let back = rect(r.x, r.y, r.w, r.h + a.z(20.0))
+        cv.round(back, 19.0 * k, mix(t.bg, t.fg, if hot { 0.08 } else { 0.03 }), 1.0, 4.0)
+        cv.frame(back, 19.0 * k, k, t.border)
+        cv.clip = clip
+        let ink = if hot { t.fg } else { t.muted }
+        let x = r.x + a.z(11.0)
+        for p in b.1 {
+            cv.icon(x.to_f32() + 6.5 * k, r.y.to_f32() + 14.0 * k, icon(p.0), 13.0 * k, ink, false)
+            x += a.z(18.0)
+            x += cv.text(x, r.y + a.z(18.0), "${p.1}", MEDIUM, 12.0 * k, ink) + a.z(5.0)
+        }
+        if b.2 != "" { x += cv.text(x, r.y + a.z(18.0), b.2, REGULAR, 11.0 * k, t.dim) + a.z(6.0) }
+        cv.icon(r.right().to_f32() - 15.0 * k, r.y.to_f32() + 14.0 * k, icon("caret-up"), 11.0 * k, t.dim, false)
+        add(mut hits, r, .Chat(id.clone(), .Btn(b.0.clone())))
+        right -= a.z(4.0)
+    }
+}
+/// What a press on any of it asks for.
+pub fn App.edge_does(mut a: App, id: str, what: str) needs { std.sys.Random, std.sys.Process, FrameSys } {
+    let cut = at_of(what, ":") ?? what.len()
+    let w = what[0..cut].clone()
+    let v = if cut < what.len() { what[cut + 1..what.len()].clone() } else { "" }
+    let i = a.chat_at(id) ?? return
+    a.all = true
+    a.chats[i].stale = true
+    match w {
+        "edge-bg" => a.chats[i].bg_open = !a.chats[i].bg_open,
+        "edge-sides" => a.keep_store("tv-side-list", if a.sides_listed() { "" } else { "1" }),
+        "edge-side" => {
+            a.keep_store("tv-side-list", "")
+            a.open_thread(v)
+        }
+        "edge-bin" => a.shelf_act("delete", v),
+        "edge-stop" => if a.chats[i].live.clone() is .Some(k0) {
+            let live = k0.clone()
+            live.stop_task(v)
+            a.chats[i].live = .Some(move live)
+        },
+        "edge-pid" => {
+            let pid = sum_num(v).to_u64()
+            for p in a.chats[i].procs { if p.pid == pid {
+                let args: Vec<str> = []
+                for x in p.pids { args.push("${x}") }
+                a.errand("quiet", "", "kill -TERM \"$$@\" 2>/dev/null", args)
+            } }
+            a.chats[i].procs_at = a.now + 600
+        }
+        "edge-out" => a.open_file_link(id, v),
+        "edge-url" => a.open_link(id, v, false),
+        _ => {}
+    }
+}

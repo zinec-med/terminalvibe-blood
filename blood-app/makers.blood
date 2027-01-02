@@ -109,6 +109,8 @@ pub fn App.env_file(a: App, id: str, who: str) -> str needs { std.sys.Fs } {
         e.set("OPENCODE_CONFIG_CONTENT", js(Json.Map(o).write()))
     }
     for i in 0..e.keys.len() { t.push("export ${e.keys[i]}=${quoted(e.values[i].words())}\n") }
+    // What the agent starts carries its chat's mark: its servers are found by it.
+    if who != "title" { t.push("export TERMINALVIBE_PANE_ID=${quoted(who)}\n") }
     let p = "${a.home}/env-${id}-${who}-${a.now}"
     if private_text(p, t) { p } else { "/dev/null" }
 }

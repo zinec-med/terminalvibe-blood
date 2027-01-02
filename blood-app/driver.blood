@@ -113,10 +113,10 @@ pub fn App.pick_set(mut a: App, id: str, p: Pick) {
 pub struct Answer { pub label: str, pub desc: str, pub on: Option<bool> }
 /// What the agent wants to know before it goes on.
 pub struct Query { pub req: str, pub tool: str, pub head: str, pub q: str, pub detail: str, pub choices: Vec<Answer>, pub multi: bool, pub own: bool, input: Json, sugg: Json, qs: Vec<Json>, at: u64, answers: Obj, id: Json = Json.Null, replies: Vec<Json> = [], other: Json = Json.Null }
-pub enum Heard { Error(str), Over(str), Idea(str), Session(str), Steered, Models(Vec<Mod>, str), File(str) }
+pub enum Heard { Error(str), Over(str), Idea(str), Session(str), Steered, Models(Vec<Mod>, str), File(str), Tasks }
 pub struct Kid {
     pub pid: i32, to: i32, pub from: i32, out: std.bytes.Bytes, gone: u64, rest: std.bytes.Bytes, pub sid: str, pub pick: Pick, n: u32,
-    pub busy: bool, pub compacting: bool, pub ask: Option<Query>, waits: Vec<Json>, pub born: i64, pub since: i64, pub idle_at: i64, pub steers: u32, pub stopping: i64, pub err: str, pub heard: bool, pub w: Wire, pub ui_off: bool = false, pub briefed: bool = false,
+    pub busy: bool, pub compacting: bool, pub ask: Option<Query>, waits: Vec<Json>, pub born: i64, pub since: i64, pub idle_at: i64, pub steers: u32, pub stopping: i64, pub err: str, pub heard: bool, pub w: Wire, pub ui_off: bool = false, pub tasks: Vec<Json> = [], tools: Vec<(str, str)> = [], pub briefed: bool = false,
 }
 fn Kid.new(pid: i32, to: i32, from: i32, sid: str, p: Pick, now: i64, err: str) -> Kid {
     Kid { pid, to, from, out: std.bytes.Bytes.new(), gone: 0, rest: std.bytes.Bytes.new(), sid: sid.clone(), pick: p.clone(), n: 0, busy: false, compacting: false, ask: .None, waits: [], born: now, since: now, idle_at: 0, steers: 0, stopping: 0, err: err.clone(), heard: false, w: Wire.new("") }
@@ -243,6 +243,12 @@ fn Kid.deny(mut k: Kid, req: str, stop: bool) {
     if stop { o.set("interrupt", .Bool(true)) }
     k.reply(req, o)
 }
+pub fn Kid.stop_task(mut k: Kid, id: str) {
+    let o = Obj.new()
+    o.set("subtype", js("stop_task"))
+    o.set("task_id", js(id))
+    k.control(o)
+}
 /// Stops what it does; the process stays for the next message.
 pub fn Kid.interrupt(mut k: Kid, now: i64) {
     if k.w.harness != "" { return k.wire_stop(now) }
@@ -343,9 +349,16 @@ fn Kid.line(mut k: Kid, r: Json, now: i64, mut out: Vec<Heard>) {
     if k.w.harness != "" { return k.wire_line(r, now, mut out) }
     k.heard = true
     match r.text("type") {
-        "assistant" => if !k.busy {
-            k.busy = true
-            k.since = now
+        "assistant" => {
+            if !k.busy {
+                k.busy = true
+                k.since = now
+            }
+            // What each tool's call is of, for a task that comes of one.
+            for b in r.of("message").of("content").items() { if b.text("type") == "tool_use" {
+                if k.tools.len() > 200 { let _ = k.tools.remove(0) catch { _ => ("", "") } }
+                k.tools.push((b.text("id"), b.text("name")))
+            } }
         },
         "system" => match r.text("subtype") {
             "init" => {
@@ -357,11 +370,65 @@ fn Kid.line(mut k: Kid, r: Json, now: i64, mut out: Vec<Heard>) {
             }
             "status" => k.compacting = r.text("status") == "compacting",
             "compact_boundary" => k.compacting = false,
+            "task_started" => {
+                let id = r.text("task_id")
+                let shown = r.of("is_backgrounded") != .Bool(false)
+                if id != "" && shown {
+                    let tool = ""
+                    for x in k.tools { if x.0 == r.text("tool_use_id") { tool = x.1.clone() } }
+                    let d = r.text("description")
+                    k.tasks.retain({ t => t.text("id") != id })
+                    k.tasks.push(ob([("id", js(id)), ("description", js(if d == "" { "Background task" } else { d })), ("startedAt", .Num("${now}")), ("toolUseId", js(r.text("tool_use_id"))), ("kind", js(if tool == "Agent" || tool == "Task" { "subagent" } else { "shell" }))]))
+                    out.push(.Tasks)
+                }
+            }
+            "task_notification" => {
+                let id = r.text("task_id")
+                k.tasks.retain({ t => t.text("id") != id })
+                out.push(.Tasks)
+            }
+            "task_updated" => {
+                let s = r.of("patch").text("status")
+                if s != "" && s != "running" {
+                    let id = r.text("task_id")
+                    k.tasks.retain({ t => t.text("id") != id })
+                    out.push(.Tasks)
+                }
+            }
+            "background_tasks_changed" => {
+                let live: Vec<str> = []
+                for x in r.of("tasks").items() { live.push(x.text("task_id")) }
+                k.tasks.retain({ t => live.contains(t.text("id")) })
+                out.push(.Tasks)
+            }
             _ => {}
         },
-        "user" => if r.yes("isReplay") && k.steers > 0 {
-            k.steers -= 1
-            out.push(.Steered)
+        "user" => {
+            if r.yes("isReplay") && k.steers > 0 {
+                k.steers -= 1
+                out.push(.Steered)
+            }
+            // The file a task writes to is named only in its tool's result.
+            if k.tasks.len() > 0 { for b in r.of("message").of("content").items() {
+                if b.text("type") != "tool_result" { continue }
+                let said = b.of("content").words()
+                if b.of("content") is .List(_) {
+                    said = ""
+                    for x in b.of("content").items() { said = "${said}${x.text("text")}" }
+                }
+                let mark = "Output is being written to: "
+                let at = at_of(said, mark) ?? continue
+                let rest = said[at + mark.len()..said.len()].clone()
+                let file = rest[0..at_of(rest, "\n") ?? rest.len()].clone()
+                if at_of(file, ". ") is .Some(n) { file = file[0..n].clone() }
+                while file.ends_with(".") || file.ends_with(" ") { file = file[0..file.len() - 1].clone() }
+                for i in 0..k.tasks.len() { if k.tasks[i].text("toolUseId") == b.text("tool_use_id") {
+                    let o = k.tasks[i].obj()
+                    o.set("output", js(file))
+                    k.tasks[i] = .Map(o)
+                    out.push(.Tasks)
+                } }
+            } }
         },
         "result" => {
             k.compacting = false
