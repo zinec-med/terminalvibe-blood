@@ -1,0 +1,142 @@
+//! The "Phone app" section of Settings: the code to scan, the addresses and the key.
+namespace terminalvibe
+
+/// As a web form writes it.
+fn phone_escape(t: str) -> str {
+    let digits = "0123456789ABCDEF"
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(t) {
+        if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '*' || b == '-' || b == '.' || b == '_' { out.push(b) } else if b == ' ' { out.push('+') } else {
+            out.push('%')
+            out.push(digits.byte((b >> 4).to_u64()))
+            out.push(digits.byte((b & 15).to_u64()))
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+/// What the code to scan says.
+fn phone_link(v: Json) -> str {
+    let l = v.of("addresses").items()
+    if !v.yes("listening") || l.len() == 0 || v.text("token") == "" { return "" }
+    let out = "terminalvibe://connect?"
+    for x in l {
+        out.push("url=")
+        out.push(phone_escape(x.words()))
+        out.push("&")
+    }
+    out.push("token=")
+    out.push(phone_escape(v.text("token")))
+    out
+}
+/// Words that go on to the next line where there is no room; returns the baseline of the last.
+fn phone_words(mut cv: Canvas, x: i32, base: i32, right: i32, step: i32, words: str, size: f32, c: u32, space: i32) -> (i32, i32) {
+    let tx = x
+    let y = base
+    for word in std.text.split(words, " ") {
+        let n = cv.width(word, REGULAR, size)
+        if tx + n > right && tx > x {
+            tx = x
+            y += step
+        }
+        tx += cv.text(tx, y, word, REGULAR, size, c) + space
+    }
+    (tx, y)
+}
+fn Sets.seen_bare(s: Sets, what: str) -> bool {
+    for x in s.bare { if x == what { return true } }
+    false
+}
+pub fn Sets.phone(mut s: Sets, a: App, mut cv: Canvas, p: Ink, x0: i32, y: i32, w0: i32) -> i32 {
+    let k = p.k
+    let t = p.t
+    let one = p.l.one()
+    let x = x0 + one
+    let w = w0 - 2 * one
+    let at = y
+    let v = a.phone_info.clone()
+    if v is .Null {
+        cv.icon(x.to_f32() + 24.0 * k, at.to_f32() + 20.0 * k, icon("warning-circle"), 16.0 * k, t.muted, false)
+        let n = cv.text(x + p.z(42.0), at + p.z(24.2), "Off", REGULAR, 12.5 * k, t.fg)
+        cv.mono(x + p.z(52.0) + n, at + p.z(24.2), w - p.z(68.0) - n, "Set \"enabled\": true in mobile.json and restart", 11.5 * k, t.dim)
+        at += p.z(40.0)
+        cv.fill(rect(x, at - one, w, one), t.line)
+    }
+    let link = phone_link(v)
+    if link != s.code_for {
+        s.code_for = link.clone()
+        s.code = qr_code(link)
+    }
+    if link != "" && s.code.n > 0 {
+        let b = rect(x + p.z(16.0), at + p.z(14.0), p.z(132.0), p.z(132.0))
+        cv.round(b, 16.0 * k, 0xffffff, 1.0, 4.0)
+        let side = p.z(120.0)
+        let fx = b.x + p.z(6.0)
+        let fy = b.y + p.z(6.0)
+        let hidden = a.veil.on && !s.seen_bare("qr")
+        if hidden { cv.hush(rect(fx + p.z(4.0), fy + p.z(4.0), side - p.z(8.0), side - p.z(8.0)), 30.0 * k, 0, true, true, fx) } else {
+            let n = s.code.n
+            let all = n.to_u32().to_i32() + 4
+            for r in 0..n {
+                for c in 0..n {
+                    if !s.code.on[r * n + c] { continue }
+                    let row = r.to_u32().to_i32() + 2
+                    let col = c.to_u32().to_i32() + 2
+                    cv.fill(rect(fx + col * side / all, fy + row * side / all, (col + 1) * side / all - col * side / all, (row + 1) * side / all - row * side / all), 0)
+                }
+            }
+        }
+        if a.veil.on { let _ = s.can(cv, p, b, .Do("bare", "qr")) }
+        let tx = b.x + b.w + p.z(16.0)
+        let ty = b.y + p.z(38.0)
+        let _ = cv.text(tx, ty, "Scan to pair", MEDIUM, 13.0 * k, t.fg)
+        let _ = phone_words(mut cv, tx, ty + p.z(22.0), x + w - p.z(16.0), p.z(17.4), "Open TerminalVibe mobile and tap Scan QR code, or point your phone camera at it.", 12.0 * k, t.muted, p.z(3.4))
+        at += p.z(161.0)
+        cv.fill(rect(x, at - one, w, one), t.line)
+    }
+    // Icon, name, what it says, and what can be done with it: 0 nothing, 1 an address, 2 the key.
+    let rows: Vec<(str, str, str, u32)> = []
+    if v.of("port").number() is .Some(port) {
+        let l = v.of("addresses").items()
+        for one_ in l { rows.push(("globe", "Address", one_.words(), 1)) }
+        if l.len() == 0 { rows.push(("warning-circle", "Address", "No network found · port ${port.to_i64()}", 0)) }
+        if !v.yes("listening") { rows.push(("warning-circle", "Not running", "Port ${port.to_i64()} may be in use", 0)) }
+        rows.push(("lock", "Key", v.text("token"), 2))
+    }
+    for row in rows {
+        let kind = row.3
+        let h = if kind == 0 { p.z(41.0) } else { p.z(49.0) }
+        let mid = at + (h - one) / 2
+        let base = mid + p.z(4.2)
+        cv.icon(x.to_f32() + 24.0 * k, mid.to_f32(), icon(row.0), 16.0 * k, t.muted, false)
+        let right = x + w - p.z(16.0)
+        if kind == 2 {
+            s.small(mut cv, p, rect(right - p.z(28.0), mid - p.z(14.0), p.z(28.0), p.z(28.0)), "arrows-clockwise", false, .Do("newkey", ""))
+            right -= p.z(38.0)
+        }
+        if kind != 0 {
+            s.small(mut cv, p, rect(right - p.z(28.0), mid - p.z(14.0), p.z(28.0), p.z(28.0)), "copy", false, .Do(if kind == 1 { "copyaddress" } else { "copykey" }, row.2.clone()))
+            right -= p.z(38.0)
+        }
+        let n = cv.text(x + p.z(42.0), base, row.1, REGULAR, 12.5 * k, t.fg)
+        let from = x + p.z(52.0) + n
+        let secret = kind != 0
+        let shown = row.2.clone()
+        if secret && a.veil.on && !s.seen_bare(row.2) {
+            shown = whole(row.2)
+        }
+        cv.mono(from, base, right - from, shown, 11.5 * k, t.dim)
+        if secret && a.veil.on { let _ = s.can(cv, p, rect(from, mid - p.z(10.0), right - from, p.z(20.0)), .Do("bare", row.2.clone())) }
+        at += h
+        cv.fill(rect(x, at - one, w, one), t.line)
+    }
+    // One line, or two when it is narrow.
+    let (tx, b) = phone_words(mut cv, x + p.z(16.0), at + p.z(12.0), x + w - p.z(16.0), p.z(17.0), "Scan the QR code or enter the address and key in TerminalVibe mobile. Saved in", 11.5 * k, t.dim, p.z(3.1))
+    let f = "~/.terminalvibe/mobile.json"
+    let n = (f.len().to_u32().to_i32().to_f32() * 6.6 * k).to_i32_sat()
+    if tx + n > x + w - p.z(16.0) {
+        tx = x + p.z(16.0)
+        b += p.z(17.0)
+    }
+    cv.mono(tx, b, n + p.z(8.0), f, 11.0 * k, t.muted)
+    b + p.z(18.0) - y
+}

@@ -326,7 +326,7 @@ pub fn App.chats_tick(mut a: App, mut room: Vec<u8>) needs { FrameSys, std.sys.F
             a.touch()
         } else if here_ && (v.yes("unseenCompletion") || v.yes("unseenError") || v.yes("unread")) { a.chat_set(c.id, { mut o => for k in ["unseenCompletion", "unseenError", "unread"] { o.drop(k) } }) }
         // Out of sight for a minute, with nobody behind it: what it held is read again when it is looked at.
-        if c.live is .None && c.going is .None && c.todo.len() == 0 && c.force == "" && c.wake == 0 && a.now > c.seen + 60000 && a.pane(c.id) is .None {
+        if c.live is .None && c.going is .None && c.todo.len() == 0 && c.force == "" && c.wake == 0 && a.now > c.seen + 60000 && a.pane(c.id) is .None && !a.phone_has(c.id) {
             if c.talks.len() > 0 { room = [] }
             continue
         }
@@ -346,7 +346,7 @@ pub fn App.chats_due(a: App) -> u64 {
     let by: u64 = 0xffffffffffff
     for c in a.chats {
         if c.todo.len() > 0 || c.halt || c.force != "" { return a.now }
-        let seen = a.pane(c.id) is .Some(_)
+        let seen = a.pane(c.id) is .Some(_) || a.phone_has(c.id)
         if c.live is .Some(k) { if k.waits_to_write() { by = std.num.min(by, a.now + 20) } }
         if seen || c.live is .Some(_) { by = std.num.min(by, c.next) }
         if seen && c.moves { by = std.num.min(by, c.frame) }
@@ -356,7 +356,7 @@ pub fn App.chats_due(a: App) -> u64 {
 }
 fn App.chat_round(mut a: App, mut c: Chat, mut room: Vec<u8>) needs { FrameSys, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Process } {
     let now = a.wall
-    let seen = a.pane(c.id) is .Some(_)
+    let seen = a.pane(c.id) is .Some(_) || a.phone_has(c.id)
     if seen { c.seen = a.now }
     if c.paths == "" {
         let d = maker_config(a.home).of("claude").text("configDir")

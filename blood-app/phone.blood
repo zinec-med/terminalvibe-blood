@@ -1,0 +1,440 @@
+//! What the phone app talks to: a server on the local network, protected by a token. What it is asked is done by the
+//! same code as a click does. Port and token: ~/.terminalvibe/mobile.json. Nothing here runs unless a phone asks.
+namespace terminalvibe
+
+const PHONE_PORT: u16 = 7690
+const PHONE_BODY: u64 = 31457280 // a few photos in base64
+const PHONE_MOST: u64 = 104857600 // of a file, to the phone
+
+struct PhoneLink { fd: std.os.Fd, rx: std.bytes.Bytes, tx: std.bytes.Bytes, sent: u64, since: u64, answered: bool, ready: u64, until: u64, ask: PhoneAsk }
+/// A request. `until` of its link: it waits for something that isn't there yet.
+pub struct PhoneAsk { pub method: str = "", pub path: str = "", pub query: str = "", pub token: str = "", pub tag: str = "", pub body: str = "" }
+pub struct Phone { on: bool, port: u16, token: str, listener: Vec<std.os.Fd>, links: Vec<PhoneLink>, addresses: Vec<str> }
+/// What answers a request. `wait`: not yet; ask again shortly.
+pub struct PhoneSays { pub status: u32 = 200, pub kind: str = "application/json; charset=utf-8", pub body: Vec<u8> = [], pub cache: str = "no-cache", pub wait: bool = false, pub tagged: bool = false }
+
+/// What a terminal printed, for the phones that look at it.
+pub struct PhoneTap { pub id: str, pub seq: u64, pub parts: Vec<(u64, str)>, pub size: u64, pub rest: Vec<u8> }
+
+fn phone_new_token() -> str needs { std.sys.Random } {
+    let b = std.sys.Random.bytes(12) catch { _ => Vec.filled(12, 0u8) }
+    let digits = "0123456789abcdef"
+    let out = ""
+    for x in b {
+        out.push(digits[(x >> 4).to_u64()..(x >> 4).to_u64() + 1])
+        out.push(digits[(x & 15).to_u64()..(x & 15).to_u64() + 1])
+    }
+    out
+}
+fn phone_save(home: str, o: Obj) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(home) catch { _ => return }
+    let _ = write_text("${home}/mobile.json", Json.Map(o.clone()).write())
+}
+
+pub fn Phone.none() -> Phone { Phone { on: false, port: PHONE_PORT, token: "", listener: [], links: [], addresses: [] } }
+/// Started once, at launch. Nothing listens when it is switched off in mobile.json.
+pub fn Phone.start(mut a: App) -> Phone needs { std.sys.Fs, std.sys.Random, std.sys.Net } {
+    let p = Phone.none()
+    let o = Json.parse(std.sys.Fs.read_text("${a.home}/mobile.json") catch { _ => "" }).obj()
+    let token = o.str("token") ?? ""
+    if token.len() < 16 {
+        token = phone_new_token()
+        if !o.has("port") { o.set("port", jn(PHONE_PORT.to_f64())) }
+        if !o.has("enabled") { o.set("enabled", .Bool(true)) }
+        o.set("token", js(token))
+        phone_save(a.home, o)
+        a.chores.push(("${a.home}/mobile.json", "private"))
+    }
+    p.token = token
+    p.on = !(o.get("enabled") is .Bool(false))
+    let port = o.num("port", PHONE_PORT.to_f64())
+    if port >= 1.0 && port <= 65535.0 { p.port = port.to_u16() }
+    if !p.on { return p }
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.unspecified(p.port), std.sys.ListenOptions {}) catch { _ => {
+        p.told(mut a)
+        return p
+    } }
+    std.sys.Net.set_nonblocking(fd, true) catch { _ => {} }
+    p.listener.push(move fd)
+    p.told(mut a)
+    p
+}
+/// What Settings shows.
+fn Phone.told(mut p: Phone, mut a: App) needs { std.sys.Net } {
+    if !p.on {
+        a.phone_info = .Null
+        return
+    }
+    let l: Vec<Json> = []
+    let found = std.sys.Net.local_addrs() catch { _ => [] }
+    for ip in found {
+        let s = "${ip}"
+        if !s.starts_with("127.") { l.push(js("http://${s}:${p.port}")) }
+    }
+    let o = Obj.new()
+    o.set("port", jn(p.port.to_f64()))
+    o.set("token", js(p.token))
+    o.set("addresses", .List(l))
+    o.set("listening", .Bool(p.listener.len() > 0))
+    o.set("file", js("${a.home}/mobile.json"))
+    a.phone_info = .Map(o)
+    a.all = true
+}
+pub fn Phone.end(move p: Phone) needs { std.sys.Net } {
+    let Phone { listener, links, .. } = move p
+    for l in move links {
+        let PhoneLink { fd, .. } = move l
+        std.sys.Net.close_quiet(move fd)
+    }
+    for fd in move listener { std.sys.Net.close_quiet(move fd) }
+}
+fn Phone.drop_link(mut p: Phone, i: u64) needs { std.sys.Net } {
+    let l = p.links.swap_remove(i) catch { _ => return }
+    let PhoneLink { fd, .. } = move l
+    std.sys.Net.close_quiet(move fd)
+}
+/// The sockets the loop wakes up for.
+pub fn Phone.watch(p: Phone, mut fds: Vec<i32>) {
+    for f in p.listener { fds.push(f.borrow().raw_fd()) }
+    for l in p.links { if !l.answered && l.until == 0 { fds.push(l.fd.borrow().raw_fd()) } }
+}
+/// How long the loop may sleep with this unfinished; -1: as long as it likes.
+pub fn Phone.due(p: Phone) -> i32 {
+    let ms = -1
+    for l in p.links {
+        if l.answered { return 10 }
+        if l.until != 0 { ms = 100 }
+    }
+    ms
+}
+
+pub fn Phone.tick(mut p: Phone, mut a: App) needs { FrameSys, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Process } {
+    if a.phone_renew {
+        a.phone_renew = false
+        p.token = phone_new_token()
+        let o = Json.parse(std.sys.Fs.read_text("${a.home}/mobile.json") catch { _ => "" }).obj()
+        o.set("token", js(p.token))
+        phone_save(a.home, o)
+        p.told(mut a)
+    }
+    if p.listener.len() == 0 { return }
+    while p.links.len() < 48 {
+        let fd = std.sys.Net.accept_nonblocking(p.listener[0]) catch { _ => break }
+        p.links.push(PhoneLink { fd: move fd, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), sent: 0, since: a.now, answered: false, ready: 0, until: 0, ask: PhoneAsk {} })
+    }
+    let i: u64 = 0
+    while i < p.links.len() {
+        let dead = false
+        if !p.links[i].answered && p.links[i].until == 0 {
+            let got = std.bytes.Bytes.new()
+            let closed = false
+            loop {
+                let n = std.sys.Net.recv_upto(p.links[i].fd, mut got, 262144) catch {
+                    std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => break,
+                    _ => {
+                        closed = true
+                        break
+                    }
+                }
+                if n == 0 {
+                    closed = true
+                    break
+                }
+                if got.len() > PHONE_BODY { break }
+            }
+            if got.len() > 0 { p.links[i].rx.push_bytes(got.view_of()) }
+            match phone_request(p.links[i].rx.view_of()) {
+                .Some(q) => {
+                    p.links[i].ask = q
+                    p.links[i].rx = std.bytes.Bytes.new()
+                    p.links[i].since = a.now
+                    p.answer(mut a, i)
+                }
+                .None => dead = closed || p.links[i].rx.len() > PHONE_BODY || a.now > p.links[i].since + 30000,
+            }
+        } else if p.links[i].until != 0 && !p.links[i].answered { p.answer(mut a, i) }
+        if p.links[i].answered && a.now >= p.links[i].ready {
+            while p.links[i].sent < p.links[i].tx.len() {
+                let n = std.sys.Net.send_from(p.links[i].fd, p.links[i].tx, p.links[i].sent) catch {
+                    std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => break,
+                    _ => {
+                        dead = true
+                        break
+                    }
+                }
+                if n == 0 { break }
+                p.links[i].sent += n
+                p.links[i].since = a.now
+            }
+            if p.links[i].sent >= p.links[i].tx.len() || a.now > p.links[i].since + 30000 { dead = true }
+        }
+        if dead { p.drop_link(i) } else { i += 1 }
+    }
+}
+
+/// A whole request, once it has all come.
+fn phone_request(b: [u8]) -> Option<PhoneAsk> {
+    let head: u64 = 0
+    let i: u64 = 0
+    while i + 3 < b.len() {
+        if b[i] == '\r' && b[i + 1] == '\n' && b[i + 2] == '\r' && b[i + 3] == '\n' {
+            head = i + 4
+            break
+        }
+        i += 1
+    }
+    if head == 0 { return .None }
+    let lines = std.text.split(std.text.from_utf8_lossy(b[0..head].to_vec()), "\r\n")
+    let first = std.text.split(lines[0], " ")
+    if first.len() < 2 { return .None }
+    let q = PhoneAsk { method: first[0].clone() }
+    let target = first[1].clone()
+    match find_at(target, "?", 0) {
+        .Some(at) => {
+            q.path = target[0..at].clone()
+            q.query = target[at + 1..target.len()].clone()
+        }
+        .None => q.path = target.clone(),
+    }
+    let length: u64 = 0
+    for l in lines {
+        let colon = l.find(":") ?? continue
+        let name = std.text.ascii_lower_str(l[0..colon].trim())
+        let value = l[colon + 1..l.len()].trim().clone()
+        if name == "content-length" { length = sum_num(value).to_u64() } else if name == "if-none-match" { q.tag = value } else if name == "authorization" {
+            q.token = if value.len() >= 6 && std.text.ascii_lower_str(value[0..6].clone()) == "bearer" { value[6..value.len()].clone().trim().clone() } else { value.clone() }
+        }
+    }
+    if length > PHONE_BODY { return .None }
+    if b.len() < head + length { return .None }
+    q.body = std.text.from_utf8_lossy(b[head..head + length].to_vec())
+    .Some(q)
+}
+/// Takes as long whatever the difference is.
+fn phone_same(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let d: u8 = 0
+    for i in 0..a.len() { d = d | (a.byte(i) ^ b.byte(i)) }
+    d == 0
+}
+/// %-escapes undone.
+pub fn phone_plain(s: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '%' && i + 2 < s.len() {
+            let h = phone_hex(s.byte(i + 1))
+            let l = phone_hex(s.byte(i + 2))
+            if h < 16 && l < 16 {
+                out.push(h * 16 + l)
+                i += 3
+                continue
+            }
+        }
+        out.push(c)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+fn phone_hex(c: u8) -> u8 { if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 16 } }
+fn phone_tag(b: Vec<u8>) -> str {
+    let h: u64 = 1469598103934665603
+    for x in b { h = (h ^ x.to_u64()).wrapping_mul(1099511628211) }
+    "\"${h}-${b.len()}\""
+}
+fn phone_status(s: u32) -> str { match s { 200 => "200 OK", 204 => "204 No Content", 304 => "304 Not Modified", 400 => "400 Bad Request", 401 => "401 Unauthorized", 403 => "403 Forbidden", 404 => "404 Not Found", 413 => "413 Payload Too Large", 501 => "501 Not Implemented", 503 => "503 Service Unavailable", _ => "500 Internal Server Error" } }
+
+fn Phone.answer(mut p: Phone, mut a: App, i: u64) needs { FrameSys, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Process } {
+    let q = p.links[i].ask
+    // The phone app's web build calls from another origin. Any will do: the token grants access, no cookie does.
+    let head = "Access-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: ETag\r\nConnection: close\r\n"
+    if q.method == "OPTIONS" {
+        p.send(a, i, "HTTP/1.1 204 No Content\r\n${head}Access-Control-Allow-Methods: GET, POST\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, If-None-Match\r\nAccess-Control-Max-Age: 86400\r\nContent-Length: 0\r\n\r\n", [], 0)
+        return
+    }
+    let late: u64 = 0
+    let says = if q.path.starts_with("/api/") || q.path == "/api" {
+        if phone_same(q.token, p.token) { a.phone_route(q, p.links[i].until != 0 && a.now >= p.links[i].until) } else {
+            late = 400
+            phone_fail(401, "Bad token")
+        }
+    } else { a.phone_page(q) }
+    if says.wait {
+        if p.links[i].until == 0 { p.links[i].until = a.now + if q.path.contains("/stream") { 25000 } else { 12000 } }
+        return
+    }
+    let tag = if says.tagged && says.status == 200 { phone_tag(says.body) } else { "" }
+    let status = if tag != "" && q.tag == tag { 304u32 } else { says.status }
+    let body: Vec<u8> = []
+    if status != 304 { body = says.body.clone() }
+    let more = if tag != "" { "ETag: ${tag}\r\n" } else { "" }
+    p.send(a, i, "HTTP/1.1 ${phone_status(status)}\r\n${head}Content-Type: ${says.kind}\r\nCache-Control: ${says.cache}\r\n${more}Content-Length: ${body.len()}\r\n\r\n", body, late)
+}
+fn Phone.send(mut p: Phone, a: App, i: u64, head: str, body: Vec<u8>, late: u64) {
+    let tx = std.bytes.Bytes.with_capacity(head.len() + body.len())
+    tx.push_str(head)
+    tx.push_bytes(body.view_of())
+    p.links[i].tx = tx
+    p.links[i].sent = 0
+    p.links[i].answered = true
+    p.links[i].ready = a.now + late
+    p.links[i].since = a.now + late
+}
+
+pub fn phone_json(v: Json) -> PhoneSays {
+    let b: Vec<u8> = []
+    b.push_str(v.write())
+    PhoneSays { body: b, tagged: true }
+}
+pub fn phone_fail(status: u32, why: str) -> PhoneSays {
+    let o = Obj.new()
+    o.set("error", js(why))
+    let b: Vec<u8> = []
+    b.push_str(Json.Map(o).write())
+    PhoneSays { status, body: b }
+}
+pub fn phone_wait() -> PhoneSays { PhoneSays { wait: true } }
+/// `{ key: value }`.
+pub fn phone_one(k: str, v: Json) -> PhoneSays {
+    let o = Obj.new()
+    o.set(k, v.clone())
+    phone_json(.Map(o))
+}
+fn phone_file(path: str, kind: str, cache: str) -> PhoneSays needs { std.sys.Fs } {
+    let b = std.sys.Fs.read(path) catch { _ => return phone_fail(404, "Not found") }
+    if b.len() > PHONE_MOST { return phone_fail(413, "This file is too large to send") }
+    PhoneSays { kind: kind.clone(), body: b, cache: cache.clone() }
+}
+/// A file of the app's own folder, reached without a link or a way back up.
+fn phone_kept(home: str, f: str) -> bool needs { std.sys.Fs } {
+    if !f.starts_with("${home}/") { return false }
+    let at = home.clone()
+    for part in std.text.split(f[home.len() + 1..f.len()].clone(), "/") {
+        if part == ".." { return false }
+        at.push("/")
+        at.push(part)
+        let s = std.sys.Fs.lstat(at) catch { _ => return false }
+        if s.kind is .Symlink { return false }
+    }
+    true
+}
+pub fn phone_mime(p: str) -> str {
+    let l = std.text.ascii_lower_str(p)
+    for (end, kind) in [(".js", "text/javascript"), (".css", "text/css; charset=utf-8"), (".woff2", "font/woff2"), (".woff", "font/woff"), (".ttf", "font/ttf"), (".svg", "image/svg+xml"), (".png", "image/png"), (".jpg", "image/jpeg"), (".jpeg", "image/jpeg"), (".gif", "image/gif"), (".webp", "image/webp"), (".bmp", "image/bmp"), (".html", "text/html; charset=utf-8"), (".json", "application/json")] {
+        if l.ends_with(end) { return kind.clone() }
+    }
+    "application/octet-stream"
+}
+fn phone_query(q: PhoneAsk, k: str) -> str {
+    for part in std.text.split(q.query, "&") {
+        let eq = part.find("=") ?? continue
+        if part[0..eq] == k { return phone_plain(std.text.replace(part[eq + 1..part.len()].clone(), "+", " ")) }
+    }
+    ""
+}
+
+/// `/api/...`. `late`: it has waited as long as it may.
+fn App.phone_route(mut a: App, q: PhoneAsk, late: bool) -> PhoneSays needs { FrameSys, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Process } {
+    let parts: Vec<str> = []
+    for x in std.text.split(q.path, "/") { if x != "" { parts.push(phone_plain(x)) } }
+    let what = if parts.len() > 1 { parts[1].clone() } else { "" }
+    let id = if parts.len() > 2 { parts[2].clone() } else { "" }
+    let action = if parts.len() > 3 { parts[3].clone() } else { "" }
+    let get = q.method == "GET"
+    let post = q.method == "POST"
+    let b = Json.parse(q.body)
+    if post && q.body != "" && b is .Null { return phone_fail(400, "Bad JSON") }
+    a.all = true
+    match what {
+        "ping" => {
+            let o = Obj.new()
+            o.set("ok", .Bool(true))
+            let name = (std.sys.Fs.read_text("/proc/sys/kernel/hostname") catch { _ => "computer" }).trim().clone()
+            o.set("name", js(name))
+            return phone_json(.Map(o))
+        }
+        "can" => {
+            if !get { return phone_fail(404, "Not found") }
+            let o = Obj.new()
+            o.set("do", .List([]))
+            o.set("window", .Null)
+            return phone_json(.Map(o))
+        }
+        "file" => {
+            let f = a.path_of(phone_query(q, "path"))
+            if !(std.sys.Fs.exists(f) ?? false) { return phone_fail(404, "Not found") }
+            return phone_file(f, phone_mime(f), "no-store")
+        }
+        "image" => {
+            // Pictures of threads only, never any other file.
+            let f = a.path_of(phone_query(q, "path"))
+            let kind = phone_mime(f)
+            // Links out of the folder aren't followed either.
+            if !kind.starts_with("image/") || kind == "image/svg+xml" || !phone_kept(a.home, f) { return phone_fail(403, "Forbidden") }
+            return phone_file(f, kind, "private, max-age=86400")
+        }
+        "agents" => return a.phone_agents(phone_query(q, "id"), phone_query(q, "harness"), phone_query(q, "light") == "1", late),
+        "projects" => {
+            let l: Vec<Json> = []
+            for p in a.projects() {
+                let o = Obj.new()
+                o.set("path", js(p))
+                o.set("name", js(end_of_path(p)))
+                l.push(.Map(o))
+            }
+            return phone_json(.List(l))
+        }
+        "ssh-hosts" => {
+            let l: Vec<Json> = []
+            for h in a.ssh_names { l.push(js(h)) }
+            return phone_json(.List(l))
+        }
+        "workspaces" => {
+            if post {
+                a.add_ws("", b.text("label").trim())
+                let i = a.model.now() ?? return phone_fail(500, "No workspace")
+                let o = Obj.new()
+                o.set("id", js(a.model.ws[i].id))
+                o.set("label", js(a.model.ws[i].label()))
+                return phone_json(.Map(o))
+            }
+            let l: Vec<Json> = []
+            for w in a.model.ws {
+                let o = Obj.new()
+                o.set("id", js(w.id))
+                o.set("label", js(w.label()))
+                l.push(.Map(o))
+            }
+            return phone_json(.List(l))
+        }
+        "threads" => {
+            if id == "" {
+                if post {
+                    a.chat_in(b.text("cwd"))
+                    let made = a.active()
+                    return phone_one("id", js(key_of(made, a.chat_of(made))))
+                }
+                return phone_json(a.phone_threads())
+            }
+            if get && action == "" { return a.phone_history(id, late) }
+            if !post { return phone_fail(404, "Not found") }
+            return a.phone_thread_does(id, action, b)
+        }
+        "terminals" => {
+            if id == "" {
+                if post { return a.phone_term_make(b) }
+                return phone_json(a.phone_terms())
+            }
+            if get {
+                if action == "" || action == "screen" { return a.phone_drawn(id, 400, late) }
+                if action == "history" { return a.phone_drawn(id, 3000, late) }
+                if action == "stream" { return a.phone_stream(id, sum_num(phone_query(q, "since")).to_u64(), late) }
+            } else if post { return a.phone_term_does(id, action, b) }
+        }
+        _ => {}
+    }
+    phone_fail(404, "Not found")
+}
+/// A path as the phone gives it: `~` is home.
+fn App.path_of(a: App, p: str) -> str { if p.starts_with("~/") { "${a.pilots.userdir}/${p[2..p.len()]}" } else { p.clone() } }

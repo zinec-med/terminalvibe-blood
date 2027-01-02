@@ -24,6 +24,23 @@ fn open_app_at(home: str, from: str) -> App needs { std.sys.Fs, std.sys.Env, std
     if a.model.ws.len() == 0 { a.add_ws("", "Main") }
     a
 }
+/// A terminal's screen and its shell, made the first time it is wanted.
+fn App.shell_up(mut a: App, mut shells: Vec<Shell>, id: str, cols: i32, rows: i32, hooks_: str, wayland: str) -> u64 needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let w = a.model.of_tab(id) ?? return 0
+    let t = a.model.ws[w].tab(id) ?? return 0
+    let blink = !a.set.has("cursorBlink") || a.set.yes("cursorBlink")
+    let first: Vec<u8> = []
+    for p in a.again { if p.0 == id { first.push_str(p.1) } }
+    a.again.retain({ p => p.0 != id })
+    a.screens.push(Screen.new(id, cols, rows, a.theme, std.num.max(0.0f64, std.num.min(a.set.num("scrollback", 10000.0), 100000.0f64)).to_u64(), a.set.str("cursorStyle") ?? "block", blink))
+    if first.len() > 0 { a.screens[a.screens.len() - 1].vt.feed(first) }
+    let pages = if a.set.yes("programPages") { opens_dir(a.home) } else { "" }
+    let argv: Vec<str> = []
+    for x in t.raw.get("argv").items() { argv.push(x.words()) }
+    let back = !(t.raw.get("returnToShell") is .Bool(false))
+    if start(id, t.raw.str("cwd") ?? "", t.raw.str("shell") ?? a.set.str("defaultShell") ?? "", hooks_, wayland, pages, cols, rows, argv, back) is .Some(s) { shells.push(move s) }
+    a.screens.len() - 1
+}
 /// The shells of the terminals in sight: started, told their size, read and written. True when something changed.
 fn serve(mut a: App, mut shells: Vec<Shell>, hooks_: str, wayland: str) needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random } {
     for id in a.ends { for i in 0..shells.len() { if shells[i].id == id {
@@ -39,25 +56,32 @@ fn serve(mut a: App, mut shells: Vec<Shell>, hooks_: str, wayland: str) needs { 
         let t = a.model.ws[w].tab(id) ?? continue
         if !t.plain() && !a.cli.contains(id) { continue }
         let (cols, rows) = a.grid(id, a.panes[n].area)
-        let at = a.screen(id) ?? {
-            let blink = !a.set.has("cursorBlink") || a.set.yes("cursorBlink")
-            let first: Vec<u8> = []
-            for p in a.again { if p.0 == id { first.push_str(p.1) } }
-            a.again.retain({ p => p.0 != id })
-            a.screens.push(Screen.new(id, cols, rows, a.theme, std.num.max(0.0f64, std.num.min(a.set.num("scrollback", 10000.0), 100000.0f64)).to_u64(), a.set.str("cursorStyle") ?? "block", blink))
-            if first.len() > 0 { a.screens[a.screens.len() - 1].vt.feed(first) }
-            let pages = if a.set.yes("programPages") { opens_dir(a.home) } else { "" }
-            let argv: Vec<str> = []
-            for x in t.raw.get("argv").items() { argv.push(x.words()) }
-            let back = !(t.raw.get("returnToShell") is .Bool(false))
-            if start(id, t.raw.str("cwd") ?? "", t.raw.str("shell") ?? a.set.str("defaultShell") ?? "", hooks_, wayland, pages, cols, rows, argv, back) is .Some(s) { shells.push(move s) }
-            a.screens.len() - 1
+        // A phone shows it at its own size for now.
+        if a.phone_size(id) is .Some(z) {
+            cols = z.0
+            rows = z.1
         }
+        let at = a.screen(id) ?? a.shell_up(mut shells, id, cols, rows, hooks_, wayland)
         if a.motion.slip is .None && (a.screens[at].cols() != cols.to_u64() || a.screens[at].rows() != rows.to_u64()) {
             a.screens[at].resize(rows.to_u64(), cols.to_u64())
             a.all = true
         }
         if a.motion.slip is .None { for i in 0..shells.len() { if shells[i].id == id { shells[i].size(cols, rows) } } }
+    }
+    // Those only a phone looks at: started too, and at its size.
+    for id in a.phone_wants.clone() {
+        let w = a.model.of_tab(id) ?? continue
+        let t = a.model.ws[w].tab(id) ?? continue
+        if !t.plain() { continue }
+        let z = a.phone_size(id) ?? (80, 24)
+        if a.screen(id) is .None { let _ = a.shell_up(mut shells, id, z.0, z.1, hooks_, wayland) }
+    }
+    a.phone_wants.clear()
+    for h in a.phone_held.clone() {
+        if a.pane(h.id) is .Some(_) || a.phone_size(h.id) is .None { continue }
+        let at = a.screen(h.id) ?? continue
+        if a.screens[at].cols() != h.cols.to_u64() || a.screens[at].rows() != h.rows.to_u64() { a.screens[at].resize(h.rows.to_u64(), h.cols.to_u64()) }
+        for i in 0..shells.len() { if shells[i].id == h.id { shells[i].size(h.cols, h.rows) } }
     }
     let gone: Vec<str> = []
     let buf = std.bytes.Bytes.new()
@@ -72,6 +96,7 @@ fn serve(mut a: App, mut shells: Vec<Shell>, hooks_: str, wayland: str) needs { 
             a.screens[n].at = a.now
             a.motion.soft = false
             a.log(id, buf.view_of())
+            a.phone_heard(id, buf.view_of())
             let pid = shells[i].pid
             a.hear(n, pid)
             a.all = true
@@ -162,7 +187,7 @@ fn ahead(ms: i64) -> i64 needs { FrameSys } {
 }
 fn app_home() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("TERMINALVIBE_DIR") ?? "${std.sys.Env.var("HOME") ?? "/"}/.terminalvibe" }
 fn typing_in(cv: Canvas) -> bool { if cv.spot is .Some(s) { !s.off } else { false } }
-fn run(state: str, temp: bool) needs { pty.PtySys, FrameSys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+fn run(state: str, temp: bool) needs { pty.PtySys, FrameSys, std.sys.Net, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
     let wayland = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
     // Another folder for what is kept, to try the app beside one that is used.
     let home = app_home()
@@ -191,6 +216,7 @@ fn run(state: str, temp: bool) needs { pty.PtySys, FrameSys, std.os.Libc, std.sy
     a.layout()
     a.wall = (std.sys.Clock.wall().ns / 1_000_000)
     a.zone = ahead(a.wall)
+    let phone = Phone.start(mut a)
     let room: Vec<u8> = []
     let before = Before { at: 0, cpu: [], idle: 0, all: 0 }
     loop {
@@ -198,6 +224,8 @@ fn run(state: str, temp: bool) needs { pty.PtySys, FrameSys, std.os.Libc, std.sy
         // The first change shows at once; more of them, as fast as a screen can.
         let ms = if a.all || a.moving() { if a.now >= painted + 7 { 0 } else { (painted + 7 - a.now).to_i32() } } else { a.idle_for(cv, looked) }
         if !rested && !a.all && a.now + ms.to_u64() > painted + 1000 { ms = if painted + 1000 > a.now { (painted + 1000 - a.now).to_i32() } else { 0 } }
+        let soon = phone.due()
+        if soon >= 0 && (ms < 0 || soon < ms) { ms = soon }
         FrameSys.wait(a.fds, ms)
         a.now = std.sys.Clock.now() / 1_000_000
         a.wall = (std.sys.Clock.wall().ns / 1_000_000)
@@ -230,6 +258,8 @@ fn run(state: str, temp: bool) needs { pty.PtySys, FrameSys, std.os.Libc, std.sy
         if a.quit { break }
         a.do_chores()
         serve(mut a, mut shells, hooks_, wayland)
+        phone.tick(mut a)
+        phone.watch(mut a.fds)
         a.chats_tick(mut room)
         a.blocks_tick()
         a.web_tick()
@@ -323,6 +353,7 @@ fn run(state: str, temp: bool) needs { pty.PtySys, FrameSys, std.os.Libc, std.sy
         }
     }
     a.web_end()
+    phone.end()
     save(mut a)
     // What the command line made for this run only goes with it.
     if a.cli_state != "" { std.sys.Fs.remove(a.cli_state) catch { _ => {} } }

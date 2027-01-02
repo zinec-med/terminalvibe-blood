@@ -1,0 +1,275 @@
+//! QR codes: bytes, with error correction M.
+namespace terminalvibe
+
+/// Of versions 1 to 20: how many bytes of correction a block has, and how many blocks there are.
+const QR_M: [(u64, u64); 20] = [(10, 1), (16, 1), (26, 1), (18, 2), (24, 2), (16, 4), (18, 4), (22, 4), (22, 5), (26, 5), (30, 5), (22, 8), (22, 9), (24, 9), (24, 10), (28, 10), (28, 11), (26, 13), (26, 14), (26, 16)]
+
+/// A code: its side, and its squares line by line. A side of 0: the text was too long.
+pub struct Qr { pub n: u64, pub on: Vec<bool>, fixed: Vec<bool> }
+
+pub fn Qr.none() -> Qr { Qr { n: 0, on: [], fixed: [] } }
+/// The bits a version has room for, correction and rest included.
+fn qr_room(v: u64) -> u64 {
+    let n = (16 * v + 128) * v + 64
+    if v >= 2 {
+        let a = v / 7 + 2
+        n -= (25 * a - 10) * a - 55
+        if v >= 7 { n -= 36 }
+    }
+    n
+}
+fn qr_times(a: u8, b: u8) -> u8 {
+    let z: u32 = 0
+    for k in 0u32..8 {
+        let i = 7 - k
+        z = (z << 1) ^ ((z >> 7) * 0x11d)
+        z = z ^ ((b.to_u32() >> i & 1) * a.to_u32())
+    }
+    (z & 255).to_u8()
+}
+fn qr_correction(data: Vec<u8>, n: u64) -> Vec<u8> {
+    let div: Vec<u8> = Vec.filled(n, 0u8)
+    div[n - 1] = 1
+    let root: u8 = 1
+    for _ in 0..n {
+        for j in 0..n {
+            div[j] = qr_times(div[j], root)
+            if j + 1 < n { div[j] = div[j] ^ div[j + 1] }
+        }
+        root = qr_times(root, 2)
+    }
+    let out: Vec<u8> = Vec.filled(n, 0u8)
+    for b in data {
+        let f = b ^ out[0]
+        for j in 0..n - 1 { out[j] = out[j + 1] }
+        out[n - 1] = 0
+        for j in 0..n { out[j] = out[j] ^ qr_times(div[j], f) }
+    }
+    out
+}
+fn Qr.set(mut g: Qr, x: u64, y: u64, on: bool) {
+    g.on[y * g.n + x] = on
+    g.fixed[y * g.n + x] = true
+}
+/// The square in a corner, with the light ring round it: its top left is at (left, top) of the 9 x 9 about it.
+fn Qr.finder(mut g: Qr, cx: i32, cy: i32) {
+    for dy0 in 0i32..9 {
+        for dx0 in 0i32..9 {
+            let dx = dx0 - 4
+            let dy = dy0 - 4
+            let x = cx + dx
+            let y = cy + dy
+            let ax = if dx < 0 { -dx } else { dx }
+            let ay = if dy < 0 { -dy } else { dy }
+            let d = if ax > ay { ax } else { ay }
+            if x >= 0 && y >= 0 && x.to_u32().to_u64() < g.n && y.to_u32().to_u64() < g.n { g.set(x.to_u32().to_u64(), y.to_u32().to_u64(), d != 2 && d != 4) }
+        }
+    }
+}
+fn Qr.format(mut g: Qr, mask: u32) {
+    let r = mask
+    for _ in 0..10 { r = (r << 1) ^ ((r >> 9) * 0x537) }
+    let b = ((mask << 10) | r) ^ 0x5412
+    let n = g.n // M is 0
+    for i in 0u32..6 { g.set(8, i.to_u64(), b >> i & 1 != 0) }
+    g.set(8, 7, b >> 6 & 1 != 0)
+    g.set(8, 8, b >> 7 & 1 != 0)
+    g.set(7, 8, b >> 8 & 1 != 0)
+    for i in 9u32..15 { g.set(14 - i.to_u64(), 8, b >> i & 1 != 0) }
+    for i in 0u32..8 { g.set(n - 1 - i.to_u64(), 8, b >> i & 1 != 0) }
+    for i in 8u32..15 { g.set(8, n - 15 + i.to_u64(), b >> i & 1 != 0) }
+    g.set(8, n - 8, true)
+}
+fn Qr.at(g: Qr, a: u64, b: u64, down: bool) -> bool { if down { g.on[b * g.n + a] } else { g.on[a * g.n + b] } }
+/// How hard a code would be to read: the mask with the least is taken.
+fn Qr.cost(g: Qr) -> u64 {
+    let n = g.n
+    let sum: u64 = 0
+    let finder: [u32; 2] = [0x5d0, 0x5d]
+    for down in [false, true] {
+        for a in 0..n {
+            let run: u64 = 1
+            for b in 1..n + 1 {
+                if b < n && g.at(a, b, down) == g.at(a, b - 1, down) { run += 1 } else {
+                    if run >= 5 { sum += run - 2 }
+                    run = 1
+                }
+            }
+            // 10111010000 and 00001011101.
+            let seen: u32 = 0
+            for b in 0..n {
+                seen = ((seen << 1) | (if g.at(a, b, down) { 1u32 } else { 0u32 })) & 0x7ff
+                if b >= 10 && (seen == finder[0] || seen == finder[1]) { sum += 40 }
+            }
+        }
+    }
+    let dark: u64 = 0
+    for y in 0..n {
+        for x in 0..n {
+            let c = g.on[y * n + x]
+            if c { dark += 1 }
+            if y > 0 && x > 0 && c == g.on[(y - 1) * n + x] && c == g.on[y * n + x - 1] && c == g.on[(y - 1) * n + x - 1] { sum += 3 }
+        }
+    }
+    let have = dark * 20
+    let half = n * n * 10
+    sum + (if have > half { have - half } else { half - have }) / (n * n) * 10
+}
+pub fn qr_code(text: str) -> Qr {
+    let data = std.bytes.of_str(text)
+    let v: u64 = 0
+    let ecc: u64 = 0
+    let blocks: u64 = 0
+    let all: u64 = 0
+    for k in 1u64..21 {
+        let (e, b) = QR_M[k - 1]
+        let whole = qr_room(k) / 8
+        if (whole - e * b) * 8 >= 4 + (if k < 10 { 8u64 } else { 16u64 }) + data.len() * 8 {
+            v = k
+            ecc = e
+            blocks = b
+            all = whole
+            break
+        }
+    }
+    if v == 0 { return Qr.none() }
+    let cap = all - ecc * blocks
+    // The bits: the kind (bytes), how many, the bytes, and what fills the room.
+    let l: Vec<u8> = []
+    let held: u64 = 0
+    let count: u64 = 0
+    let put = [(4u64, 4u64), (data.len(), if v < 10 { 8u64 } else { 16u64 })]
+    let words: Vec<(u64, u64)> = []
+    for w in put { words.push(w) }
+    for b in data { words.push((b.to_u64(), 8)) }
+    let end = cap * 8
+    let used: u64 = 0
+    for w in words { used += w.1 }
+    let spare = if end - used < 4 { end - used } else { 4u64 }
+    words.push((0, spare))
+    words.push((0, (8 - (used + spare) % 8) % 8))
+    for w in words {
+        for k in 0..w.1 {
+            let i = w.1 - 1 - k
+            held = (held << 1) | (w.0 >> i & 1)
+            count += 1
+            if count == 8 {
+                l.push(held.to_u8())
+                held = 0
+                count = 0
+            }
+        }
+    }
+    let fill: u64 = 0
+    while l.len() < cap {
+        l.push(if fill % 2 == 0 { 0xecu8 } else { 0x11u8 })
+        fill += 1
+    }
+    // In blocks, the short ones first, each with its correction; then a byte of each in turn.
+    let short = blocks - all % blocks
+    let len = all / blocks - ecc
+    let parts: Vec<Vec<u8>> = []
+    let fixes: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    for i in 0..blocks {
+        let n = len + (if i >= short { 1u64 } else { 0u64 })
+        let d: Vec<u8> = []
+        for k in at..at + n { d.push(l[k]) }
+        at += n
+        fixes.push(qr_correction(d, ecc))
+        parts.push(d)
+    }
+    let out: Vec<u8> = []
+    for i in 0..len + 1 { for p in 0..parts.len() { if i < parts[p].len() { out.push(parts[p][i]) } } }
+    for i in 0..ecc { for p in 0..fixes.len() { out.push(fixes[p][i]) } }
+    let n = v * 4 + 17
+    let g = Qr { n, on: Vec.filled(n * n, false), fixed: Vec.filled(n * n, false) }
+    for i in 0..n {
+        g.set(6, i, i % 2 == 0)
+        g.set(i, 6, i % 2 == 0)
+    }
+    let far = n.to_u32().to_i32() - 4
+    g.finder(3, 3)
+    g.finder(far, 3)
+    g.finder(3, far)
+    if v > 1 {
+        let a = v / 7 + 2
+        let step = (v * 8 + a * 3 + 5) / (a * 4 - 4) * 2
+        let p: Vec<u64> = [6]
+        for k in 0..a - 1 {
+            let i = a - 2 - k
+            p.push(n - 7 - i * step)
+        }
+        for i in 0..p.len() {
+            for j in 0..p.len() {
+                if (i == 0 || j == 0) && (i == j || i == a - 1 || j == a - 1) { continue }
+                let x = p[i]
+                let y = p[j]
+                for dy in 0u64..5 {
+                    for dx in 0u64..5 {
+                        let ax = if dx > 2 { dx - 2 } else { 2 - dx }
+                        let ay = if dy > 2 { dy - 2 } else { 2 - dy }
+                        g.set(x + dx - 2, y + dy - 2, (if ax > ay { ax } else { ay }) != 1)
+                    }
+                }
+            }
+        }
+    }
+    if v >= 7 {
+        let r = v.to_u32()
+        for _ in 0..12 { r = (r << 1) ^ ((r >> 11) * 0x1f25) }
+        let b = (v.to_u32() << 12) | r
+        for i in 0u32..18 {
+            let x = n - 11 + i.to_u64() % 3
+            let y = i.to_u64() / 3
+            let on = b >> i & 1 != 0
+            g.set(x, y, on)
+            g.set(y, x, on)
+        }
+    }
+    g.format(0)
+    let i: u64 = 0
+    let right = n - 1
+    while right >= 1 {
+        if right == 6 { right = 5 }
+        for d in 0..n {
+            for j in 0u64..2 {
+                let x = right - j
+                let y = if (right + 1) & 2 == 0 { n - 1 - d } else { d }
+                if !g.fixed[y * n + x] && i < out.len() * 8 {
+                    g.on[y * n + x] = out[i / 8] >> (7 - (i % 8).to_u8()) & 1 != 0
+                    i += 1
+                }
+            }
+        }
+        if right < 2 { break }
+        right -= 2
+    }
+    let best: Vec<bool> = []
+    let least: u64 = 0
+    for m in 0u32..8 {
+        let was = g.on.clone()
+        g.format(m)
+        for y in 0..n {
+            for x in 0..n {
+                let k = match m { 0 => (x + y) % 2, 1 => y % 2, 2 => x % 3, 3 => (x + y) % 3, 4 => (x / 3 + y / 2) % 2, 5 => x * y % 2 + x * y % 3, 6 => (x * y % 2 + x * y % 3) % 2, _ => ((x + y) % 2 + x * y % 3) % 2 }
+                if k == 0 && !g.fixed[y * n + x] { g.on[y * n + x] = !g.on[y * n + x] }
+            }
+        }
+        let c = g.cost()
+        if m == 0 || c < least {
+            best = g.on.clone()
+            least = c
+        }
+        g.on = was
+    }
+    g.on = best
+    g
+}
+
+test "a code is as large as its text needs" {
+    let short = qr_code("Z9")
+    assert short.n == 21
+    assert short.on.len() == 441
+    assert qr_code("terminalvibe://connect?url=http%3A%2F%2F192.168.1.10%3A7690&token=0123456789abcdef01234567").n > 21
+}

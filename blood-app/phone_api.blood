@@ -1,0 +1,914 @@
+//! What the phone app asks for: chats, terminals, its pages.
+namespace terminalvibe
+
+const PHONE_GONE: str = "Thread not found"
+const PHONE_HOLD: u64 = 40000
+
+/// A terminal shown at a phone's size, until it lets go or isn't heard of any more.
+pub struct PhoneHeld { pub id: str, pub cols: i32, pub rows: i32, pub at: u64 }
+
+fn obj1(k: str, v: Json) -> Json {
+    let o = Obj.new()
+    o.set(k, v.clone())
+    .Map(o)
+}
+fn jnum(n: i64) -> Json { .Num("${n}") }
+
+// ── Terminals ──
+/// Something was read into a terminal's screen.
+pub fn App.phone_heard(mut a: App, id: str, b: [u8]) {
+    for i in 0..a.phone_taps.len() {
+        if a.phone_taps[i].id != id { continue }
+        let all = a.phone_taps[i].rest.clone()
+        for x in b { all.push(x) }
+        // A letter that isn't all there yet waits for the rest of it.
+        let end = all.len()
+        let k: u64 = 1
+        while k <= 3 && k <= all.len() {
+            let c = all[all.len() - k]
+            if c < 0x80 { break }
+            if c >= 0xc0 {
+                let need: u64 = if c >= 0xf0 { 4 } else if c >= 0xe0 { 3 } else { 2 }
+                if need > k { end = all.len() - k }
+                break
+            }
+            k += 1
+        }
+        let rest: Vec<u8> = []
+        for n in end..all.len() { rest.push(all[n]) }
+        a.phone_taps[i].rest = rest
+        all.truncate(end)
+        if all.len() == 0 { return }
+        let text = std.text.from_utf8_lossy(all)
+        a.phone_taps[i].seq += 1
+        let n = a.phone_taps[i].seq
+        a.phone_taps[i].size += text.len()
+        a.phone_taps[i].parts.push((n, text))
+        while a.phone_taps[i].size > 524288 && a.phone_taps[i].parts.len() > 1 {
+            let old = a.phone_taps[i].parts.remove(0) catch { _ => return }
+            a.phone_taps[i].size -= old.1.len()
+        }
+        return
+    }
+}
+fn App.phone_tap(mut a: App, id: str) -> u64 {
+    for i in 0..a.phone_taps.len() { if a.phone_taps[i].id == id { return i } }
+    a.phone_taps.push(PhoneTap { id: id.clone(), seq: 0, parts: [], size: 0, rest: [] })
+    a.phone_taps.len() - 1
+}
+/// The size a phone holds a terminal at.
+pub fn App.phone_size(a: App, id: str) -> Option<(i32, i32)> {
+    for h in a.phone_held { if h.id == id && a.now < h.at + PHONE_HOLD { return .Some((h.cols, h.rows)) } }
+    .None
+}
+fn App.phone_heard_of(mut a: App, id: str) { for i in 0..a.phone_held.len() { if a.phone_held[i].id == id { a.phone_held[i].at = a.now } } }
+fn App.phone_let_go(mut a: App, id: str) {
+    a.phone_held.retain({ h => h.id != id })
+    a.all = true
+}
+fn App.phone_terminal(a: App, id: str) -> bool {
+    let w = a.model.of_tab(id) ?? return false
+    let t = a.model.ws[w].tab(id) ?? return false
+    t.plain()
+}
+/// Its shell runs, or will by the next round. None: it may be answered now.
+fn App.phone_term(mut a: App, id: str, late: bool) -> Option<PhoneSays> {
+    if !a.phone_terminal(id) { return .Some(phone_fail(404, "Terminal not found")) }
+    if a.screen(id) is .Some(_) { return .None }
+    if !a.phone_wants.contains(id) { a.phone_wants.push(id.clone()) }
+    .Some(if late { phone_fail(503, "The terminal did not start") } else { phone_wait() })
+}
+fn App.phone_terms(a: App) -> Json {
+    let out: Vec<Json> = []
+    for w in a.model.ws { for t in w.tabs() {
+        if !t.plain() { continue }
+        let sh = t.raw.str("shell") ?? ""
+        let o = Obj.new()
+        o.set("id", js(t.id))
+        o.set("locked", .Bool(t.raw.is("locked")))
+        o.set("wsId", js(w.id))
+        o.set("wsLabel", js(if w.label() == "" { "Main" } else { w.label() }))
+        o.set("label", js(t.label()))
+        o.set("cwd", js(t.raw.str("cwd") ?? ""))
+        o.set("shell", js(sh))
+        o.set("sshHost", if sh.starts_with("ssh:") { js(sh[4..sh.len()].clone()) } else { .Null })
+        o.set("pending", .Bool(false))
+        let updated: i64 = 0
+        if a.screen(t.id) is .Some(s) { if a.screens[s].at > 0 { updated = a.wall - (a.now - std.num.min(a.now, a.screens[s].at)).to_i64() } }
+        o.set("updated", jnum(updated))
+        out.push(.Map(o))
+    } }
+    .List(out)
+}
+fn App.phone_term_make(mut a: App, b: Json) -> PhoneSays needs { std.sys.Random } {
+    let ws = b.text("wsId")
+    let was = a.model.active.clone()
+    let there = false
+    for w in a.model.ws { if w.id == ws { there = true } }
+    if there { a.model.active = ws.clone() }
+    let shell = b.text("shell")
+    a.add_shell("", shell)
+    let id = a.active()
+    let cwd = b.text("cwd")
+    a.change_tab(id, { mut t => {
+        if cwd != "" { t.raw.set("cwd", js(cwd)) }
+        if shell.starts_with("ssh:") { t.raw.set("label", js(shell[4..shell.len()].clone())) }
+    } })
+    // The window stays on what it showed.
+    for w in a.model.ws { if w.id == was { a.model.active = was.clone() } }
+    a.changed()
+    a.phone_wants.push(id.clone())
+    phone_one("id", js(id))
+}
+fn App.phone_term_does(mut a: App, id: str, action: str, b: Json) -> PhoneSays needs { std.sys.Random } {
+    if action == "release" {
+        if !a.phone_terminal(id) { return phone_json(.Bool(false)) }
+        a.phone_let_go(id)
+        return phone_json(.Bool(true))
+    }
+    if action == "close" {
+        if !a.phone_terminal(id) || a.locked(id) { return phone_json(.Bool(false)) }
+        a.phone_let_go(id)
+        a.phone_taps.retain({ t => t.id != id })
+        a.phone_wants.retain({ t => t != id })
+        a.drop_tab(id)
+        a.changed()
+        return phone_json(.Bool(true))
+    }
+    if a.phone_term(id, false) is .Some(r) { return r }
+    if action == "input" {
+        let t = b.text("text")
+        if t != "" { a.send(id, std.bytes.of_str(first_letters(t, 65536)).view_of()) }
+        return phone_json(.Bool(true))
+    }
+    if action == "resize" {
+        let cols = b.num("cols", 0.0)
+        let rows = b.num("rows", 0.0)
+        if cols == 0.0 { cols = 80.0 }
+        if rows == 0.0 { rows = 24.0 }
+        let c = std.num.max(10.0, std.num.min(400.0, cols)).to_i32_sat()
+        let r = std.num.max(5.0, std.num.min(200.0, rows)).to_i32_sat()
+        a.phone_held.retain({ h => h.id != id })
+        a.phone_held.push(PhoneHeld { id: id.clone(), cols: c, rows: r, at: a.now })
+        a.all = true
+        return phone_json(.Bool(true))
+    }
+    if action == "act" {
+        let act = b.text("act")
+        if act == "rename" {
+            let l = first_letters(b.text("value").trim().clone(), 80)
+            if l != "" { a.change_tab(id, { mut t => {
+                t.raw.set("label", js(l))
+                t.raw.set("pinLabel", .Bool(true))
+            } }) }
+            a.touch()
+            return phone_json(.Bool(true))
+        }
+        if act == "lock" {
+            let on = b.yes("value")
+            if a.locked(id) != on { a.change_tab(id, { mut t => if on { t.raw.set("locked", .Bool(true)) } else { t.raw.drop("locked") } }) }
+            a.touch()
+            return phone_json(.Bool(true))
+        }
+        return phone_fail(500, "Unknown action")
+    }
+    phone_fail(404, "Not found")
+}
+fn phone_push_letter(mut out: Vec<u8>, u: u32) {
+    if u < 0x80 { out.push(u.to_u8()) } else if u < 0x800 {
+        out.push((0xc0 | u >> 6).to_u8())
+        out.push((0x80 | u & 63).to_u8())
+    } else if u < 0x10000 {
+        out.push((0xe0 | u >> 12).to_u8())
+        out.push((0x80 | u >> 6 & 63).to_u8())
+        out.push((0x80 | u & 63).to_u8())
+    } else {
+        out.push((0xf0 | u >> 18).to_u8())
+        out.push((0x80 | u >> 12 & 63).to_u8())
+        out.push((0x80 | u >> 6 & 63).to_u8())
+        out.push((0x80 | u & 63).to_u8())
+    }
+}
+/// The part of an SGR sequence that gives a colour.
+fn phone_ink(c: ui.tokens.PackedColor, base: u32, t: Theme) -> str {
+    if c.is_default() { return "" }
+    let raw = c.raw() & 0xffffff
+    if c.tag() == ui.tokens.COLOR_TAG_RGB { return "${base + 8};2;${raw >> 16 & 255};${raw >> 8 & 255};${raw & 255}" }
+    let i = raw & 255
+    if i < 16 {
+        let x = t.index(i)
+        return "${base + 8};2;${x >> 16 & 255};${x >> 8 & 255};${x & 255}"
+    }
+    "${base + 8};5;${i}"
+}
+/// A terminal's last lines with their colours, as text that draws them again.
+fn App.phone_drawn(mut a: App, id: str, most: u64, late: bool) -> PhoneSays {
+    if a.phone_term(id, late) is .Some(r) { return r }
+    let s = a.screen(id) ?? return phone_fail(404, "Terminal not found")
+    let seq = a.phone_taps[a.phone_tap(id)].seq
+    let rows = a.screens[s].rows()
+    let cols = a.screens[s].cols()
+    let kept = a.screens[s].vt.scrollback_len()
+    let all = kept + rows
+    let from = if all > most { std.num.min(all - most, kept) } else { 0 }
+    let was = a.screens[s].vt.viewport_offset()
+    let out: Vec<u8> = []
+    let line = from
+    let first = true
+    while line < all {
+        let back = if line < kept { kept - line } else { 0 }
+        a.screens[s].vt.scroll(.Bottom)
+        if back > 0 { a.screens[s].vt.scroll(.Delta(back.to_u32().to_i64())) }
+        let top = kept - back
+        let r = line - top
+        while r < rows && line < all {
+            if !first { out.push_str("\r\n") }
+            first = false
+            let row: Vec<u8> = []
+            let cur = ""
+            let kept_to: u64 = 0
+            let inked = false
+            for c in 0..cols {
+                let cell = a.screens[s].vt.cell(r, c)
+                if cell.width() is .WideTail | .WideHead { continue }
+                let st = a.screens[s].vt.style_at(r, c)
+                let key = ""
+                for (bit, code) in [(vt.ATTR_BOLD, "1"), (vt.ATTR_DIM, "2"), (vt.ATTR_ITALIC, "3")] { if st.attrs & bit != 0 { key.push(";${code}") } }
+                if !(st.underline is .None) { key.push(";4") }
+                for (bit, code) in [(vt.ATTR_REVERSE, "7"), (vt.ATTR_HIDDEN, "8"), (vt.ATTR_STRIKE, "9")] { if st.attrs & bit != 0 { key.push(";${code}") } }
+                let fg = phone_ink(st.fg, 30, a.theme)
+                if fg != "" { key.push(";${fg}") }
+                let bg = phone_ink(st.bg, 40, a.theme)
+                if bg != "" { key.push(";${bg}") }
+                if key != cur {
+                    if cur != "" { row.push_str("\x1b[0m") }
+                    if key != "" { row.push_str("\x1b[${key[1..key.len()]}m") }
+                    cur = key
+                }
+                let u: u32 = 32
+                if cell.tag() is .Grapheme { row.push_str(a.screens[s].vt.grapheme_at(r, c)) } else {
+                    u = cell.codepoint()
+                    if u < 32 { u = 32 }
+                    phone_push_letter(mut row, u)
+                }
+                if u != 32 || cur != "" {
+                    kept_to = row.len()
+                    inked = cur != ""
+                }
+            }
+            row.truncate(kept_to)
+            for x in row { out.push(x) }
+            if inked { out.push_str("\x1b[0m") }
+            r += 1
+            line += 1
+        }
+    }
+    a.screens[s].vt.scroll(.Bottom)
+    if was > 0 { a.screens[s].vt.scroll(.Delta(was.to_u32().to_i64())) }
+    let cursor = a.screens[s].vt.cursor()
+    out.push_str("\x1b[${cursor.row + 1};${cursor.col + 1}H")
+    let m = a.screens[s].vt.modes()
+    let on = ""
+    if a.screens[s].alternate() { on.push("\x1b[?1049h") }
+    if m.app_cursor { on.push("\x1b[?1h") }
+    let mouse = match m.mouse_tracking { .Any => "1003", .Button => "1002", .Normal | .X10 => "1000", .None => "" }
+    if mouse != "" {
+        on.push("\x1b[?${mouse}h")
+        if m.mouse_encoding is .Sgr { on.push("\x1b[?1006h") }
+    }
+    let o = Obj.new()
+    o.set("text", js("${on}${std.text.from_utf8_lossy(out)}"))
+    o.set("cols", .Num("${cols}"))
+    o.set("rows", .Num("${rows}"))
+    o.set("seq", .Num("${seq}"))
+    phone_json(.Map(o))
+}
+/// What a terminal printed after `since`; waits a while for there to be some.
+fn App.phone_stream(mut a: App, id: str, since: u64, late: bool) -> PhoneSays {
+    a.phone_heard_of(id)
+    let i = a.phone_tap(id)
+    let o = Obj.new()
+    let chunks: Vec<Json> = []
+    let first = if a.phone_taps[i].parts.len() > 0 { a.phone_taps[i].parts[0].0 } else { 0 }
+    if since > 0 && first > since + 1 {
+        o.set("reset", .Bool(true))
+    } else {
+        for p in a.phone_taps[i].parts {
+            if p.0 <= since { continue }
+            let c = Obj.new()
+            c.set("seq", .Num("${p.0}"))
+            c.set("text", js(p.1))
+            chunks.push(.Map(c))
+        }
+        if chunks.len() == 0 && !late { return phone_wait() }
+    }
+    o.set("seq", .Num("${a.phone_taps[i].seq}"))
+    o.set("chunks", .List(chunks))
+    phone_json(.Map(o))
+}
+
+// ── Chats ──
+fn App.phone_find(a: App, key: str) -> str {
+    for e in a.every_chat() { if e.id == key || key_of(e.id, e.chat) == key { return e.id.clone() } }
+    ""
+}
+/// A chat a phone has open is kept up to date like one on the screen.
+pub fn App.phone_has(a: App, id: str) -> bool {
+    for s in a.phone_seen { if s.0 == id && a.now < s.1 + PHONE_HOLD { return true } }
+    false
+}
+fn App.phone_looks(mut a: App, id: str) {
+    let now = a.now
+    a.phone_seen.retain({ s => s.0 != id && now < s.1 + PHONE_HOLD })
+    a.phone_seen.push((id.clone(), now))
+    if !a.is_chat(id) || a.chat_at(id) is .Some(_) { return }
+    let c = Chat.new(id, "")
+    c.take_back(a.chat_of(id).text("draft"), a.chat_of(id).of("draftFiles"))
+    a.chats.push(move c)
+}
+/// The thread, with a tab: it is going to be used. "": there is none.
+fn App.phone_chat(mut a: App, key: str) -> str needs { std.sys.Random } {
+    let id = a.phone_find(key)
+    if id == "" { return "" }
+    if a.model.of_tab(id) is .None {
+        let was = a.model.active.clone()
+        a.open_thread(key)
+        id = a.phone_find(key)
+        for w in a.model.ws { if w.id == was { a.model.active = was.clone() } }
+    }
+    a.phone_looks(id)
+    id
+}
+fn App.phone_model_name(a: App, h: str, model: str, short_: bool) -> str {
+    for m in a.models_of(h) { if m.id == model {
+        if !short_ { return m.name.clone() }
+        let p = std.text.split(m.name, "/")
+        return p[p.len() - 1].trim().clone()
+    } }
+    model.clone()
+}
+fn App.phone_threads(a: App) -> Json {
+    let out: Vec<Json> = []
+    for r in a.thread_rows() {
+        let c = a.thread_chat(r.id)
+        let segs = c.of("segments").items()
+        let last = if segs.len() > 0 { segs[segs.len() - 1].clone() } else { Json.Null }
+        let h = last.text("harness")
+        let m = last.text("model")
+        let name = if h == "" { "" } else if m == "" || m == "default" { a.maker(h).name.clone() } else { a.phone_model_name(h, m, true) }
+        let e = last.text("effort")
+        let effort = if e == "" || e == "default" { "" } else { effort_name(e) }
+        let model = if effort == "" { name } else if name == "" { effort } else { "${name} ·\u{a0}${effort}" }
+        let hs: Vec<str> = []
+        if h != "" { hs.push(h.clone()) }
+        for x in r.agents { if x.0 != "" && !hs.contains(x.0) { hs.push(x.0.clone()) } }
+        let harnesses: Vec<Json> = []
+        for x in hs { harnesses.push(js(x)) }
+        let ws_id = ""
+        let ws_name = ""
+        if a.model.of_tab(r.id) is .Some(w) {
+            ws_id = a.model.ws[w].id.clone()
+            ws_name = a.model.ws[w].label()
+        }
+        let ask = false
+        if a.chat_at(r.id) is .Some(i) { if a.chats[i].live is .Some(k) { ask = k.ask is .Some(_) } }
+        let since: i64 = if r.work is .Some(w) { w.0 } else { 0 }
+        let o = Obj.new()
+        o.set("id", js(r.key))
+        o.set("title", js(r.title))
+        o.set("folder", js(r.folder))
+        o.set("cwd", js(r.cwd))
+        o.set("branch", js(r.branch))
+        o.set("updated", jnum(r.updated))
+        o.set("wsId", js(ws_id))
+        o.set("wsLabel", js(ws_name))
+        o.set("working", .Bool(r.work is .Some(_)))
+        o.set("since", jnum(since))
+        o.set("harness", js(h))
+        o.set("bin", js(if h == "" { "" } else { a.maker(h).bin.clone() }))
+        o.set("model", js(model))
+        o.set("pinned", .Bool(r.pinned))
+        o.set("open", .Bool(r.room != ""))
+        o.set("harnesses", .List(harnesses))
+        o.set("settled", .Bool(r.work is .None && r.settled > 0))
+        o.set("ask", .Bool(ask))
+        o.set("draft", .Bool(r.draft))
+        o.set("done", .Bool(c.yes("unseenCompletion")))
+        out.push(.Map(o))
+    }
+    .List(out)
+}
+/// A moment as the transcripts write it.
+fn phone_iso(ms: i64) -> str {
+    let (y, m, d) = date_of(ms / 86400000)
+    let s = ms % 86400000
+    "${y}-${pad2(m)}-${pad2(d)}T${pad2(s / 3600000)}:${pad2(s / 60000 % 60)}:${pad2(s / 1000 % 60)}.${s % 1000 / 100}${pad2(s % 100)}Z"
+}
+fn phone_item(x: Said) -> Json {
+    let o = Obj.new()
+    o.set("ts", js(phone_iso(x.at)))
+    match x.who {
+        .User => {
+            o.set("role", js("user"))
+            o.set("text", js(x.text))
+            if x.steered { o.set("steered", .Bool(true)) }
+        }
+        .Agent => {
+            o.set("role", js("assistant"))
+            o.set("text", js(x.text))
+        }
+        .Thought => {
+            o.set("role", js("thinking"))
+            o.set("text", js(x.text))
+        }
+        .Tool => {
+            o.set("role", js("tool"))
+            o.set("name", js(x.name))
+            o.set("summary", js(x.sum))
+            if x.detail != "" { o.set("detail", js(x.detail)) }
+            if x.out is .Some(t) { o.set("output", js(limited(t, 4000))) }
+            if x.bad { o.set("error", .Bool(true)) }
+            if x.files.len() > 0 {
+                let l: Vec<Json> = []
+                for f in x.files {
+                    let c = Obj.new()
+                    c.set("path", js(f.path))
+                    c.set("add", jnum(f.add))
+                    c.set("del", jnum(f.del))
+                    c.set("patch", js(f.patch))
+                    l.push(.Map(c))
+                }
+                o.set("files", .List(l))
+            }
+            if x.qa.len() > 0 {
+                let l: Vec<Json> = []
+                for r in x.qa {
+                    let c = Obj.new()
+                    c.set("question", js(r.q))
+                    c.set("answer", if r.a is .Some(s) { js(s) } else { .Null })
+                    l.push(.Map(c))
+                }
+                o.set("qa", .List(l))
+            }
+        }
+        .Event => {
+            o.set("role", js("event"))
+            o.set("kind", js(x.kind))
+            o.set("status", js(x.status))
+            o.set("title", js(x.title))
+            o.set("text", js(x.text))
+        }
+    }
+    if x.broke != "" { o.set("stopped", js(x.broke)) }
+    .Map(o)
+}
+fn App.phone_ask(a: App, id: str) -> Json {
+    let i = a.chat_at(id) ?? return .Null
+    let k = a.chats[i].live ?? return .Null
+    let q = k.ask ?? return .Null
+    let options: Vec<Json> = []
+    for x in q.choices {
+        let o = Obj.new()
+        o.set("label", js(x.label))
+        o.set("desc", js(x.desc))
+        o.set("submit", .Bool(false))
+        o.set("input", .Bool(false))
+        if q.multi { o.set("checked", .Bool(x.on ?? false)) }
+        options.push(.Map(o))
+    }
+    for (label, submit, typed) in [("Submit", true, false), ("Type your answer", false, true)] {
+        if submit && !q.multi || typed && !q.own { continue }
+        let o = Obj.new()
+        o.set("label", js(label))
+        o.set("desc", js(""))
+        o.set("submit", .Bool(submit))
+        o.set("input", .Bool(typed))
+        options.push(.Map(o))
+    }
+    let detail: Vec<Json> = []
+    if q.detail != "" { for l in std.text.split(q.detail, "\n") { detail.push(js(l)) } }
+    let o = Obj.new()
+    o.set("id", js(q.req))
+    o.set("sdk", .Bool(true))
+    o.set("question", js(q.q))
+    o.set("detail", .List(detail))
+    o.set("multi", .Bool(q.multi))
+    o.set("options", .List(options))
+    .Map(o)
+}
+fn App.phone_history(mut a: App, key: str, late: bool) -> PhoneSays needs { std.sys.Random } {
+    let id = a.phone_find(key)
+    if id == "" { return phone_fail(404, PHONE_GONE) }
+    a.phone_looks(id)
+    // What was said is read a piece at a time: the phone waits for the first of it.
+    if a.chat_at(id) is .Some(i) { if !a.chats[i].loaded && !late && a.is_chat(id) { return phone_wait() } }
+    let v = a.thread_chat(id)
+    let cwd = a.chat_cwd(id)
+    let pick = a.pick_of(id)
+    let working = false
+    let since: i64 = 0
+    let label = ""
+    let branch = v.text("branch")
+    let starting = false
+    let pending: Vec<Json> = []
+    let agent = ""
+    if a.chat_at(id) is .Some(i) {
+        if a.chats[i].work() is .Some(w) {
+            working = true
+            since = w.since
+            label = w.label.clone()
+        }
+        if branch == "" { branch = a.chats[i].branch.clone() }
+        for p in a.chats[i].pending {
+            let o = Obj.new()
+            o.set("text", js(p.text))
+            o.set("at", jnum(p.at))
+            o.set("resume", .Bool(false))
+            o.set("steer", .Bool(p.steer))
+            pending.push(.Map(o))
+        }
+        if a.chats[i].live is .Some(k) { agent = a.maker(k.pick.harness).name.clone() }
+    }
+    let o = Obj.new()
+    o.set("id", js(key))
+    o.set("title", js(a.thread_title(id)))
+    o.set("cwd", js(cwd))
+    o.set("branch", js(branch))
+    o.set("working", .Bool(working))
+    o.set("since", jnum(since))
+    o.set("label", js(label))
+    o.set("ask", a.phone_ask(id))
+    let opts = Obj.new()
+    opts.set("harness", js(pick.harness))
+    opts.set("model", js(pick.model))
+    opts.set("effort", js(pick.effort))
+    opts.set("access", js(pick.access))
+    opts.set("modelName", js(a.phone_model_name(pick.harness, pick.model, false)))
+    o.set("opts", .Map(opts))
+    o.set("pending", .List(pending))
+    let queued: Vec<Json> = []
+    for m in v.of("queuedMessages").items() {
+        let q = Obj.new()
+        q.set("id", js(m.text("id")))
+        q.set("text", js(m.text("text")))
+        q.set("at", jnum(m.num("at", 0.0).to_i64()))
+        q.set("sendAt", jnum(m.num("sendAt", 0.0).to_i64()))
+        q.set("scheduleMode", js(m.text("scheduleMode")))
+        queued.push(.Map(q))
+    }
+    o.set("queued", .List(queued))
+    o.set("queuePaused", .Bool(v.yes("queuePaused")))
+    o.set("pinned", .Bool(v.yes("pinned")))
+    let settled = false
+    for r in a.thread_rows() { if r.id == id { settled = r.settled > 0 } }
+    o.set("settled", .Bool(!working && settled))
+    o.set("agent", if agent == "" { .Null } else { js(agent) })
+    o.set("forkOf", if v.text("forkOf") != "" && a.phone_find(v.text("forkOf")) != "" { js(v.text("forkOf")) } else { .Null })
+    o.set("interrupted", .Bool(v.num("interruptedAt", 0.0) > 0.0 && !working))
+    o.set("starting", .Bool(starting))
+    let errors = v.of("errors").items()
+    let last: Vec<Json> = []
+    for i in (if errors.len() > 3 { errors.len() - 3 } else { 0 })..errors.len() { last.push(errors[i].clone()) }
+    o.set("errors", .List(last))
+    o.set("side", .Null)
+    o.set("sides", .List([]))
+    o.set("bringBack", .Null)
+    o.set("subagent", .Null)
+    o.set("tasks", .List([]))
+    o.set("procs", .List([]))
+    let segments: Vec<Json> = []
+    let segs = v.of("segments").items()
+    for n in 0..segs.len() {
+        let items: Vec<Json> = []
+        let trimmed: u64 = 0
+        if a.chat_at(id) is .Some(i) { if n < a.chats[i].talks.len() {
+            trimmed = a.chats[i].talks[n].hidden
+            for x in a.chats[i].talks[n].items { items.push(phone_item(x)) }
+        } }
+        let s = Obj.new()
+        s.set("harness", js(segs[n].text("harness")))
+        s.set("sessionId", js(segs[n].text("sessionId")))
+        s.set("trimmed", .Num("${trimmed}"))
+        s.set("items", .List(items))
+        segments.push(.Map(s))
+    }
+    o.set("segments", .List(segments))
+    phone_json(.Map(o))
+}
+fn App.phone_thread_does(mut a: App, key: str, action: str, b: Json) -> PhoneSays needs { FrameSys, std.sys.Fs, std.sys.Random } {
+    let found = a.phone_find(key)
+    if found == "" { return phone_fail(404, PHONE_GONE) }
+    let yes = phone_json(.Bool(true))
+    match action {
+        "send" => return a.phone_send(key, b),
+        "stop" => {
+            let id = a.phone_chat(key)
+            a.chat_stop(id)
+            return yes
+        }
+        "continue" => {
+            let id = a.phone_chat(key)
+            let typed = "Continue from where you left off"
+            let l = a.chat_of(id).of("stopped").items()
+            if l.len() > 0 { typed = "Continue from where you left off. The interrupted request was: ${l[l.len() - 1].text("text")}" }
+            if a.chat_at(id) is .Some(i) {
+                a.chats[i].todo.push(Note { id: uuid(), text: typed, at: a.wall, steer: false, files: [] })
+                a.chats[i].stale = true
+            }
+            return yes
+        }
+        "respond" => {
+            let i = a.chat_at(found) ?? return phone_json(.Bool(false))
+            let answer = b.of("answer")
+            if answer.text("text") != "" { a.chat_answer(found, 9999, answer.text("text")) } else if answer.of("indices") is .List(_) {
+                let picked: Vec<u64> = []
+                for x in answer.of("indices").items() { if x.number() is .Some(n) { picked.push(std.num.max(0, n.to_i64()).to_u64()) } }
+                let marked: Vec<bool> = []
+                if a.chats[i].live is .Some(k) { if k.ask is .Some(q) { for c in q.choices { marked.push(c.on ?? false) } } }
+                for n in 0..marked.len() { if marked[n] != picked.contains(n) { a.chat_answer(found, n, "") } }
+                a.chat_answer(found, 9999, "")
+            } else if answer.of("index").number() is .Some(n) { a.chat_answer(found, std.num.max(0, n.to_i64()).to_u64(), "") } else { return phone_json(.Bool(false)) }
+            return yes
+        }
+        "queue" => {
+            let id = a.phone_chat(key)
+            let what = b.text("act")
+            let m = b.text("msgId")
+            if what == "pause" {
+                let on = a.chat_of(id).yes("queuePaused")
+                a.chat_set(id, { mut o => if on { o.drop("queuePaused") } else { o.set("queuePaused", .Bool(true)) } })
+                return yes
+            }
+            let text = ""
+            let rest: Vec<Json> = []
+            let had = false
+            for x in a.chat_of(id).of("queuedMessages").items() { if x.text("id") == m {
+                had = true
+                text = x.text("text")
+            } else { rest.push(x.clone()) } }
+            if !had { return if what == "send" { yes } else { phone_json(.Null) } }
+            if what == "send" {
+                if a.chat_at(id) is .Some(i) { a.chats[i].force = m.clone() }
+                return yes
+            }
+            a.chat_set(id, { mut o => o.set("queuedMessages", .List(rest.clone())) })
+            return if what == "edit" { phone_json(js(text)) } else { yes }
+        }
+        "opts" => {
+            let id = a.phone_chat(key)
+            let o = a.pick_of(id).json().obj()
+            for k in ["harness", "model", "effort", "access"] { if b.of(k) is .Str(s) { o.set(k, js(s)) } }
+            for k in ["fast", "ultra"] { if b.of(k) is .Bool(v) { o.set(k, .Bool(v)) } }
+            a.pick_set(id, pick_from(.Map(o)))
+            return yes
+        }
+        "settle" => {
+            let on = b.yes("on")
+            let now = a.wall
+            a.thread_set(found, { mut o => if on {
+                o.set("settledAt", jnum(now))
+                o.drop("keptAt")
+            } else {
+                o.drop("settledAt")
+                o.set("keptAt", jnum(now))
+            } })
+            return yes
+        }
+        "act" => {
+            let act = b.text("act")
+            if act == "pin" {
+                let on = b.yes("value")
+                a.thread_set(found, { mut o => if on { o.set("pinned", .Bool(true)) } else { o.drop("pinned") } })
+            } else if act == "retitle" { a.shelf_act("title", found) } else if act == "stop-agent" { a.chat_end(found) } else if act == "delete" {
+                // The phone has asked already.
+                a.thread_sure("thread-delete", found, "")
+            } else if act == "rename" {
+                let t = b.text("value")
+                if t.trim() == "" { return phone_fail(500, "Empty title") }
+                a.thread_named(found, t)
+            } else { return phone_fail(500, "Unknown action") }
+            return yes
+        }
+        "fork" => {
+            let id = a.phone_chat(key)
+            let seg = b.num("seg", -1.0).to_i64()
+            let item = b.num("item", -1.0).to_i64()
+            let i = a.chat_at(id) ?? return phone_fail(500, "Could not fork this thread")
+            if seg < 0 || item < 0 { return phone_fail(500, "Could not fork this thread") }
+            let si = seg.to_u64()
+            let ti = item.to_u64()
+            if si >= a.chats[i].talks.len() || ti >= a.chats[i].talks[si].items.len() { return phone_fail(500, "Could not fork this thread") }
+            let at = a.chats[i].talks[si].items[ti].at
+            let was = a.model.active.clone()
+            a.chat_fork(i, si, at)
+            let made = a.active()
+            for w in a.model.ws { if w.id == was { a.model.active = was.clone() } }
+            return phone_one("id", js(key_of(made, a.chat_of(made))))
+        }
+        "chip-info" => return phone_json(.Null),
+        "complete" => return phone_json(.List([])),
+        "chip-file" => {
+            let p = a.phone_path(found, b.text("path"))
+            let o = Obj.new()
+            let line: i64 = 0
+            let parts = std.text.split(p, ":")
+            if parts.len() > 1 && !(std.sys.Fs.exists(p) ?? false) {
+                line = sum_num(parts[1].clone())
+                p = parts[0].clone()
+            }
+            o.set("path", js(p))
+            o.set("line", jnum(line))
+            if phone_folder(p) { o.set("dir", .Bool(true)) } else if !(std.sys.Fs.exists(p) ?? false) { o.set("missing", .Bool(true)) } else {
+                match std.sys.Fs.read_text(p) catch { _ => "\x00" } {
+                    t => if t.contains("\x00") { o.set("error", js("Couldn’t read this file")) } else {
+                        let cut = limited(t, 120000)
+                        o.set("truncated", .Bool(cut.len() < t.len()))
+                        o.set("text", js(cut))
+                    },
+                }
+            }
+            return phone_json(.Map(o))
+        }
+        "chip-image" => {
+            let p = a.phone_path(found, b.text("path"))
+            let mime = phone_mime(p)
+            let bytes = std.sys.Fs.read(p) catch { _ => return phone_one("src", .Null) }
+            if !mime.starts_with("image/") || bytes.len() > 20971520 { return phone_one("src", .Null) }
+            return phone_one("src", js("data:${mime};base64,${base64(bytes)}"))
+        }
+        _ => {}
+    }
+    phone_fail(501, "This computer's app can't do that from a phone yet")
+}
+fn phone_folder(p: str) -> bool needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat(p) catch { _ => return false }
+    s.kind is .Dir
+}
+/// A path as a chat names it: from its folder, unless it is whole.
+fn App.phone_path(a: App, id: str, p0: str) -> str {
+    let p = a.path_of(p0)
+    if p.starts_with("/") { return p }
+    let cwd = a.chat_cwd(id)
+    if cwd == "" { p } else { "${cwd}/${p}" }
+}
+fn App.phone_send(mut a: App, key: str, b: Json) -> PhoneSays needs { std.sys.Fs, std.sys.Random } {
+    let images = b.of("images").items()
+    let typed = b.text("text").trim().clone()
+    if typed == "" && images.len() == 0 { return phone_fail(400, "Empty message") }
+    let id = a.phone_chat(key)
+    if id == "" { return phone_fail(404, PHONE_GONE) }
+    let low = std.text.ascii_lower_str(typed)
+    if low == "/side" || low == "/btw" || low.starts_with("/side ") || low.starts_with("/btw ") { return phone_fail(501, "Side chats aren't in this app yet") }
+    // Pictures sent along become files of the thread.
+    let files: Vec<Json> = []
+    for x in images {
+        let data = x.text("base64")
+        if data == "" { continue }
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str(data).view_of(), .Standard) ?? []
+        if bytes.len() == 0 { return phone_fail(400, "Bad picture") }
+        let name = end_of_path(x.text("name"))
+        if name == "" { name = "photo.jpg" }
+        let path = a.keep_bytes(id, name, bytes)
+        if path == "" { return phone_fail(500, "The picture could not be kept") }
+        files.push(ob([("name", js(name)), ("path", js(path)), ("size", .Num("${bytes.len()}")), ("image", .Bool(true))]))
+    }
+    let text = message_of(typed, files)
+    let i = a.chat_at(id) ?? return phone_fail(404, PHONE_GONE)
+    let working = a.chats[i].work() is .Some(_)
+    let mode = b.text("mode")
+    let now = a.wall
+    let timed = mode == "schedule"
+    let m = Obj.new()
+    let mid = uuid()
+    m.set("id", js(mid))
+    m.set("text", js(text))
+    m.set("typed", js(typed))
+    if files.len() > 0 { m.set("files", .List(files.clone())) }
+    m.set("at", jnum(now))
+    if timed {
+        let at = b.num("sendAt", 0.0).to_i64()
+        if at <= now { return phone_fail(500, "Choose a time in the future") }
+        m.set("sendAt", jnum(at))
+        m.set("scheduleMode", js(if b.text("scheduleMode") == "clock" { "clock" } else { "countdown" }))
+    }
+    if timed || mode == "queue" {
+        a.chat_set(id, { mut o => {
+            let l = o.get("queuedMessages").items()
+            if l.len() == 0 { o.drop("queuePaused") }
+            l.push(.Map(m.clone()))
+            o.set("queuedMessages", .List(l))
+        } })
+    } else { a.chats[i].todo.push(Note { id: mid, text, at: now, steer: mode == "steer" && working || working, files }) }
+    a.chats[i].stick = true
+    a.chats[i].stale = true
+    phone_json(.Bool(true))
+}
+fn App.phone_agents(mut a: App, thread: str, h: str, light: bool, late: bool) -> PhoneSays needs { FrameSys, std.sys.Fs } {
+    if a.agents is .None && !late { return phone_wait() }
+    let offered = a.offered()
+    let one = false
+    for m in offered { if m.id == h { one = true } }
+    if one && !light && a.models_of(h).len() == 0 {
+        a.models_ask(h)
+        if !late { return phone_wait() }
+    }
+    let l: Vec<Json> = []
+    for g in offered {
+        if one && g.id != h { continue }
+        let models: Vec<Json> = []
+        if !light { for m in a.models_of(g.id) {
+            let efforts: Vec<Json> = []
+            for e in m.efforts { efforts.push(js(e)) }
+            models.push(ob([("id", js(m.id)), ("name", js(m.name)), ("efforts", .List(efforts)), ("defaultEffort", js(m.own))]))
+        } }
+        let access: Vec<Json> = []
+        for x in access_of(g.id) { access.push(ob([("id", js(x.0)), ("name", js(x.1))])) }
+        l.push(ob([("id", js(g.id)), ("name", js(g.name)), ("bin", js(g.bin)), ("models", .List(models)), ("access", .List(access))]))
+    }
+    let efforts = Obj.new()
+    for e in ["default", "low", "medium", "high", "xhigh", "max", "ultra"] { efforts.set(e, js(effort_name(e))) }
+    let o = Obj.new()
+    o.set("agents", .List(l))
+    o.set("efforts", .Map(efforts))
+    phone_json(.Map(o))
+}
+
+// ── The phone's own pages ──
+/// `/term` and `/openui`: the phone draws terminals and OpenUI with the desktop's own code. Only these files, which hold
+/// nothing of the user's, are given without the token.
+pub fn App.phone_page(a: App, q: PhoneAsk) -> PhoneSays {
+    if q.method != "GET" { return phone_fail(404, "Not found") }
+    let parts: Vec<str> = []
+    for x in std.text.split(q.path, "/") { if x != "" { parts.push(phone_plain(x)) } }
+    if parts.len() == 0 { return phone_fail(404, "Not found") }
+    let root = parts[0].clone()
+    let rest: Vec<str> = []
+    for i in 1..parts.len() { rest.push(parts[i].clone()) }
+    let rel = std.text.join(rest, "/")
+    if rel.contains("..") { return phone_fail(404, "Not found") }
+    let page: Vec<u8> = []
+    if root == "term" {
+        if rel == "" {
+            let html = std.text.from_utf8_lossy(phone_asset("term.html"))
+            // The desktop's theme, font and scrollback, so the phone's terminal looks like it.
+            let opts = std.text.replace(a.phone_term_options().write(), "<", "\\u003c")
+            page.push_str(std.text.replace(html, "<!--TV_OPTS-->", "<script>window.TV_OPTS = ${opts};</script>"))
+            return PhoneSays { kind: "text/html; charset=utf-8", body: page, cache: "no-store" }
+        }
+        if !rel.starts_with("vendor/xterm/") { return phone_fail(404, "Not found") }
+    } else if root == "openui" {
+        if rel == "" { return PhoneSays { kind: "text/html; charset=utf-8", body: phone_asset("openui.html"), cache: "max-age=3600" } }
+        if !(rel == "openui.js" || rel == "style.css" || rel == "workspace.css" || rel == "vendor/openui.min.js" || rel == "vendor/highlight.min.js" || rel.starts_with("vendor/lucide/") || rel.starts_with("fonts/")) { return phone_fail(404, "Not found") }
+    } else { return phone_fail(404, "Not found") }
+    let body = phone_asset(rel)
+    if body.len() == 0 { return phone_fail(404, "Not found") }
+    PhoneSays { kind: phone_mime(rel), body, cache: "max-age=3600" }
+}
+fn phone_rgb(c: u32) -> str {
+    let d = "0123456789abcdef"
+    let out = "#"
+    for i in 0u32..6 {
+        let n = (c >> (20 - i * 4) & 15).to_u64()
+        out.push(d[n..n + 1])
+    }
+    out
+}
+fn App.phone_term_options(a: App) -> Json {
+    let t = a.theme
+    let m = Obj.new()
+    m.set("background", js(phone_rgb(t.bg)))
+    m.set("foreground", js(phone_rgb(t.fg)))
+    m.set("cursor", js(phone_rgb(t.cursor)))
+    m.set("cursorAccent", js(phone_rgb(t.bg)))
+    m.set("selectionBackground", js(phone_rgb(t.selection)))
+    let names = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white", "brightBlack", "brightRed", "brightGreen", "brightYellow", "brightBlue", "brightMagenta", "brightCyan", "brightWhite"]
+    let i: u32 = 0
+    for n in names {
+        m.set(n, js(phone_rgb(t.index(i))))
+        i += 1
+    }
+    let o = Obj.new()
+    o.set("theme", .Map(m))
+    o.set("fontFamily", js(a.val("fontFamily").words()))
+    o.set("lineHeight", a.val("lineHeight"))
+    let shape = a.set.str("cursorStyle") ?? "block"
+    o.set("cursorStyle", js(shape))
+    o.set("cursorBlink", .Bool(!a.set.has("cursorBlink") || a.set.yes("cursorBlink")))
+    o.set("scrollback", jnum(a.set.num("scrollback", 10000.0).to_i64()))
+    .Map(o)
+}
+/// A file of the phone's pages, by the address it asks for; empty: there is none.
+fn phone_asset(rel: str) -> Vec<u8> {
+    match rel {
+        "openui.js" => block_file("openui.js"),
+        "vendor/openui.min.js" => block_file("openui.min.js"),
+        "vendor/highlight.min.js" => block_file("highlight.js"),
+        "vendor/lucide/names.js" => block_file("names.js"),
+        "fonts/GeistSans.woff2" => unpack(ASSET_GEIST, ASSET_GEIST_LEN),
+        "fonts/GeistSans-Medium.woff2" => unpack(ASSET_GEIST_MEDIUM, ASSET_GEIST_MEDIUM_LEN),
+        "fonts/GeistSans-Semibold.woff2" => unpack(ASSET_GEIST_SEMIBOLD, ASSET_GEIST_SEMIBOLD_LEN),
+        "fonts/GeistMono.woff2" => unpack(ASSET_GEIST_MONO, ASSET_GEIST_MONO_LEN),
+        "vendor/lucide/lucide.woff2" | "fonts/lucide.woff2" => unpack(ASSET_LUCIDE, ASSET_LUCIDE_LEN),
+        _ => if rel.starts_with("fonts/") { block_file(rel) } else { phone_own(rel) },
+    }
+}

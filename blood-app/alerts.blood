@@ -283,6 +283,7 @@ pub fn App.do_chores(mut a: App) needs { FrameSys, std.sys.Fs, std.sys.Clock, st
             "pickcwd" => a.choose_file("folder", "chat:${tab}"),
             "store" => { let _ = write_text("${a.home}/ui-storage.json", Json.Map(a.store.clone()).write()) }
             "profiles" => { let _ = write_text("${a.home}/profiles.json", a.profiles.write()) }
+            "private" => a.errand("private", "", "chmod 600 \"$$0\"", [tab.clone()]),
             "profile" => {
                 if tab != a.profiles.text("active") {
                     save(mut a)

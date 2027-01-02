@@ -20,6 +20,8 @@ pub struct Sets {
     hits: Vec<Spot2>, logos: Logos,
     /// It is to be painted once more: it had to move.
     pub again: bool,
+    /// The phone's pairing code, what it says, and what was clicked to be seen while streaming.
+    pub code: Qr, pub code_for: str, pub bare: Vec<str>,
 }
 const PART: u32 = 100
 const CATS: [(str, str, str); 9] = [("general", "General", "gear-six"), ("appearance", "Appearance", "sun"), ("terminal", "Terminal", "terminal-window"), ("shortcuts", "Shortcuts", "keyboard"), ("threads", "Threads", "chats-circle"), ("providers", "Providers", "robot"), ("skills", "Skills", "sparkle"), ("mcp", "MCP servers", "puzzle-piece"), ("advanced", "Advanced", "faders-horizontal")]
@@ -27,7 +29,7 @@ pub const OWN_THEMES: [(str, str); 9] = [("carbon", "Carbon"), ("graphite", "Gra
 
 fn no_logos() -> Logos { Logos { paths: .Null, pictures: [], made: [] } }
 pub fn Sets.new() -> Sets {
-    Sets { cat: 0, top: 0, tall: 0, nav: rect(0, 0, 0, 0), nav_top: 0, nav_tall: 0, fields: [], on: "find", hot: [], pop: .None, found: [], goal: "", lit: "", lit_until: 0, rects: [], bits: [], rec: "", themes: [], theme_no: "", hosts: [], host: "", host_no: "", tests: [], mcp: Mcps.new(), skills: Skills.new(), prov: Prov.new(), aim: .None, hits: [], logos: no_logos(), again: false }
+    Sets { cat: 0, top: 0, tall: 0, nav: rect(0, 0, 0, 0), nav_top: 0, nav_tall: 0, fields: [], on: "find", hot: [], pop: .None, found: [], goal: "", lit: "", lit_until: 0, rects: [], bits: [], rec: "", themes: [], theme_no: "", hosts: [], host: "", host_no: "", tests: [], mcp: Mcps.new(), skills: Skills.new(), prov: Prov.new(), aim: .None, hits: [], logos: no_logos(), again: false, code: Qr.none(), code_for: "", bare: [] }
 }
 fn read_chunks() -> Vec<Vec<Chunk>> {
     let out: Vec<Vec<Chunk>> = []
@@ -693,6 +695,7 @@ fn Sets.inside(mut s: Sets, a: App, mut cv: Canvas, p: Ink, c: Chunk, x: i32, y:
         "Keys" => s.keys(a, mut cv, p, x, y, w),
         "Ssh" => s.ssh(a, mut cv, p, x, y, w),
         "Usage" => s.usage(mut cv, p, x, y, w),
+        "Phone" => s.phone(a, mut cv, p, x, y, w),
         "Mcps" => s.mcps(mut cv, p, x, y, w),
         "McpsFound" => s.mcps_found(mut cv, p, x, y, w),
         "Makers" => s.makers_card(a, mut cv, p, x, y, w),
@@ -1306,6 +1309,18 @@ fn App.set_do(mut a: App, what: str, v: str) {
         } },
         "ssh-del" => a.ask(Dialog { label: "Delete SSH host \"${v}\" from ~/.ssh/config?", ok: "Delete", danger: true, act: .Setup("ssh-del", v.clone()) }),
         "ssh-own" => {}
+        "bare" => {
+            let l: Vec<str> = []
+            let had = false
+            for x in a.sets.bare { if x == v { had = true } else { l.push(x.clone()) } }
+            if !had { l.push(v.clone()) }
+            a.sets.bare = l
+        }
+        "copyaddress" | "copykey" => {
+            a.to_clip = .Some(v.clone())
+            a.say("Copied")
+        }
+        "newkey" => a.ask(Dialog { label: "Make a new key? Paired phones must enter the new one.", ok: "New key", danger: true, act: .Setup("newkey", "") }),
         "speech" => a.mic_models("", false),
         "voices" => a.chores.push(("", "voices")),
         "browserGet" => if v == "stop" { a.chores.push(("", "web-halt")) } else if v == "drop" {
@@ -1343,6 +1358,7 @@ pub fn App.set_sure(mut a: App, what: str, v: str, said: str, color: str) {
             a.sets.unfield(k)
         },
         "tint" => a.set_tint(v, color),
+        "newkey" => a.phone_renew = true,
         "theme-save" => if said.trim() != "" { a.chores.push((said.trim().clone(), "set:theme-save")) },
         _ => if what.starts_with("path:") { if said.trim() != "" { a.chores.push((said.trim().clone(), "set:${what}|${v}")) } } else { a.chores.push((v.clone(), "set:${what}")) },
     }
