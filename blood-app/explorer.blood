@@ -666,7 +666,7 @@ pub fn App.files_tip(a: App, host: str, n: u64) -> str {
     let i = a.files_shown(host) ?? return ""
     if n >= a.explorers[i].els.len() { return "" }
     let k = a.explorers[i].els[n].0
-    if k == 2 { "Filter files" } else if k == 3 { "New file" } else if k == 4 { "New folder" } else if k == 5 { "Refresh" } else if k == 6 { "Copy path" } else if k == 17 { "Copy file" } else if k == 8 { "Open in VS Code" } else if k == 9 { "Show in folder" } else if k == 11 { "Mention in chat" } else { "" }
+    if k == 2 { "Filter files (Ctrl+F)" } else if k == 3 { "New file" } else if k == 4 { "New folder" } else if k == 5 { "Refresh" } else if k == 6 { "Copy path" } else if k == 17 { "Copy file" } else if k == 8 { "Open in VS Code" } else if k == 9 { "Show in folder" } else if k == 11 { "Mention in chat" } else { "" }
 }
 
 // ── Painting ──

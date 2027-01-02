@@ -683,7 +683,11 @@ pub fn App.chat_tip(a: App, id: str, on: On) -> str {
             "branch" => if v.of("worktree") is .Bool(true) { "A new worktree and branch from ${if a.chats[i].branch == "" { "HEAD" } else { a.chats[i].branch }}, made when you send" } else if v.of("worktree").text("root") != "" { "Worktree: ${a.veil.path(a.chat_cwd(id))}" } else if v.text("branch") != "" && a.chats[i].branch != "" && v.text("branch") != a.chats[i].branch { "Thread branch: ${v.text("branch")}. Project branch: ${a.chats[i].branch}." } else { "Switch branch" },
             "sum" => a.with_key("Uncommitted changes", "openWork"),
             "about" => "Folder, editor, branch, changes",
-            _ => "",
+            "goal-clear" => if a.goal_state(v) == "met" { "Put away" } else { "Give up the goal" },
+            "goal-pause" => "Pause after this turn",
+            "goal-resume" => "Go on with it",
+            "goal-edit" => "Edit the goal",
+            _ => edge_tip(b),
         },
         .Zone(_) | .Body => {
             let n = a.chats[i].tips.len()

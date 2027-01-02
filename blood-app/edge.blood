@@ -301,7 +301,21 @@ pub fn App.edge_does(mut a: App, id: str, what: str) needs { std.sys.Random, std
         }
         "edge-sub" => a.chores.push(("${id}\t999999:@${v}", "subagent")),
         "edge-out" => a.open_file_link(id, v),
-        "edge-url" => a.open_link(id, v, false),
+        "edge-url" => a.open_link(id, v, a.shift),
         _ => {}
+    }
+}
+/// What the buttons on the edge of the message box are for.
+fn edge_tip(b: str) -> str {
+    let w = b[0..at_of(b, ":") ?? b.len()].clone()
+    match w {
+        "edge-stop" | "edge-pid" => "Stop",
+        "edge-out" => "Show output",
+        "edge-sub" => "Open subagent",
+        "edge-bin" => "Delete side chat",
+        "edge-url" => "Open (Ctrl+click: in the browser)",
+        "edge-bg" => "Running in the background",
+        "edge-sides" => "Side chats",
+        _ => "",
     }
 }
