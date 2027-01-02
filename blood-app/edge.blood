@@ -48,8 +48,84 @@ fn servers_of(pane: str, agent: i32, now: i64) -> Vec<Server> needs { std.sys.Fs
     }
     out
 }
+/// The agents that have the conversation open outside this app, with the processor time of each one's tree: its
+/// session is in their arguments, or they are another instance's agent for this chat.
+fn elsewhere(pane: str, sessions: Vec<str>) -> Vec<(u64, f64)> needs { std.sys.Fs } {
+    let all = all_procs()
+    let me = count_of(std.sys.Fs.read_link("/proc/self") ?? "")
+    let flagged: Vec<u64> = []
+    for i in 0..all.len() {
+        let words = std.text.split(all[i].command, " ")
+        let holds = false
+        for w in words { for s in sessions { if w == s || w.ends_with("=${s}") { holds = true } } }
+        let theirs = false
+        if !holds && all[i].pane == pane {
+            let agent = false
+            for n in 0..words.len() { if n < 2 {
+                let b = last_of(words[n])
+                if b.ends_with(".exe") { b = b[0..b.len() - 4].clone() }
+                if one_of(b, "claude codex opencode gemini agy amp cursor-agent kimi copilot qwen droid zcode zcode-cli") { agent = true }
+            } }
+            if agent {
+                let up = proc_at(all, all[i].ppid)
+                for _ in 0..128 {
+                    let u = up ?? break
+                    if all[u].pid == me { break }
+                    if is_app(all[u].name) { theirs = true }
+                    up = proc_at(all, all[u].ppid)
+                }
+            }
+        }
+        if !holds && !theirs { continue }
+        // Never one of our own.
+        let own = false
+        let at: Option<u64> = .Some(i)
+        for _ in 0..128 {
+            let u = at ?? break
+            if all[u].pid == me { own = true }
+            at = proc_at(all, all[u].ppid)
+        }
+        if !own { flagged.push(i) }
+    }
+    let out: Vec<(u64, f64)> = []
+    for i in flagged {
+        let under = false
+        for j in flagged { if all[j].pid == all[i].ppid { under = true } }
+        if under { continue }
+        let time = 0.0f64
+        for x in tree_of(all, i, []) { time += all[x].cpu }
+        out.push((all[i].pid, time))
+    }
+    out
+}
+/// Whether another program writes this chat's talk right now: it uses the processor, or did in the last seconds.
+fn App.away_round(a: App, mut c: Chat) needs { std.sys.Fs } {
+    if !a.focused || a.pane(c.id) is .None || a.now < c.away_at { return }
+    let sessions: Vec<str> = []
+    for s in a.chat_of(c.id).of("segments").items() { if s.text("sessionId").len() >= 8 { sessions.push(s.text("sessionId")) } }
+    if sessions.len() == 0 { return }
+    let seen = elsewhere(c.id, sessions)
+    let next: Vec<(u64, f64, i64)> = []
+    let busy = false
+    for x in seen {
+        let last: i64 = 0
+        for b in c.away_seen { if b.0 == x.0 { last = if x.1 - b.1 >= 0.03 { a.wall } else { b.2 } } }
+        if last > 0 && a.wall - last < 4000 { busy = true }
+        next.push((x.0, x.1, last))
+    }
+    // The same one seen again soon tells whether it works.
+    c.away_at = a.now + if next.len() > 0 { 2000 } else { 5000 }
+    c.away_seen = move next
+    if busy != c.away {
+        c.away = busy
+        c.stale = true
+        a.all = true
+    }
+    if c.wake == 0 || c.wake > c.away_at { c.wake = c.away_at }
+}
 /// Looked at now and then while its agent's process is there, or one of its servers was.
-pub fn App.procs_round(a: App, mut c: Chat) needs { std.sys.Fs } {
+pub fn App.procs_round(mut a: App, mut c: Chat) needs { std.sys.Fs } {
+    a.away_round(mut c)
     if c.live is .None && c.procs.len() == 0 { return }
     if a.now < c.procs_at { return }
     c.procs_at = a.now + 5000

@@ -12,7 +12,7 @@ pub struct Chat {
     pub id: str, pub edit: Quill, pub files: Vec<Json>, heavy: Vec<(str, str)>, weighed: u64, flash: Option<(str, u64, u64, u64)>, chip: Option<u64>, pub talks: Vec<Talk>, pub slabs: Vec<Slab>, lives: Vec<(Rect, str, str, str, u64)>, pub waits: Vec<(str, str, str, f32, u32)>, pan: Option<(str, i32, i32)>, rolled: u64, pub open: Vec<str>, slid: Vec<(str, i32, i32)>, pub pending: Vec<Pending>, pub live: Option<Kid>, pub going: Option<Going>, todo: Vec<Note>,
     most: u64, next: u64, seen: u64, pub loaded: bool, stale: bool, laid: (i32, i32, i64), top: i32, stick: bool, barred: bool, tall: i32, body: Rect, col: (i32, i32), input: Rect, bar: Rect, grab: i32,
     zones: Vec<(Rect, Deed)>, tips: Vec<(Rect, str)>, tray: Option<(Rect, Sheaf)>, sel: Option<((u64, u64), (u64, u64))>, cite: Option<(i32, i32, i32)>, moved: bool, down: Option<Deed>, folded: bool, idea: str, recall: Option<(u64, str)>, editing: str, pub force: str = "", wake: u64 = 0, pub held: Vec<Note> = [], pub tree: str = "",
-    moves: bool, frame: u64, halt: bool, pub goal_at: u64 = 0, pub goal_since: i64 = 0, pub goal_tries: i32 = 0, pub goal_note: str = "", pub procs: Vec<Server> = [], procs_at: u64 = 0, bg_open: bool = false, paths: str, pub branch: str, branch_at: u64, pub sums: Option<(i64, i64)>, sums_at: u64, over: i32,
+    moves: bool, frame: u64, halt: bool, pub goal_at: u64 = 0, pub goal_since: i64 = 0, pub goal_tries: i32 = 0, pub goal_note: str = "", pub procs: Vec<Server> = [], procs_at: u64 = 0, pub away: bool = false, away_at: u64 = 0, away_seen: Vec<(u64, f64, i64)> = [], bg_open: bool = false, paths: str, pub branch: str, branch_at: u64, pub sums: Option<(i64, i64)>, sums_at: u64, over: i32,
 }
 pub fn Chat.new(id: str, draft: str) -> Chat {
     let q = Quill.new()
@@ -159,6 +159,7 @@ pub fn App.chat_submit(mut a: App, id: str) needs { std.sys.Random } {
     let now = a.wall
     a.all = true
     if mode == "Stop" { return a.chat_stop(id) }
+    if a.chats[i].away { return a.say("This thread is working in another app") }
     if mode == "Schedule message" { return a.schedule_chat(id) }
     if mode == "Continue" {
         typed = "Continue from where you left off"
@@ -451,7 +452,7 @@ fn App.chat_round(mut a: App, mut c: Chat, mut room: Vec<u8>) needs { FrameSys, 
     }
     c.halt = false
     let v = a.chat_of(c.id)
-    if c.todo.len() == 0 && c.work() is .None && c.editing == "" && has_queue(v) && !v.yes("queuePaused") && !(v.of("quotaResume") is .Map(_)) {
+    if c.todo.len() == 0 && c.work() is .None && c.editing == "" && has_queue(v) && !v.yes("queuePaused") && !(v.of("quotaResume") is .Map(_)) && !c.away {
         let q = v.of("queuedMessages").items()
         let n = queue_turn(q, now)
         if n >= 0 {
@@ -1462,7 +1463,7 @@ fn App.composer(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut c: Chat, bx: R
     if c.edit.text == "" {
         let own = false
         if c.live is .Some(k0) { if k0.ask is .Some(q) { own = q.own } }
-        if c.idea != "" && c.work() is .None {
+        if c.idea != "" && c.work() is .None && !c.away {
             let w = cv.width("Tab", REGULAR, 10.5 * k) + a.z(12.0)
             let l = std.text.split(c.idea, "\n")[0].clone()
             let room = input.w - w - a.z(12.0)
@@ -1470,7 +1471,7 @@ fn App.composer(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut c: Chat, bx: R
             let r = rect(input.x + lo(cv.width(l, REGULAR, size), room) + a.z(10.0), input.y + (lh.to_i32() - a.z(17.0)) / 2, w, a.z(17.0))
             cv.frame(r, 5.0 * k, k, t.line)
             let _ = cv.text(r.x + a.z(6.0), r.y + a.z(12.4), "Tab", REGULAR, 10.5 * k, t.dim)
-        } else { let _ = cv.text(input.x, input.y + up, if own { "Type your answer to the question above…" } else { "Ask anything. @ files, $$ skills, / commands" }, REGULAR, size, t.dim) }
+        } else { let _ = cv.text(input.x, input.y + up, if c.away { "This thread is working in another app. Wait for it to finish to send from here." } else if own { "Type your answer to the question above…" } else { "Ask anything. @ files, $$ skills, / commands" }, REGULAR, size, t.dim) }
     }
     let (sa, sb) = c.edit.span()
     for i in 0..c.edit.rows.len() {
@@ -1527,7 +1528,7 @@ fn App.buttons(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, c
     let id = c.id.clone()
     let one = hi(a.z(1.0), 1)
     let y = bx.bottom() - one - a.z(34.0)
-    let ok = mode != "Send" || c.input_there() || a.mic_on(c.id) > 1
+    let ok = mode == "Stop" || !c.away && (mode != "Send" || c.input_there() || a.mic_on(c.id) > 1)
     let r = rect(bx.right() - one - a.z(34.0), y, a.z(28.0), a.z(28.0))
     let hot = on_it(a, id, .Btn("send"))
     if mode == "Stop" {

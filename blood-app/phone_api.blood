@@ -783,6 +783,7 @@ fn App.phone_send(mut a: App, key: str, b: Json) -> PhoneSays needs { std.sys.Fs
     if typed == "" && images.len() == 0 { return phone_fail(400, "Empty message") }
     let id = a.phone_chat(key)
     if id == "" { return phone_fail(404, PHONE_GONE) }
+    if a.chat_at(id) is .Some(i) { if a.chats[i].away { return phone_fail(409, "This thread is working in another app") } }
     let low = std.text.ascii_lower_str(typed)
     // Pictures sent along become files of the thread.
     let files: Vec<Json> = []
