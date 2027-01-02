@@ -540,6 +540,8 @@ fn App.key_in_page(mut a: App, k: Press) needs { std.sys.Random, FrameSys } {
 /// Files let go over the window: their paths are typed in the terminal there.
 fn App.dropped(mut a: App, l: Vec<str>) {
     if a.dialog is .Some(_) || !(a.sheet is .None) { return }
+    // Onto the question box of a page: they go along with the question. Onto a page: it gets them.
+    if a.at(a.mx, a.my) is .Page(tab, w) { return if w.starts_with("ask:") { a.pilot_attach(tab, l) } else { a.web_files(tab, l) } }
     let t = if a.at(a.mx, a.my) is .Term(t) { t } else { a.active() }
     let w = a.model.of_tab(t) ?? return
     let x = a.model.ws[w].tab(t) ?? return

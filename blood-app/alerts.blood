@@ -228,6 +228,7 @@ pub fn App.do_chores(mut a: App) needs { FrameSys, std.sys.Fs, std.sys.Clock, st
                 a.shelf_act(p[0], p[1])
             }
             "attach" => a.choose_file("attach", "chat:${tab}"),
+            "copy-image" => a.copy_picture(tab),
             "hints" => a.hints_ask(tab),
             "goods" => {
                 let l = std.text.split(tab, "\n")

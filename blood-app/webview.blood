@@ -488,6 +488,31 @@ fn menu_more(mut l: Vec<Item>, move g: Vec<Item>) {
     }
 }
 fn on_web(u: str) -> bool { u.starts_with("http://") || u.starts_with("https://") }
+/// Files dropped on a page that the window got, and not the page's own.
+pub fn App.web_files(mut a: App, tab: str, paths: Vec<str>) {
+    let i = a.web_at(tab) ?? return
+    let p = a.web.pages[i].clone()
+    if p.line == "" { return }
+    let files: Vec<Json> = []
+    for f in paths { files.push(js(f)) }
+    let data = ob([("items", .List([])), ("files", .List(files)), ("dragOperationsMask", .Num("1"))])
+    let x = round_i((a.mx - p.at.x).to_f32() / a.scale)
+    let y = round_i((a.my - p.at.y).to_f32() / a.scale)
+    for step in ["dragEnter", "dragOver", "drop"] { a.web.go(p.line, "Input.dispatchDragEvent", ob([("type", js(step)), ("x", .Num("${x}")), ("y", .Num("${y}")), ("data", data.clone())])) }
+}
+/// The picture is fetched from the page that shows it.
+fn App.web_image(mut a: App, tab: str, src: str) {
+    if src.starts_with("data:") { return a.chores.push((src.clone(), "copy-image")) }
+    let i = a.web_at(tab) ?? return
+    let p = a.web.pages[i].clone()
+    a.web.ask(p.line, "Page.getResourceContent", ob([("frameId", js(p.frame)), ("url", js(src))]), "copyimg", tab, src)
+}
+/// A picture, as a data address, goes to the clipboard.
+pub fn App.copy_picture(mut a: App, url: str) needs { FrameSys } {
+    let pic = decode_pic(data_bytes(url)) ?? return a.say("Could not copy the image")
+    let out = image.png_encode(image.Image { w: pic.w.to_u32(), h: pic.h.to_u32(), pixels: pic.px.clone() }) catch { _ => return a.say("Could not copy the image") }
+    FrameSys.copy_png(out)
+}
 /// The menu of a page itself, on a right click.
 pub fn App.web_page_menu(mut a: App, id: str, v: Json) {
     let i = a.web_at(id) ?? return
@@ -506,6 +531,7 @@ pub fn App.web_page_menu(mut a: App, id: str, v: Json) {
     }
     if v.yes("image") && src != "" {
         if on_web(src) { g.push(item(0xe0f6, "Open image in new tab", .Web("", "new:${src}"))) }
+        g.push(item(0xe102, "Copy image", .Web(id.clone(), "copyimg:${src}")))
         g.push(item(0xe102, "Copy image address", .Web("", "clip:${src}")))
         menu_more(mut l, g)
         g = []
@@ -532,6 +558,7 @@ pub fn App.web_page_menu(mut a: App, id: str, v: Json) {
 }
 /// A line of a menu that is no page's own.
 pub fn App.web_act_on(mut a: App, tab: str, what: str) needs { std.sys.Random } {
+    if what.starts_with("copyimg:") { return a.web_image(tab, what[8..what.len()].clone()) }
     for k in ["new:", "outside:", "clip:", "inspect:"] { if what.starts_with(k) {
         let u = what[k.len()..what.len()].clone()
         match k {

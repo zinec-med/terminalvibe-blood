@@ -175,7 +175,7 @@ static void key(xkb_keycode_t k) {
 
 // ── Copied text ──
 // [0]: what was copied; [1]: what was marked, for the middle button.
-static struct { char *t; size_t n; bool own; } clips[2];
+static struct { char *t; size_t n; bool own, png; } clips[2];
 static char *came; static size_t came_n; static bool came_over, came_parts;
 static int dnd_x, dnd_y; static xcb_window_t dnd_from; static bool dnd_files;
 
@@ -185,11 +185,12 @@ static void serve(const xcb_selection_request_event_t *r) {
     int p = r->selection == XCB_ATOM_PRIMARY;
     xcb_atom_t to = r->property ? r->property : r->target;
     if (clips[p].own && clips[p].t) {
+        bool words = r->target == A.utf8 || r->target == A.plain || r->target == A.text || r->target == XCB_ATOM_STRING;
         if (r->target == A.targets) {
-            xcb_atom_t l[] = {A.targets, A.utf8, A.plain, A.text, XCB_ATOM_STRING};
-            xcb_change_property(C, XCB_PROP_MODE_REPLACE, r->requestor, to, XCB_ATOM_ATOM, 32, 5, l);
+            xcb_atom_t l[] = {A.targets, A.utf8, A.plain, A.text, XCB_ATOM_STRING}, pic[] = {A.targets, A.png};
+            xcb_change_property(C, XCB_PROP_MODE_REPLACE, r->requestor, to, XCB_ATOM_ATOM, 32, clips[p].png ? 2 : 5, clips[p].png ? pic : l);
             n.property = to;
-        } else if (r->target == A.utf8 || r->target == A.plain || r->target == A.text || r->target == XCB_ATOM_STRING) {
+        } else if (clips[p].png ? r->target == A.png : words) {
             size_t most = (size_t)xcb_get_maximum_request_length(C) * 4 - 64;
             if (clips[p].n <= most) {
                 xcb_change_property(C, XCB_PROP_MODE_REPLACE, r->requestor, to, r->target == A.text ? A.utf8 : r->target, 8, (uint32_t)clips[p].n, clips[p].t);
@@ -819,9 +820,14 @@ void tv_win_copy(const uint8_t *t, uint64_t n, int32_t marked) {
     if (!own) return;
     memcpy(own, t, n); own[n] = 0;
     free(clips[p].t);
-    clips[p].t = own; clips[p].n = n; clips[p].own = true;
+    clips[p].t = own; clips[p].n = n; clips[p].own = true; clips[p].png = false;
     xcb_set_selection_owner(C, W, selection(p), stamp);
     xcb_flush(C);
+}
+// A picture, as a PNG file's bytes.
+void tv_win_copy_png(const uint8_t *t, uint64_t n) {
+    tv_win_copy(t, n, 0);
+    clips[0].png = true;
 }
 // What was copied, in one of its forms.
 static void fetch(int p, xcb_atom_t form) {
@@ -840,7 +846,7 @@ static void fetch(int p, xcb_atom_t form) {
 }
 // Which forms there are: files 1, PNG 2, JPEG 4, BMP 8.
 int32_t tv_win_holds(void) {
-    if (clips[0].own && clips[0].t) return 0;
+    if (clips[0].own && clips[0].t) return clips[0].png ? 2 : 0;
     fetch(0, A.targets);
     int32_t on = 0;
     for (size_t i = 0; i + 4 <= came_n; i += 4) {
@@ -854,7 +860,7 @@ int32_t tv_win_holds(void) {
 // How long it is; then tv_win_pasted has it. 0: the text that was copied, 1: that is marked, 2: paths of files, 3, 4, 5: a picture.
 uint64_t tv_win_paste(int32_t kind) {
     int p = kind == 1;
-    if (kind < 2 && clips[p].own && clips[p].t) { free(came); came_n = 0; came = malloc(clips[p].n + 1); if (came) { memcpy(came, clips[p].t, clips[p].n + 1); came_n = clips[p].n; } return came_n; }
+    if (kind < 2 && clips[p].own && clips[p].t && !clips[p].png) { free(came); came_n = 0; came = malloc(clips[p].n + 1); if (came) { memcpy(came, clips[p].t, clips[p].n + 1); came_n = clips[p].n; } return came_n; }
     fetch(p, kind == 2 ? A.dnd_uris : kind == 3 ? A.png : kind == 4 ? A.jpeg : kind == 5 ? A.bmp : A.utf8);
     if (kind == 2 && came_n) {
         char *out = malloc(came_n + 2);

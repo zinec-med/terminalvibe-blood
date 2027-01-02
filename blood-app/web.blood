@@ -641,6 +641,10 @@ fn App.web_answer(mut a: App, w: WebWait, v: Json) needs { FrameSys, std.sys.Ran
     let id = w.page.clone()
     match w.what {
         "hands" => a.hands_exposed(v),
+        "copyimg" => {
+            let t = r.text("content")
+            if t == "" { a.say("Could not copy the image") } else { a.chores.push(("data:;base64,${if r.yes("base64Encoded") { t } else { base64(std.bytes.of_str(t).view_of().to_vec()) }}", "copy-image")) }
+        }
         "made" => {
             let t = r.text("targetId")
             if a.web_at(id) is .None { if t != "" { a.web.go("", "Target.closeTarget", ob([("targetId", js(t))])) } } else { a.web_join(id, t) }
