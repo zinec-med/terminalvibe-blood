@@ -426,16 +426,13 @@ fn App.chat_right(mut a: App, i: u64, on: On) {
     let id = a.chats[i].id.clone()
     let l: Vec<Item> = []
     if on is .Btn(b) { if b == "mic" { return a.chores.push((id, "mic-menu")) } }
+    if on is .File(n) { return a.chip_right(i, n) }
+    if on is .Unfile(n) { return a.chip_right(i, n) }
+    if on is .Body | .Zone(_) { return a.chores.push((id, "body-menu")) }
     if on is .Input {
         let (p, q) = a.chats[i].edit.span()
         if p < q { l.push(chat_item(id, "copy", "Copy", "copy:${a.chats[i].edit.text[p..q]}")) }
         l.push(chat_item(id, "clipboard", "Paste", "paste:"))
-    } else if on is .Body | .Zone(_) {
-        let t = a.chats[i].marked()
-        if t != "" { l.push(chat_item(id, "copy", "Copy", "copy:${t}")) }
-        if a.chats[i].quotable() != "" { l.push(chat_item(id, "quotes", "Quote", "cite:")) }
-        if On.spot(a.chats[i], a.mx, a.my) is .Some(d) { if d is .Link(x) { l.push(chat_item(id, "link", "Copy link", "copy:${x}")) } }
-        l.push(chat_item(id, "arrows-in", "Compact context", "compact:"))
     }
     if l.len() > 0 { a.open_items(l) }
 }
@@ -471,6 +468,7 @@ pub fn App.chat_act(mut a: App, id: str, what: str) needs { std.sys.Random } {
                 a.chats[i].live = .Some(k)
             }
         }
+        "jump" | "link" | "beside" | "outside" | "file" | "vscode" | "reveal" | "thread" | "pic" | "copypic" | "unchip" | "again" | "fork" => a.chip_does(i, what[0..n].clone(), v),
         "cwd" => {
             a.chat_set(id, { mut o => {
                 if v == "" {

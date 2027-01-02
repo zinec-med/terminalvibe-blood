@@ -221,7 +221,7 @@ pub fn App.do_chores(mut a: App) needs { FrameSys, std.sys.Fs, std.sys.Clock, st
             "side-go" => a.side_asks(tab, "side-go"),
             "unbring" => a.side_asks(tab, "unbring"),
             "aside" => if a.chat_at(tab) is .Some(i) { a.aside_sel(i) },
-            "vscode" => a.errand("said", "", "command -v code >/dev/null || { echo 'VS Code was not found'; exit; }; code -- \"$$1\" 2>&1", [tab.clone()]),
+            "vscode" => a.errand("said", "", "command -v code >/dev/null || { echo 'VS Code was not found'; exit; }; code -g \"$$1\" 2>&1", [tab.clone()]),
             "reveal" => {
                 let d = tab.clone()
                 while d.len() > 1 && !d.ends_with("/") { d = d[0..d.len() - 1].clone() }
@@ -268,6 +268,8 @@ pub fn App.do_chores(mut a: App) needs { FrameSys, std.sys.Fs, std.sys.Clock, st
             }
             "attach" => a.choose_file("attach", "chat:${tab}"),
             "copy-image" => a.copy_picture(tab),
+            "copy-picfile" => a.copy_pic_file(tab),
+            "body-menu" => if a.chat_at(tab) is .Some(i) { a.body_right(i) },
             "hints" => a.hints_ask(tab),
             "goods" => {
                 let l = std.text.split(tab, "\n")

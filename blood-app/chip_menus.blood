@@ -1,0 +1,175 @@
+//! The menus of the other mouse button in a chat: on a chip that is being written, on a picture, a link or a chip of
+//! a message, and on a message itself.
+namespace terminalvibe
+
+fn web_address(l: str) -> bool { l.starts_with("http://") || l.starts_with("https://") }
+/// A link's file: its whole path, and the line after it (":12:3").
+fn App.link_place(a: App, id: str, l: str) -> (str, str) needs { std.sys.Env } {
+    let p = if l.starts_with("file://") { l[7..l.len()].clone() } else { l.clone() }
+    let hash = ""
+    if at_of(p, "#") is .Some(i) {
+        hash = p[i + 1..p.len()].clone()
+        p = p[0..i].clone()
+    }
+    let end = p.len()
+    while end > 0 && (p.byte(end - 1) >= '0' && p.byte(end - 1) <= '9' || p.byte(end - 1) == ':') { end -= 1 }
+    let line = ""
+    if end < p.len() && p.byte(end) == ':' {
+        line = p[end..p.len()].clone()
+        p = p[0..end].clone()
+    }
+    if hash.starts_with("L") {
+        let e: u64 = 1
+        while e < hash.len() && hash.byte(e) >= '0' && hash.byte(e) <= '9' { e += 1 }
+        if e > 1 { line = ":${hash[1..e]}" }
+    }
+    if p.starts_with("~/") { p = "${std.sys.Env.var("HOME") ?? ""}${p[1..p.len()]}" } else if !p.starts_with("/") {
+        if p.starts_with("./") { p = p[2..p.len()].clone() }
+        let cwd = a.chat_cwd(id)
+        if cwd != "" { p = "${cwd}/${p}" }
+    }
+    (p, line)
+}
+/// What is offered for an address of the web.
+fn App.web_items(a: App, id: str, u: str) -> Vec<Item> {
+    let out = a.val("terminalLinkTarget").words() == "external"
+    let l: Vec<Item> = [chat_item(id, "arrow-square-out", "Open link", "link:${u}"), chat_item(id, "sidebar-simple", "Open beside chat", "beside:${u}")]
+    if !out { l.push(chat_item(id, "globe", "Open in system browser", "outside:${u}")) }
+    l.push(chat_item(id, "copy", "Copy link", "copy:${u}"))
+    l
+}
+/// What is offered for a file or a folder.
+fn App.path_items(a: App, id: str, p: str, line: str, folder: bool) -> Vec<Item> {
+    let cwd = a.chat_cwd(id)
+    let rel = if cwd != "" && p.starts_with("${cwd}/") { p[cwd.len() + 1..p.len()].clone() } else { p.clone() }
+    let l: Vec<Item> = []
+    if folder { l.push(chat_item(id, "folder-open", "Open folder", "reveal:${p}/")) } else {
+        if picture_file(p) { l.push(chat_item(id, "image", "Open image", "pic:${p}")) } else { l.push(chat_item(id, "eye", "Preview", "file:${p}${line}")) }
+        l.push(chat_item(id, "code", "Open in VS Code", "vscode:${p}${line}"))
+        l.push(chat_item(id, "folder-open", "Show in folder", "reveal:${p}"))
+    }
+    l.push(chat_item(id, "copy", "Copy path", "copy:${p}").ruled())
+    if rel != p { l.push(chat_item(id, "copy", "Copy relative path", "copy:${rel}")) }
+    l.push(chat_item(id, "file-text", "Copy name", "copy:${end_of_path(p)}"))
+    l
+}
+/// A chip of what is being written.
+pub fn App.chip_right(mut a: App, i: u64, n: u64) {
+    if n >= a.chats[i].files.len() { return }
+    let id = a.chats[i].id.clone()
+    let f = a.chats[i].files[n].clone()
+    let p = f.text("path")
+    let u = f.text("url")
+    let l: Vec<Item> = []
+    let remove = "Remove"
+    if u != "" {
+        l = a.web_items(id, u)
+        remove = "Remove link"
+    } else if f.of("element") is .Map(_) {
+        let e = f.of("element")
+        l = [chat_item(id, "globe", "Open page", "link:${e.text("url")}"), chat_item(id, "copy", "Copy selector", "copy:${e.text("selector")}").ruled(), chat_item(id, "code", "Copy HTML", "copy:${e.text("html")}")]
+    } else if f.text("cite") != "" {
+        let c = f.text("cite")
+        l = [chat_item(id, "quotes", "Go to passage", "jump:${c}"), chat_item(id, "copy", "Copy text", "copy:${c}").ruled()]
+        remove = "Remove citation"
+    } else if f.text("thread") != "" {
+        l = [chat_item(id, "chats-circle", "Open thread", "thread:${f.text("thread")}")]
+    } else if p != "" { l = a.path_items(id, p, "", f.yes("dir")) }
+    let gone = chat_item(id, "x", remove, "unchip:${n}").bad()
+    gone.sep = l.len() > 0
+    l.push(move gone)
+    a.open_items(move l)
+}
+/// A message, and what stands in it.
+pub fn App.body_right(mut a: App, i: u64) needs { std.sys.Env } {
+    let id = a.chats[i].id.clone()
+    if On.spot(a.chats[i], a.mx, a.my) is .Some(d) {
+        match d {
+            .Pic(p) => {
+                let l: Vec<Item> = [chat_item(id, "arrows-out", "Open image", "pic:${p}"), chat_item(id, "copy", "Copy image", "copypic:${p}")]
+                if !p.starts_with("data:") {
+                    l.push(chat_item(id, "file", "Copy path", "copy:${p}"))
+                    if !web_address(p) { l.push(chat_item(id, "folder-open", "Show in folder", "reveal:${p}").ruled()) }
+                }
+                return a.open_items(move l)
+            }
+            .Link(x) => {
+                if web_address(x) { return a.open_items(a.web_items(id, x)) }
+                if x.starts_with("cite:") || x.starts_with("reply:") {
+                    let c = x[(at_of(x, ":") ?? 0) + 1..x.len()].clone()
+                    return a.open_items([chat_item(id, "quotes", "Go to passage", "jump:${c}"), chat_item(id, "copy", "Copy text", "copy:${c}").ruled()])
+                }
+                if x.starts_with("thread:") { return a.open_items([chat_item(id, "chats-circle", "Open thread", "thread:${x[7..x.len()]}")]) }
+                if !x.starts_with("skill:") && !x.starts_with("mailto:") && !x.contains("://") || x.starts_with("file://") {
+                    let (p, line) = a.link_place(id, x)
+                    return a.open_items(a.path_items(id, p, line, false))
+                }
+            }
+            .Thread(t) => return a.open_items([chat_item(id, "chats-circle", "Open thread", "thread:${t}")]),
+            _ => {}
+        }
+    }
+    let sel = a.chats[i].marked()
+    let l: Vec<Item> = []
+    if sel != "" {
+        l.push(chat_item(id, "copy", "Copy", "copy:${sel}").key("Ctrl+C"))
+        if a.chats[i].quotable() != "" {
+            l.push(chat_item(id, "quotes", "Quote", "cite:"))
+            l.push(chat_item(id, "chats-circle", "Ask in side chat", "aside:"))
+        }
+        return a.open_items(move l)
+    }
+    // The message is the one whose buttons come next below the mouse.
+    let (n, _) = a.chat_place(a.chats[i]) ?? return
+    if n >= a.chats[i].slabs.len() { return }
+    let py = a.my - a.chats[i].body.y + a.chats[i].top - a.chats[i].col.1 - a.chats[i].slabs[n].y
+    let row: Option<Rect> = .None
+    for t in a.chats[i].slabs[n].part.tips {
+        if t.1 != "Copy message" || t.0.y + t.0.h < py { continue }
+        if row is .Some(r) { if r.y <= t.0.y { continue } }
+        row = .Some(t.0)
+    }
+    if row is .Some(r) {
+        for h in a.chats[i].slabs[n].part.hits {
+            if h.0.y != r.y { continue }
+            match h.1 {
+                .Copy(t) => if h.0.x == r.x { l.push(chat_item(id, "text-aa", "Copy message", "copy:${t}")) },
+                .Fork(s, at) => l.push(chat_item(id, "git-fork", "Fork from here", "fork:${s},${at}")),
+                .Say(v) => if v.starts_with("again:") { l.push(chat_item(id, "pencil-simple", "Edit from here", v)) },
+                _ => {}
+            }
+        }
+    }
+    l.push(chat_item(id, "arrows-in", "Compact context", "compact:"))
+    a.open_items(move l)
+}
+/// What these menus say.
+pub fn App.chip_does(mut a: App, i: u64, what: str, v: str) needs { std.sys.Random } {
+    let id = a.chats[i].id.clone()
+    match what {
+        "jump" => a.chat_jump(i, v, false),
+        "link" => a.open_link(id, v, false),
+        "beside" => a.panel_web(id, v, "", false),
+        "outside" => a.chores.push((v.clone(), "open")),
+        "file" => a.open_file_link(id, v),
+        "vscode" => a.chores.push((v.clone(), "vscode")),
+        "reveal" => a.chores.push((v.clone(), "reveal")),
+        "thread" => a.chores.push(("open\t${v}", "thread")),
+        "pic" => a.view_pics([v.clone()], v),
+        "copypic" => a.chores.push((v.clone(), if v.starts_with("data:") { "copy-image" } else { "copy-picfile" })),
+        "unchip" => a.chip_remove(i, sum_num(v).to_u64()),
+        "again" => a.chat_word(i, "again", v.clone()),
+        "fork" => {
+            let p = std.text.split(v, ",")
+            if p.len() == 2 { a.chat_fork(i, sum_num(p[0]).to_u64(), sum_num(p[1])) }
+        }
+        _ => {}
+    }
+}
+/// A picture of a file, to the clipboard.
+pub fn App.copy_pic_file(mut a: App, p: str) needs { std.sys.Fs, FrameSys } {
+    let b = std.sys.Fs.read(p) catch { _ => return a.say("Could not copy the image") }
+    let pic = decode_pic(b) ?? return a.say("Could not copy the image")
+    let out = image.png_encode(image.Image { w: pic.w.to_u32(), h: pic.h.to_u32(), pixels: pic.px.clone() }) catch { _ => return a.say("Could not copy the image") }
+    FrameSys.copy_png(out)
+}
