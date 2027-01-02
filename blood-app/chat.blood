@@ -333,7 +333,8 @@ pub fn App.chats_tick(mut a: App, mut room: Vec<u8>) needs { FrameSys, std.sys.F
     let l = std.mem.replace(mut a.chats, [])
     for c0 in move l {
         let c = move c0
-        if !a.is_chat(c.id) {
+        // One whose terminal is what is looked at stays watched.
+        if !a.is_chat(c.id) && !(a.cli.contains(c.id) && a.tty_of(c.id) != "") {
             a.let_kid_go(mut c)
             continue
         }
@@ -363,7 +364,7 @@ pub fn App.chats_tick(mut a: App, mut room: Vec<u8>) needs { FrameSys, std.sys.F
 fn App.let_kid_go(mut a: App, mut c: Chat) needs { FrameSys } {
     if c.live.clone() is .Some(k) {
         k.close(false)
-        a.dying.push(k.pid)
+        if !is_tty(k.w.harness) { a.dying.push(k.pid) } else if !a.cli.contains(c.id) { a.tty_end(c.id) }
     }
     c.live = .None
 }
@@ -373,7 +374,10 @@ pub fn App.chats_due(a: App) -> u64 {
     for c in a.chats {
         if c.todo.len() > 0 || c.halt || c.force != "" { return a.now }
         let seen = a.pane(c.id) is .Some(_) || a.phone_has(c.id)
-        if c.live is .Some(k) { if k.waits_to_write() { by = std.num.min(by, a.now + 20) } }
+        if c.live is .Some(k) {
+            if k.waits_to_write() { by = std.num.min(by, a.now + 20) }
+            if is_tty(k.w.harness) { by = std.num.min(by, a.now + if k.w.tty.keys.len() > 0 { 80 } else { 250 }) }
+        }
         if seen || c.live is .Some(_) { by = std.num.min(by, c.next) }
         if seen && c.moves { by = std.num.min(by, c.frame) }
         if c.wake != 0 { by = std.num.min(by, c.wake) }
@@ -392,7 +396,8 @@ fn App.chat_round(mut a: App, mut c: Chat, mut room: Vec<u8>) needs { FrameSys, 
     if c.live.clone() is .Some(k) {
         let l: Vec<Heard> = []
         let was = k.ask is .Some(_)
-        let alive = k.pump(now, mut l)
+        let term = is_tty(k.w.harness)
+        let alive = if term { a.tty_round(c.id.clone(), mut k, mut l) } else { k.pump(now, mut l) }
         if k.w.rows != "" && k.w.thread != "" {
             keep_rows(a.home, k.w.thread, k.w.rows)
             k.w.rows = ""
@@ -438,7 +443,14 @@ fn App.chat_round(mut a: App, mut c: Chat, mut room: Vec<u8>) needs { FrameSys, 
         }
         // It doesn't listen: it is ended.
         let stuck = k.stopping > 0 && now > k.stopping + 8000
-        if !alive || stuck {
+        if term && !alive {
+            if c.going is .Some(_) { a.chat_wrong(mut c, "${a.maker(k.w.harness).name} exited before it was done") }
+            a.tty_end(c.id)
+            c.live = .None
+            c.going = .None
+            c.stale = true
+            a.all = true
+        } else if !alive || stuck {
             let code = FrameSys.kid_over(k.pid)
             if c.going is .Some(_) && !stuck { a.chat_wrong(mut c, why_ended(std.sys.Fs.read_text(k.err) catch { _ => "" }, code, a.maker(a.pick_of(c.id).harness).name)) }
             std.sys.Fs.remove(k.err) catch { _ => {} }
@@ -660,7 +672,7 @@ fn App.deliver(mut a: App, mut c: Chat, n: Note) needs { FrameSys, std.sys.Proce
         if told != "" { note = told }
         let e = l.len()
         if sid == "" {
-            if claude { sid = uuid() }
+            if claude || is_tty(p.harness) { sid = uuid() }
             let s = Obj.new()
             s.set("harness", js(p.harness))
             s.set("sessionId", js(sid))
@@ -678,9 +690,11 @@ fn App.deliver(mut a: App, mut c: Chat, n: Note) needs { FrameSys, std.sys.Proce
             if fork != "" { for x in ["--resume", fork.clone(), "--fork-session"] { more.push(x.clone()) } }
             c.live = start_kid(a.home, a.env_file("claude", c.id), a.program_of("claude"), more, cwd, sid, resume, p, now)
         } else {
-            let w = a.words_for(p)
-            if w.len() == 0 { return a.chat_wrong(mut c, "It is not ready: see Settings, Providers") }
-            c.live = start_wire(a.home, a.env_file(p.harness, c.id), w, cwd, c.id, sid, p, now)
+            if is_tty(p.harness) { c.live = a.start_tty(c.id.clone(), cwd, sid, p) } else {
+                let w = a.words_for(p)
+                if w.len() == 0 { return a.chat_wrong(mut c, "It is not ready: see Settings, Providers") }
+                c.live = start_wire(a.home, a.env_file(p.harness, c.id), w, cwd, c.id, sid, p, now)
+            }
         }
         if c.live is .None { return a.chat_wrong(mut c, "It could not be started") }
     }

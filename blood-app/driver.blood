@@ -195,6 +195,10 @@ pub fn Kid.control(mut k: Kid, move r: Obj) {
 }
 /// What may be done from now on.
 pub fn Kid.allow(mut k: Kid, access: str) {
+    if is_tty(k.w.harness) {
+        k.pick.access = access.clone()
+        return
+    }
     if k.w.harness != "" {
         k.pick.access = access.clone()
         return
@@ -499,6 +503,8 @@ pub fn Kid.pump(mut k: Kid, now: i64, mut out: Vec<Heard>) -> bool needs { Frame
 pub fn Kid.waits_to_write(k: Kid) -> bool { k.out.len() > k.gone }
 /// Lets it go.
 pub fn Kid.close(mut k: Kid, hard: bool) needs { FrameSys } {
+    // One in a terminal ends with the terminal.
+    if is_tty(k.w.harness) { return }
     FrameSys.kid_end(k.pid, k.to, if hard { 2 } else { 1 })
     FrameSys.kid_end(0, k.from, 0)
 }

@@ -15,6 +15,7 @@ pub struct Wire {
     model_by: str, effort_by: str, mode_by: str, modes: Vec<str>, model: str, effort: str, mode: str, window: f64,
     /// Lines for the transcript that aren't in it yet.
     pub rows: str,
+    pub tty: TtyState = TtyState {},
 }
 pub fn Wire.new(h: str) -> Wire { Wire { harness: h.clone(), cwd: "", resume: "", thread: "", turn: "", ready: false, turning: false, preparing: false, replays: false, probe: false, asked: [], hold: [], last: "", last_shots: [], sees: false, role: "", said: "", calls: [], model_by: "", effort_by: "", mode_by: "", modes: [], model: "", effort: "", mode: "", window: 0.0, rows: "" } }
 fn ob(l: Vec<(str, Json)>) -> Json {
@@ -35,7 +36,7 @@ pub fn access_of(h: str) -> Vec<(str, str, str)> {
 }
 pub fn is_full(access: str) -> bool { access == "full" || access == "bypassPermissions" }
 /// Talks here; the others run in a terminal.
-pub fn talks_here(m: Maker) -> bool { m.source != "" || m.id == "claude" || m.id == "codex" || m.id == "antigravity" || m.id == "opencode" }
+pub fn talks_here(m: Maker) -> bool { is_tty(m.id) || m.source != "" || m.id == "claude" || m.id == "codex" || m.id == "antigravity" || m.id == "opencode" }
 fn two_of(n: i64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
 /// Milliseconds since 1970 as "2026-01-02T03:04:05.678Z".
 pub fn iso_of(ms: i64) -> str {
@@ -219,6 +220,7 @@ fn Kid.mode_for(k: Kid) -> str {
 
 // ── Turns ──
 pub fn Kid.wire_tell(mut k: Kid, t: str, id: str, now: i64, steer: bool, shots: Vec<Json>) {
+    if is_tty(k.w.harness) { return k.tty_tell(t, id, now) }
     k.w.hold.push((t.clone(), id.clone(), shots.clone()))
     if !k.busy { k.since = now }
     k.busy = true
@@ -296,6 +298,7 @@ fn Kid.finish(mut k: Kid, why: str, now: i64, mut out: Vec<Heard>) {
     k.go_on(now)
 }
 pub fn Kid.wire_stop(mut k: Kid, now: i64) {
+    if is_tty(k.w.harness) { return k.tty_stop() }
     k.drop_asks()
     k.w.hold = []
     if k.w.harness == "codex" { if k.w.turn != "" { k.request("turn/interrupt", ob([("threadId", js(k.w.thread)), ("turnId", js(k.w.turn))]), "stop") } } else if k.w.thread != "" { k.notify("session/cancel", ob([("sessionId", js(k.w.thread))])) }
@@ -574,6 +577,7 @@ fn wire_ask(r: Json, h: str) -> Query {
 }
 /// The user picked one, or said it in words.
 pub fn Kid.wire_picked(mut k: Kid, i: u64, own: str) {
+    if is_tty(k.w.harness) { return k.tty_picked(i, own) }
     let q = k.ask.clone() ?? return
     if q.qs.len() == 0 {
         if i >= q.replies.len() { return }

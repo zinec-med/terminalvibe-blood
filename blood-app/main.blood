@@ -53,6 +53,24 @@ fn App.shell_up(mut a: App, mut shells: Vec<Shell>, id: str, cols: i32, rows: i3
     if start(id, t.raw.str("cwd") ?? "", t.raw.str("shell") ?? a.set.str("defaultShell") ?? "", hooks_, wayland, pages, cols, rows, argv, back, a.control_file) is .Some(s) { shells.push(move s) }
     a.screens.len() - 1
 }
+/// The terminal an agent of a chat runs in, sized as the chat's pane is.
+fn App.tty_up(mut a: App, mut shells: Vec<Shell>, t: TtyStart, wayland: str) needs { pty.PtySys, std.sys.Env, std.sys.Fs } {
+    let cols: i32 = 100
+    let rows: i32 = 30
+    if a.pane(t.tab) is .Some(p) {
+        let z = a.grid(t.tab, a.panes[p].area)
+        cols = z.0
+        rows = z.1
+    }
+    let lines = std.num.max(0.0f64, std.num.min(a.set.num("scrollback", 10000.0), 100000.0f64)).to_u64()
+    a.screens.push(Screen.new(t.tab, cols, rows, a.theme, lines, a.set.str("cursorStyle") ?? "block", false))
+    let pages = if a.set.yes("programPages") { opens_dir(a.home) } else { "" }
+    let none = ""
+    if start(t.tab, t.cwd, "", none, wayland, pages, cols, rows, t.argv.clone(), false, a.control_file) is .Some(s) { shells.push(move s) } else {
+        a.screens.retain({ s => s.id != t.tab })
+        a.tty_gone.push(t.tab.clone())
+    }
+}
 /// The shells of the terminals in sight: started, told their size, read and written. True when something changed.
 fn serve(mut a: App, mut shells: Vec<Shell>, hooks_: str, wayland: str) needs { KeepSys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random } {
     for id in a.ends { for i in 0..shells.len() { if shells[i].id == id {
@@ -95,6 +113,7 @@ fn serve(mut a: App, mut shells: Vec<Shell>, hooks_: str, wayland: str) needs { 
         if a.screens[at].cols() != h.cols.to_u64() || a.screens[at].rows() != h.rows.to_u64() { a.screens[at].resize(h.rows.to_u64(), h.cols.to_u64()) }
         for i in 0..shells.len() { if shells[i].id == h.id { shells[i].size(h.cols, h.rows) } }
     }
+    for t in std.mem.replace(mut a.tty_starts, []) { a.tty_up(mut shells, t, wayland) }
     let gone: Vec<str> = []
     let buf = std.bytes.Bytes.new()
     a.fds.clear()
@@ -134,7 +153,15 @@ fn serve(mut a: App, mut shells: Vec<Shell>, hooks_: str, wayland: str) needs { 
         } }
         gone.retain({ x => x != id })
     }
-    for id in gone { if a.cli.contains(id) { a.cli.retain({ t => t != id }); a.screens.retain({ s => s.id != id }) } else { a.drop_tab(id) } }
+    for id in gone {
+        // A chat's terminal goes and the chat stays.
+        if !(a.chat_of(id) is .Null) || a.cli.contains(id) {
+            if a.tty_of(id) != "" { a.tty_gone.push(id.clone()) }
+            a.cli.retain({ t => t != id })
+            a.screens.retain({ s => s.id != id })
+            a.ends.push(id.clone())
+        } else { a.drop_tab(id) }
+    }
 }
 fn App.hear(mut a: App, n: u64, pid: u32) needs { std.sys.Fs } {
     let l: Vec<vt.Event> = []
@@ -160,7 +187,7 @@ fn App.hear(mut a: App, n: u64, pid: u32) needs { std.sys.Fs } {
             _ => {}
         }
     }
-    if a.screens[n].title != "" {
+    if a.screens[n].title != "" && a.tty_of(id) == "" {
         let t = a.screens[n].title.clone()
         let c = a.screens[n].cwd.clone()
         a.screens[n].title = ""

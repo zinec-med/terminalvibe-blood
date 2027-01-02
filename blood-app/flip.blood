@@ -37,8 +37,13 @@ pub fn App.flip(mut a: App, id: str) needs { std.sys.Random, FrameSys } {
         return a.chores.push(("${id}\t${a.screens[s].cwd}\t${a.agent_in(id)}", "as-chat"))
     }
     let i = a.chat_at(id) ?? return
-    if a.chats[i].work() is .Some(_) { return a.say("${a.maker(a.pick_of(id).harness).name} is working, switch once it finishes") }
+    if a.chats[i].work() is .Some(_) && a.tty_of(id) == "" { return a.say("${a.maker(a.pick_of(id).harness).name} is working, switch once it finishes") }
     let h = a.pick_of(id).harness
+    // One that runs in the chat's own terminal: that terminal.
+    if is_tty(h) && a.tty_of(id) == h && a.screen(id) is .Some(_) {
+        a.cli.push(id.clone())
+        return a.focus(id)
+    }
     if h != "claude" && h != "codex" && h != "opencode" && h != "antigravity" { return a.say("Session resume is not supported for ${a.maker(h).name} yet.") }
     a.cli.push(id.clone())
     // It runs there already.

@@ -1,0 +1,501 @@
+//! Chats with agents that speak no protocol: they run in the chat's own terminal. Messages are typed in there, and what
+//! they ask is read from their screen. What was typed is kept, as they write nothing down that can be read.
+namespace terminalvibe
+
+pub fn is_tty(h: str) -> bool { h == "cursor-agent" || h == "copilot" || h == "amp" || h == "qwen" || h == "aider" }
+
+pub struct TtyOpt { pub key: str, pub label: str, pub desc: str = "", pub on: bool = false, pub submit: bool = false, pub input: bool = false, pub checked: Option<bool> = Option.None }
+pub struct TtyAsk { pub q: str, pub detail: Vec<str> = [], pub opts: Vec<TtyOpt> = [], pub nav: bool = false, pub multi: bool = false, pub enter: bool = false }
+/// One such agent, as it is watched.
+pub struct TtyState {
+    born: u64 = 0, sent: u64 = 0, pub keys: Vec<str> = [], next_key: u64 = 0, ready: bool = false, shown: bool = false, seen: u64 = 0, mark: str = "",
+    opts: Vec<TtyOpt> = [], nav: bool = false, multi: bool = false, enter: bool = false
+}
+/// A terminal to start for a chat, and one that runs for one.
+pub struct TtyStart { pub tab: str, pub cwd: str, pub argv: Vec<str> }
+pub struct TtyTab { pub tab: str, pub harness: str }
+
+pub fn App.tty_of(a: App, tab: str) -> str {
+    for t in a.tty_tabs { if t.tab == tab { return t.harness.clone() } }
+    ""
+}
+pub fn App.tty_drop(mut a: App, tab: str) {
+    a.tty_tabs.retain({ t => t.tab != tab })
+    a.tty_starts.retain({ t => t.tab != tab })
+    a.tty_gone.retain({ t => t != tab })
+}
+/// Ends the terminal of a chat, if it has one of these.
+pub fn App.tty_end(mut a: App, tab: str) {
+    if a.tty_of(tab) == "" { return }
+    a.tty_drop(tab)
+    a.ends.push(tab.clone())
+    a.screens.retain({ s => s.id != tab })
+    a.running.retain({ r => r.tab != tab })
+}
+/// The agent for a chat: started in its terminal, or taken up where it runs there already.
+pub fn App.start_tty(mut a: App, id: str, cwd: str, sid: str, p: Pick) -> Option<Kid> needs { std.sys.Fs } {
+    let k = Kid.new(0, -1, -1, sid, p, a.wall, "")
+    k.w = Wire.new(p.harness)
+    k.w.thread = sid.clone()
+    k.w.tty.born = a.now
+    // Also one that went on while the app was closed.
+    if a.screen(id) is .Some(_) && (a.tty_of(id) == p.harness || a.agent_in(id) == p.harness) {
+        if a.tty_of(id) == "" { a.tty_tabs.push(TtyTab { tab: id.clone(), harness: p.harness.clone() }) }
+        k.w.tty.ready = true
+        k.heard = true
+        return .Some(k)
+    }
+    // Another program's terminal of this tab goes first.
+    a.tty_end(id)
+    if a.screen(id) is .Some(_) {
+        a.ends.push(id.clone())
+        a.screens.retain({ s => s.id != id })
+    }
+    let argv: Vec<str> = ["/bin/sh", "-c", ". \"$$0\" 2>/dev/null; rm -f \"$$0\"; exec \"$$@\"", a.env_file(p.harness, id), a.program_of(p.harness)]
+    for x in words_in(maker_config(a.home).of(p.harness).of("args")) { argv.push(x.clone()) }
+    a.tty_tabs.push(TtyTab { tab: id.clone(), harness: p.harness.clone() })
+    a.tty_starts.push(TtyStart { tab: id.clone(), cwd: cwd.clone(), argv })
+    .Some(k)
+}
+pub fn Kid.tty_tell(mut k: Kid, t: str, id: str, now: i64) {
+    k.record([("role", js("user")), ("text", js(t))], now)
+    let none: Vec<Json> = []
+    k.w.hold.push((t.clone(), id.clone(), none))
+    if !k.busy { k.since = now }
+    k.busy = true
+}
+pub fn Kid.tty_stop(mut k: Kid) {
+    k.w.hold = []
+    k.w.tty.keys.push("\x1b")
+    k.busy = false
+    k.ask = .None
+}
+
+// ── What is on its screen ──
+fn pointer_off(s: str) -> (str, str) {
+    for m in ["❯", "›", "▸", "▶", "●", ">"] { if s.starts_with(m) { return (m.clone(), s[m.len()..s.len()].trim_start().clone()) } }
+    ("", s.clone())
+}
+/// "❯ 2. Yes" and "[2] Yes": what is pointed at, the number, whether the arrows choose, the words.
+fn numbered(l: str) -> Option<(bool, str, bool, str)> {
+    let (p, s) = pointer_off(l.trim_start().clone())
+    if s.len() < 3 { return .None }
+    let num = ""
+    let nav = false
+    let from: u64 = 2
+    let c = s.byte(0)
+    if c >= '0' && c <= '9' && (s.byte(1) == '.' || s.byte(1) == ')') {
+        num.push_byte(c)
+        nav = s.byte(1) == ')'
+    } else if c == '[' && s.byte(1) >= '0' && s.byte(1) <= '9' && s.byte(2) == ']' {
+        num.push_byte(s.byte(1))
+        nav = true
+        from = 3
+    } else { return .None }
+    let rest = s[from..s.len()].clone()
+    if !rest.starts_with(" ") || rest.trim() == "" { return .None }
+    .Some((p != "", num, nav, rest.trim().clone()))
+}
+fn tty_rule(t: str) -> bool {
+    let n: u32 = 0
+    for c in std.text.chars(t) {
+        let u: u32 = c
+        if u != 0x2500 && u != 0x2501 && u != 0x254c && u != 0x2504 && u != 0x2550 && u != '-' { return false }
+        n += 1
+    }
+    n >= 8
+}
+fn boxed(l: str) -> bool { l.starts_with("╭") || l.starts_with("╰") || l.starts_with("│") }
+fn hints(text: str) -> bool {
+    let low = std.text.ascii_lower_str(text)
+    for w in ["arrow key", "↑↓", "↑/↓", "↑ / ↓", "↑ ↓", "up/down", "enter to select", "enter to confirm", "enter to submit", "esc to cancel", "escape to cancel", "space to select", "space to toggle"] { if low.contains(w) { return true } }
+    false
+}
+/// A line that ends a list of choices.
+fn breaks_off(t: str) -> bool {
+    let low = std.text.ascii_lower_str(t)
+    if low.starts_with("↑") || low.starts_with("↓") { return true }
+    for w in ["esc", "press", "enter", "use arrow", "space to"] {
+        if low.starts_with(w) && (low.len() == w.len() || !(low.byte(w.len()) >= 'a' && low.byte(w.len()) <= 'z')) { return true }
+    }
+    false
+}
+fn asks_first(screen: str) -> bool {
+    let low = std.text.ascii_lower_str(screen)
+    for w in ["trust this folder", "trust the files in this", "trust the contents in this", "do you trust", "update available", "update now", "new version available", "new version is available"] { if low.contains(w) { return true } }
+    false
+}
+fn types_own(label: str) -> bool {
+    let low = std.text.ascii_lower_str(label)
+    while low.ends_with(".") { low = low[0..low.len() - 1].clone() }
+    while low.ends_with("…") { low = low[0..low.len() - 3].clone() }
+    low == "type something" || low == "type your own" || low == "type your own answer" || low == "other" || low.starts_with("other") && low.ends_with(")") && low[5..low.len()].trim_start().starts_with("(")
+}
+fn dented(l: str) -> bool { l.trim() != "" && l.len() - l.trim_start().len() >= 2 }
+fn radio_row(l: str) -> bool {
+    let s = l.trim_start()
+    for m in ["○", "◯", "●"] { if s.starts_with(m) && s[m.len()..s.len()].starts_with(" ") && s[m.len()..s.len()].trim() != "" { return true } }
+    false
+}
+/// The mark a row of a menu points with, and its words.
+fn pointed(l: str) -> Option<(str, str)> {
+    let s = l.trim_start()
+    for m in ["❯", "›", "▸", "▶", "●"] { if s.starts_with(m) && s[m.len()..s.len()].starts_with(" ") && s[m.len()..s.len()].trim() != "" { return .Some((m.clone(), s[m.len()..s.len()].trim_start().clone())) } }
+    .None
+}
+fn menu_row(l: str, radio: bool) -> bool {
+    let t = l.trim()
+    !(t == "" || tty_rule(t) || breaks_off(t) || hints(t) || boxed(t)) && if radio { radio_row(l) } else { dented(l) }
+}
+/// A question on an agent's screen. Only a list with a pointer at one of its choices counts, so a numbered list in a
+/// reply never does.
+pub fn question_on(rows: Vec<str>, cols: u64) -> Option<TtyAsk> {
+    let lines: Vec<str> = []
+    for l in rows { lines.push(l.trim_end().clone()) }
+    let all = std.text.join(lines, "\n")
+    let first: Option<u64> = .None
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        if numbered(lines[i]) is .Some(m) { if m.1 == "1" && !(i > 0 && numbered(lines[i - 1]) is .Some(_)) {
+            first = .Some(i)
+            break
+        } }
+    }
+    let nav = false
+    // Menus without numbers: numbered here, and answered with the arrows.
+    let on = false
+    let off = false
+    let tail = if lines.len() > 15 { lines.len() - 15 } else { 0 }
+    for n in tail..lines.len() {
+        let s = lines[n].trim_start()
+        if s.starts_with("● ") { on = true }
+        if s.starts_with("○ ") || s.starts_with("◯ ") { off = true }
+    }
+    if first is .None && (asks_first(all) || hints(all) || on && off) {
+        let at = lines.len()
+        while at > 0 && pointed(lines[at - 1]) is .None { at -= 1 }
+        if at > 0 {
+            at -= 1
+            let radio = lines[at].trim_start().starts_with("●")
+            let s = at
+            let e = at
+            while s > 0 && menu_row(lines[s - 1], radio) { s -= 1 }
+            while e + 1 < lines.len() && menu_row(lines[e + 1], radio) { e += 1 }
+            if e > s {
+                for n in s..e + 1 {
+                    let l = lines[n].clone()
+                    let lead = l.len() - l.trim_start().len()
+                    let mark = ""
+                    let words = l.trim_start().clone()
+                    let (p, rest) = pointer_off(words)
+                    if p != "" && p != ">" {
+                        mark = p
+                        words = rest
+                    } else {
+                        for m in ["○", "◯"] { if words.starts_with(m) { words = words[m.len()..words.len()].trim_start().clone() } }
+                    }
+                    lines[n] = "${l[0..lead]}${mark}${n - s + 1}. ${words}"
+                }
+                first = .Some(s)
+                nav = true
+            }
+        }
+    }
+    let at = first ?? return one_line_question(lines)
+    let opts: Vec<TtyOpt> = []
+    for n in at..lines.len() {
+        let raw = lines[n].clone()
+        let l = raw.trim().clone()
+        let (p, rest) = pointer_off(l)
+        if numbered(raw) is .Some(m) {
+            if m.2 { nav = true }
+            opts.push(TtyOpt { key: m.1, label: m.3, on: m.0 })
+        } else if rest == "Submit" {
+            opts.push(TtyOpt { key: "", label: "Submit", on: p != "", submit: true })
+        } else if l == "" || tty_rule(l) { continue }
+        else if breaks_off(l) || hints(l) || !raw.starts_with(" ") { break }
+        else {
+            if opts.len() == 0 { return .None }
+            let x = opts.len() - 1
+            let wide: u64 = 20
+            for _ in std.text.chars(lines[n - 1]) { wide += 1 }
+            if opts[x].desc == "" && wide >= cols { opts[x].label = "${opts[x].label} ${l}" }
+            else { opts[x].desc = if opts[x].desc == "" { l } else { "${opts[x].desc} ${l}" } }
+        }
+    }
+    let multi = false
+    let keyed: u32 = 0
+    let pointing = false
+    for x in 0..opts.len() {
+        let label = opts[x].label.clone()
+        for m in ["[ ]", "[x]", "[✔]", "[✓]"] {
+            if label.starts_with(m) {
+                opts[x].checked = .Some(m != "[ ]")
+                opts[x].label = label[m.len()..label.len()].trim_start().clone()
+                multi = true
+            }
+        }
+        if opts[x].key != "" { keyed += 1 }
+        if opts[x].on { pointing = true }
+        opts[x].input = !opts[x].submit && types_own(opts[x].label)
+    }
+    if keyed < 2 || !pointing { return .None }
+    // What is asked: the nearest line above that ends in "?", else the nearest one.
+    let q: Option<u64> = .None
+    let near: Option<u64> = .None
+    let i = at
+    let steps: u32 = 0
+    while i > 0 && steps < 11 {
+        i -= 1
+        steps += 1
+        let l = lines[i].trim()
+        if tty_rule(l) || boxed(l) { break }
+        if l.ends_with("?") {
+            q = .Some(i)
+            break
+        }
+        if near is .None && l != "" { near = .Some(i) }
+    }
+    if q is .None { q = near }
+    let detail: Vec<str> = []
+    let text = if q is .Some(n) { lines[n].trim().clone() } else { "" }
+    let top = if at > 20 { at - 20 } else { 0 }
+    let above = ""
+    for n in top..lines.len() { above = "${above}\n${lines[n]}" }
+    if asks_first(above) {
+        let body: Vec<str> = []
+        for n in top..at {
+            let l = lines[n].trim()
+            if l != "" && !tty_rule(l) && !boxed(l) { body.push(l.clone()) }
+        }
+        if body.len() == 0 { return .None }
+        let pick: u64 = 0
+        for n in 0..body.len() { if body[n].contains("?") || asks_first(body[n]) {
+            pick = n
+            break
+        } }
+        let parts = std.text.split(body[pick], "?")
+        text = if parts.len() > 1 { "${parts[0]}?" } else { body[pick].clone() }
+        let rest = body[pick][text.len()..body[pick].len()].trim().clone()
+        for n in 0..pick { if detail.len() < 4 { detail.push(body[n].clone()) } }
+        if rest != "" && detail.len() < 4 { detail.push(rest) }
+        for n in pick + 1..body.len() { if detail.len() < 4 { detail.push(body[n].clone()) } }
+    } else {
+        let i = q ?? return .None
+        while i > 0 && detail.len() <= 3 {
+            i -= 1
+            let l = lines[i].trim().clone()
+            if l.starts_with("←") { l = l[3..l.len()].trim_start().clone() }
+            if l.ends_with("→") { l = l[0..l.len() - 3].trim_end().clone() }
+            if tty_rule(l) || boxed(l) { break }
+            if l != "" { detail.insert(0, l) catch { _ => {} } }
+        }
+    }
+    .Some(TtyAsk { q: text, detail, opts, nav, multi })
+}
+/// The "(Y)es" of a question as Aider asks it: the letter, and the word with it.
+fn tty_letter(s: str) -> Option<(str, str)> {
+    if s.len() < 4 || s.byte(0) != '(' || s.byte(2) != ')' { return .None }
+    let c = s.byte(1)
+    if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') || s.contains("[") || s.contains("]") || s.contains(":") { return .None }
+    let low = ""
+    low.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    let label = ""
+    label.push_byte(c)
+    label.push(s[3..s.len()])
+    .Some((low, label.trim().clone()))
+}
+/// "Add it? (Y)es/(N)o [Yes]:" and "Go on? [y/N]", on the last line.
+fn one_line_question(lines: Vec<str>) -> Option<TtyAsk> {
+    let last = lines.len()
+    while last > 0 && lines[last - 1].trim() == "" { last -= 1 }
+    if last == 0 { return .None }
+    last -= 1
+    let line = lines[last].trim().clone()
+    while line.ends_with(":") || line.ends_with(" ") { line = line[0..line.len() - 1].clone() }
+    let def = ""
+    let rest = line.clone()
+    if line.ends_with("]") {
+        let i = line.len()
+        while i > 0 && line.byte(i - 1) != '[' { i -= 1 }
+        if i > 0 {
+            def = std.text.ascii_lower_str(line[i..line.len() - 1].trim())
+            rest = line[0..i - 1].trim_end().clone()
+        }
+    }
+    for p in 0..rest.len() {
+        if rest.byte(p) != '(' { continue }
+        let from = rest[p..rest.len()].clone()
+        let parts = std.text.split(from, "/")
+        if parts.len() < 2 { continue }
+        let opts: Vec<TtyOpt> = []
+        for part in parts { if tty_letter(part) is .Some(m) {
+            let on = if def == "" { opts.len() == 0 } else { std.text.ascii_lower_str(m.1).starts_with(def) || m.0 == def }
+            opts.push(TtyOpt { key: m.0, label: m.1, on })
+        } }
+        if opts.len() != parts.len() { continue }
+        let q = rest[0..p].trim().clone()
+        let detail: Vec<str> = []
+        let i = last
+        let stop = if last > 6 { last - 6 } else { 0 }
+        while i > stop && (q == "" || detail.len() <= 3) {
+            i -= 1
+            let l = lines[i].trim().clone()
+            if l == "" || tty_rule(l) || boxed(l) {
+                if q == "" { continue }
+                break
+            }
+            if q == "" { q = l } else { detail.insert(0, l) catch { _ => {} } }
+        }
+        if q == "" { return .None }
+        return .Some(TtyAsk { q, detail, opts, enter: true })
+    }
+    // "[y/N]", by the capital that is the usual one.
+    if line.len() < 6 { return .None }
+    let end = line[line.len() - 5..line.len()].clone()
+    let low = std.text.ascii_lower_str(end)
+    if low != "[y/n]" && low != "(y/n)" { return .None }
+    let q = line[0..line.len() - 5].trim_end().clone()
+    if !q.ends_with("?") || q.len() < 2 { return .None }
+    let yes = end.byte(1) == 'Y'
+    let no = end.byte(3) == 'N'
+    let opts: Vec<TtyOpt> = [TtyOpt { key: "y", label: "Yes", on: yes || !no }, TtyOpt { key: "n", label: "No", on: no && !yes }]
+    .Some(TtyAsk { q, opts, enter: true })
+}
+fn query_of(x: TtyAsk, n: str) -> Query {
+    let q = Query { req: n.clone(), tool: "tty", head: "", q: x.q.clone(), detail: std.text.join(x.detail, "\n"), choices: [], multi: false, own: false, input: .Null, sugg: .Null, qs: [], at: 0, answers: Obj.new() }
+    for o in x.opts {
+        q.choices.push(Answer { label: o.label.clone(), desc: o.desc.clone(), on: o.checked })
+        if o.input { q.own = true }
+    }
+    q
+}
+/// Press what was picked, as a hand would: its number, or the arrows and Enter.
+pub fn Kid.tty_picked(mut k: Kid, i: u64, own: str) {
+    if k.ask is .None { return }
+    let opts = k.w.tty.opts.clone()
+    let at: u64 = 0
+    for n in 0..opts.len() { if opts[n].on {
+        at = n
+        break
+    } }
+    let to: Option<u64> = .None
+    if own != "" {
+        for n in 0..opts.len() { if opts[n].input {
+            to = .Some(n)
+            break
+        } }
+    } else if i < opts.len() { to = .Some(i) }
+    let n = to ?? return
+    let direct = own == "" && !k.w.tty.multi && !k.w.tty.nav && !opts[n].input && opts[n].checked is .None
+    if direct {
+        k.w.tty.keys.push(opts[n].key.clone())
+        if k.w.tty.enter { k.w.tty.keys.push("\r") }
+    } else {
+        let steps = if n > at { n - at } else { at - n }
+        for _ in 0..steps { k.w.tty.keys.push(if n > at { "\x1b[B" } else { "\x1b[A" }) }
+        if own != "" { k.w.tty.keys.push(own.clone()) }
+        k.w.tty.keys.push("\r")
+    }
+    // A box that is ticked stays on the screen, to be read again.
+    if opts[n].checked is .None { k.ask = .None }
+    k.w.tty.mark = ""
+}
+fn Screen.plain_rows(s: Screen) -> Vec<str> {
+    let out: Vec<str> = []
+    let top = s.top()
+    for r in 0..s.rows() {
+        let l = ""
+        for c in s.line(top + r) { l.push_scalar(if c < 32 { 32 } else { c }) }
+        out.push(l.trim_end().clone())
+    }
+    out
+}
+/// A round of one: what waits is typed, its screen is read. False: its program ended.
+pub fn App.tty_round(mut a: App, id: str, mut k: Kid, mut out: Vec<Heard>) -> bool {
+    if a.tty_gone.contains(id) { return false }
+    let n = a.screen(id) ?? return a.now < k.w.tty.born + 10000
+    if k.w.tty.keys.len() > 0 && a.now >= k.w.tty.next_key {
+        let key = k.w.tty.keys.remove(0) catch { _ => "" }
+        a.send(id, std.bytes.of_str(key))
+        k.w.tty.next_key = a.now + 80
+        k.w.tty.sent = a.now
+        return true
+    }
+    let at = a.screens[n].at
+    let still = at != 0 && a.now >= at + 700
+    if at != k.w.tty.seen || k.w.tty.mark == "" {
+        k.w.tty.seen = at
+        match question_on(a.screens[n].plain_rows(), a.screens[n].cols()) {
+            .Some(x) => {
+                let mark = x.q.clone()
+                for o in x.opts { mark = "${mark}|${o.label}|${if o.on { "1" } else { "0" }}|${if o.checked ?? false { "x" } else { "" }}" }
+                if mark != k.w.tty.mark {
+                    k.w.tty.mark = mark
+                    k.w.tty.opts = x.opts.clone()
+                    k.w.tty.nav = x.nav
+                    k.w.tty.multi = x.multi
+                    k.w.tty.enter = x.enter
+                    k.ask = .Some(query_of(x, "tty"))
+                }
+            }
+            .None => {
+                k.w.tty.mark = "-"
+                if k.ask is .Some(_) && k.w.tty.keys.len() == 0 { k.ask = .None }
+            }
+        }
+    }
+    if !k.w.tty.ready {
+        if !still { return true }
+        let text = std.text.join(a.screens[n].plain_rows(), "\n")
+        if text.trim() == "" { return true }
+        if asks_first(text) {
+            // One that can't be read here is answered in the terminal itself.
+            if k.ask is .None && !k.w.tty.shown {
+                k.w.tty.shown = true
+                if !a.cli.contains(id) { a.cli.push(id.clone()) }
+                a.say("Answer ${a.maker(k.w.harness).name}'s question in its terminal, then switch back")
+            }
+            return true
+        }
+        k.w.tty.ready = true
+        k.heard = true
+    }
+    if k.ask is .Some(_) { return true }
+    if k.w.hold.len() > 0 {
+        let m = k.w.hold.remove(0) catch { _ => return true }
+        let paste = a.screens[n].vt.encode_paste(m.0)
+        a.send(id, paste.view_of())
+        k.w.tty.keys.push("\r")
+        k.w.tty.next_key = a.now + 80
+        k.w.tty.sent = a.now
+        return true
+    }
+    if k.busy && a.now >= std.num.max(k.w.tty.sent, at) + 2000 {
+        k.busy = false
+        out.push(.Over(""))
+    }
+    true
+}
+
+test "reads a menu and a yes or no" {
+    let menu: Vec<str> = ["  Allow this command?", "", "  ❯ Yes", "    No, tell it why", "", "  ↑/↓ to move, enter to select"]
+    let q = question_on(menu, 80)
+    assert q is .Some(_)
+    if q is .Some(x) {
+        assert x.q == "Allow this command?"
+        assert x.nav
+        assert x.opts.len() == 2
+        assert x.opts[1].label == "No, tell it why"
+    }
+    let list: Vec<str> = ["1. one", "2. two"]
+    assert question_on(list, 80) is .None
+    let aider: Vec<str> = ["Add it? (Y)es/(N)o [Yes]:"]
+    let y = question_on(aider, 80)
+    assert y is .Some(_)
+    if y is .Some(x) {
+        assert x.enter
+        assert x.opts[0].on
+    }
+}

@@ -83,6 +83,7 @@ pub struct App {
     pub paper: Paper = Paper.new(),
     /// What was pasted into terminals, the newest last: an agent that hasn't sent it yet has it nowhere else.
     pub pasted: Vec<Pasted> = [],
+    pub tty_tabs: Vec<TtyTab> = [], pub tty_starts: Vec<TtyStart> = [], pub tty_gone: Vec<str> = [],
     /// This time the terminals don't go on.
     pub end_all: bool = false,
     pub drag: Drag,

@@ -202,7 +202,7 @@ pub fn App.models_ask(mut a: App, h: str) needs { std.sys.Fs, FrameSys } {
         a.mods.push((h.clone(), read_mods(std.sys.Fs.read_text(mods_file(a.home, h)) catch { _ => "" })))
         a.picker_again()
     }
-    if a.probe is .Some(_) || !talks_here(a.maker(h)) { return }
+    if a.probe is .Some(_) || is_tty(h) || !talks_here(a.maker(h)) { return }
     let p = pick_from(ob([("harness", js(h)), ("access", js("default"))]))
     let w = a.words_for(p)
     if w.len() == 0 { return }
