@@ -320,7 +320,13 @@ pub fn App.do_chores(mut a: App) needs { FrameSys, std.sys.Fs, std.sys.Clock, st
                     a.files_came(id, l)
                 }
             },
-            "pick-project" => a.choose_file("folder", "project:"),
+            "pick-project" => a.choose_file("folder", if tab == "" { "project:" } else { "move:${tab}" }),
+            "move-thread" => if at_of(tab, "\n") is .Some(p) { a.move_thread(tab[0..p].clone(), tab[p + 1..tab.len()].clone()) },
+            "move-pick" => {
+                a.palette(.Projects)
+                a.pal.goes = tab.clone()
+                a.pal_gather()
+            },
             "pickcwd" => a.choose_file("folder", "chat:${tab}"),
             "store" => { let _ = write_text("${a.home}/ui-storage.json", Json.Map(a.store.clone()).write()) }
             "profiles" => { let _ = write_text("${a.home}/profiles.json", a.profiles.write()) }

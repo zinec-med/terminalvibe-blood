@@ -646,7 +646,7 @@ fn App.deliver(mut a: App, mut c: Chat, n: Note) needs { FrameSys, std.sys.Proce
         let claude = p.harness == "claude"
         if l.len() > 0 {
             let s = l[l.len() - 1].clone()
-            if s.text("harness") == p.harness && s.text("sessionId") != "" && !s.yes("frozen") {
+            if s.text("harness") == p.harness && s.text("sessionId") != "" && !s.yes("frozen") && !s.yes("moved") {
                 sid = s.text("sessionId")
                 if s.text("cwd") != "" { cwd = s.text("cwd") }
                 resume = !claude || (std.sys.Fs.exists(transcript_of(c.paths, cwd, sid)) ?? false)

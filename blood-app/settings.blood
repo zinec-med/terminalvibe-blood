@@ -1650,6 +1650,7 @@ fn App.import_theme(mut a: App, path: str) -> str needs { std.sys.Fs } {
 /// What was chosen in the desktop's dialog.
 pub fn App.took(mut a: App, what: str, about: str, l: Vec<str>) needs { std.sys.Fs } {
     if about == "project:" { return a.chores.push((l[0].clone(), "chat-in")) }
+    if about.starts_with("move:") { return a.chores.push(("${about[5..about.len()]}\n${l[0]}", "move-thread")) }
     if about.starts_with("chat:") {
         let id = about[5..about.len()].clone()
         if what == "folder" { a.cwd_came(id, l[0]) } else { a.files_came(id, l) }

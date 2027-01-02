@@ -1,0 +1,46 @@
+//! A thread goes on in another folder, or in none: its next message starts a session there that is told of the
+//! conversation so far. Files stay where they are.
+namespace terminalvibe
+
+/// The folder a thread works in; "" for one that has none.
+fn App.thread_dir(a: App, id: str) -> str { if a.thread_chat(id).yes("scratch") { "" } else { a.chat_cwd(id) } }
+/// A side chat and a subagent's thread stay with their parent, and one that works stays where it is.
+pub fn App.can_move(a: App, id: str) -> bool {
+    let c = a.thread_chat(id)
+    if !(c is .Map(_)) || c.yes("side") || c.yes("subagent") || c.of("side") is .Map(_) { return false }
+    if a.chat_at(id) is .Some(i) {
+        if a.chats[i].work() is .Some(_) { return false }
+        if a.chats[i].live is .Some(k) { if k.ask is .Some(_) { return false } }
+    }
+    true
+}
+pub fn App.move_thread(mut a: App, id: str, dir: str) needs { FrameSys } {
+    if !a.can_move(id) { return a.say("Stop the agent first") }
+    let was = a.chat_cwd(id)
+    if dir == a.thread_dir(id) { return }
+    a.chat_end(id)
+    a.cli.retain({ t => t != id })
+    let (d, w) = (dir.clone(), was.clone())
+    a.thread_set(id, { mut c => {
+        let l = c.get("segments").items()
+        for i in 0..l.len() {
+            let s = l[i].obj()
+            if (s.str("cwd") ?? "") == "" { s.set("cwd", js(w)) }
+            s.set("moved", .Bool(true))
+            l[i] = .Map(s)
+        }
+        c.set("segments", .List(l))
+        c.drop("branch")
+        if d == "" {
+            c.set("scratch", .Bool(true))
+            c.drop("cwd")
+        } else {
+            c.drop("scratch")
+            c.set("cwd", js(d))
+        }
+    } })
+    if dir != "" { a.change_tab(id, { mut x => x.raw.set("cwd", js(dir)) }) }
+    if a.chat_at(id) is .Some(i) { a.chats[i].stale = true }
+    a.changed()
+    a.toast(.Info, "Moved to ${if dir == "" { "No project" } else { end_of_path(dir) }}", "The next message runs there. Files stay where they are", id)
+}

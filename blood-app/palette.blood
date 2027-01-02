@@ -11,7 +11,7 @@ const GO_BACK: u32 = 2
 const ROW: u32 = 100
 enum Run { Key(str), Settings, NewWs, Mode(Mode), Tab(str, str), Ws(str), Snippet(u64), NewSnippet, Page(str), Forget, Clip(u64), Thread(str), In(str), Folder, NewProject(str) }
 struct Found { label: str, meta: str = "", code: bool = false, glyph: str, search: str, run: Run, del: Option<u64> = Option<u64>.None, last: bool = false, sub: str = "", was_sub: str = "", was_meta: str = "" }
-pub struct Palette { mode: Mode, field: Field, all: Vec<Found>, list: Vec<u64>, sel: u64, top: i32, tall: i32, follow: bool, pub seek_q: str = "", pub seen: Vec<SeekHit> = [] }
+pub struct Palette { mode: Mode, field: Field, all: Vec<Found>, list: Vec<u64>, sel: u64, top: i32, tall: i32, follow: bool, pub seek_q: str = "", pub seen: Vec<SeekHit> = [], goes: str = "" }
 fn Palette.high(p: Palette, i: u64, k: f32) -> i32 { round_i(if p.all[i].sub != "" { 48.0 } else if p.mode is .Projects || p.all[i].del is .Some(_) { 36.0 } else { 34.0 } * k) }
 pub fn Palette.new() -> Palette { Palette { mode: .Tabs, field: Field.new("", false), all: [], list: [], sel: 0, top: 0, tall: 0, follow: false } }
 fn found(label: str, glyph: str, move run: Run) -> Found { Found { label: label.clone(), glyph: glyph.clone(), search: label.clone(), run: move run } }
@@ -102,21 +102,25 @@ fn App.pal_gather(mut a: App) {
             for d in a.projects() {
                 let d2 = a.veil.path(d)
                 let n = end_of_path(d2)
+                // A thread that moves isn't offered where it is.
+                if a.pal.goes != "" && d == a.thread_dir(a.pal.goes) { continue }
                 let r = found(n, "folder", .In(d.clone()))
                 r.sub = "Local · ${d2}"
                 r.search = "${n} ${d}"
                 l.push(move r)
             }
-            l.insert(if l.len() > 0 { 1 } else { 0 }, found("No project", "selection", .In(""))) catch { _ => {} }
+            if a.pal.goes == "" || a.thread_dir(a.pal.goes) != "" { l.insert(if l.len() > 0 { 1 } else { 0 }, found("No project", "selection", .In(""))) catch { _ => {} } }
             let r = found("Choose folder…", "folder-plus", .Folder)
             r.last = true
             l.push(move r)
-            let d = if a.model.now() is .Some(i) { a.model.ws[i].raw.str("cwd") ?? "" } else { "" }
-            let n = last_of(d).len()
-            let r = found("New project", "folder-git", .NewProject(if d.len() > n && n > 0 { d[0..d.len() - n - 1].clone() } else { "" }))
-            r.sub = "Start a new Git repository from a name"
-            r.last = true
-            l.push(move r)
+            if a.pal.goes == "" {
+                let d = if a.model.now() is .Some(i) { a.model.ws[i].raw.str("cwd") ?? "" } else { "" }
+                let n = last_of(d).len()
+                let r = found("New project", "folder-git", .NewProject(if d.len() > n && n > 0 { d[0..d.len() - n - 1].clone() } else { "" }))
+                r.sub = "Start a new Git repository from a name"
+                r.last = true
+                l.push(move r)
+            }
         }
         .Commands => {
             for c in std.text.split(COMMANDS, "\n") {
@@ -273,7 +277,7 @@ fn App.pal_pick(mut a: App, i: u64, ctrl: bool) needs { std.sys.Random, FrameSys
         .NewSnippet => a.ask(Dialog.line("Snippet name", "", .SnippetName)),
         .Page(u) => { let _ = a.add_web("", u) }
         .Thread(t) => a.open_thread(t),
-        .In(d) => a.chat_in(d),
+        .In(d) => if a.pal.goes != "" { a.chores.push(("${a.pal.goes}\n${d}", "move-thread")) } else { a.chat_in(d) },
         .NewProject(d) => {
             let x = Dialog.line("New project", "", .Setup("new-project", d.clone()))
             x.mark = icon("folder-simple-plus")
@@ -283,7 +287,7 @@ fn App.pal_pick(mut a: App, i: u64, ctrl: bool) needs { std.sys.Random, FrameSys
             x.ok = "Create"
             a.ask(move x)
         }
-        .Folder => a.chores.push(("", "pick-project")),
+        .Folder => a.chores.push((a.pal.goes.clone(), "pick-project")),
         .Forget => a.keep_list(HISTORY, []),
         .Clip(n) => if n < a.clips.len() { a.paste(a.clips[a.clips.len() - 1 - n].clone()) },
     }

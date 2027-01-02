@@ -439,6 +439,7 @@ fn App.shelf_menu(mut a: App, on: Rack) {
         l.push(rack_item("pencil-simple", "Rename", "rename", id))
         l.push(rack_item("sparkle", "Regenerate title", "title", id))
         l.push(if r.pinned { rack_item("push-pin-slash", "Unpin", "unpin", id) } else { rack_item("push-pin", "Pin", "pin", id) })
+        if !r.draft && r.work is .None && a.can_move(id) { l.push(rack_item("folder-open", "Move to project\u{2026}", "move", id).ruled()) }
         if !r.draft && r.work is .None {
             l.push(if r.unread || r.done || r.failed { rack_item("check-circle", "Mark as read", "read", id) } else { rack_item("bell", "Mark as unread", "unread", id) })
             if r.off > 0 { l.push(rack_item("arrow-u-up-left", "Stop snoozing", "wake", id)) } else {
@@ -492,6 +493,7 @@ pub fn App.shelf_act(mut a: App, what: str, id: str) needs { std.sys.Random, Fra
             a.put("thread.shelvesHidden", .List(l))
         }
         "open" => a.open_thread(id),
+        "move" => a.chores.push((id.clone(), "move-pick")),
         "parent" => a.open_thread(a.thread_chat(id).text("forkOf")),
         "rename" => a.shelf_rename(id),
         "title" => {
