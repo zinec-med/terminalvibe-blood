@@ -54,6 +54,7 @@ fn App.errand_done(mut a: App, what: str, about: str, t: str) needs { std.sys.Fs
         "files-git" => a.files_git(about, t),
         "files-all" => a.files_all_came(about, t),
         "files-did" => a.files_did(about, t),
+        "said" => if t.trim() != "" { a.say(first_letters(t.trim(), 120)) },
         "usage" => a.usage_came(about, t),
         "secret" => a.secret_ran(about, t),
         "mcp-test" | "mcp-web" => a.mcp_tried(what, about, t),

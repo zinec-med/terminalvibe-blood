@@ -536,7 +536,7 @@ pub fn App.beside_press(mut a: App, host: str, part: i32, button: Button, clicks
         let n = (part - 1000).to_u64()
         if a.files_shown(host) is .Some(_) {
             if left { a.files_press(host, n, clicks) } else if !middle { a.files_menu(host, n) }
-        } else if left { a.diff_press(host, n) }
+        } else if left { a.diff_press(host, n) } else if !middle { a.diff_menu(host, n) }
         return
     }
     if part >= 500 { return if left { a.start_on(host, part - 500) } }
@@ -689,7 +689,7 @@ pub fn App.panel_does(mut a: App, host: str, what: str) needs { std.sys.Random }
     let v = if l.len() > 1 { l[1].clone() } else { "" }
     let p = digits_of(v)
     let i = a.beside_make(host)
-    if k == "scope" || k == "how" || k == "take" || k == "review" { return a.diff_does(host, k, v) }
+    if k == "scope" || k == "how" || k == "take" || k == "review" || k == "dfile" || k == "dcode" || k == "dreveal" || k == "dcopy" || k == "dline" || k == "dstage" || k == "dback" { return a.diff_does(host, k, v) }
     if k == "dir" || k == "file" || k == "at" || k == "askfile" || k == "askdir" || k == "askrename" || k == "trash" || k == "bin" || k == "code" || k == "reveal" || k == "copy" || k == "copysel" || k == "allsel" || k == "find" || k == "redo" { return a.files_does(host, k, rest_of(what), "") }
     match k {
         "start" => a.start_on(host, p.to_i32()),

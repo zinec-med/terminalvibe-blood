@@ -1,0 +1,199 @@
+//! The list of files beside the changes, in their folders, and what a file's menu does.
+namespace terminalvibe
+
+/// One line of the list: a folder (`dir`: its path), or a file (`at`: which).
+pub struct Twig { pub deep: u64, pub name: str, pub dir: str, pub at: u64, pub shut: bool }
+
+const DT_DIR: i32 = 34
+const DT_LEAF: i32 = 35
+const DT_TREE: f32 = 230.0
+
+fn sorts_first(a: str, b: str) -> bool {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n { if a.byte(i) != b.byte(i) { return a.byte(i) < b.byte(i) } }
+    a.len() < b.len()
+}
+/// Folders first, then files. A folder with nothing but another in it is one with that.
+fn walk(l: Vec<(u64, str)>, base: str, deep: u64, shut: Vec<str>, mut out: Vec<Twig>) {
+    let last = ""
+    while true {
+        let next = ""
+        for x in l {
+            let k = find_at(x.1, "/", 0) ?? continue
+            let d = x.1[0..k].clone()
+            if sorts_first(last, d) && (next == "" || sorts_first(d, next)) { next = d }
+        }
+        if next == "" { break }
+        last = next.clone()
+        let head = "${next}/"
+        let sub: Vec<(u64, str)> = []
+        for x in l { if x.1.starts_with(head) { sub.push((x.0, x.1[head.len()..x.1.len()].clone())) } }
+        let name = next.clone()
+        while true {
+            let k = find_at(sub[0].1, "/", 0) ?? break
+            let only = sub[0].1[0..k + 1].clone()
+            let all = true
+            for x in sub { if !x.1.starts_with(only) { all = false } }
+            if !all { break }
+            name = "${name}/${only[0..k].clone()}"
+            let cut: Vec<(u64, str)> = []
+            for x in sub { cut.push((x.0, x.1[only.len()..x.1.len()].clone())) }
+            sub = move cut
+        }
+        let path = "${base}${name}"
+        let is_shut = shut.contains(path)
+        out.push(Twig { deep, name, dir: path.clone(), at: sub[0].0, shut: is_shut })
+        if !is_shut { walk(sub, "${path}/", deep + 1, shut, mut out) }
+    }
+    // The files of this folder, whatever their letters' case.
+    let keys: Vec<str> = []
+    for x in l { keys.push(if x.1.contains("/") { "" } else { std.text.ascii_lower_str(x.1.clone()) }) }
+    let done: Vec<bool> = Vec.filled(l.len(), false)
+    while true {
+        let best: Option<u64> = .None
+        for j in 0..l.len() {
+            if done[j] || keys[j] == "" { continue }
+            if best is .Some(b) { if sorts_first(keys[j], keys[b]) { best = .Some(j) } } else { best = .Some(j) }
+        }
+        let j = best ?? break
+        done[j] = true
+        out.push(Twig { deep, name: l[j].1.clone(), dir: "", at: l[j].0, shut: false })
+    }
+}
+fn App.twigs(a: App, i: u64) -> Vec<Twig> {
+    let notests = a.diff_how("notests")
+    let l: Vec<(u64, str)> = []
+    for f in 0..a.diffs[i].files.len() {
+        if notests && is_test_file(a.diffs[i].files[f].rel) { continue }
+        l.push((f, a.diffs[i].files[f].rel.clone()))
+    }
+    let out: Vec<Twig> = []
+    walk(l, "", 0, a.diffs[i].shut, mut out)
+    out
+}
+/// How wide the list is beside changes `w` wide; 0: it doesn't show.
+pub fn App.tree_wide(a: App, i: u64, w: i32) -> i32 {
+    if a.diff_how("tree") && a.diffs[i].files.len() > 0 && w > a.z(DT_TREE + 300.0) { a.z(DT_TREE) } else { 0 }
+}
+/// The list, at the right. `now`: the file at the top of what shows.
+pub fn App.paint_tree(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, i: u64, r0: Rect, now: Option<u64>) {
+    let t = a.theme.clone()
+    let k = a.scale
+    let one = hi(a.z(1.0), 1)
+    let was = cv.clip
+    cv.clip = r0.cut(was)
+    cv.fill(rect(r0.x, r0.y, one, r0.h), t.line)
+    let r = rect(r0.x + one, r0.y, r0.w - one, r0.h)
+    let twigs = a.twigs(i)
+    let n: u64 = 0
+    for x in twigs { if x.dir == "" { n += 1 } }
+    let _ = cv.text(r.x + a.z(14.0), r.y + a.z(22.0), "Files", MEDIUM, 12.0 * k, t.muted)
+    let w = cv.width("Files", MEDIUM, 12.0 * k)
+    let _ = cv.text(r.x + a.z(20.0) + w, r.y + a.z(22.0), "${n}", REGULAR, 11.5 * k, t.dim)
+    let b = rect(r.x, r.y + a.z(34.0), r.w, hi(r.h - a.z(34.0), 0))
+    let high = a.z(26.0)
+    a.diffs[i].list = b
+    a.diffs[i].list_tall = twigs.len().to_u32().to_i32() * high + a.z(8.0)
+    a.diffs[i].list_top = held(a.diffs[i].list_top, 0, hi(a.diffs[i].list_tall - b.h, 0))
+    cv.clip = b.cut(was)
+    let dark = is_dark(t.bg)
+    for j in 0..twigs.len() {
+        let y = b.y + j.to_u32().to_i32() * high - a.diffs[i].list_top
+        if y + high <= b.y || y >= b.bottom() { continue }
+        let q = rect(b.x + a.z(6.0), y, b.w - a.z(12.0), high)
+        let folder = twigs[j].dir != ""
+        let at = twigs[j].at
+        let hot = a.diff_el(mut hits, i, q, cv.clip, if folder { DT_DIR } else { DT_LEAF }, if folder { j } else { at }, DF_WHOLE)
+        let is_now = !folder && (if now is .Some(f) { f == at } else { false })
+        if hot || is_now { cv.round(q, 8.0 * k, if is_now { mix(t.bg, t.fg, 0.09) } else { t.hover }, 1.0, 4.0) }
+        let left = q.x + a.z(8.0) + std.num.min(twigs[j].deep, 8).to_u32().to_i32() * a.z(12.0)
+        let right = q.right() - a.z(8.0)
+        let base = y + a.z(17.5)
+        if folder {
+            cv.icon((left + a.z(6.0)).to_f32(), q.cy(), icon(if twigs[j].shut { "caret-right" } else { "caret-down" }), 12.0 * k, t.dim, false)
+            cv.fit(left + a.z(16.0), base, hi(right - left - a.z(16.0), 0), twigs[j].name, REGULAR, 12.5 * k, t.muted)
+            continue
+        }
+        let made = a.diffs[i].files[at].made || a.diffs[i].files[at].untracked
+        let bad = a.diffs[i].files[at].gone || a.diffs[i].files[at].clash
+        let c = if bad { t.error } else if made { success(t) } else { t.fg }
+        let (ic, ink_) = file_look(twigs[j].name, dark)
+        cv.icon((left + a.z(6.0)).to_f32(), q.cy(), icon(ic), 13.0 * k, ink_, false)
+        right -= a.z(7.0)
+        let letter = if a.diffs[i].files[at].clash { "!" } else if a.diffs[i].files[at].gone { "D" } else if made { "A" } else { "M" }
+        cv.mono(right, base, a.z(12.0), letter, 11.0 * k, if bad { t.error } else if made { success(t) } else { warning(t) })
+        cv.fit(left + a.z(18.0), base, hi(right - a.z(6.0) - left - a.z(18.0), 0), twigs[j].name, REGULAR, 12.5 * k, if a.diffs[i].files[at].staged { mix(c, t.muted, 0.4) } else { c })
+    }
+    cv.bar(b, a.diffs[i].list_top, a.diffs[i].list_tall, k, t.fg)
+    cv.clip = was
+}
+/// A folder or a file of the list was pressed.
+pub fn App.tree_press(mut a: App, i: u64, what: i32, n: u64) {
+    a.all = true
+    if what == DT_LEAF {
+        if n >= a.diffs[i].files.len() { return }
+        a.diffs[i].files[n].open = true
+        a.diffs[i].leaf = n.to_u32().to_i32()
+        return
+    }
+    let twigs = a.twigs(i)
+    if n >= twigs.len() || twigs[n].dir == "" { return }
+    let path = twigs[n].dir.clone()
+    if a.diffs[i].shut.contains(path) { a.diffs[i].shut.retain({ d => d != path }) } else { a.diffs[i].shut.push(move path) }
+}
+/// Right-click on a file: its head, one of its lines, or its name in the list.
+pub fn App.diff_menu(mut a: App, host: str, n: u64) {
+    let i = a.diffs_shown(host) ?? return
+    if n >= a.diffs[i].els.len() { return }
+    let e = a.diffs[i].els[n]
+    let of_line = e.0 == 20 || e.0 == 21
+    if !(of_line || e.0 == 6 || e.0 == 7 || e.0 == 8 || e.0 == 9 || e.0 == DT_LEAF) { return }
+    let f = e.1
+    if f >= a.diffs[i].files.len() { return }
+    let p = a.diffs[i].files[f].path.clone()
+    let abs = if p.starts_with("/") { p.clone() } else { "${a.diffs[i].cwd}/${p}" }
+    let line: u32 = 0
+    if of_line && e.2 < a.diffs[i].files[f].lines.len() { line = a.diffs[i].files[f].lines[e.2].new }
+    let at = if line > 0 { "${abs}:${line}" } else { abs.clone() }
+    let l: Vec<Item> = []
+    l.push(Item { icon: icon("file-text"), label: "Open file", act: .Panel(host.clone(), "dfile|${at}") })
+    l.push(Item { icon: icon("code"), label: "Open in VS Code", act: .Panel(host.clone(), "dcode|${abs}") })
+    l.push(Item { icon: icon("folder-open"), label: "Show in folder", act: .Panel(host.clone(), "dreveal|${abs}") })
+    l.push(Item { icon: icon("copy"), label: "Copy path", sep: true, act: .Panel(host.clone(), "dcopy|${abs}") })
+    if of_line { l.push(Item { icon: icon("copy"), label: "Copy line", act: .Panel(host.clone(), "dline|${f}:${e.2}") }) }
+    if a.diffs[i].key == "git" && !a.diffs[i].files[f].clash {
+        if a.diffs[i].files[f].staged { l.push(Item { icon: icon("minus"), label: "Unstage file", sep: true, act: .Panel(host.clone(), "dstage|${f}") }) } else {
+            l.push(Item { icon: icon("plus"), label: "Stage file", sep: true, act: .Panel(host.clone(), "dstage|${f}") })
+            l.push(Item { icon: icon("arrow-u-up-left"), label: if a.diffs[i].files[f].untracked { "Delete file" } else { "Take back changes" }, act: .Panel(host.clone(), "dback|${f}") })
+        }
+    }
+    a.open_items(move l)
+}
+/// What that menu said. False: not one of its words.
+pub fn App.diff_menu_did(mut a: App, host: str, what: str, v: str) -> bool {
+    match what {
+        "dfile" => a.open_file_link(host, v),
+        "dcode" => a.chores.push((v.clone(), "vscode")),
+        "dreveal" => a.chores.push((v.clone(), "reveal")),
+        "dcopy" => {
+            a.to_clip = .Some(v.clone())
+            a.say("Copied the path")
+        }
+        "dline" => {
+            let p = std.text.split(v, ":")
+            let i = a.diffs_shown(host) ?? return true
+            if p.len() < 2 { return true }
+            let f = digits_of(p[0])
+            let j = digits_of(p[1])
+            if f < a.diffs[i].files.len() && j < a.diffs[i].files[f].lines.len() { a.to_clip = .Some(a.diffs[i].files[f].lines[j].text.clone()) }
+        }
+        "dstage" | "dback" => {
+            let i = a.diffs_shown(host) ?? return true
+            let f = digits_of(v)
+            if f >= a.diffs[i].files.len() { return true }
+            if what == "dback" { a.take_back(i, f) } else { a.diff_git(i, if a.diffs[i].files[f].staged { "unstage" } else { "stage" }, f, DF_WHOLE) }
+        }
+        _ => return false,
+    }
+    true
+}

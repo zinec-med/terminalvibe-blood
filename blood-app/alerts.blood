@@ -205,6 +205,7 @@ pub fn App.do_chores(mut a: App) needs { FrameSys, std.sys.Fs, std.sys.Clock, st
             "mic-halt" => a.mic_halt(),
             "mic-del" => a.mic_delete(tab),
             "mic-look" => a.speech_ask(tab),
+            "vscode" => a.errand("said", "", "command -v code >/dev/null || { echo 'VS Code was not found'; exit; }; code -- \"$$1\" 2>&1", [tab.clone()]),
             "reveal" => {
                 let d = tab.clone()
                 while d.len() > 1 && !d.ends_with("/") { d = d[0..d.len() - 1].clone() }
