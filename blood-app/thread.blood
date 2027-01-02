@@ -281,6 +281,33 @@ fn Page.actions(p: Page, mut l: Lay, f: Fonts, zone: Rect, left: bool, at: i64, 
         x += n
         l.tool(zone, rect(x, y, n, n), "speaker-high", 13.0, "Read aloud", .Say("speak:${copy}"))
         x += n
+        let from = sources_of(copy)
+        if from.len() > 0 {
+            // The first three sites, one over the other.
+            x += l.z(2.0)
+            let some = std.num.min(from.len(), 3u64).to_i32()
+            let (disc, step) = (l.z(16.0), l.z(11.0))
+            let lw = ceil_i(f.measure("Sources", MEDIUM, 11.5 * k))
+            let b = rect(x, y, l.z(20.0) + disc + (some - 1) * step + lw, n)
+            let base = l.base(l.y, 24.0, 11.5, false)
+            let lit: Vec<Op> = [.Round(b, 10.0 * k, p.t.hover)]
+            let dim: Vec<Op> = []
+            for i in 0..some.to_u64() {
+                let r = rect(b.x + l.z(6.0) + i.to_i32() * step, b.y + l.z(4.0), disc, disc)
+                let site = "site:${origin_of(from[i].url)}"
+                for ink in [p.t.fg, p.t.dim] {
+                    let o: Vec<Op> = [.Round(r, disc.to_f32() / 2.0, p.t.bg), .Logo(r.x + l.z(2.0), r.y + l.z(2.0), l.z(12.0), site.clone(), ink)]
+                    if ink == p.t.fg { for x in o { lit.push(x.clone()) } } else { for x in o { dim.push(x.clone()) } }
+                }
+            }
+            let tx = (b.x + l.z(12.0) + disc + (some - 1) * step).to_f32()
+            lit.push(.Text(tx, base, "Sources", MEDIUM, 11.5 * k, p.t.fg, NO_TEXT))
+            dim.push(.Text(tx, base, "Sources", MEDIUM, 11.5 * k, p.t.dim, NO_TEXT))
+            l.p.ops.push(.Over(zone, [.Over(b, lit, dim)], []))
+            l.p.hits.push((b, .Say("sources:${copy}")))
+            l.p.tips.push((b, "Sources"))
+            x += b.w
+        }
     }
     let base = l.base(l.y, 24.0, 11.0, false)
     l.p.ops.push(.Over(zone, [.Text(x.to_f32() + 5.5 * k, base, t, REGULAR, 11.0 * k, p.t.dim, NO_TEXT)], []))

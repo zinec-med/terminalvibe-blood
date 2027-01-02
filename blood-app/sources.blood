@@ -1,0 +1,286 @@
+//! What an answer cites: the sites on a chip under it, and the list of all of them.
+namespace terminalvibe
+
+/// `url` and what it is called.
+pub struct Source { pub url: str, pub title: str }
+pub struct Sources { chat: str = "", list: Vec<Source> = [], field: Field, at: u64 = 0, top: i32 = 0, most: i32 = 0, room: i32 = 0, follow: bool = false }
+pub fn Sources.new() -> Sources { Sources { field: Field.new("", false) } }
+
+fn on_the_web(u: str) -> bool { u.starts_with("http://") || u.starts_with("https://") }
+/// `https://host` of an address; "" for one that has none.
+pub fn origin_of(u: str) -> str {
+    if !on_the_web(u) { return "" }
+    let from: u64 = if u.starts_with("https://") { 8 } else { 7 }
+    let i = from
+    while i < u.len() {
+        let c = u.byte(i)
+        if c == '/' || c == '?' || c == '#' || c <= ' ' { break }
+        i += 1
+    }
+    if i > from { u[0..i].clone() } else { "" }
+}
+fn host_of_source(u: str) -> str {
+    let o = origin_of(u)
+    if o == "" { return u.clone() }
+    let h = o[if o.starts_with("https://") { 8u64 } else { 7u64 }..o.len()].clone()
+    let at = std.text.split(h, "@")
+    let h = at[at.len() - 1].clone()
+    let p = std.text.split(h, ":")
+    let h = p[0].clone()
+    if h.starts_with("www.") { h[4..h.len()].clone() } else { h }
+}
+fn add_source(mut out: Vec<Source>, url: str, title: str) {
+    let title = std.text.join(std.text.split(std.text.replace(title, "\n", " "), " "), " ").trim().clone()
+    let title = if title == url { "" } else { title }
+    for i in 0..out.len() {
+        if without_end(out[i].url) == without_end(url) {
+            if out[i].title == "" { out[i].title = title.clone() }
+            return
+        }
+    }
+    out.push(Source { url: url.clone(), title })
+}
+fn without_end(u: str) -> str {
+    let n = u.len()
+    while n > 0 && (u.byte(n - 1) == '/' || u.byte(n - 1) == '#') { n -= 1 }
+    u[0..n].clone()
+}
+fn links_of_line(l: Vec<Bit>, mut out: Vec<Source>) {
+    let (to, said) = ("", "")
+    for b in l {
+        let now = if on_the_web(b.d.link) { b.d.link.clone() } else { "" }
+        if now != to {
+            if to != "" { add_source(mut out, to, said) }
+            to = now.clone()
+            said = ""
+        }
+        if now != "" { said.push(b.t) }
+    }
+    if to != "" { add_source(mut out, to, said) }
+}
+/// The quoted text that starts at `i` (on its quote), and where it ends.
+fn quoted_at(t: str, i: u64) -> (str, u64) {
+    let out = ""
+    let j = i + 1
+    let from = j
+    while j < t.len() && t.byte(j) != '"' {
+        if t.byte(j) == '\\' && j + 1 < t.len() {
+            out.push(t[from..j])
+            from = j + 1
+            j += 2
+        } else { j += 1 }
+    }
+    out.push(t[from..std.num.min(j, t.len())])
+    (out, j + 1)
+}
+/// The links of a drawn block of OpenUI: every quoted address, with the quoted text before it as its name.
+fn links_of_drawn(t: str, mut out: Vec<Source>) {
+    let i: u64 = 0
+    let before = ""
+    while i < t.len() {
+        if t.byte(i) == '"' {
+            let (s, next) = quoted_at(t, i)
+            if on_the_web(s) { add_source(mut out, s, before) }
+            before = s.clone()
+            i = next
+        } else {
+            if t.byte(i) == ')' || t.byte(i) == '\n' { before = "" }
+            i += 1
+        }
+    }
+}
+fn links_of(l: Vec<Piece>, mut out: Vec<Source>) {
+    for p in l {
+        match p {
+            .Text(x) | .Quote(x) => for i in 0..x.len() { links_of_line(x[i], mut out) },
+            .Head(_, x) => links_of_line(x, mut out),
+            .Points(x) => for i in 0..x.len() { links_of_line(x[i].text, mut out) },
+            .Table(_, r, _) => for i in 0..r.len() { for c in r[i] { links_of_line(c, mut out) } },
+            .Code(tag, x, _) => if tag.trim() == "openui" || tag.trim() == "openui-lang" { links_of_drawn(x, mut out) },
+            .Html(_, inner) => links_of(inner, mut out),
+            .More(t, _, inner) => {
+                links_of_line(t, mut out)
+                links_of(inner, mut out)
+            },
+            _ => {},
+        }
+    }
+}
+pub fn sources_of(text: str) -> Vec<Source> {
+    let out: Vec<Source> = []
+    if std.text.contains(text, "http") { links_of(reply_blocks(text), mut out) }
+    out
+}
+
+// ── The list ──
+const SO_OPEN: u32 = 2
+const SO_OTHER: u32 = 3
+const SO_SHUT: u32 = 4
+const SO_ROW: u32 = 100
+
+pub fn App.sources_open(mut a: App, chat: str, text: str) {
+    let l = sources_of(text)
+    if l.len() == 0 { return }
+    a.sources = Sources.new()
+    a.sources.chat = chat.clone()
+    a.sources.list = l
+    a.menu = .None
+    a.sheet = .Sources
+    a.all = true
+}
+fn App.sources_shown(a: App) -> Vec<u64> {
+    let q = a.sources.field.text.trim().lower()
+    let out: Vec<u64> = []
+    for i in 0..a.sources.list.len() {
+        let s = a.sources.list[i].clone()
+        let h = host_of_source(s.url)
+        if q == "" || std.text.contains("${if s.title == "" { h.clone() } else { s.title }}${h} ${s.url}".lower(), q) { out.push(i) }
+    }
+    out
+}
+fn App.source_go(mut a: App, at: u64, other: bool) needs { std.sys.Random } {
+    let l = a.sources_shown()
+    if at >= l.len() { return }
+    let u = a.sources.list[l[at]].url.clone()
+    let chat = a.sources.chat.clone()
+    a.sheet = .None
+    a.open_link(chat, u, other)
+}
+pub fn App.sources_click(mut a: App, p: u32) needs { std.sys.Random } {
+    if p == SO_SHUT { a.sheet = .None } else if p == SO_OPEN || p == SO_OTHER { a.source_go(a.sources.at, p == SO_OTHER) } else if p >= SO_ROW { a.source_go((p - SO_ROW).to_u64(), a.shift) }
+}
+pub fn App.sources_hover(mut a: App, p: u32) { if p >= SO_ROW { a.sources.at = (p - SO_ROW).to_u64() } }
+pub fn App.sources_wheel(mut a: App, by: i32) { a.sources.top = held(a.sources.top + by, 0, a.sources.most) }
+pub fn App.sources_key(mut a: App, k: Press) needs { std.sys.Random } {
+    let n = a.sources_shown().len()
+    match k.key {
+        .Escape => a.sheet = .None,
+        .Enter => a.source_go(a.sources.at, a.shift),
+        .Down | .Up => if n > 0 {
+            a.sources.at = (a.sources.at + if k.key is .Down { 1 } else { n - 1 }) % n
+            a.sources.follow = true
+        },
+        _ => {
+            let was = a.sources.field.text.clone()
+            let w = a.sources.field.press(k)
+            if was != a.sources.field.text {
+                a.sources.at = 0
+                a.sources.top = 0
+            }
+            a.wants(w)
+        }
+    }
+}
+pub fn App.sources_text(mut a: App, t: str) {
+    a.sources.field.put(std.text.replace(std.text.replace(t, "\n", " "), "\r", " "))
+    a.sources.at = 0
+    a.sources.top = 0
+}
+pub fn paint_sources(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos) {
+    let t = a.theme.clone()
+    let k = a.scale
+    let one = hi(a.z(1.0), 1)
+    let l = a.sources_shown()
+    let n = l.len().to_i32()
+    if a.sources.at >= l.len() { a.sources.at = if n > 0 { l.len() - 1 } else { 0 } }
+    let rows = if n == 0 { a.z(48.0) } else { n * a.z(32.0) }
+    let w = lo(a.z(440.0), a.w - a.z(32.0))
+    let h = hi(lo(lo(a.z(104.0) + rows, a.z(560.0)), a.h - a.z(96.0)), a.z(140.0))
+    cv.frost(0.5)
+    let r = rect((a.w - w) / 2, lo(a.z(96.0), hi(a.h - h, 0) / 2), w, h)
+    add(mut hits, rect(0, 0, a.w, a.h), .Outside)
+    add(mut hits, r, .Sheet(0))
+    cv.round(r, 19.0 * k, t.bg, 1.0, 4.0)
+    let was = cv.clip
+    let chip = "Sources ${a.sources.list.len()}"
+    let cw = cv.width(chip, MEDIUM, 12.0 * k)
+    let c = rect(r.x + one + a.z(16.0), r.y + one + a.z(14.0), cw + a.z(16.0), a.z(24.0))
+    cv.round(c, 10.0 * k, t.hover, 1.0, 4.0)
+    let _ = cv.text(c.x + a.z(8.0), c.y + a.z(16.2), chip, MEDIUM, 12.0 * k, t.muted)
+    let x = c.right() + a.z(12.0)
+    let fw = r.right() - a.z(17.0) - x
+    let base = r.y + one + a.z(30.9)
+    if a.sources.field.text == "" { let _ = cv.text(x, base, "Filter…", REGULAR, 14.0 * k, t.dim) }
+    a.sources.field.paint(mut cv, x, base, fw, 14.0 * k, t, k)
+    cv.fill(rect(r.x, r.y + one + a.z(52.0), r.w, one), t.line)
+    let foot = r.bottom() - one - a.z(41.0)
+    let y0 = r.y + one + a.z(53.0)
+    let list = rect(r.x + one, y0, r.w - 2 * one, foot - y0)
+    let rh = a.z(32.0)
+    a.sources.room = list.h
+    a.sources.most = hi(n * rh + a.z(8.0) - list.h, 0)
+    if a.sources.follow {
+        let y = a.sources.at.to_i32() * rh
+        a.sources.top = lo(hi(a.sources.top, y + rh + a.z(8.0) - list.h), y)
+        a.sources.follow = false
+    }
+    a.sources.top = held(a.sources.top, 0, a.sources.most)
+    cv.clip = list.cut(was)
+    if n == 0 {
+        let s = "No sources match."
+        let sw = cv.width(s, REGULAR, 12.0 * k)
+        let _ = cv.text(list.x + (list.w - sw) / 2, y0 + a.z(33.0), s, REGULAR, 12.0 * k, t.dim)
+    }
+    for j in 0..l.len() {
+        let b = rect(list.x + a.z(4.0), y0 + a.z(4.0) + j.to_i32() * rh - a.sources.top, list.w - a.z(8.0), rh)
+        if b.y + rh <= list.y || b.y >= list.bottom() { continue }
+        let s = a.sources.list[l[j]].clone()
+        let host = host_of_source(s.url)
+        let name = if s.title == "" { host.clone() } else { s.title.clone() }
+        if j == a.sources.at { cv.round(b, 10.0 * k, t.hover, 1.0, 4.0) }
+        if !logos.put(mut cv, "site:${origin_of(s.url)}", b.x + a.z(10.0), b.y + a.z(8.0), a.z(16.0), t.muted) { cv.icon((b.x + a.z(18.0)).to_f32(), (b.y + a.z(16.0)).to_f32(), icon("globe"), 14.0 * k, t.muted, false) }
+        let hw = lo(ceil_i(letters_in(host).to_f32() * 11.5 * k * 0.6), (b.w - a.z(20.0)) * 45 / 100)
+        let tx = b.x + a.z(36.0)
+        cv.fit(tx, b.y + a.z(20.5), b.w - a.z(56.0) - hw, name, MEDIUM, 13.0 * k, t.fg)
+        cv.mono(b.right() - a.z(10.0) - hw, b.y + a.z(20.0), hw + one, host, 11.5 * k, t.dim)
+        add(mut hits, b.cut(cv.clip), .Sheet(SO_ROW + j.to_u32()))
+    }
+    cv.clip = was
+    cv.bar(list, a.sources.top, a.sources.most, k, t.fg)
+    let f = rect(r.x, foot, r.w, r.bottom() - foot)
+    cv.clip = f.cut(was)
+    cv.round(rect(r.x, foot - a.z(40.0), r.w, f.h + a.z(40.0)), 19.0 * k, t.surface, 1.0, 4.0)
+    cv.fill(rect(r.x, foot, r.w, one), t.line)
+    cv.clip = was
+    let right = r.right() - one - a.z(16.0)
+    let other = if a.val("terminalLinkTarget").words() == "external" { "In app" } else { "Browser" }
+    let words: [(str, str, u32); 3] = [("Esc", "Close", SO_SHUT), ("⇧↵", other, SO_OTHER), ("↵", "Open", SO_OPEN)]
+    for e in words {
+        let lw = cv.width(e.1, REGULAR, 12.0 * k)
+        let kw = hi(ceil_i(letters_in(e.0).to_f32() * 6.6 * k) + a.z(12.0), a.z(20.0))
+        let b = rect(right - lw - a.z(6.0) - kw, foot + one + a.z(8.0), lw + a.z(6.0) + kw, a.z(24.0))
+        let y = b.y + a.z(3.0)
+        let key = rect(b.x, y, kw, a.z(18.0))
+        cv.round(key, 6.0 * k, t.hover, 1.0, 4.0)
+        cv.frame(key, 6.0 * k, k, t.border)
+        let tw = round_i(letters_in(e.0).to_f32() * 6.6 * k)
+        cv.mono(key.x + (kw - tw) / 2, y + a.z(12.8), tw + a.z(4.0), e.0, 11.0 * k, t.muted)
+        let _ = cv.text(b.x + kw + a.z(6.0), b.y + a.z(16.2), e.1, REGULAR, 12.0 * k, if a.hover is .Sheet(h) && h == e.2 { t.fg } else { t.dim })
+        add(mut hits, b, .Sheet(e.2))
+        right = b.x - a.z(16.0)
+    }
+    cv.frame(r, 19.0 * k, k, mix(t.bg, t.fg, 0.14))
+}
+
+// ── The sites' own icons ──
+/// `$1`: a site; `$2`: the folder; `$3`: the file's name there. Prints the file once it holds the site's icon.
+const GET_ICON: str = "set -f; o=$$1; d=$$2; f=$$2/$$3\nmkdir -p \"$$d\" || exit\n[ -s \"$$f\" ] && { printf '%s\\n' \"$$f\"; exit; }\nh=$$(curl -sL -m 5 --max-filesize 262144 \"$$o/\" | head -c 204800 | tr '\\n\\r\\0' '   ')\nfor u in $$(printf '%s' \"$$h\" | grep -aoiE \"<link[^>]*rel=[\\\"']?(shortcut )?icon[\\\"' ][^>]*>\" | sed -nE \"s/.*href=[\\\"']?([^\\\"' >]+).*/\\\\1/p\" | head -3) /favicon.ico; do\n  case $$u in http://*|https://*) ;; //*) u=https:$$u;; /*) u=$$o$$u;; data:*) continue;; *) u=$$o/$$u;; esac\n  curl -sfL -m 5 --max-filesize 262144 -o \"$$f.part\" \"$$u\" || continue\n  [ -s \"$$f.part\" ] && ! head -c 64 \"$$f.part\" | grep -aqiE '<!doctype|<html' && mv \"$$f.part\" \"$$f\" && { printf '%s\\n' \"$$f\"; exit; }\ndone\nunlink \"$$f.part\" 2>/dev/null\n"
+
+/// The icons that were asked for while something was painted are fetched.
+pub fn App.sites_tick(mut a: App) needs { std.sys.Process } {
+    if a.logos.want.len() == 0 { return }
+    let want = std.mem.replace(mut a.logos.want, [])
+    for o in want { a.errand("favicon", o, GET_ICON, [o.clone(), "${a.home}/favicons", name_of_site(o)]) }
+}
+fn name_of_site(o: str) -> str {
+    let h: u64 = 1469598103934665603
+    for i in 0..o.len() { h = (h ^ o.byte(i).to_u64()).wrapping_mul(1099511628211) }
+    "${h}"
+}
+pub fn App.site_came(mut a: App, origin: str, file: str) needs { std.sys.Fs } {
+    if file == "" { return }
+    let p = decode_pic(std.sys.Fs.read(file) ?? return) ?? return
+    if p.w <= 0 || p.h <= 0 { return }
+    a.logos.learn_site(origin, p)
+    a.all = true
+}

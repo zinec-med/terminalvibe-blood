@@ -943,7 +943,8 @@ fn draw_ops(ops: Vec<Op>, mut cv: Canvas, mut s: Glance, mut logos: Logos, t: Th
             }
         },
         .Path(p, w, c) => for i in 1..p.len() { cv.stroke(p[i - 1].0 + ox.to_f32(), p[i - 1].1 + oy.to_f32(), p[i].0 + ox.to_f32(), p[i].1 + oy.to_f32(), w, c) },
-        .Logo(x, y, n, name, c) => if y + oy < end && y + n + oy > top { if !logos.put(mut cv, name, x + ox, y + oy, n, c) { cv.icon((x + ox).to_f32() + n.to_f32() / 2.0, (y + oy).to_f32() + n.to_f32() / 2.0, icon("robot"), n.to_f32(), c, false) } },
+        .Logo(x, y, n, name, c) => if y + oy < end && y + n + oy > top { if !logos.put(mut cv, name, x + ox, y + oy, n, c) { let globe = name.starts_with("site:")
+ cv.icon((x + ox).to_f32() + n.to_f32() / 2.0, (y + oy).to_f32() + n.to_f32() / 2.0, icon("robot"), n.to_f32(), c, false) } },
         .Live(r0, id, _, _) => {
             let r = r0.by(ox, oy)
             let part = r.cut(cv.clip)

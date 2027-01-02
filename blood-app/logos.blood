@@ -2,7 +2,9 @@
 namespace terminalvibe
 
 pub struct Sign { pub name: str, pub n: i32, pub logo: Option<Logo> }
-pub struct Logos { pub paths: Json, pub pictures: Vec<u8>, pub made: Vec<Sign> }
+/// A site's own icon, as it came.
+pub struct SitePic { origin: str, pic: Option<Pic> }
+pub struct Logos { pub paths: Json, pub pictures: Vec<u8>, pub made: Vec<Sign>, sites: Vec<SitePic> = [], pub want: Vec<str> = [] }
 const AGENTS: [(str, str); 11] = [("agy", "Antigravity CLI"), ("aider", "Aider"), ("amp", "Amp"), ("claude", "Claude Code"), ("codex", "Codex"), ("copilot", "Copilot CLI"), ("cursor-agent", "Cursor Agent"), ("gemini", "Gemini CLI"), ("opencode", "OpenCode"), ("qwen", "Qwen Code"), ("zcode", "ZCode")]
 
 pub fn Logos.new() -> Logos { Logos { paths: Json.parse(unpack_text(ASSET_LOGOS, ASSET_LOGOS_LEN)), pictures: unpack(ASSET_AGENTS, ASSET_AGENTS_LEN), made: [] } }
@@ -82,6 +84,7 @@ pub fn Logos.brand(l: Logos, name: str) -> str {
 }
 /// Draws it, `n` pixels wide. False: there is none of that name.
 pub fn Logos.put(mut l: Logos, mut cv: Canvas, name: str, x: i32, y: i32, n: i32, c: u32) -> bool {
+    if name.starts_with("site:") { return l.put_site(mut cv, name[5..name.len()].clone(), x, y, n, c) }
     for m in l.made { if m.n == n && m.name == name {
         if m.logo is .Some(g) {
             cv.logo(x, y, n, g, c)
@@ -91,6 +94,55 @@ pub fn Logos.put(mut l: Logos, mut cv: Canvas, name: str, x: i32, y: i32, n: i32
     } }
     l.made.push(Sign { name: name.clone(), n, logo: l.make(name, n) })
     l.put(mut cv, name, x, y, n, c)
+}
+
+/// A site's icon, once it is here; asked for the first time it is wanted.
+fn Logos.put_site(mut l: Logos, mut cv: Canvas, origin: str, x: i32, y: i32, n: i32, c: u32) -> bool {
+    if origin == "" { return false }
+    for i in 0..l.sites.len() {
+        if l.sites[i].origin != origin { continue }
+        if l.sites[i].pic is .Some(p) {
+            let name = "site:${origin}"
+            for m in l.made { if m.n == n && m.name == name {
+                if m.logo is .Some(g) { cv.logo(x, y, n, g, c) }
+                return true
+            } }
+            let g = site_logo(p, n)
+            cv.logo(x, y, n, g, c)
+            l.made.push(Sign { name, n, logo: .Some(g) })
+            return true
+        }
+        return false
+    }
+    l.sites.push(SitePic { origin: origin.clone(), pic: .None })
+    l.want.push(origin.clone())
+    false
+}
+pub fn Logos.learn_site(mut l: Logos, origin: str, p: Pic) {
+    let small = p.sized(64, 64, false)
+    for i in 0..l.sites.len() { if l.sites[i].origin == origin {
+        l.sites[i].pic = .Some(small)
+        return
+    } }
+    l.sites.push(SitePic { origin: origin.clone(), pic: .Some(small) })
+}
+/// One of a single colour on nothing takes the colour of the text, so that it shows on a dark ground too.
+fn site_logo(p: Pic, n: i32) -> Logo {
+    let s = p.sized(n, n, false)
+    let clear: i32 = 0
+    let coloured = false
+    let all = (s.w * s.h).to_u64()
+    for i in 0..all {
+        let at = i * 4
+        if s.px[at + 3] < 40 { clear += 1 } else {
+            let (r, g, b) = (s.px[at].to_i32(), s.px[at + 1].to_i32(), s.px[at + 2].to_i32())
+            if hi(r, hi(g, b)) - lo(r, lo(g, b)) > 28 { coloured = true }
+        }
+    }
+    if coloured || clear * 10 <= all.to_i32() { return Logo { shape: false, px: s.px.clone(), n } }
+    let a: Vec<u8> = []
+    for i in 0..all { a.push(s.px[i * 4 + 3]) }
+    Logo { shape: true, px: a, n }
 }
 
 /// An outline as SVG writes it, in a square of 24, drawn `n` pixels wide.

@@ -141,6 +141,7 @@ fn is_drawing(b: Vec<u8>) -> bool {
 /// A picture file as plain pixels. A drawing is as big as it says, at least 512 on its longer side.
 pub fn decode_pic(b: Vec<u8>) -> Option<Pic> {
     if b.len() == 0 { return .None }
+    if b.len() > 22 && b[0] == 0 && b[1] == 0 && b[2] == 1 && b[3] == 0 { return ico_pic(b) }
     if is_drawing(b) {
         let s = svg.render(b.view_of(), 0, 0) catch { _ => return .None }
         let most = hi(s.width.to_i32(), s.height.to_i32())
@@ -152,6 +153,52 @@ pub fn decode_pic(b: Vec<u8>) -> Option<Pic> {
     }
     let i = image.decode(b.view_of(), image.Caps.default()) catch { _ => return .None }
     .Some(Pic { w: i.w.to_i32(), h: i.h.to_i32(), px: i.pixels.clone() })
+}
+fn le_at(b: Vec<u8>, at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n { v |= b[at + i].to_u64() << (8 * i) }
+    v
+}
+/// The biggest picture of a Windows icon file: a PNG, or a bitmap with no header of a file and a mask after it.
+fn ico_pic(b: Vec<u8>) -> Option<Pic> {
+    let n = std.num.min(le_at(b, 4, 2), (b.len() - 6) / 16)
+    let (best, size) = (0u64, 0u64)
+    for i in 0..n {
+        let w = le_at(b, 6 + i * 16, 1)
+        let w = if w == 0 { 256u64 } else { w }
+        let score = w * 1000 + le_at(b, 12 + i * 16, 2)
+        if score > size {
+            best = 6 + i * 16
+            size = score
+        }
+    }
+    if size == 0 { return .None }
+    let (len, at) = (le_at(b, best + 8, 4), le_at(b, best + 12, 4))
+    if at >= b.len() || len < 40 || len > b.len() - at { return .None }
+    let d: Vec<u8> = []
+    for i in at..at + len { d.push(b[i]) }
+    if d[0] == 137 && d[1] == 80 { return decode_pic(d) }
+    // Its height counts the mask as well.
+    let h = le_at(d, 8, 4) / 2
+    if h == 0 || h > 256 { return .None }
+    for i in 0..4u64 { d[8 + i] = ((h >> (8 * i)) & 255).to_u8() }
+    let img = image.bmp_decode_dib(d.view_of(), image.Caps.default()) catch { _ => return .None }
+    let p = Pic { w: img.w.to_i32(), h: img.h.to_i32(), px: img.pixels.clone() }
+    let bits = le_at(d, 14, 2)
+    if bits < 32 {
+        // What the mask marks is not there.
+        let head = le_at(d, 0, 4)
+        let colours = if bits <= 8 { let u = le_at(d, 32, 4); if u == 0 { 1u64 << bits } else { u } } else { 0u64 }
+        let (w, hh) = (p.w.to_u64(), p.h.to_u64())
+        let mask = head + colours * 4 + (w * bits + 31) / 32 * 4 * hh
+        let row = (w + 31) / 32 * 4
+        if mask + row * hh <= d.len() {
+            for y in 0..hh { for x in 0..w {
+                if (d[mask + (hh - 1 - y) * row + x / 8].to_u64() >> (7 - x % 8)) & 1 == 1 { p.px[(y * w + x) * 4 + 3] = 0 }
+            } }
+        }
+    }
+    .Some(p)
 }
 /// Scaled so that it covers `w` × `h` and cut around its middle, or (`whole`) fits inside.
 pub fn Pic.sized(p: Pic, w_: i32, h_: i32, whole: bool) -> Pic {
