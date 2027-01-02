@@ -1,0 +1,72 @@
+//! Another thread in a message: its card is dragged from the list into a chat, and the agent gets a file that holds
+//! its history.
+namespace terminalvibe
+
+/// $1: the file to write, $2: the thread's name, $3: Claude Code's folder, $4: the app's folder, then its sessions.
+const CITE: str = "f=$$1; n=$$2; c=$$3; h=$$4; shift 4; mkdir -p \"$$h/threads\" || exit; list=$$(for s in \"$$@\"; do find \"$$c/projects\" \"$${CODEX_HOME:-$$HOME/.codex}/sessions\" \"$$h/acp\" -name \"*$$s.jsonl\" 2>/dev/null; done); [ -n \"$$list\" ] || exit 0; printf '# The chat thread %s\\n\\nIts history is in these files, one JSON record a line, in this order:\\n%s\\n' \"$$n\" \"$$list\" > \"$$f\" && echo OK"
+
+/// A thread by its key: the id of its tab, and what is kept of it.
+fn App.thread_found(a: App, key: str) -> Option<(str, Json)> {
+    for e in a.every_chat() { if e.id == key || key_of(e.id, e.chat) == key { return .Some((e.id.clone(), e.chat.clone())) } }
+    for t in a.closed { if t.text("id") == key || key_of(t.text("id"), t.of("chat")) == key { return .Some((t.text("id"), t.of("chat").clone())) } }
+    .None
+}
+/// A thread goes into the message being written in `to`.
+pub fn App.cite_thread(mut a: App, key: str, to: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let found = a.thread_found(key) ?? return a.say("That thread was deleted")
+    let (id, chat) = (found.0.clone(), found.1.clone())
+    let k = key_of(id, chat)
+    if k == key_of(to, a.chat_of(to)) { return a.say("That is this thread") }
+    let i = a.chat_at(to) ?? return
+    for f in a.chats[i].files { if f.text("thread") == k { return } }
+    let name = a.thread_title(id)
+    let file = "${a.home}/threads/handoff-${id}.md"
+    // One that is at hand is written out as it is; of others their session files are named.
+    if a.chat_at(id) is .Some(j) { if a.chats[j].talks.len() > 0 { if a.hand_over(a.chats[j], maker_name(a.pick_of(id).harness)) != "" { return a.cited(to, k, name, file) } } }
+    let d = maker_config(a.home).of("claude").text("configDir")
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let dir = if d.starts_with("~/") { "${home}${d[1..d.len()]}" } else if d != "" { d } else { std.sys.Env.var_non_empty("CLAUDE_CONFIG_DIR") ?? "${home}/.claude" }
+    let args: Vec<str> = [file.clone(), name.clone(), dir, a.home.clone()]
+    for s in chat.of("segments").items() { if s.text("sessionId") != "" { args.push(s.text("sessionId")) } }
+    if args.len() == 4 { return a.say("Nothing was said in that thread yet") }
+    a.errand("cite", "${to}\t${k}\t${file}\t${name}", CITE, args)
+}
+fn App.cited(mut a: App, to: str, k: str, name: str, file: str) {
+    let i = a.chat_at(to) ?? return
+    a.chats[i].attach(ob([("thread", js(k)), ("name", js(name)), ("path", js(file))]), a.now)
+    a.keep_draft(i)
+    a.focus(to)
+    a.all = true
+}
+pub fn App.cite_came(mut a: App, about: str, t: str) {
+    let p = std.text.split(about, "\t")
+    if p.len() < 4 { return }
+    if t.trim() != "OK" { return a.say("Could not write that thread's history") }
+    a.cited(p[0], p[1], p[3], p[2])
+}
+/// A thread's card that was pressed moves with the mouse, and once it has gone a little way it is carried.
+pub fn App.carry_card(mut a: App, key: str, moved: bool, x: i32, y: i32) {
+    if !moved && abs(a.mx - x) + abs(a.my - y) < a.z(6.0) { return }
+    a.drag = .Card(key.clone(), true, x, y)
+    a.all = true
+}
+/// Let go: a press opens the thread, one that was carried into a chat is cited there.
+pub fn App.card_let_go(mut a: App, key: str, moved: bool) needs { std.sys.Random } {
+    a.all = true
+    if !moved { return a.open_thread(key) }
+    if a.at(a.mx, a.my) is .Chat(to, _) { a.chores.push(("${key}\n${to}", "cite")) }
+}
+/// What is carried goes with the mouse.
+pub fn App.card_paint(a: App, mut cv: Canvas) {
+    let key = if a.drag is .Card(k0, moved, _, _) { if !moved { return } else { k0.clone() } } else { return }
+    let found = a.thread_found(key) ?? return
+    let s = a.thread_title(found.0)
+    let t = a.theme.clone()
+    let k = a.scale
+    let w = lo(cv.width(s, MEDIUM, 12.5 * k), a.z(260.0))
+    let r = rect(a.mx + a.z(12.0), a.my + a.z(14.0), w + a.z(22.0), a.z(28.0))
+    let i = hi(a.z(1.0), 1)
+    cv.round(r, 10.0 * k, t.border, 0.95, 4.0)
+    cv.round(r.inset(i), 10.0 * k - i.to_f32(), t.surface, 0.95, 4.0)
+    cv.fit(r.x + a.z(11.0), r.y + a.z(18.4), w + a.z(1.0), s, MEDIUM, 12.5 * k, t.fg)
+}

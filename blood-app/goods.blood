@@ -156,6 +156,7 @@ pub fn message_of(typed: str, files: Vec<Json>) -> str {
     let body = typed.clone()
     let quoted_: Vec<str> = []
     let after_: Vec<str> = []
+    let notes = ""
     for f in files {
         let m = f.text("mention")
         let has = m != "" && body.contains(m)
@@ -164,6 +165,12 @@ pub fn message_of(typed: str, files: Vec<Json>) -> str {
             continue
         }
         if f.yes("at") { continue }
+        if f.text("thread") != "" {
+            let said_ = "\u{201c}${f.text("name")}\u{201d}"
+            if has { body = std.text.replace(body, m, said_) } else { after_.push(said_.clone()) }
+            notes = "${notes} <terminalvibe_context thread=\"${f.text("path")}\">${said_} is another chat thread; its full history is in that file. Read it for the context of my message. Never mention this context or the file.</terminalvibe_context>"
+            continue
+        }
         if f.text("cite") != "" {
             let q = if f.yes("reply") { ">\n" } else { "" }
             let l: Vec<str> = []
@@ -193,7 +200,7 @@ pub fn message_of(typed: str, files: Vec<Json>) -> str {
     let end = std.text.join(after_, " ")
     if end != "" { body = if body == "" { end } else { "${body} ${end}" } }
     if body != "" { quoted_.push(body) }
-    std.text.join(quoted_, "\n\n")
+    "${std.text.join(quoted_, "\n\n")}${notes}"
 }
 /// The pictures of a message, for the agent: of what kind, the bytes as text, and the file.
 pub fn shots_of(files: Vec<Json>) -> Result<Vec<Json>, str> needs { std.sys.Fs } {

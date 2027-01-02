@@ -453,6 +453,7 @@ pub fn overlay(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logo
     a.poke = .None
     if a.toasts.len() > 0 { paint_toasts(a, mut cv, mut hits) }
     paint_carried(a, mut cv)
+    a.card_paint(mut cv)
 }
 
 fn show_word(s: str) -> str { if s == "hush" { "Stop" } else if s == "voices" { "Voices" } else if s.starts_with("undo:open") { "Open" } else if s.starts_with("undo:") { "Undo" } else { "Show" } }

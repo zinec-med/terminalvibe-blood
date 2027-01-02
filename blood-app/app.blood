@@ -195,7 +195,7 @@ pub struct App {
     pub rolled: str = "",
 }
 /// What the held button does.
-pub enum Drag { None, Tools(str), Window, Frame(i32), Sash(u64), Edge(i32), Select(str), Thumb(str, i32), Ask(u32), Sheet(u32), Word, Tab(str, bool), Lane(str, str, bool), Side(bool, str, bool), Grip(str, i32, i32, i32, [f64; 4]), Chat(str, i32), Rack, Beside(str, i32) }
+pub enum Drag { None, Card(str, bool, i32, i32), Tools(str), Window, Frame(i32), Sash(u64), Edge(i32), Select(str), Thumb(str, i32), Ask(u32), Sheet(u32), Word, Tab(str, bool), Lane(str, str, bool), Side(bool, str, bool), Grip(str, i32, i32, i32, [f64; 4]), Chat(str, i32), Rack, Beside(str, i32) }
 pub fn App.z(a: App, v: f32) -> i32 { round_i(v * a.scale) }
 pub fn App.type_of(a: App, mut cv: Canvas, px: f32) -> Type {
     let s = std.num.max(6.0f32, std.num.min(px, 60.0f32)) * a.scale

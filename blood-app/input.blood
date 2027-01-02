@@ -218,6 +218,7 @@ fn App.pull(mut a: App) needs { FrameSys } {
             a.all = true
         }
         .Tab(t, on) => a.carry_tab(t, on),
+        .Card(key, moved, x, y) => a.carry_card(key, moved, x, y),
         .Lane(b, l, on) => a.carry_lane(b, l, on),
         .Side(f, id, on) => a.carry_side(f, id, on),
         .Grip(t, d, x, y, b) => a.pull_grip(t, d, x, y, b),
@@ -493,6 +494,7 @@ pub fn App.take(mut a: App, e: Happened) needs { std.sys.Random, FrameSys } {
             let was = a.drag.clone()
             a.let_go()
             if was is .Chat(t, n) { a.chat_release(t, n) }
+            if was is .Card(key, moved, _, _) { a.card_let_go(key, moved) }
             if was is .Sheet(_) { if a.sheet is .Mark { a.mark_drop() } }
             if was is .Select(t) { if a.screen(t) is .Some(i) { if a.screens[i].span() is .None { a.screens[i].mark = .None } else { a.to_mark = a.copied_from(i) } } }
             if a.at(a.mx, a.my) is .Term(t) { if was is .None { let _ = a.tell_mouse(t, .Left, .Release) } }

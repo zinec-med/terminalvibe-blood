@@ -309,6 +309,7 @@ pub fn App.do_chores(mut a: App) needs { FrameSys, std.sys.Fs, std.sys.Clock, st
             }
             "chat-in" => a.chat_in(tab),
             "drop-folders" => a.folders_dropped(tab),
+            "cite" => if at_of(tab, "\n") is .Some(p) { a.cite_thread(tab[0..p].clone(), tab[p + 1..tab.len()].clone()) },
             "drop-card" => if at_of(tab, "\n") is .Some(p) {
                 a.open_thread(tab[0..p].clone())
                 let id = a.active()

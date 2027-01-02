@@ -321,7 +321,8 @@ pub fn App.shelf_press(mut a: App, on: Rack, button: Button) needs { std.sys.Ran
             a.thread_set(id, { mut o => if on { o.set("kidsOpen", .Bool(true)) } else { o.drop("kidsOpen") } })
         }
         .Parent(id) => a.open_thread(a.thread_chat(id).text("forkOf")),
-        .Card(id) => if a.clicks == 2 { a.shelf_rename(id) } else { a.open_thread(id) },
+        // Opened when the button is let go: until then it can be carried into a chat.
+        .Card(id) => if a.clicks == 2 { a.shelf_rename(id) } else { a.drag = .Card(id.clone(), false, a.mx, a.my) },
         .Kid(id) => a.open_thread(id),
     }
 }
