@@ -17,6 +17,8 @@ pub struct Wire {
     pub rows: str,
     pub tty: TtyState = TtyState {},
     failed: str = "", halt: bool = false, pub servers: Vec<Json> = [],
+    /// One that answers beside the chats: what it says is also kept here, as it comes.
+    pub aside: bool = false, pub words: str = "",
 }
 pub fn Wire.new(h: str) -> Wire { Wire { harness: h.clone(), cwd: "", resume: "", thread: "", turn: "", ready: false, turning: false, preparing: false, replays: false, probe: false, asked: [], hold: [], last: "", last_shots: [], sees: false, role: "", said: "", calls: [], model_by: "", effort_by: "", mode_by: "", modes: [], model: "", effort: "", mode: "", window: 0.0, rows: "" } }
 fn ob(l: Vec<(str, Json)>) -> Json {
@@ -271,7 +273,7 @@ fn Kid.codex_turn(mut k: Kid) {
         return k.request("thread/compact/start", ob([("threadId", js(k.w.thread))]), "compact")
     }
     let all: Vec<Json> = [ob([("type", js("text")), ("text", js(t)), ("text_elements", .List([]))])]
-    for s in shots { all.push(ob([("type", js("localImage")), ("path", s.of("path"))])) }
+    for s in shots { all.push(if s.text("path") == "" { ob([("type", js("image")), ("url", js("data:${s.text("kind")};base64,${s.text("data")}"))]) } else { ob([("type", js("localImage")), ("path", s.of("path"))]) }) }
     let input: Json = .List(all)
     if k.w.turning { return k.request("turn/steer", ob([("threadId", js(k.w.thread)), ("expectedTurnId", js(k.w.turn)), ("input", input)]), "steer") }
     k.w.turning = true
@@ -473,6 +475,7 @@ fn Kid.wire_told(mut k: Kid, method: str, p: Json, now: i64, mut out: Vec<Heard>
             if k.ask.clone() is .Some(q) { if q.id.write() == id { k.next_ask() } }
         }
         "session/update" => k.update(p.of("update"), now),
+        "item/agentMessage/delta" => if k.w.aside { k.w.words.push(p.text("delta")) },
         _ => {}
     }
 }
@@ -494,6 +497,7 @@ fn Kid.update(mut k: Kid, u: Json, now: i64) {
         if k.w.role != role { k.flush(now) }
         k.w.role = role
         k.w.said.push(u.of("content").text("text"))
+        if k.w.aside && kind == "agent_message_chunk" { k.w.words.push(u.of("content").text("text")) }
         return
     }
     if kind != "tool_call" && kind != "tool_call_update" { return }

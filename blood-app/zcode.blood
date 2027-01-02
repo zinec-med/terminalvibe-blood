@@ -149,6 +149,7 @@ pub fn Kid.zcode_line(mut k: Kid, r: Json, now: i64, mut out: Vec<Heard>) {
                 if k.w.role != role { k.flush(now) }
                 k.w.role = role
                 k.w.said.push(p.text("delta"))
+                if k.w.aside && kind == "text_delta" { k.w.words.push(p.text("delta")) }
             } else if kind == "tool_call" && call != "" {
                 k.flush(now)
                 let name = if p.text("toolName") == "" { "tool" } else { p.text("toolName") }

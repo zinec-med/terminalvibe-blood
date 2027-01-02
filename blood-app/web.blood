@@ -453,7 +453,7 @@ fn App.web_beside(mut a: App, from: str, new: str, url: str, behind: bool) needs
 }
 
 // ── What the browser says ──
-fn App.web_got(mut a: App, v: Json) needs { FrameSys, std.sys.Random, std.sys.Fs } {
+fn App.web_got(mut a: App, v: Json) needs { FrameSys, std.sys.Random, std.sys.Fs, std.sys.Env } {
     a.web.heard = true
     let line = v.text("sessionId")
     let n = v.num("id", -1.0).to_i64()
@@ -947,7 +947,7 @@ pub fn App.web_places(mut a: App, over: Vec<i32>, seen: Vec<(str, Rect, u64)>) n
 }
 struct WebLight { id: str, url: str, of: str, at: Rect, slot: i32, win: i32, fault: i32, shown: bool, cut: Vec<i32>, deaf: bool }
 fn WebPage.clone_light(p: WebPage) -> WebLight { WebLight { id: p.id.clone(), url: p.url.clone(), of: p.of.clone(), at: p.at, slot: p.slot, win: p.win, fault: p.fault, shown: p.shown, cut: p.cut.clone(), deaf: p.deaf } }
-pub fn App.web_tick(mut a: App) needs { FrameSys, std.sys.Random, std.sys.Fs } {
+pub fn App.web_tick(mut a: App) needs { FrameSys, std.sys.Random, std.sys.Fs, std.sys.Env } {
     // Pages whose tab is gone, and tabs that are looked at for the first time.
     for p in a.web.pages.clone() {
         let tab = if p.of != "" { p.of.clone() } else { p.id.clone() }

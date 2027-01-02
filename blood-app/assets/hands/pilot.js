@@ -181,7 +181,7 @@ const tvPilot = (() => {
   }
   const brains = new Map();
   let numbers = 0;
-  const single = h => h !== 'claude'; // only Claude Code stays and remembers; the others are asked anew each time
+  const single = h => ['cursor-agent', 'copilot', 'amp', 'qwen', 'aider'].includes(h); // these answer one question at a time: they are shown everything again with each
   class Brain {
     constructor(who) { this.who = who; this.id = 'b' + ++numbers; this.open = false; this.asked = false; this.used = 0; this.out = null; this.interrupted = false; this.buf = ''; brains.set(this.id, this); }
     forgets() { return single(this.who.harness); }

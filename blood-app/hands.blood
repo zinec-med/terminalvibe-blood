@@ -21,9 +21,11 @@ pub struct PilotBar {
 }
 pub struct PilotPast { pub at: i64, pub text: str, pub agent: str, pub reply: str = "", pub bad: bool = false, pub steered: bool = false, pub shut: bool = false, pub files: Vec<str> = [] }
 struct PilotProc { id: str, pid: i32, to: i32, from: i32, once: bool, born: u64, rest: std.bytes.Bytes, out: std.bytes.Bytes, gone: u64, heard: Vec<str>, err: str, name: str }
+/// An agent that stays and remembers, but isn't Claude Code: it is spoken to as a chat is.
+struct PilotKid { id: str, k: Kid, system: str, told: bool, chars: u64 }
 struct PilotLock { page: str, busy: bool, open: bool, mine: bool }
 pub struct Pilots {
-    pub open: bool = false, ready: bool = false, queued: Vec<str> = [], pub bars: Vec<PilotBar> = [], pub typing: str = "", procs: Vec<PilotProc> = [],
+    pub open: bool = false, ready: bool = false, queued: Vec<str> = [], pub bars: Vec<PilotBar> = [], pub typing: str = "", procs: Vec<PilotProc> = [], kids: Vec<PilotKid> = [],
     locks: Vec<PilotLock> = [], pub sent: Vec<PilotPast> = [], loaded: bool = false, idle: u64 = 0, zones: Vec<(Rect, Deed)> = [], pub userdir: str = "", pub claude_dir: str = "",
 }
 
@@ -578,18 +580,25 @@ fn App.hands_kill(mut a: App) needs { FrameSys } {
         a.dying.push(a.pilots.procs[i].pid)
     }
     a.pilots.procs = []
+    while a.pilots.kids.len() > 0 { a.pilot_stop_proc(a.pilots.kids[0].id.clone()) }
 }
 /// What the browser says of the page the hands are in.
-pub fn App.hands_got(mut a: App, method: str, p: Json) needs { FrameSys, std.sys.Random, std.sys.Fs } {
+pub fn App.hands_got(mut a: App, method: str, p: Json) needs { FrameSys, std.sys.Random, std.sys.Fs, std.sys.Env } {
     if method == "Inspector.targetCrashed" { return a.hands_lost("The agent's page crashed.") }
     if method != "Runtime.bindingCalled" || p.text("name") != "__tvHands" { return }
     let v = Json.parse(p.text("payload"))
     if v.of("answer") is .Map(_) { return a.control_answered(v.of("answer")) }
     let pilot = v.text("pilot")
+    if pilot == "open" && !stays_claude(v.of("who").text("harness")) { return a.pilot_open_kid(v.text("id"), v.of("who"), v.text("system")) }
     if pilot == "open" { return a.pilot_start(v.text("id"), v.of("who").text("harness"), v.of("who").text("model"), v.of("who").text("effort"), v.text("system"), false, "") }
     if pilot == "once" { return a.pilot_start(v.text("id"), v.of("who").text("harness"), v.of("who").text("model"), v.of("who").text("effort"), "", true, v.text("prompt")) }
     if pilot == "write" {
         let id = v.text("id")
+        for i in 0..a.pilots.kids.len() { if a.pilots.kids[i].id == id {
+            a.pilot_say(i, v.text("line"))
+            a.pilot_pump()
+            return
+        } }
         for i in 0..a.pilots.procs.len() { if a.pilots.procs[i].id == id {
             a.pilots.procs[i].out.push_bytes(std.bytes.of_str(v.text("line")))
             a.pilots.procs[i].out.push_bytes(std.bytes.of_str("\n"))
@@ -703,6 +712,12 @@ fn App.pilot_heard(mut a: App, page: str, e: Json) needs { FrameSys, std.sys.Fs,
 
 // ── The agent's program ──
 fn App.pilot_stop_proc(mut a: App, id: str) needs { FrameSys } {
+    for i in 0..a.pilots.kids.len() { if a.pilots.kids[i].id == id {
+        let p = a.pilots.kids.remove(i) catch { _ => return }
+        p.k.close(false)
+        if p.k.pid > 0 { a.dying.push(p.k.pid) }
+        return
+    } }
     for i in 0..a.pilots.procs.len() { if a.pilots.procs[i].id == id {
         let p = a.pilots.procs.remove(i) catch { _ => return }
         FrameSys.kid_end(p.pid, p.to, 2)
@@ -815,8 +830,93 @@ fn App.pilot_start(mut a: App, id: str, harness: str, model: str, effort: str, s
     if pid <= 0 { return a.hands_run("tvPilot.ended(${js(id).write()},\"The agent didn't start.\");0") }
     a.pilots.procs.push(PilotProc { id: id.clone(), pid, to, from, once, born: a.now, rest: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), gone: 0, heard: [], err, name })
 }
+fn stays_claude(h: str) -> bool { h == "" || h == "claude" }
+const PILOT_PLAIN: str = "\n\nYou have no tools here, and need none: do not call any, do not read or write files. Your whole reply is action lines."
+fn App.pilot_open_kid(mut a: App, id: str, who: Json, system: str) needs { FrameSys, std.sys.Fs } {
+    a.pilot_stop_proc(id)
+    let h = who.text("harness")
+    let p = pick_from(ob([("harness", js(h)), ("model", js(who.text("model"))), ("effort", js(who.text("effort"))), ("access", js(if h == "zcode" { "plan" } else { "default" }))]))
+    let cwd = "${a.home}/scratch/browser-task"
+    std.sys.Fs.make_dir_all(cwd) catch { _ => {} }
+    let live: Option<Kid> = .None
+    if h == "zcode" { live = a.start_zcode("", cwd, p) } else {
+        let w = a.words_for(p)
+        if w.len() == 0 { return a.hands_run("tvPilot.ended(${js(id).write()},\"It is not ready: see Settings, Providers.\");0") }
+        live = start_wire(a.home, a.env_file(h, "pilot"), w, cwd, "pilot-${id}", "", p, a.wall)
+    }
+    let k = live ?? return a.hands_run("tvPilot.ended(${js(id).write()},\"The agent didn't start.\");0")
+    k.w.aside = true
+    // Codex keeps its instructions apart; the others are told with the first words.
+    k.w.brief = "${system}${PILOT_PLAIN}"
+    a.pilots.kids.push(PilotKid { id: id.clone(), k, system: system.clone(), told: false, chars: 0 })
+}
+/// A line the page wrote for one of those: words and pictures, or that it should stop.
+fn App.pilot_say(mut a: App, i: u64, line: str) needs { FrameSys, std.sys.Fs } {
+    let v = Json.parse(line)
+    if v.text("type") == "control_request" {
+        a.pilots.kids[i].k.wire_stop(a.wall)
+        return
+    }
+    let content = v.of("message").of("content")
+    let words = ""
+    let shots: Vec<Json> = []
+    if content is .Str(s) { words = s.clone() } else {
+        for b in content.items() {
+            if b.text("type") == "image" { shots.push(ob([("kind", js(b.of("source").text("media_type"))), ("data", js(b.of("source").text("data")))])) } else { words.push(b.text("text")) }
+        }
+    }
+    if !a.pilots.kids[i].told && a.pilots.kids[i].k.w.harness != "codex" { words = "${a.pilots.kids[i].system}${PILOT_PLAIN}\n\n${words}" }
+    a.pilots.kids[i].told = true
+    a.pilots.kids[i].chars += words.len()
+    a.pilots.kids[i].k.wire_tell(words, "", a.wall, false, shots)
+}
+/// What those say, as Claude Code would say it.
+fn App.pilot_kids_pump(mut a: App) needs { FrameSys, std.sys.Fs, std.sys.Env } {
+    let i: u64 = 0
+    while i < a.pilots.kids.len() {
+        let p = a.pilots.kids.remove(i) catch { _ => return }
+        let out: Vec<Heard> = []
+        let alive = true
+        if p.k.w.harness == "zcode" { a.zcode_round("pilot", mut p.k, mut out) } else { alive = p.k.pump(a.wall, mut out) }
+        // It is given no leave to do anything.
+        if p.k.ask is .Some(_) { p.k.drop_asks() }
+        p.k.w.rows = ""
+        let id = js(p.id).write()
+        let code = ""
+        let said = std.mem.replace(mut p.k.w.words, "")
+        if said != "" {
+            p.chars += said.len()
+            let line = ob([("type", js("stream_event")), ("event", ob([("delta", ob([("type", js("text_delta")), ("text", js(said))]))]))]).write()
+            code.push("tvPilot.line(${id},${js(line).write()});")
+        }
+        for h in out { if h is .Over(why) {
+            if why != "" && !p.k.w.ready && p.k.w.harness != "zcode" {
+                alive = false
+                code.push("tvPilot.ended(${id},${js(why).write()});")
+            } else {
+                let line = ob([("type", js("result")), ("is_error", .Bool(why != "")), ("result", js(why)), ("usage", ob([("input_tokens", .Num("${p.chars / 4}"))]))]).write()
+                code.push("tvPilot.line(${id},${js(line).write()});")
+            }
+        } }
+        if !alive {
+            if !code.contains("tvPilot.ended(") {
+                let why = why_ended(std.sys.Fs.read_text(p.k.err) catch { _ => "" }, FrameSys.kid_over(p.k.pid), a.maker(p.k.w.harness).name)
+                code.push("tvPilot.ended(${id},${if why == "" { "null" } else { js(why).write() }});")
+            }
+            std.sys.Fs.remove(p.k.err) catch { _ => {} }
+            p.k.close(true)
+            if p.k.pid > 0 { a.dying.push(p.k.pid) }
+            a.hands_run("${code}0")
+            continue
+        }
+        if p.k.from >= 0 { a.fds.push(p.k.from) }
+        a.pilots.kids.insert(i, move p) catch { _ => {} }
+        if code != "" { a.hands_run("${code}0") }
+        i += 1
+    }
+}
 /// What the programs say goes to the page, and what it says to them.
-fn App.pilot_pump(mut a: App) needs { FrameSys, std.sys.Fs } {
+fn App.pilot_pump(mut a: App) needs { FrameSys, std.sys.Fs, std.sys.Env } {
     let i: u64 = 0
     while i < a.pilots.procs.len() {
         let once = a.pilots.procs[i].once
@@ -885,6 +985,7 @@ fn App.pilot_pump(mut a: App) needs { FrameSys, std.sys.Fs } {
         code.push("tvPilot.ended(${id},${if why == "" { "null" } else { js(why).write() }});0")
         a.hands_run(code)
     }
+    a.pilot_kids_pump()
 }
 /// The page as the hands know it.
 fn App.hands_page(a: App, tab: str) -> str {
@@ -914,7 +1015,7 @@ fn App.hands_sync(mut a: App, tab: str) {
     a.pilots.bars[i].told = page.clone()
     a.hands_run("tvSync(${theme},${pane},[${page}]);0")
 }
-pub fn App.pilot_tick(mut a: App) needs { FrameSys, std.sys.Fs } {
+pub fn App.pilot_tick(mut a: App) needs { FrameSys, std.sys.Fs, std.sys.Env } {
     if !a.pilots.open && a.pilots.bars.len() == 0 { return }
     // Bars of tabs that are gone.
     let i: u64 = 0
@@ -934,7 +1035,7 @@ pub fn App.pilot_tick(mut a: App) needs { FrameSys, std.sys.Fs } {
     }
     a.pilot_pump()
     // Nothing has been asked for five minutes, and no bar is open: the page goes, and its memory with it.
-    let used = a.pilots.procs.len() > 0 && a.pilots.bars.len() > 0
+    let used = (a.pilots.procs.len() > 0 || a.pilots.kids.len() > 0) && a.pilots.bars.len() > 0
     for b in a.pilots.bars { if b.open || b.busy { used = true } }
     if !a.pilots.open || used {
         a.pilots.idle = 0
@@ -952,6 +1053,11 @@ pub fn App.pilot_due(a: App) -> u64 {
     for p in a.pilots.procs {
         let t = if p.out.len() > p.gone { a.now + 4 } else if p.once { p.born + 180000 } else { 0 }
         if t != 0 && (by == 0 || t < by) { by = t }
+    }
+    // Words still to be written, or a turn still to be started.
+    for i in 0..a.pilots.kids.len() {
+        let waits = a.pilots.kids[i].k.waits_to_write() || a.pilots.kids[i].k.w.harness == "zcode" && a.pilots.kids[i].k.busy && a.pilots.kids[i].k.pid == 0
+        if waits && (by == 0 || a.now + 4 < by) { by = a.now + 4 }
     }
     for b in a.pilots.bars { if b.open && b.busy && (by == 0 || a.now + 40 < by) { by = a.now + 40 } }
     by
