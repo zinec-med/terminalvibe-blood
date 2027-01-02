@@ -517,7 +517,7 @@ fn App.phone_window(mut a: App, method: str, v: Json, late: bool) -> PhoneSays n
         }
         "secrets" => {
             let out: Vec<Json> = []
-            for q in a.secret_asks { out.push(ob([("id", js(q.id)), ("from", js(a.tab_label(q.pane))), ("reason", js(if a.dialog is .Some(d) { unmarked(d.label) } else { "" })), ("name", js(q.name))])) }
+            for q in a.secret_asks { out.push(ob([("id", js(q.id)), ("from", js(a.secret_from(q.pane))), ("reason", js(q.reason)), ("name", js(q.name))])) }
             return phone_json(.List(out))
         }
         "secret" => {
@@ -530,9 +530,8 @@ fn App.phone_window(mut a: App, method: str, v: Json, late: bool) -> PhoneSays n
                 if s[3] == "" { return no("Enter a secret value") }
                 for i in 0..a.secret_asks.len() { if a.secret_asks[i].id == s[0] { a.secret_asks[i].name = s[2].trim().clone() } }
                 a.secret_given(s[0], s[3])
-            }
-            // (Its question goes; without an answer that is a no.)
-            if a.dialog is .Some(d) { if d.act is .Setup(w, x) { if w == "secret" && x == s[0] { a.unask() } } }
+            } else { a.secret_denied(s[0]) }
+            a.secrets_tick()
             return done_js()
         }
         _ => return phone_fail(404, "Not found"),

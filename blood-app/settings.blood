@@ -1360,7 +1360,6 @@ pub fn App.set_sure(mut a: App, what: str, v: str, said: str, color: str) {
         },
         "tint" => a.set_tint(v, color),
         "newkey" => a.phone_renew = true,
-        "secret" => a.secret_given(v, said),
         "theme-save" => if said.trim() != "" { a.chores.push((said.trim().clone(), "set:theme-save")) },
         _ => if what.starts_with("path:") { if said.trim() != "" { a.chores.push((said.trim().clone(), "set:${what}|${v}")) } } else { a.chores.push((v.clone(), "set:${what}")) },
     }

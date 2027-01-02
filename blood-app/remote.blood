@@ -601,7 +601,7 @@ fn App.agent_pane(mut a: App, pane: str) -> (str, bool) {
 }
 /// Asks that wait are sent once their pages are there, and the scripts are told what changes meanwhile.
 pub fn App.control_pages(mut a: App) needs { FrameSys, std.sys.Fs } {
-    a.secret_watch()
+    a.secrets_tick()
     let i: u64 = 0
     while i < a.control_held.len() {
         let pane = a.control_held[i].pane.clone()

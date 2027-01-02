@@ -92,6 +92,8 @@ pub fn Field.span(f: Field) -> Option<(u64, u64)> {
     .None
 }
 fn Field.keep(mut f: Field, row: bool) {
+    // (Nothing of a secret stays behind.)
+    if f.hush { return }
     if !(row && f.row) {
         f.old.push(Undo { text: f.text.clone(), cur: f.cur })
         if f.old.len() > 100 { let _ = f.old.remove(0) catch { _ => Undo { text: "", cur: 0 } } }

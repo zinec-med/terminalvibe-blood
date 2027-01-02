@@ -1,7 +1,7 @@
 //! One place to find things: open tabs, commands, snippets, pages visited, and what was copied before.
 namespace terminalvibe
 
-@derive(Eq, Copy) pub enum Sheet { None, Palette, Profiles, Settings, Tasks, Usage, Models, Hub, SignIn, View, Weigh, Html, Speech, Pick, Element, Voices, Sources, Mark, Timer, Updates, Paper }
+@derive(Eq, Copy) pub enum Sheet { None, Palette, Profiles, Settings, Tasks, Usage, Models, Hub, SignIn, View, Weigh, Html, Speech, Pick, Element, Voices, Sources, Mark, Timer, Updates, Paper, Secret }
 @derive(Eq, Copy) pub enum Mode { Tabs, Threads, Commands, Snippets, History, Clips, Projects }
 const MODES: [(Mode, str, str); 5] = [(.Tabs, "Tabs", "Search tabs…"), (.Threads, "Threads", "Search inside all threads…"), (.Commands, "Commands", "Type a command…"), (.Snippets, "Snippets", "Search snippets… (Ctrl+Enter runs)"), (.History, "History", "Search browser history…")]
 const MODE: u32 = 10
@@ -350,6 +350,7 @@ pub fn App.sheet_click(mut a: App, p: u32) needs { std.sys.Random, FrameSys, std
     a.all = true
     if a.sheet is .Mark { return a.mark_click(p) }
     if a.sheet is .Timer { return a.timer_click(p) }
+    if a.sheet is .Secret { return a.secret_click(p) }
     if a.sheet is .Updates { return a.upgrades_click(p) }
     if a.sheet is .Settings {
         a.set_click(p)
@@ -401,6 +402,7 @@ pub fn App.sheet_text(mut a: App, t: str) {
     if a.sheet is .View { a.view_text(t) }
     if a.sheet is .Mark { a.mark_text(t) }
     if a.sheet is .Timer { a.timer_text(t) }
+    if a.sheet is .Secret { a.secret_text(t) }
     if a.sheet is .Models { a.picker_text(t) }
     if a.sheet is .Tasks { a.tasks_text(t) }
     if a.sheet is .Palette {
@@ -424,6 +426,7 @@ pub fn App.sheet_tip(a: App, p: u32) -> str {
     if a.sheet is .View { return view_tip(p) }
     if a.sheet is .Paper { return "" }
     if a.sheet is .Mark { return mark_tip(p) }
+    if a.sheet is .Secret { return a.secret_tip(p) }
     if a.sheet is .Updates { return a.upgrades_tip(p) }
     if a.sheet is .Html { return if p == 1 { "Close" } else { "" } }
     if a.sheet is .Weigh && a.weigh_ring { return "" }
@@ -448,6 +451,7 @@ pub fn App.sheet_key(mut a: App, k: Press) needs { std.sys.Random, FrameSys, std
     if a.sheet is .Paper { return a.paper_key(k) }
     if a.sheet is .Mark { return a.mark_key(k) }
     if a.sheet is .Timer { return a.timer_key(k) }
+    if a.sheet is .Secret { return a.secret_key(k) }
     if a.sheet is .Updates {
         if k.key is .Escape { a.sheet = .None }
         return
