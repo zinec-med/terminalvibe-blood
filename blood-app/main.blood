@@ -44,7 +44,8 @@ fn serve(mut a: App, mut shells: Vec<Shell>, hooks_: str, wayland: str) needs { 
             a.again.retain({ p => p.0 != id })
             a.screens.push(Screen.new(id, cols, rows, a.theme, std.num.max(0.0f64, std.num.min(a.set.num("scrollback", 10000.0), 100000.0f64)).to_u64(), a.set.str("cursorStyle") ?? "block", blink))
             if first.len() > 0 { a.screens[a.screens.len() - 1].vt.feed(first) }
-            if start(id, t.raw.str("cwd") ?? "", t.raw.str("shell") ?? a.set.str("defaultShell") ?? "", hooks_, wayland, cols, rows) is .Some(s) { shells.push(move s) }
+            let pages = if a.set.yes("programPages") { opens_dir(a.home) } else { "" }
+            if start(id, t.raw.str("cwd") ?? "", t.raw.str("shell") ?? a.set.str("defaultShell") ?? "", hooks_, wayland, pages, cols, rows) is .Some(s) { shells.push(move s) }
             a.screens.len() - 1
         }
         if a.motion.slip is .None && (a.screens[at].cols() != cols.to_u64() || a.screens[at].rows() != rows.to_u64()) {
@@ -221,6 +222,7 @@ fn run() needs { pty.PtySys, FrameSys, std.os.Libc, std.sys.Env, std.sys.Fs, std
         a.blocks_tick()
         a.web_tick()
         a.pilot_tick()
+        a.opens_tick()
         a.mic_tick()
         a.shelf_tick()
         if a.now >= looked + 500 {

@@ -28,7 +28,7 @@ pub fn hooks() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
     dir
 }
 /// Starts a tab's shell in a folder. None when that fails.
-pub fn start(id: str, cwd: str, shell: str, hooks_: str, wayland: str, cols: i32, rows: i32) -> Option<Shell> needs { pty.PtySys, std.sys.Env, std.sys.Fs } {
+pub fn start(id: str, cwd: str, shell: str, hooks_: str, wayland: str, pages: str, cols: i32, rows: i32) -> Option<Shell> needs { pty.PtySys, std.sys.Env, std.sys.Fs } {
     let usual = std.sys.Env.var_non_empty("SHELL") ?? "/bin/bash"
     // A saved shell that is gone: the usual one.
     let sh = if shell.starts_with("/") && (std.sys.Fs.exists(shell) ?? false) { shell.clone() } else { usual }
@@ -38,6 +38,13 @@ pub fn start(id: str, cwd: str, shell: str, hooks_: str, wayland: str, cols: i32
     if std.sys.Env.var("CLAUDE_CODE_NO_FLICKER") is .None { set.push(("CLAUDE_CODE_NO_FLICKER", "1")) }
     set.push(("TERMINALVIBE_PANE_ID", id.clone()))
     if wayland != "" { set.push(("WAYLAND_DISPLAY", wayland.clone())) }
+    // What programs open pages with is ours, and the usual one is remembered.
+    if pages != "" {
+        set.push(("BROWSER", "${pages}/open-page"))
+        if std.sys.Env.var_non_empty("BROWSER") is .Some(b) { if !b.starts_with(pages) { set.push(("TERMINALVIBE_BROWSER", b.clone())) } }
+        let path = std.sys.Env.var("PATH") ?? ""
+        if !std.text.split(path, ":").contains(pages) { set.push(("PATH", if path == "" { pages.clone() } else { "${pages}:${path}" })) }
+    }
     let args: Vec<str> = []
     if hooks_ != "" && base == "bash" {
         args.push("--rcfile")

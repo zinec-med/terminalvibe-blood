@@ -1,0 +1,48 @@
+//! Pages that programs in a terminal open (a dev server, a login) come in a tab here. Such programs ask $BROWSER or
+//! xdg-open: for our terminals those are small scripts, which write the address into a pipe the app reads.
+namespace terminalvibe
+
+/// The programs whose place the scripts take.
+const OPEN_NAMES: [str; 4] = ["open-page", "xdg-open", "sensible-browser", "x-www-browser"]
+
+pub fn opens_dir(home: str) -> str { "${home}/run/open" }
+fn open_script(dir: str, name: str) -> str {
+    let real = if name == "open-page" { "\"$$own\" xdg-open sensible-browser x-www-browser" } else { name.clone() }
+    "#!/bin/sh\n# TerminalVibe: pages open in a tab of the app\nD=${quoted(dir)}\nif [ $$# -eq 1 ] && [ -n \"$$TERMINALVIBE_PANE_ID\" ] && [ -p \"$$D/pipe\" ]; then case $$1 in http://?*|https://?*) timeout 1 sh -c 'printf \"%s\\t%s\\n\" \"$$1\" \"$$2\" >\"$$3\"' sh \"$$TERMINALVIBE_PANE_ID\" \"$$1\" \"$$D/pipe\" 2>/dev/null && exit 0;; esac; fi\n# The real one, which must not find us again.\nPATH=$$(printf %s \"$$PATH\" | tr : '\\n' | grep -vxF \"$$D\" | paste -sd: -); export PATH\nown=$$TERMINALVIBE_BROWSER; unset TERMINALVIBE_BROWSER\nif [ -n \"$$own\" ]; then BROWSER=$$own; export BROWSER; else unset BROWSER; fi\nfor p in ${real}; do [ -n \"$$p\" ] && command -v \"$$p\" >/dev/null 2>&1 && exec \"$$p\" \"$$@\"; done\necho \"${name}: not found\" >&2; exit 127\n"
+}
+fn write_scripts(dir: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(dir) catch { _ => return false }
+    for n in OPEN_NAMES {
+        let p = "${dir}/${n}"
+        if !private_text(p, open_script(dir, n)) { return false }
+        let fd = std.sys.Fs.open(p, .Read) catch { _ => return false }
+        std.sys.set_file_mode(fd, 493) catch { _ => {} }
+        std.sys.Fs.close(fd) catch { _ => {} }
+    }
+    true
+}
+/// The pipe is made when the setting is on, and read from then on.
+pub fn App.opens_tick(mut a: App) needs { FrameSys, std.sys.Fs, std.sys.Random } {
+    if a.opens == -2 || a.opens < 0 && !a.set.yes("programPages") { return }
+    let dir = opens_dir(a.home)
+    if a.opens < 0 {
+        let path: Vec<u8> = []
+        path.push_str("${dir}/pipe")
+        a.opens = if write_scripts(dir) { FrameSys.fifo(path) } else { -2 }
+        if a.opens < 0 {
+            a.opens = -2
+            return
+        }
+    }
+    let b: Vec<u8> = Vec.filled(8192, 0)
+    let n = FrameSys.kid_read(a.opens, mut b)
+    if n > 0 {
+        for line in std.text.split(std.text.from_utf8_lossy(b.view_of()[0..n.to_u64()]), "\n") {
+            let p = std.text.split(line, "\t")
+            if p.len() != 2 { continue }
+            if p[1].starts_with("http://") || p[1].starts_with("https://") { a.web_beside(p[0].clone(), "", p[1].clone(), false) }
+        }
+        a.all = true
+    }
+    a.fds.push(a.opens)
+}

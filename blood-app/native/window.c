@@ -946,6 +946,17 @@ void tv_win_local(int64_t at, int32_t *out, uint64_t n) {
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+// A named pipe that is read as long as the app runs: opened for writing too, so that it never ends.
+int32_t tv_win_fifo(const uint8_t *path, uint64_t n) {
+    char p[4096];
+    struct stat st;
+    if (n >= sizeof p) return -1;
+    memcpy(p, path, n); p[n] = 0;
+    if (mkfifo(p, 0600) && errno != EEXIST) return -1;
+    int fd = open(p, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (fd >= 0 && (fstat(fd, &st) || !S_ISFIFO(st.st_mode))) { close(fd); return -1; }
+    return fd;
+}
 // Starts a program with pipes both ways. `words`: its arguments, each ended by a zero. Its two ends come back.
 int32_t tv_kid_start(const uint8_t *words, uint64_t n, int32_t *to, int32_t *from) {
     char *argv[256];

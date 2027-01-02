@@ -186,7 +186,7 @@ pub struct App {
     /// Programs that were told to end.
     pub dying: Vec<i32> = [],
     /// The time of day in milliseconds since 1970, and how many seconds it is ahead here.
-    pub wall: i64 = 0, pub zone: i64 = 0,
+    pub wall: i64 = 0, pub zone: i64 = 0, pub opens: i32 = -1,
     /// The chat the wheel turns.
     pub rolled: str = "",
 }
