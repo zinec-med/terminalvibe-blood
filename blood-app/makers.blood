@@ -93,26 +93,34 @@ fn App.keep_makers(mut a: App, look: bool) needs { std.sys.Fs, std.sys.Process, 
     if look { a.makers_look() }
 }
 /// A file for a script to read first: the variables an agent is started with. Only the user can read it, and the script
+/// OpenCode allows every tool by itself: the risky ones ask, and what was picked for the chat answers.
+pub fn opencode_asks(config: str) -> Obj {
+    let o = Json.parse(config).obj()
+    let p = o.get("permission").obj()
+    if o.get("permission") is .Str(s) { p.set("*", js(s)) }
+    for k in ["edit", "write", "patch", "multiedit", "apply_patch", "bash", "shell", "webfetch", "external_directory"] { if (p.str(k) ?? "") != "deny" { p.set(k, js("ask")) } }
+    o.set("permission", .Map(p))
+    o
+}
 /// takes it away.
 pub fn App.env_file(a: App, id: str, who: str) -> str needs { std.sys.Fs } {
     let c = maker_config(a.home).of(id)
     let t = ""
     for f in OWN_FOLDERS { if f.0 == id && c.text("configDir") != "" { t.push("export ${f.1}=${quoted(c.text("configDir"))}\ncase $$${f.1} in '~/'*) ${f.1}=$$HOME/$${${f.1}#??};; esac\n") } }
     let e = c.of("env").obj()
-    // OpenCode allows every tool by itself: the risky ones ask, and what was picked for the chat answers.
-    if id == "opencode" && who != "title" {
-        let o = Json.parse(e.str("OPENCODE_CONFIG_CONTENT") ?? "").obj()
-        let p = o.get("permission").obj()
-        if o.get("permission") is .Str(s) { p.set("*", js(s)) }
-        for k in ["edit", "write", "patch", "multiedit", "apply_patch", "bash", "shell", "webfetch", "external_directory"] { if (p.str(k) ?? "") != "deny" { p.set(k, js("ask")) } }
-        o.set("permission", .Map(p))
-        e.set("OPENCODE_CONFIG_CONTENT", js(Json.Map(o).write()))
-    }
+    if id == "opencode" && who != "title" { e.set("OPENCODE_CONFIG_CONTENT", js(Json.Map(opencode_asks(e.str("OPENCODE_CONFIG_CONTENT") ?? "")).write())) }
     for i in 0..e.keys.len() { t.push("export ${e.keys[i]}=${quoted(e.values[i].words())}\n") }
     // What the agent starts carries its chat's mark: its servers are found by it.
     if who != "title" { t.push("export TERMINALVIBE_PANE_ID=${quoted(who)}\n") }
     let p = "${a.home}/env-${id}-${who}-${a.now}"
     if private_text(p, t) { p } else { "/dev/null" }
+}
+
+/// The env file of a chat's agent, with what its tools need.
+pub fn App.tool_env(a: App, harness: str, key: str, more: str) -> str needs { std.sys.Fs } {
+    let p = a.env_file(harness, key)
+    if p != "/dev/null" { append(p, std.bytes.of_str(more).view_of()) }
+    p
 }
 
 // ── What is installed ──

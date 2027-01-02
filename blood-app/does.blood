@@ -43,14 +43,14 @@ pub fn App.change_tab(mut a: App, tab: str, f: |mut Tab| -> ()) {
     a.touch()
     a.all = true
 }
-fn App.ask_close(mut a: App, id: str) needs { std.sys.Random } {
+fn App.ask_close(mut a: App, id: str) needs { std.sys.Random, std.sys.Fs } {
     let p = a.proc_of(id) ?? {
         a.act(.CloseTab(id.clone()), true)
         return
     }
     a.ask(Dialog { title: "Close tab?", label: "${strong(a.label_of(id))} is running:", ok: "Close tab", danger: true, act: .CloseTab(id.clone()), procs: [p], tail: "Closing it will terminate the process." })
 }
-pub fn App.act(mut a: App, what: Act, sure: bool) needs { std.sys.Random } {
+pub fn App.act(mut a: App, what: Act, sure: bool) needs { std.sys.Random, std.sys.Fs } {
     a.menu = .None
     a.all = true
     match what {
@@ -267,7 +267,7 @@ fn App.more(mut a: App, tab: str, what: str, sure: bool) needs { std.sys.Random 
 fn keep(mut o: Obj, k: str, v: str) { if v == "" { o.drop(k) } else { o.set(k, js(v)) } }
 fn keep_icon(mut o: Obj, v: Json) { if v is .Map(_) { o.set("icon", v.clone()) } else { o.drop("icon") } }
 /// Yes to the dialog.
-pub fn App.answer(mut a: App) needs { std.sys.Random } {
+pub fn App.answer(mut a: App) needs { std.sys.Random, std.sys.Fs } {
     let d = a.dialog.clone() ?? return
     a.unask()
     a.all = true

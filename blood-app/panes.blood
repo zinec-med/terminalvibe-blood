@@ -280,7 +280,7 @@ fn App.shift_tab(mut a: App, right: bool) {
     a.all = true
     a.touch()
 }
-pub fn App.pane_key(mut a: App, k: str) -> bool needs { std.sys.Random } {
+pub fn App.pane_key(mut a: App, k: str) -> bool needs { std.sys.Random, std.sys.Fs } {
     let t = a.active()
     match k {
         "nextLayout" => a.next_plan(),

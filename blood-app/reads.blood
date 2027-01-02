@@ -304,7 +304,7 @@ pub fn App.read_mode(mut a: App) {
     }
 }
 /// A key while the terminal is read. No: it isn't.
-pub fn App.reading_key(mut a: App, k: Press) -> bool needs { std.sys.Random, FrameSys } {
+pub fn App.reading_key(mut a: App, k: Press) -> bool needs { std.sys.Random, FrameSys, std.sys.Fs } {
     let id = a.active()
     let i = a.screen(id) ?? return false
     if a.screens[i].reads is .None { return false }
@@ -324,7 +324,7 @@ pub fn App.reading_key(mut a: App, k: Press) -> bool needs { std.sys.Random, Fra
     true
 }
 /// Letters that came as text.
-pub fn App.reading_text(mut a: App, t: str) -> bool needs { std.sys.Random, FrameSys } {
+pub fn App.reading_text(mut a: App, t: str) -> bool needs { std.sys.Random, FrameSys, std.sys.Fs } {
     let i = a.screen(a.active()) ?? return false
     if a.screens[i].reads is .None { return false }
     for c in std.text.chars(t) { let _ = a.reading_key(Press { key: .Char { ch: c }, ctrl: false, shift: false, alt: false, meta: false }) }

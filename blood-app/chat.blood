@@ -647,9 +647,11 @@ fn App.deliver(mut a: App, mut c: Chat, n: Note) needs { FrameSys, std.sys.Proce
     // Another model or level: the same talk goes on with a new program.
     if c.live.clone() is .Some(k) { if k.pick.harness != p.harness || !n.steer && p.harness != "claude" && k.w.fixed(k.pick, p) { a.let_kid_go(mut c) } else if p.harness != "claude" {
         k.pick = p.clone()
+        a.write_picked(c.id, p)
         c.live = .Some(k)
     } else if !n.steer && (k.pick.model != p.model || k.pick.effort != p.effort || k.pick.fast != p.fast || k.pick.ultra != p.ultra) { a.let_kid_go(mut c) } else if k.pick.access != p.access {
         k.allow(p.access)
+        a.write_picked(c.id, p)
         c.live = .Some(k)
     } }
     let used = ""
@@ -696,13 +698,21 @@ fn App.deliver(mut a: App, mut c: Chat, n: Note) needs { FrameSys, std.sys.Proce
         a.chat_set(id, { mut o => o.set("segments", .List(l.clone())) })
         if claude {
             let more = words_in(maker_config(a.home).of("claude").of("args"))
+            let tools = a.tool_set(c.id, p, cwd)
+            for x in tools.args { more.push(x.clone()) }
             if fork != "" { for x in ["--resume", fork.clone(), "--fork-session"] { more.push(x.clone()) } }
-            c.live = start_kid(a.home, a.env_file("claude", c.id), a.program_of("claude"), more, cwd, sid, resume, p, now)
+            c.live = start_kid(a.home, a.tool_env(p.harness, c.id, tools.env), a.program_of("claude"), more, cwd, sid, resume, p, now)
         } else {
             if is_tty(p.harness) { c.live = a.start_tty(c.id.clone(), cwd, sid, p) } else if p.harness == "zcode" { c.live = a.start_zcode(sid, cwd, p) } else {
                 let w = a.words_for(p)
                 if w.len() == 0 { return a.chat_wrong(mut c, "It is not ready: see Settings, Providers") }
-                c.live = start_wire(a.home, a.env_file(p.harness, c.id), w, cwd, c.id, sid, p, now)
+                let tools = a.tool_set(c.id, p, cwd)
+                for x in tools.args { w.push(x.clone()) }
+                c.live = start_wire(a.home, a.tool_env(p.harness, c.id, tools.env), w, cwd, c.id, sid, p, now)
+                if c.live.clone() is .Some(k) {
+                    k.w.servers = tools.servers.clone()
+                    c.live = .Some(k)
+                }
             }
         }
         if c.live is .None { return a.chat_wrong(mut c, "It could not be started") }

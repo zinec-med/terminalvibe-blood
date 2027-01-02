@@ -1,0 +1,209 @@
+//! What a chat's agent is given besides: TerminalVibe's own MCP server and the user's own, each harness its own way.
+namespace terminalvibe
+
+/// `args` and `env` for the program that is started (`env`: lines of its env file); `servers`: what ACP takes as a
+/// conversation opens.
+pub struct ToolSet { pub args: Vec<str> = [], pub env: str = "", pub servers: Vec<Json> = [] }
+
+fn tool_forward() -> Vec<str> { ["TERMINALVIBE_DELEGATE_HARNESS", "TERMINALVIBE_DELEGATE_LAUNCH", "TERMINALVIBE_DELEGATE_ACCESS", "TERMINALVIBE_DELEGATE_ACCESS_FILE", "TERMINALVIBE_DELEGATE_CWD", "TERMINALVIBE_DATA_DIR", "TERMINALVIBE_CONTROL_FILE", "TERMINALVIBE_PANE_ID"] }
+
+/// The chat's permission pick as a subagent's. A headless one can't ask, so it never gets more than the chat allows
+/// without asking: Ask first is read only, but in Claude Code, which asks before the tool runs.
+pub fn tool_access(harness: str, a: str) -> str {
+    if a == "full" || a == "bypassPermissions" { "full" } else if a == "plan" || a == "read-only" { "read-only" } else if harness == "claude" { "edits" }
+    else if a == "workspace-write" || a == "auto" || a == "accept-edits" || a == "acceptEdits" { "edits" } else { "read-only" }
+}
+fn delegate_stem(home: str, key: str) -> str {
+    let out: Vec<u8> = Vec.filled(20, 0u8)
+    std.crypto.sha1_into(std.bytes.of_str(key).view_of(), mut out)
+    let digits = "0123456789abcdef"
+    let t = ""
+    for i in 0..8 {
+        let x = out[i]
+        t.push(digits[(x >> 4).to_u64()..(x >> 4).to_u64() + 1])
+        t.push(digits[(x & 15).to_u64()..(x & 15).to_u64() + 1])
+    }
+    "${home}/delegate/${t}"
+}
+fn takes_tools(a: App, h: str) -> bool { h == "claude" || h == "codex" || h == "opencode" || h == "antigravity" || a.maker(h).source != "" }
+/// Read by the server on every call: a change in the chat applies to the next subagent.
+pub fn App.write_picked(a: App, key: str, p: Pick) needs { std.sys.Fs } {
+    if !takes_tools(a, p.harness) { return }
+    let stem = delegate_stem(a.home, key)
+    std.sys.Fs.make_dir_all("${a.home}/delegate") catch { _ => return }
+    let _ = private_text("${stem}.access", tool_access(p.harness, p.access))
+    let m = if p.model == "default" { "" } else { p.model.clone() }
+    let e = if p.harness == "opencode" && m != "" && p.effort != "default" && p.effort != "" { "#${p.effort}" } else { "" }
+    let _ = private_text("${stem}.model", "${p.harness} ${m}${e}")
+}
+
+// ── The user's own servers ──
+fn through_us(exe: str, s: Json) -> Vec<str> { [exe.clone(), "mcp-run", s.text("name")] }
+fn web_of(s: Json) -> Json { ob([("type", js(if s.of("sse") is .Bool(true) { "sse" } else { "http" })), ("url", js(s.text("url"))), ("headers", .Map(s.of("headers").obj()))]) }
+fn claude_server(exe: str, s: Json) -> Json {
+    if s.of("url") is .Str(_) { web_of(s) } else { ob([("type", js("stdio")), ("command", js(exe)), ("args", js_list(["mcp-run", s.text("name")]))]) }
+}
+/// Codex takes settings as arguments: its headers come from the environment, by name.
+fn codex_servers(exe: str, l: Vec<Json>, mut args: Vec<str>, mut env: str) {
+    for n in 0..l.len() {
+        let s = l[n].clone()
+        let name = s.text("name")
+        let sets: Vec<str> = []
+        if s.of("url") is .Str(u) {
+            sets.push("url=${js(u).write()}")
+            let h = s.of("headers").obj()
+            let named: Vec<str> = []
+            for i in 0..h.keys.len() {
+                let var = "TV_MCP_${n}_${i}"
+                env.push("export ${var}=${quoted(h.values[i].words())}\n")
+                named.push("${js(h.keys[i]).write()}=${js(var).write()}")
+            }
+            if named.len() > 0 { sets.push("env_http_headers={${std.text.join(named, ",")}}") }
+        } else {
+            sets.push("command=${js(exe).write()}")
+            sets.push("args=${js_list(["mcp-run", name.clone()]).write()}")
+            sets.push("startup_timeout_sec=60")
+        }
+        for x in sets {
+            args.push("-c")
+            args.push("mcp_servers.${name}.${x}")
+        }
+    }
+}
+fn opencode_server(exe: str, s: Json) -> Json {
+    if s.of("url") is .Str(u) { ob([("type", js("remote")), ("url", js(u)), ("headers", .Map(s.of("headers").obj())), ("enabled", .Bool(true))]) }
+    else { ob([("type", js("local")), ("command", js_list(through_us(exe, s))), ("enabled", .Bool(true)), ("timeout", .Num("60000"))]) }
+}
+fn acp_server(exe: str, s: Json) -> Json {
+    if s.of("url") is .Str(u) {
+        let h: Vec<Json> = []
+        let m = s.of("headers").obj()
+        for i in 0..m.keys.len() { h.push(ob([("name", js(m.keys[i])), ("value", m.values[i].clone())])) }
+        ob([("type", js(if s.of("sse") is .Bool(true) { "sse" } else { "http" })), ("name", js(s.text("name"))), ("url", js(u)), ("headers", .List(h))])
+    } else { ob([("name", js(s.text("name"))), ("command", js(exe)), ("args", js_list(["mcp-run", s.text("name")])), ("env", .List([]))]) }
+}
+fn OwnMcps.on(home: str) -> Vec<Json> needs { std.sys.Fs } {
+    let l: Vec<Json> = []
+    for s in ours(home) { if is_on(s) { l.push(s.clone()) } }
+    l
+}
+
+/// OpenCode 2 hides tools behind a script tool unless told otherwise, and version 1 takes no such setting.
+fn opencode_two(a: App) -> bool {
+    for r in a.upg.rows { if r.id == "opencode" { return r.installed != "" && !r.installed.starts_with("1.") } }
+    false
+}
+
+/// Codex is told all of it outright.
+pub fn codex_brief() -> str { "${unpack_text(ASSET_MCP_INSTRUCTIONS, ASSET_MCP_INSTRUCTIONS_LEN).trim()}\n\n${mcp_rules("codex")}\n\n${unpack_text(ASSET_UI_BRIEF, ASSET_UI_BRIEF_LEN)}" }
+
+/// Our server for one chat (`key`), and the user's own.
+pub fn App.tool_set(a: App, key: str, p: Pick, cwd: str) -> ToolSet needs { std.sys.Fs, std.sys.Env } {
+    let t = ToolSet {}
+    let h = p.harness.clone()
+    if !takes_tools(a, h) { return t }
+    let exe = std.sys.Fs.read_link("/proc/self/exe") catch { _ => return t }
+    let _ = skill_write("${a.home}/skill/terminalvibe-orchestration")
+    a.write_picked(key, p)
+    let launch = Obj.new()
+    for x in ["codex", "claude", "opencode"] {
+        if a.agents.clone() is .Some(l) { for found in l { if found.0 == x { launch.set(x, ob([("file", js(a.program_of(x))), ("args", .List([]))])) } } }
+    }
+    let stem = delegate_stem(a.home, key)
+    let own = Obj.new()
+    own.set("TERMINALVIBE_DELEGATE_HARNESS", js(h))
+    own.set("TERMINALVIBE_DELEGATE_LAUNCH", js(Json.Map(launch.clone()).write()))
+    own.set("TERMINALVIBE_DELEGATE_ACCESS", js(tool_access(h, p.access)))
+    own.set("TERMINALVIBE_DELEGATE_ACCESS_FILE", js("${stem}.access"))
+    own.set("TERMINALVIBE_DELEGATE_CWD", js(cwd))
+    own.set("TERMINALVIBE_DATA_DIR", js(a.home))
+    if a.control_file != "" { own.set("TERMINALVIBE_CONTROL_FILE", js(a.control_file)) }
+    own.set("TERMINALVIBE_PANE_ID", js(key))
+    // Without a harness there is nothing to say about subagents.
+    let rules = if launch.keys.len() == 0 { "" } else { mcp_rules(h) }
+    let theirs = OwnMcps.on(a.home)
+    for i in 0..own.keys.len() { t.env.push("export ${own.keys[i]}=${quoted(own.values[i].words())}\n") }
+    let args = js_list([MCP_WORD])
+    if h == "claude" {
+        let conf = ob([("mcpServers", ob([("terminalvibe", ob([("type", js("stdio")), ("command", js(exe)), ("args", args)]))]))])
+        t.args.push("--mcp-config")
+        t.args.push(conf.write())
+        if theirs.len() > 0 {
+            let m = Obj.new()
+            for s in theirs { m.set(s.text("name"), claude_server(exe, s)) }
+            // It holds headers, so it is the user's alone.
+            let f = "${a.home}/delegate/mcp-servers.json"
+            std.sys.Fs.make_dir_all("${a.home}/delegate") catch { _ => {} }
+            if private_text(f, ob([("mcpServers", .Map(m))]).write()) { t.args.push(f) }
+        }
+        if rules != "" {
+            t.args.push("--append-system-prompt")
+            t.args.push(rules)
+        }
+        t.env.push("export MCP_TOOL_TIMEOUT=3600000\n")
+    } else if h == "codex" {
+        // A JSON string is a valid TOML one. Codex passes few variables on to MCP servers: these by name, their values
+        // never in the arguments. Approved: a subagent never gets more than the chat's own pick.
+        for x in ["command=${js(exe).write()}", "args=${args.write()}", "env_vars=${js_list(tool_forward()).write()}", "tool_timeout_sec=3600", "default_tools_approval_mode=\"approve\""] {
+            t.args.push("-c")
+            t.args.push("mcp_servers.terminalvibe.${x}")
+        }
+        codex_servers(exe, theirs, mut t.args, mut t.env)
+        // Its own subagents never show in the chat.
+        if rules != "" {
+            t.args.push("-c")
+            t.args.push("features.multi_agent=false")
+        }
+    } else if h == "opencode" {
+        let e = maker_config(a.home).of("opencode").of("env").obj()
+        let c = opencode_asks(e.str("OPENCODE_CONFIG_CONTENT") ?? std.sys.Env.var("OPENCODE_CONFIG_CONTENT") ?? "")
+        let servers = c.get("mcp").obj()
+        for s in theirs { servers.set(s.text("name"), opencode_server(exe, s)) }
+        let mine = ob([("type", js("local")), ("command", js_list([exe.clone(), MCP_WORD])), ("enabled", .Bool(true)), ("timeout", .Num("3600000"))]).obj()
+        if opencode_two(a) { mine.set("codemode", .Bool(false)) }
+        servers.set("terminalvibe", .Map(mine))
+        c.set("mcp", .Map(servers))
+        if rules != "" {
+            let f = "${a.home}/delegate/opencode-rules.md"
+            if private_text(f, rules) {
+                let l = c.get("instructions").items()
+                l.push(js(f))
+                c.set("instructions", .List(l))
+            }
+        }
+        t.env.push("export OPENCODE_CONFIG_CONTENT=${quoted(Json.Map(c).write())}\n")
+    } else {
+        // ACP takes them as a session opens, the environment as name and value pairs.
+        let env: Vec<Json> = []
+        for i in 0..own.keys.len() { env.push(ob([("name", js(own.keys[i])), ("value", own.values[i].clone())])) }
+        t.servers.push(ob([("name", js("terminalvibe")), ("command", js(exe)), ("args", args), ("env", .List(env))]))
+        for s in theirs { t.servers.push(acp_server(exe, s)) }
+    }
+    t
+}
+/// Claude Code keeps only the last --append-system-prompt: the user's own (Settings, Providers) and ours become one.
+pub fn join_prompts(l: Vec<str>) -> Vec<str> {
+    let texts: Vec<str> = []
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    while i < l.len() {
+        if l[i] == "--append-system-prompt" && i + 1 < l.len() {
+            texts.push(l[i + 1].clone())
+            i += 2
+            continue
+        }
+        if l[i].starts_with("--append-system-prompt=") { texts.push(l[i][23..l[i].len()].clone()) } else { rest.push(l[i].clone()) }
+        i += 1
+    }
+    if texts.len() > 0 {
+        rest.push("--append-system-prompt")
+        rest.push(std.text.join(texts, "\n\n"))
+    }
+    rest
+}
+
+test "joins prompts and gives no more access than picked" {
+    let l = join_prompts(["claude", "--append-system-prompt", "a", "-p", "--append-system-prompt=b"])
+    assert l.len() == 4 && l[3] == "a\n\nb"
+    assert tool_access("codex", "default") == "read-only" && tool_access("claude", "default") == "edits" && tool_access("codex", "full") == "full"
+}

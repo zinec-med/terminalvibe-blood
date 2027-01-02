@@ -16,7 +16,7 @@ pub struct Wire {
     /// Lines for the transcript that aren't in it yet.
     pub rows: str,
     pub tty: TtyState = TtyState {},
-    failed: str = "", halt: bool = false,
+    failed: str = "", halt: bool = false, pub servers: Vec<Json> = [],
 }
 pub fn Wire.new(h: str) -> Wire { Wire { harness: h.clone(), cwd: "", resume: "", thread: "", turn: "", ready: false, turning: false, preparing: false, replays: false, probe: false, asked: [], hold: [], last: "", last_shots: [], sees: false, role: "", said: "", calls: [], model_by: "", effort_by: "", mode_by: "", modes: [], model: "", effort: "", mode: "", window: 0.0, rows: "" } }
 fn ob(l: Vec<(str, Json)>) -> Json {
@@ -76,7 +76,7 @@ pub fn start_wire(home: str, env: str, words: Vec<str>, cwd: str, key: str, resu
     k.w.cwd = cwd.clone()
     k.w.resume = resume.clone()
     let _ = skill_write("${home}/skill/terminalvibe-orchestration")
-    k.w.brief = ui_brief(home)
+    k.w.brief = codex_brief()
     let me = ob([("name", js("terminalvibe")), ("title", js("TerminalVibe")), ("version", js("1.0.0"))])
     if p.harness == "codex" { k.request("initialize", ob([("clientInfo", me)]), "init") } else {
         let fs = ob([("readTextFile", .Bool(false)), ("writeTextFile", .Bool(false))])
@@ -130,7 +130,7 @@ fn Kid.open_talk(mut k: Kid) {
         p.set("excludeTurns", .Bool(true))
         return k.request("thread/resume", .Map(p), "open")
     }
-    p.set("mcpServers", .List([]))
+    p.set("mcpServers", .List(k.w.servers.clone()))
     if k.w.resume == "" { return k.request("session/new", .Map(p), "open") }
     p.set("sessionId", js(k.w.resume))
     k.request("session/resume", .Map(p), "resume")
@@ -396,7 +396,7 @@ fn Kid.wire_answer(mut k: Kid, what: str, r: Json, why: str, now: i64, mut out: 
             if why == "" { return k.opened(r, now, mut out) }
             // An agent that only loads says all of it again, which is kept already.
             k.w.replays = true
-            k.request("session/load", ob([("cwd", js(k.w.cwd)), ("mcpServers", .List([])), ("sessionId", js(k.w.resume))]), "load")
+            k.request("session/load", ob([("cwd", js(k.w.cwd)), ("mcpServers", .List(k.w.servers.clone())), ("sessionId", js(k.w.resume))]), "load")
         }
         "open" | "load" => {
             k.w.replays = false

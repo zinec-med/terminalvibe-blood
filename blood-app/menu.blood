@@ -64,7 +64,7 @@ pub fn App.open_items(mut a: App, move items: Vec<Item>) {
     a.menu = if items.len() == 0 { .None } else { .Some(Menu { x: a.mx, y: a.my, items: move items, sel: .None, open: .None, top: 0, by_key: false }) }
     a.all = true
 }
-pub fn App.menu_click(mut a: App, n: u32) needs { std.sys.Random } {
+pub fn App.menu_click(mut a: App, n: u32) needs { std.sys.Random, std.sys.Fs } {
     a.untip()
     let m = a.menu.clone() ?? return
     let i = m.item(n) ?? return
@@ -108,7 +108,7 @@ pub fn App.menu_wheel(mut a: App, by: i32) {
     a.menu = .Some(move m)
     a.all = true
 }
-pub fn App.menu_key(mut a: App, k: Press) needs { std.sys.Random } {
+pub fn App.menu_key(mut a: App, k: Press) needs { std.sys.Random, std.sys.Fs } {
     let m = a.menu.clone() ?? return
     m.by_key = true
     if m.find.clone() is .Some(f) { if !(k.key is .Down | .Up | .Enter | .Escape) {

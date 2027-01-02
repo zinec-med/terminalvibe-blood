@@ -34,7 +34,7 @@ fn App.tell_mouse(mut a: App, tab: str, button: vt.MouseButton, action: vt.Mouse
     a.send(tab, b.view_of())
     true
 }
-fn App.press(mut a: App, button: Button, clicks: u32) needs { std.sys.Random, FrameSys } {
+fn App.press(mut a: App, button: Button, clicks: u32) needs { std.sys.Random, FrameSys, std.sys.Fs } {
     let h = a.at(a.mx, a.my)
     let left = button is .Left
     a.untip()
@@ -144,7 +144,7 @@ fn App.press(mut a: App, button: Button, clicks: u32) needs { std.sys.Random, Fr
         _ => if left { a.click(h) } else if button is .Right { if h is .None | .Inside && a.on_side() { a.side_menu() } else { a.open_menu(h) } },
     }
 }
-pub fn App.close_tab(mut a: App, t: str) needs { std.sys.Random } { a.act(.CloseTab(t.clone()), false) }
+pub fn App.close_tab(mut a: App, t: str) needs { std.sys.Random, std.sys.Fs } { a.act(.CloseTab(t.clone()), false) }
 fn App.on_side(a: App) -> bool { a.my >= a.z(TITLE) && a.mx >= 0 && a.mx < if a.peek { a.z(a.side_w) } else if a.side { a.z(a.side_w) } else { a.side_px() } }
 fn App.peeks(mut a: App) {
     if !(a.drag is .None) || a.menu is .Some(_) || a.dialog is .Some(_) { return }
@@ -153,7 +153,7 @@ fn App.peeks(mut a: App) {
         a.peeps(on)
     }
 }
-fn App.click(mut a: App, h: Hit) needs { std.sys.Random, FrameSys } {
+fn App.click(mut a: App, h: Hit) needs { std.sys.Random, FrameSys, std.sys.Fs } {
     match h {
         .Toggle => a.toggle_side(),
         .Users => a.open_profiles(),
@@ -328,7 +328,7 @@ fn App.slide(mut a: App, g: str, dy: f32) {
     for i in 0..a.slid.len() { if a.slid[i].group == g { a.slid[i].by += round_i(dy * a.scale) } }
     a.all = true
 }
-fn App.shortcut(mut a: App, name: str) -> bool needs { std.sys.Random } {
+fn App.shortcut(mut a: App, name: str) -> bool needs { std.sys.Random, std.sys.Fs } {
     let g = ""
     if a.model.now() is .Some(i) { if a.model.ws[i].focused() is .Some(f) { g = f.id.clone() } }
     if name.starts_with("switchWs") {
@@ -393,7 +393,7 @@ fn App.typed(mut a: App, b: [u8]) {
     if a.picked.len() > 1 && a.picked.contains(t) { for p in a.picked.clone() { a.send(p, b) } } else { a.send(t, b) }
     a.caret()
 }
-fn App.key_down(mut a: App, k: Press) needs { std.sys.Random, FrameSys } {
+fn App.key_down(mut a: App, k: Press) needs { std.sys.Random, FrameSys, std.sys.Fs } {
     a.untip()
     if a.turning is .Some(_) { return a.turn_key(k) }
     if a.menu is .Some(_) {
@@ -466,7 +466,7 @@ fn App.focus_window(mut a: App, on: bool) {
     let i = a.screen(t) ?? return
     if a.screens[i].vt.modes().focus_events { for b in std.bytes.of_str(if on { "\x1b[I" } else { "\x1b[O" }) { a.screens[i].out.push(b) } }
 }
-pub fn App.take(mut a: App, e: Happened) needs { std.sys.Random, FrameSys } {
+pub fn App.take(mut a: App, e: Happened) needs { std.sys.Random, FrameSys, std.sys.Fs } {
     if !(e.what is .Move | .Leave | .Up) { a.motion.soft = false }
     a.shift = e.shift
     a.ctrl = e.ctrl
@@ -533,7 +533,7 @@ pub fn App.take(mut a: App, e: Happened) needs { std.sys.Random, FrameSys } {
     }
 }
 /// One that was typed in a page: what the app has no use for is the page's.
-fn App.key_in_page(mut a: App, k: Press) needs { std.sys.Random, FrameSys } {
+fn App.key_in_page(mut a: App, k: Press) needs { std.sys.Random, FrameSys, std.sys.Fs } {
     // Escape in the page puts the bar over it away.
     if k.key is .Escape && a.pilot_shows(a.active()) {
         FrameSys.mine()

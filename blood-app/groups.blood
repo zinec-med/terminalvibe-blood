@@ -361,7 +361,7 @@ pub fn App.lane_named(mut a: App, bar: str, id: str, name: str, colour: str) {
         if colour != "" { g.change_lane(id, "color", js(colour)) }
     })
 }
-pub fn App.lane(mut a: App, bar: str, id: str, what: Lane, sure: bool) needs { std.sys.Random } {
+pub fn App.lane(mut a: App, bar: str, id: str, what: Lane, sure: bool) needs { std.sys.Random, std.sys.Fs } {
     let w = a.model.now() ?? return
     let g = a.bar(bar) ?? return
     let l = g.lane(id) ?? return
@@ -706,7 +706,7 @@ pub fn App.carry_side(mut a: App, folder: bool, id: str, on_: bool) {
         a.all = true
     }
 }
-pub fn App.let_go(mut a: App) needs { std.sys.Random } {
+pub fn App.let_go(mut a: App) needs { std.sys.Random, std.sys.Fs } {
     let d = a.drag.clone()
     a.drag = .None
     let spot = a.side_spot.clone()

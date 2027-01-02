@@ -265,7 +265,7 @@ fn App.pal_to(mut a: App, m: Mode) {
     a.pal.mode = m
     a.pal_gather()
 }
-fn App.pal_pick(mut a: App, i: u64, ctrl: bool) needs { std.sys.Random, FrameSys } {
+fn App.pal_pick(mut a: App, i: u64, ctrl: bool) needs { std.sys.Random, FrameSys, std.sys.Fs } {
     if i >= a.pal.list.len() { return }
     let run = a.pal.all[a.pal.list[i]].run.clone()
     a.sheet = .None
@@ -346,7 +346,7 @@ pub fn App.copied(mut a: App, t: str) {
 /// Something the Rust app has and this one hasn't yet.
 pub fn App.later(mut a: App, what: str) { a.toast(.Info, "${what} isn't in the Blood version yet", "", "") }
 
-pub fn App.sheet_click(mut a: App, p: u32) needs { std.sys.Random, FrameSys } {
+pub fn App.sheet_click(mut a: App, p: u32) needs { std.sys.Random, FrameSys, std.sys.Fs } {
     a.all = true
     if a.sheet is .Mark { return a.mark_click(p) }
     if a.sheet is .Timer { return a.timer_click(p) }
@@ -432,7 +432,7 @@ pub fn App.sheet_tip(a: App, p: u32) -> str {
     if a.sheet is .Profiles { return if p >= 1000 { "Profile options" } else { "" } }
     if p < ROW || (p - ROW) % 2 == 0 { "" } else if a.pal.mode is .Snippets { "Delete snippet" } else { "Remove from history" }
 }
-pub fn App.sheet_key(mut a: App, k: Press) needs { std.sys.Random, FrameSys } {
+pub fn App.sheet_key(mut a: App, k: Press) needs { std.sys.Random, FrameSys, std.sys.Fs } {
     a.all = true
     if a.sheet is .Settings {
         a.set_key(k)

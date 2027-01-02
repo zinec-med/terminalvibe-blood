@@ -142,7 +142,7 @@ fn App.wants(mut a: App, w: Want) { match w {
     .Paste => a.from_clip = true,
     _ => {}
 } }
-pub fn App.ask_key(mut a: App, k: Press) needs { std.sys.Random } {
+pub fn App.ask_key(mut a: App, k: Press) needs { std.sys.Random, std.sys.Fs } {
     let d = a.dialog.clone() ?? return
     a.all = true
     a.keyed = true
@@ -170,7 +170,7 @@ pub fn App.ask_key(mut a: App, k: Press) needs { std.sys.Random } {
         }
     }
 }
-pub fn App.ask_press(mut a: App, h: Hit) needs { std.sys.Random } {
+pub fn App.ask_press(mut a: App, h: Hit) needs { std.sys.Random, std.sys.Fs } {
     a.all = true
     let d = a.dialog.clone() ?? return
     match h {

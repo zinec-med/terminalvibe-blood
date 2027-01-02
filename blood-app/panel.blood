@@ -540,7 +540,7 @@ fn App.start_on(mut a: App, host: str, what: i32) needs { std.sys.Random } {
 /// A press on a part of it. The parts: 0 under the chat, 1 the panel, 2 its ground, 3 its tabs' row, 4 and 5 the
 /// lines it is sized by, 6 plus, 7 all of the place, 8 a new terminal, 9 no terminals, from 100 a page's tab, 200 its
 /// cross, 300 a terminal's tab, 400 its cross, 500 what can be opened.
-pub fn App.beside_press(mut a: App, host: str, part: i32, button: Button, clicks: i32) needs { std.sys.Random } {
+pub fn App.beside_press(mut a: App, host: str, part: i32, button: Button, clicks: i32) needs { std.sys.Random, std.sys.Fs } {
     let left = button is .Left
     let middle = button is .Middle
     if part >= 1000 {
@@ -612,7 +612,7 @@ pub fn App.beside_press(mut a: App, host: str, part: i32, button: Button, clicks
         _ => {}
     }
 }
-fn App.close_low(mut a: App, id: str) needs { std.sys.Random } { a.act(.CloseTab(id.clone()), false) }
+fn App.close_low(mut a: App, id: str) needs { std.sys.Random, std.sys.Fs } { a.act(.CloseTab(id.clone()), false) }
 pub fn App.beside_drag(mut a: App, host: str, part: i32) {
     let i = a.beside_at(host) ?? return
     if part >= 1000 { return a.files_drag(host) }
@@ -701,7 +701,7 @@ fn App.low_menu(mut a: App, host: str, id: str) {
     ])
 }
 /// What a menu about the panel said.
-pub fn App.panel_does(mut a: App, host: str, what: str) needs { std.sys.Random } {
+pub fn App.panel_does(mut a: App, host: str, what: str) needs { std.sys.Random, std.sys.Fs } {
     let l = std.text.split(what, "|")
     let k = l[0].clone()
     let v = if l.len() > 1 { l[1].clone() } else { "" }

@@ -157,8 +157,6 @@ pub fn start_kid(home: str, env: str, bin: str, more: Vec<str>, cwd: str, sid: s
     // What can be shown in a chat here, and where the rest of it is written.
     std.sys.Fs.write("${home}/openui-guide.md", unpack(ASSET_UI_GUIDE, ASSET_UI_GUIDE_LEN)) catch { _ => {} }
     let _ = skill_write("${home}/skill/terminalvibe-orchestration")
-    l.push("--append-system-prompt")
-    l.push(ui_brief(home))
     l.push("--allowedTools")
     l.push("Read(/${home}/openui-guide.md)")
     l.push("Read(/${home}/skill/**)")
@@ -166,7 +164,7 @@ pub fn start_kid(home: str, env: str, bin: str, more: Vec<str>, cwd: str, sid: s
     l.push(sid.clone())
     for x in more { l.push(x.clone()) }
     let words: Vec<u8> = []
-    for x in l {
+    for x in join_prompts(l) {
         words.push_str(x)
         words.push(0)
     }

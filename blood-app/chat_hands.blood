@@ -444,7 +444,7 @@ pub fn App.plain_ui(a: App, id: str) -> bool {
     let v = if o.has("genui") { o.get("genui") } else { o.get("a2ui") }
     v is .Bool(false) || (if v is .Str(s) { s == "off" } else { false })
 }
-pub fn App.chat_act(mut a: App, id: str, what: str) needs { std.sys.Random } {
+pub fn App.chat_act(mut a: App, id: str, what: str) needs { std.sys.Random, std.sys.Fs } {
     let i = a.chat_at(id) ?? return
     let n = std.text.find(what, ":") catch { _ => return }
     let v = what[n + 1..what.len()].clone()
@@ -464,6 +464,7 @@ pub fn App.chat_act(mut a: App, id: str, what: str) needs { std.sys.Random } {
             let p = a.pick_of(id)
             p.access = v
             a.pick_set(id, p)
+            a.write_picked(id, p)
             if a.chats[i].live.clone() is .Some(k) {
                 k.allow(p.access)
                 a.chats[i].live = .Some(k)
@@ -711,7 +712,7 @@ pub fn App.chat_cursor(a: App, id: str, on: On) -> i32 {
         .Body | .Zone(_) => if On.spot(a.chats[i], a.mx, a.my) is .Some(_) { 1 } else if a.chats[i].slabs.len() > 0 && a.mx >= a.chats[i].col.0 && a.mx < a.chats[i].col.0 + a.chats[i].laid.0 { 2 } else { 0 },
     }
 }
-pub fn App.chat_shortcut(mut a: App, name: str) needs { std.sys.Random } {
+pub fn App.chat_shortcut(mut a: App, name: str) needs { std.sys.Random, std.sys.Fs } {
     if name == "newChat" { return a.new_chat("") }
     if name == "openWork" || name == "reviewWork" {
         let h = if a.chat_here() is .Some(c) { a.chats[c].id.clone() } else { a.chat_over(a.inner) }
