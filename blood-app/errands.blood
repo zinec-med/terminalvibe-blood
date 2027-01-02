@@ -69,6 +69,7 @@ fn App.errand_done(mut a: App, what: str, about: str, t: str) needs { std.sys.Fs
         "diff-pulled" => a.pull_done(about, t),
         "diff-gathered" => a.write_gathered(about, t),
         "diff-written" => a.write_came(about, t),
+        "phone" => a.phone_did(about, t),
         "said" => if t.trim() != "" { a.say(first_letters(t.trim(), 120)) },
         "usage" => a.usage_came(about, t),
         "secret" => a.secret_ran(about, t),
@@ -99,6 +100,7 @@ fn App.errand_done(mut a: App, what: str, about: str, t: str) needs { std.sys.Fs
 }
 /// The desktop's own dialog for a file or a folder: of zenity, or of kdialog.
 pub fn App.choose_file(mut a: App, what: str, about: str) needs { std.sys.Process } {
+    if a.glass_wish(what, about) { return }
     let title = match what { "theme-file" => "Choose a theme", "importFont" => "Choose a font", "picture" => "Choose a picture", "attach" => "Attach a file", "page-file" | "page-files" => "Choose a file", "page-folder" => "Choose a folder", _ => "Choose the default folder" }
     let kinds = match what { "theme-file" => "*.json *.JSON", "importFont" => "*.ttf *.TTF *.otf *.OTF *.woff *.WOFF *.woff2 *.WOFF2", "picture" => "*.png *.PNG *.jpg *.JPG *.jpeg *.JPEG *.gif *.GIF *.webp *.WEBP *.bmp *.BMP", "attach" | "page-file" | "page-files" => "*", _ => "" }
     let many = if what == "page-files" { "1" } else { "" }

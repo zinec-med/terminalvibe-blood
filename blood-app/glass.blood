@@ -1,0 +1,542 @@
+//! The window on a phone: pictures of what it shows, only of what changed, and the phone's fingers and keys in it.
+//! Nothing is kept here unless a phone looks.
+namespace terminalvibe
+
+const TILE: i32 = 32
+/// Whether what a click has chosen in a page can be typed into. A frame of another site keeps that to itself: it may.
+const PAGE_TYPES: str = "new Promise(r => setTimeout(() => { let e = document.activeElement; while (e?.shadowRoot?.activeElement) e = e.shadowRoot.activeElement; r(!!e && (e.isContentEditable || e.matches('iframe, textarea, input:not([type=button], [type=submit], [type=reset], [type=checkbox], [type=radio], [type=range], [type=color], [type=file], [type=image])'))) }, 90))"
+
+/// What a phone has: the picture `n`, made smaller by `by`.
+struct GlassView { who: str, n: u64, by: i32, shot: u64, px: Vec<u32>, w: i32, h: i32, about: str, at: u64 }
+/// A page's own picture, where the screen's can't be had.
+struct GlassPage { id: str, at: u64, pic: Vec<u32>, w: i32, h: i32 }
+/// A file someone at the phone is asked for.
+pub struct FileWish { pub what: str, pub about: str, pub title: str, pub folder: bool, pub many: bool, pub kinds: Vec<str> }
+pub struct Glass {
+    /// Until when a phone looks, and until when what happens was brought about by one.
+    until: u64 = 0, near: u64 = 0,
+    /// The picture as it is now, its number, and what it is of.
+    px: Vec<u32> = [], w: i32 = 0, h: i32 = 0, n: u64 = 0, about: str = "", at: u64 = 0, pub stale: bool = false,
+    views: Vec<GlassView> = [], pages: Vec<GlassPage> = [],
+    /// What the phone did and is not done here yet. `hand`: it is being done.
+    pub todo: Vec<Happened> = [], pub hand: bool = false, down: str = "", button: str = "left", types: bool = false,
+    pub wish: Option<FileWish> = Option<FileWish>.None, copies: u64 = 0, copied: str = "",
+    /// What programs do for it: what was asked, whether it is through, and what was said.
+    pub jobs: Vec<(str, bool, str)> = [],
+    /// The menu a phone has open.
+    pub menu: Option<Menu> = Option<Menu>.None,
+}
+
+pub fn App.glass_on(a: App) -> bool { a.glass.until > a.now }
+/// Whether what happens now was brought about by the phone.
+pub fn App.glass_near(a: App) -> bool { a.glass.near > a.now }
+pub fn App.glass_touch(mut a: App) {
+    a.glass.near = a.now + 3000
+    a.glass.stale = true
+}
+pub fn App.glass_copied(mut a: App, t: str) {
+    if !a.glass_near() || t.len() >= 1 << 20 { return }
+    a.glass.copies += 1
+    a.glass.copied = t.clone()
+    a.glass.stale = true
+}
+/// A dialog of the desktop would open on a screen nobody looks at: the phone is asked instead. False: it isn't there.
+pub fn App.glass_wish(mut a: App, what: str, about: str) -> bool {
+    if !a.glass_near() { return false }
+    let (title, folder, many, kinds): (str, bool, bool, str) = match what {
+        "theme-file" => ("Choose a theme", false, false, "json"),
+        "importFont" => ("Choose a font", false, true, "ttf otf woff woff2"),
+        "folder" => (if about.starts_with("chat:") { "Choose the folder to work in" } else if about.starts_with("project:") || about.starts_with("move:") { "Choose the project folder" } else { "Choose the default folder" }, true, false, ""),
+        "attach" => ("Attach files", false, true, ""),
+        "page-folder" => ("Choose a folder", true, false, ""),
+        "page-files" => ("Choose files", false, true, ""),
+        "page-file" => ("Choose a file", false, false, ""),
+        _ => ("Choose a picture", false, false, "png jpg jpeg gif webp bmp"),
+    }
+    let l: Vec<str> = []
+    for k in std.text.split(kinds, " ") { if k != "" { l.push(k.clone()) } }
+    a.glass.wish = .Some(FileWish { what: what.clone(), about: about.clone(), title: title.clone(), folder, many, kinds: l })
+    a.glass.stale = true
+    true
+}
+/// The files the phone chose for what was asked; `said` is not set when it wants none.
+pub fn App.glass_chosen(mut a: App, l: Vec<str>, said: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    a.glass_touch()
+    let w = std.mem.replace(mut a.glass.wish, .None) ?? return
+    if said && l.len() > 0 { a.errand_done(w.what, w.about, std.text.join(l, "\n")) }
+    a.all = true
+}
+/// What waits for the phone, whatever it looks at: a file it is asked for, and what was copied.
+pub fn App.glass_asks(a: App, mut o: Obj) {
+    if a.glass.wish.clone() is .Some(w) {
+        let k: Vec<Json> = []
+        for x in w.kinds { k.push(js(x)) }
+        o.set("wish", ob([("title", js(w.title)), ("folder", .Bool(w.folder)), ("many", .Bool(w.many)), ("kinds", .List(k))]))
+    } else { o.set("wish", .Null) }
+    o.set("copied", if a.glass.copies > 0 { ob([("n", .Num("${a.glass.copies}")), ("text", js(a.glass.copied))]) } else { .Null })
+}
+
+// ── What is seen ──
+fn at_js(r: Rect) -> Json { .List([.Num("${r.x}"), .Num("${r.y}"), .Num("${r.w}"), .Num("${r.h}")]) }
+fn cursor_name(n: i32) -> str { match n { 1 => "Pointer", 2 => "Text", 3 => "ColResize", 4 => "RowResize", 5 => "Grab", 6 => "Grabbing", 7 => "EwResize", 8 => "NsResize", 9 => "NwseResize", 10 => "NeswResize", _ => "Default" } }
+/// What the picture is of: where the panes are, whether there is something to type in, and what the window asks for.
+fn App.glass_about(a: App, cv: Canvas) -> str {
+    let now = a.active()
+    let panes: Vec<Json> = []
+    for p in a.panes {
+        if p.tab == "" { continue }
+        let web = a.is_web(p.tab)
+        let page = Json.Null
+        if web { if a.web_at(p.tab) is .Some(i) { if a.web.pages[i].at.w > 1 { page = at_js(a.web.pages[i].at) } } }
+        panes.push(ob([("id", js(p.tab)), ("kind", js(if web { "web" } else if a.is_chat(p.tab) { "chat" } else { "term" })), ("label", js(a.tab_label(p.tab))), ("at", at_js(p.rect)), ("page", page), ("on", .Bool(p.tab == now))]))
+    }
+    let over = a.menu is .Some(_) || a.dialog is .Some(_) || !(a.sheet is .None)
+    let types = typing_in(cv) || a.block_types() || !over && (a.screen(now) is .Some(_) || a.web.typing != "" && a.glass.types)
+    let o = Obj.new()
+    o.set("scale", jn(a.scale.to_f64()))
+    o.set("cursor", js(cursor_name(a.pointed(cv))))
+    o.set("types", .Bool(types))
+    o.set("panes", .List(panes))
+    o.set("over", .Bool(over))
+    o.set("workspace", js(if a.model.now() is .Some(i) { a.model.ws[i].label() } else { "" }))
+    a.glass_asks(mut o)
+    Json.Map(o).write()
+}
+fn nearly_black(px: Vec<u32>) -> bool {
+    let (n, dark, i): (u64, u64, u64) = (0, 0, 0)
+    while i < px.len() {
+        n += 1
+        if px[i] & 0xffffff == 0 { dark += 1 }
+        i += 7
+    }
+    dark * 100 > n * 97
+}
+/// The pages that have windows of their own are put into the picture.
+fn App.glass_pages(mut a: App, mut px: Vec<u32>, w: i32, h: i32) needs { FrameSys } {
+    for i in 0..a.web.pages.len() {
+        let p = a.web.pages[i].clone_light()
+        if !p.shown || p.at.w < 2 || p.at.h < 2 { continue }
+        let got: Vec<u32> = Vec.filled((p.at.w * p.at.h).to_u64(), 0)
+        let (gw, gh) = (p.at.w, p.at.h)
+        if FrameSys.grab(p.slot, gw, gh, mut got) != 1 || nearly_black(got) {
+            // The screen has nothing of it (the window is put away): the browser draws it.
+            let k: Option<u64> = .None
+            for j in 0..a.glass.pages.len() { if a.glass.pages[j].id == p.id { k = .Some(j) } }
+            let at = k ?? a.glass.pages.len()
+            if k is .None { a.glass.pages.push(GlassPage { id: p.id.clone(), at: 0, pic: [], w: 0, h: 0 }) }
+            if a.now >= a.glass.pages[at].at + 400 {
+                a.glass.pages[at].at = a.now
+                a.web.ask(a.web.pages[i].line.clone(), "Page.captureScreenshot", ob([("format", js("jpeg")), ("quality", .Num("85")), ("optimizeForSpeed", .Bool(true))]), "glass", p.id, "")
+            }
+            if a.glass.pages[at].pic.len() == 0 { continue }
+            got = a.glass.pages[at].pic.clone()
+            gw = a.glass.pages[at].w
+            gh = a.glass.pages[at].h
+        }
+        for y in hi(p.at.y, 0)..lo(p.at.y + lo(p.at.h, gh), h) { for x in hi(p.at.x, 0)..lo(p.at.x + lo(p.at.w, gw), w) {
+            let (dx, dy) = (x - p.at.x, y - p.at.y)
+            let hole = false
+            let c: u64 = 0
+            while c + 4 < p.cut.len() {
+                if p.cut[c + 4] >= 0 && dx >= p.cut[c] && dy >= p.cut[c + 1] && dx < p.cut[c] + p.cut[c + 2] && dy < p.cut[c + 1] + p.cut[c + 3] { hole = true }
+                c += 5
+            }
+            if !hole { px[(y * w + x).to_u64()] = got[(dy * gw + dx).to_u64()] & 0xffffff }
+        } }
+    }
+}
+/// A page's picture came from its browser.
+pub fn App.glass_seen(mut a: App, id: str, data: str) {
+    let b = std.enc.base64_decode_vec(std.bytes.of_str(data).view_of(), .Standard) ?? return
+    let i = image.decode(b.view_of(), image.Caps.default()) catch { _ => return }
+    for j in 0..a.glass.pages.len() { if a.glass.pages[j].id == id {
+        let px: Vec<u32> = []
+        let n: u64 = 0
+        while n + 3 < i.pixels.len() {
+            px.push((i.pixels[n].to_u32() << 16) | (i.pixels[n + 1].to_u32() << 8) | i.pixels[n + 2].to_u32())
+            n += 4
+        }
+        a.glass.pages[j].pic = move px
+        a.glass.pages[j].w = i.w.to_i32()
+        a.glass.pages[j].h = i.h.to_i32()
+        a.glass.stale = true
+    } }
+}
+/// What was painted last is taken over, when a phone looks and something is new. Nothing is kept once it stopped.
+pub fn App.glass_tick(mut a: App, cv: Canvas) needs { FrameSys } {
+    if !a.glass_on() {
+        if a.glass.until != 0 && a.now > a.glass.until + 5000 {
+            a.glass.until = 0
+            a.glass.px = []
+            a.glass.views = []
+            a.glass.pages = []
+            a.glass.about = ""
+        }
+        return
+    }
+    if a.now < a.glass.at + 45 && a.glass.px.len() > 0 || cv.w <= 0 || cv.h <= 0 { return }
+    let pages = false
+    for p in a.web.pages { if p.shown && p.win != 0 { pages = true } }
+    if !(a.glass.stale || a.glass.px.len() == 0 || pages && a.now >= a.glass.at + 180) { return }
+    a.glass.stale = false
+    a.glass.at = a.now
+    let px = cv.px.clone()
+    if px.len() != (cv.w * cv.h).to_u64() { return }
+    if pages { a.glass_pages(mut px, cv.w, cv.h) }
+    a.glass.about = a.glass_about(cv)
+    a.glass.px = move px
+    a.glass.w = cv.w
+    a.glass.h = cv.h
+    a.glass.n += 1
+}
+/// What changed since the picture `since` of the viewer `who`; it waits until something does. `wide`: how many pixels wide is enough.
+pub fn App.glass_look(mut a: App, who: str, since: u64, wide: i32, late: bool) -> PhoneSays {
+    a.glass.until = a.now + 3000
+    let k: Option<u64> = .None
+    for i in 0..a.glass.views.len() { if a.glass.views[i].who == who { k = .Some(i) } }
+    if k is .Some(i) { if since == 0 || a.glass.views[i].n != since {
+        let _ = a.glass.views.swap_remove(i) catch { _ => return phone_fail(500, "The window shows nothing") }
+        k = .None
+    } }
+    if a.glass.px.len() == 0 { return if late { phone_fail(500, "The window shows nothing") } else { phone_wait() } }
+    let (w, h) = (a.glass.w, a.glass.h)
+    let by = if wide > 0 { hi(1, ceil_i(w.to_f32() / wide.to_f32() / 1.25)) } else { 1 }
+    if k is .Some(i) { if a.glass.views[i].by == by && a.glass.views[i].w == w && a.glass.views[i].h == h {
+        a.glass.views[i].at = a.now
+        let l: Vec<Rect> = []
+        if a.glass.views[i].shot != a.glass.n {
+            a.glass.views[i].shot = a.glass.n
+            l = tiles_changed(a.glass.views[i].px, a.glass.px, w, h)
+        }
+        let told = a.glass.views[i].about != a.glass.about
+        if l.len() == 0 && !told && !late { return phone_wait() }
+        // (Only asked again when something comes: what it has stays what it has.)
+        if l.len() > 0 { a.glass.views[i].px = a.glass.px.clone() }
+        a.glass.views[i].about = a.glass.about.clone()
+        if l.len() > 0 || told { a.glass.views[i].n = (if since > a.now { since } else { a.now }) + 1 }
+        return a.glass_parts(a.glass.views[i].n, by, false, l)
+    } }
+    if k is .Some(i) { let _ = a.glass.views.swap_remove(i) catch { _ => return phone_wait() } }
+    let n = (if since > a.now { since } else { a.now }) + 1
+    a.glass.views.retain({ v => v.at + 60000 > a.now })
+    a.glass.views.push(GlassView { who: who.clone(), n, by, shot: a.glass.n, px: a.glass.px.clone(), w, h, about: a.glass.about.clone(), at: a.now })
+    a.glass_parts(n, by, true, [rect(0, 0, w, h)])
+}
+/// The answer: how long its head is, the head, and the parts as pictures one after the other.
+fn App.glass_parts(a: App, n: u64, by: i32, whole: bool, l: Vec<Rect>) -> PhoneSays {
+    let (parts, pics): (Vec<Json>, Vec<u8>) = ([], [])
+    for r in l {
+        let (x0, y0) = (r.x / by, r.y / by)
+        let (w, h) = ((r.x + r.w + by - 1) / by - x0, (r.y + r.h + by - 1) / by - y0)
+        let b = picture_of(a.glass.px, a.glass.w, a.glass.h, rect(x0, y0, w, h), by)
+        parts.push(ob([("x", .Num("${x0}")), ("y", .Num("${y0}")), ("w", .Num("${w}")), ("h", .Num("${h}")), ("size", .Num("${b.len()}"))]))
+        pics.push_bytes(b.view_of())
+    }
+    let o = Obj.new()
+    o.set("n", .Num("${n}"))
+    o.set("w", .Num("${(a.glass.w + by - 1) / by}"))
+    o.set("h", .Num("${(a.glass.h + by - 1) / by}"))
+    o.set("by", .Num("${by}"))
+    o.set("whole", .Bool(whole))
+    o.set("about", Json.parse(a.glass.about))
+    o.set("parts", .List(parts))
+    let head = Json.Map(o).write()
+    let out: Vec<u8> = []
+    for i in 0..4 { out.push(((head.len() >> (8 * i)) & 255).to_u8()) }
+    out.push_str(head)
+    out.push_bytes(pics.view_of())
+    PhoneSays { kind: "application/octet-stream", body: out, cache: "no-store" }
+}
+/// The places where two pictures differ: tiles, put together where they touch.
+fn tiles_changed(a: Vec<u32>, b: Vec<u32>, w: i32, h: i32) -> Vec<Rect> {
+    let l: Vec<Rect> = []
+    let y = 0
+    while y < h {
+        let th = lo(TILE, h - y)
+        let row: Vec<Rect> = []
+        let x = 0
+        while x < w {
+            let tw = lo(TILE, w - x)
+            let same = true
+            for q in y..y + th {
+                let at = (q * w + x).to_u64()
+                for i in at..at + tw.to_u64() { if a[i] != b[i] {
+                    same = false
+                    break
+                } }
+                if !same { break }
+            }
+            if !same {
+                let n = row.len()
+                if n > 0 && row[n - 1].x + row[n - 1].w + TILE >= x { row[n - 1].w = x + tw - row[n - 1].x } else { row.push(rect(x, y, tw, th)) }
+            }
+            x += TILE
+        }
+        for r in row {
+            let joined = false
+            for i in 0..l.len() { if l[i].y + l[i].h == r.y && l[i].x == r.x && l[i].w == r.w {
+                l[i].h += r.h
+                joined = true
+                break
+            } }
+            if !joined { l.push(r) }
+        }
+        y += TILE
+    }
+    if l.len() <= 24 { return l }
+    let all = l[0]
+    for r in l {
+        let (x, top) = (lo(all.x, r.x), lo(all.y, r.y))
+        all = rect(x, top, hi(all.x + all.w, r.x + r.w) - x, hi(all.y + all.h, r.y + r.h) - top)
+    }
+    [all]
+}
+/// A part as PNG, or as JPEG where it is a photo more than a drawing. `r` is in the smaller picture's pixels.
+fn picture_of(px: Vec<u32>, pw: i32, ph: i32, r: Rect, by: i32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity((r.w * r.h * 4).to_u64())
+    // Which colours there are, in a table that is never more than half full.
+    let seen: Vec<u32> = Vec.filled(2048, 0xffffffff)
+    let (colours, n): (u32, u64) = (0, 0)
+    let step = (r.w * r.h / 4096).to_u64()
+    if step == 0 { step = 1 }
+    for y in r.y..r.y + r.h { for x in r.x..r.x + r.w {
+        let c: u32 = 0
+        if by == 1 { c = px[(y * pw + x).to_u64()] & 0xffffff } else {
+            let (s0, s1, s2, k): (u32, u32, u32, u32) = (0, 0, 0, 0)
+            for q in y * by..lo((y + 1) * by, ph) { for p in x * by..lo((x + 1) * by, pw) {
+                let v = px[(q * pw + p).to_u64()]
+                s0 += (v >> 16) & 255
+                s1 += (v >> 8) & 255
+                s2 += v & 255
+                k += 1
+            } }
+            if k == 0 { k = 1 }
+            c = ((s0 / k) << 16) | ((s1 / k) << 8) | (s2 / k)
+        }
+        out.push(((c >> 16) & 255).to_u8())
+        out.push(((c >> 8) & 255).to_u8())
+        out.push((c & 255).to_u8())
+        out.push(255)
+        if n % step == 0 && colours < 900 {
+            let i = ((c ^ (c >> 11)) & 2047).to_u64()
+            while seen[i] != 0xffffffff && seen[i] != c { i = (i + 1) % 2048 }
+            if seen[i] != c {
+                seen[i] = c
+                colours += 1
+            }
+        }
+        n += 1
+    } }
+    let i = image.Image { w: r.w.to_u32(), h: r.h.to_u32(), pixels: move out }
+    if colours < 900 { image.png_encode(i) catch { _ => [] } } else { image.jpeg_encode(i, 86) catch { _ => [] } }
+}
+
+// ── What is done ──
+fn key_by_name(n: str) -> Option<KeyIn> {
+    .Some(match n {
+        "Enter" => .Enter, "Escape" => .Escape, "Tab" => .Tab, "Backspace" => .Backspace, "Delete" => .Delete, " " | "Space" => .Space, "Insert" => .Insert, "ArrowUp" => .Up, "ArrowDown" => .Down, "ArrowLeft" => .Left, "ArrowRight" => .Right,
+        "Home" => .Home, "End" => .End, "PageUp" => .PageUp, "PageDown" => .PageDown,
+        _ => {
+            if n.len() > 1 && n.len() < 4 && n.starts_with("F") {
+                let k = sum_num(n[1..n.len()].clone())
+                return if k >= 1 && k <= 12 { Option<KeyIn>.Some(.F { n: k.to_u8() }) } else { .None }
+            }
+            let l = letters_in(n)
+            if l != 1 { return .None }
+            for c in std.text.chars(n) { return Option<KeyIn>.Some(.Char { ch: c }) }
+            return .None
+        }
+    })
+}
+/// What the phone's fingers and keys do, one after the other, as if they were here. It is done with the next round.
+pub fn App.glass_hand(mut a: App, l: Vec<Json>) {
+    a.glass_touch()
+    let x: i32 = a.mx
+    let y: i32 = a.my
+    let many: i32 = 0
+    for e in l {
+        many += 1
+        if many > 400 { break }
+        let b: Button = match e.num("b", 0.0).to_i64() { 1 => Button.Middle, 2 => Button.Right, _ => Button.Left }
+        let (ctrl, shift, alt, meta) = (e.yes("ctrl"), e.yes("shift"), e.yes("alt"), e.yes("meta"))
+        let t = e.text("t")
+        let w: Vec<Came> = Vec.new()
+        if e.of("x") is .Num(_) && e.of("y") is .Num(_) {
+            x = lo(hi(round_i(e.num("x", 0.0).to_f32()), 0), a.w - 1)
+            y = lo(hi(round_i(e.num("y", 0.0).to_f32()), 0), a.h - 1)
+            w.push(.Move)
+        }
+        match t {
+            "down" => w.push(.Down(b, 1)),
+            "up" => w.push(.Up),
+            "tap" => {
+                let n = e.num("n", 1.0).to_i64()
+                for i in 0..(if n > 3 { 3 } else if n < 1 { 1 } else { n }) {
+                    w.push(.Down(b, (i + 1).to_u32()))
+                    w.push(.Up)
+                }
+            }
+            // What is under a finger goes with it.
+            "wheel" => w.push(.Wheel(-e.num("dx", 0.0).to_f32() / a.scale, -e.num("dy", 0.0).to_f32() / a.scale)),
+            "text" => if e.text("s") != "" { w.push(.Text(first_letters(e.text("s"), 65536))) },
+            // (Pasted is what comes with a mark of its own before it.)
+            "paste" => if e.text("s") != "" { w.push(.Text("\u{1}paste\u{1}${e.text("s")}")) },
+            "key" => if key_by_name(e.text("k")) is .Some(k) {
+                let plain = !ctrl && !alt && !meta
+                if k is .Char { ch } && plain { w.push(.Text(if shift { std.text.ascii_upper_str(e.text("k")) } else { e.text("k") })) } else if k is .Space && plain { w.push(.Text(" ")) } else { w.push(.Key(k)) }
+            },
+            "leave" => w.push(.Leave),
+            _ => {}
+        }
+        for what in move w { a.glass.todo.push(Happened { what: move what, x, y, ctrl, shift, alt, meta, paged: false }) }
+    }
+}
+/// Called while the letters are at hand, as for what happens in the window itself.
+pub fn App.glass_does(mut a: App) needs { std.sys.Random, FrameSys, std.sys.Fs } {
+    if a.glass.todo.len() == 0 { return }
+    let l = std.mem.replace(mut a.glass.todo, [])
+    let (shift, ctrl, alt) = (a.shift, a.ctrl, a.alt)
+    a.glass.hand = true
+    for e in move l {
+        if e.what is .Text(t) { if t.starts_with("\u{1}paste\u{1}") {
+            let s = t[7..t.len()].clone()
+            if a.web.typing != "" { a.web_go(a.web.typing.clone(), "Input.insertText", ob([("text", js(s))])) } else { a.paste(s) }
+            continue
+        } }
+        if a.glass_page(e) { continue }
+        a.take(e)
+    }
+    a.glass.hand = false
+    a.shift = shift
+    a.ctrl = ctrl
+    a.alt = alt
+    a.all = true
+    a.glass.stale = true
+}
+/// Pages have windows of their own: what the phone does in one is told to its browser. False: it is none of theirs.
+fn App.glass_page(mut a: App, e: Happened) -> bool needs { std.sys.Random, FrameSys, std.sys.Fs } {
+    let m: i32 = (if e.alt { 1 } else { 0 }) + (if e.ctrl { 2 } else { 0 }) + (if e.meta { 4 } else { 0 }) + if e.shift { 8 } else { 0 }
+    match e.what {
+        .Text(t) => {
+            if a.web.typing == "" { return false }
+            a.web_go(a.web.typing.clone(), "Input.insertText", ob([("text", js(t))]))
+            return true
+        }
+        .Key(k) => {
+            if a.web.typing == "" { return false }
+            let p = Press { key: k, ctrl: e.ctrl, shift: e.shift, alt: e.alt, meta: e.meta }
+            let s = a.shortcut_of(p)
+            if s != "" && s != "copy" && s != "paste" || e.ctrl && !e.alt && (k is .Tab || k is .Char { ch: ',' }) || k is .Escape && a.pilot_shows(a.active()) { return false }
+            a.glass_types(a.web.typing.clone(), k, m)
+            return true
+        }
+        _ => {}
+    }
+    let at: Option<u64> = .None
+    if a.glass.down != "" { at = a.web_at(a.glass.down) } else if a.drag is .None {
+        for i in 0..a.web.pages.len() {
+            let p = a.web.pages[i].clone_light()
+            if !p.shown || p.win == 0 || !p.at.has(e.x, e.y) { continue }
+            let hole = false
+            let c: u64 = 0
+            while c + 4 < p.cut.len() {
+                if rect(p.at.x + p.cut[c], p.at.y + p.cut[c + 1], p.cut[c + 2], p.cut[c + 3]).has(e.x, e.y) { hole = true }
+                c += 5
+            }
+            if !hole { at = .Some(i) }
+        }
+    }
+    let i = at ?? return false
+    let id = a.web.pages[i].id.clone()
+    let r = a.web.pages[i].at
+    let o = Obj.new()
+    o.set("x", .Num("${(e.x - r.x).to_f32() / a.scale}"))
+    o.set("y", .Num("${(e.y - r.y).to_f32() / a.scale}"))
+    o.set("modifiers", .Num("${m}"))
+    match e.what {
+        .Move => {
+            o.set("type", js("mouseMoved"))
+            if a.glass.down != "" {
+                o.set("button", js("left"))
+                o.set("buttons", .Num("1"))
+            }
+        }
+        .Down(b, n) => {
+            let (name, bits): (str, i32) = match b { .Left => ("left", 1), .Middle => ("middle", 4), .Right => ("right", 2) }
+            a.web_pressed(a.web.pages[i].slot, match b { .Left => 1, .Middle => 3, .Right => 2 })
+            o.set("type", js("mousePressed"))
+            o.set("button", js(name))
+            o.set("buttons", .Num("${bits}"))
+            o.set("clickCount", .Num("${n}"))
+            a.glass.down = id.clone()
+            a.glass.types = false
+            a.glass.button = name.clone()
+        }
+        .Up => {
+            o.set("type", js("mouseReleased"))
+            o.set("button", js(a.glass.button))
+            o.set("clickCount", .Num("1"))
+            a.glass.down = ""
+            a.web_go(id, "Input.dispatchMouseEvent", .Map(o))
+            a.web.ask(a.web.pages[i].line.clone(), "Runtime.evaluate", run_js(PAGE_TYPES), "glass-types", id, "")
+            return true
+        }
+        .Wheel(dx, dy) => {
+            o.set("type", js("mouseWheel"))
+            o.set("deltaX", .Num("${dx}"))
+            o.set("deltaY", .Num("${dy}"))
+        }
+        _ => return false,
+    }
+    a.web_go(id, "Input.dispatchMouseEvent", .Map(o))
+    true
+}
+fn App.glass_types(mut a: App, id: str, k: KeyIn, m: i32) {
+    let (name, code, n, text): (str, str, i32, str) = match k {
+        .Enter => ("Enter", "Enter", 13, "\r"), .Tab => ("Tab", "Tab", 9, ""), .Escape => ("Escape", "Escape", 27, ""), .Backspace => ("Backspace", "Backspace", 8, ""), .Delete => ("Delete", "Delete", 46, ""), .Insert => ("Insert", "Insert", 45, ""),
+        .Home => ("Home", "Home", 36, ""), .End => ("End", "End", 35, ""), .PageUp => ("PageUp", "PageUp", 33, ""), .PageDown => ("PageDown", "PageDown", 34, ""), .Left => ("ArrowLeft", "ArrowLeft", 37, ""), .Up => ("ArrowUp", "ArrowUp", 38, ""),
+        .Right => ("ArrowRight", "ArrowRight", 39, ""), .Down => ("ArrowDown", "ArrowDown", 40, ""), .Space => (" ", "Space", 32, ""), .F { n } => ("F${n}", "F${n}", 111 + n.to_i32(), ""),
+        .Char { ch } => {
+            let low = if ch >= 'A' && ch <= 'Z' { ch + 32 } else { ch }
+            let t = ""
+            t.push_scalar(low)
+            let letter = low >= 'a' && low <= 'z'
+            (t, if letter { "Key${std.text.ascii_upper_str(t)}" } else if low >= '0' && low <= '9' { "Digit${t}" } else { "" }, if letter { low.to_i32() - 32 } else { low.to_i32() }, "")
+        }
+    }
+    let o = Obj.new()
+    o.set("type", js(if text != "" { "keyDown" } else { "rawKeyDown" }))
+    o.set("key", js(name))
+    o.set("code", js(code))
+    o.set("windowsVirtualKeyCode", .Num("${n}"))
+    o.set("modifiers", .Num("${m}"))
+    if text != "" { o.set("text", js(text)) }
+    // What a browser's own window does with these keys, a told one doesn't.
+    if m == 2 || m == 10 {
+        let does = match name { "a" => "selectAll", "c" => "copy", "v" => "paste", "x" => "cut", "z" => if m == 10 { "redo" } else { "undo" }, "y" => "redo", _ => "" }
+        if does != "" { o.set("commands", .List([js(does)])) }
+    }
+    a.web_go(id, "Input.dispatchKeyEvent", .Map(o.clone()))
+    o.set("type", js("keyUp"))
+    o.drop("text")
+    o.drop("commands")
+    a.web_go(id, "Input.dispatchKeyEvent", .Map(o))
+}
+pub fn App.glass_said(mut a: App, v: Json) {
+    a.glass.types = v.of("result").yes("value")
+    a.glass.stale = true
+}
+
+test "only what changed" {
+    let a: Vec<u32> = Vec.filled(20000, 0)
+    assert tiles_changed(a, a, 200, 100).len() == 0
+    let b = a.clone()
+    b[50 * 200 + 70] = 1
+    let l = tiles_changed(a, b, 200, 100)
+    assert l.len() == 1 && l[0] == rect(64, 32, 32, 32)
+    b[99 * 200 + 199] = 1
+    l = tiles_changed(a, b, 200, 100)
+    assert l.len() == 2 && l[1] == rect(192, 96, 8, 4)
+    let i = image.decode(picture_of(b, 200, 100, rect(0, 0, 100, 50), 2).view_of(), image.Caps.default()) catch { _ => return }
+    assert i.w == 100 && i.h == 50
+}

@@ -103,7 +103,8 @@ pub fn Phone.due(p: Phone) -> i32 {
     let ms = -1
     for l in p.links {
         if l.answered { return 10 }
-        if l.until != 0 { ms = 100 }
+        if l.until != 0 && (ms < 0 || ms > 100) { ms = 100 }
+        if l.until != 0 && l.ask.path == "/api/screen" { ms = 45 }
     }
     ms
 }
@@ -345,6 +346,8 @@ fn App.phone_route(mut a: App, q: PhoneAsk, late: bool) -> PhoneSays needs { Fra
     let post = q.method == "POST"
     let b = Json.parse(q.body)
     if post && q.body != "" && b is .Null { return phone_fail(400, "Bad JSON") }
+    if what == "screen" && get { return a.glass_look(phone_query(q, "viewer"), sum_num(phone_query(q, "since")).to_u64(), sum_num(phone_query(q, "width")).to_i32(), late) }
+    if what == "window" && post && id != "" { return a.phone_window(id, b.of("args"), late) }
     a.all = true
     match what {
         "ping" => {
@@ -357,9 +360,15 @@ fn App.phone_route(mut a: App, q: PhoneAsk, late: bool) -> PhoneSays needs { Fra
         "can" => {
             if !get { return phone_fail(404, "Not found") }
             let o = Obj.new()
-            o.set("do", .List([]))
-            o.set("window", .Null)
+            o.set("do", phone_does())
+            o.set("window", a.window_can())
             return phone_json(.Map(o))
+        }
+        "do" => if post { return a.phone_do(q.body, b, late) },
+        "project-icon" => {
+            let pic = project_pic(a.path_of(phone_query(q, "cwd"))) ?? return phone_one("src", .Null)
+            let out = image.png_encode(image.Image { w: pic.w.to_u32(), h: pic.h.to_u32(), pixels: pic.px.clone() }) catch { _ => return phone_one("src", .Null) }
+            return phone_one("src", js("data:image/png;base64,${base64(out)}"))
         }
         "file" => {
             let f = a.path_of(phone_query(q, "path"))
@@ -419,6 +428,7 @@ fn App.phone_route(mut a: App, q: PhoneAsk, late: bool) -> PhoneSays needs { Fra
             }
             if get && action == "" { return a.phone_history(id, late) }
             if !post { return phone_fail(404, "Not found") }
+            if a.phone_runs(id, action, b, late) is .Some(r) { return r }
             return a.phone_thread_does(id, action, b)
         }
         "terminals" => {

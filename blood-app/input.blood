@@ -82,14 +82,15 @@ fn App.press(mut a: App, button: Button, clicks: u32) needs { std.sys.Random, Fr
         if left && h is .Inside { return a.poke_here() }
     }
     let rim = a.rim(a.mx, a.my)
-    if left && rim != 0 {
+    // (A phone's finger must not take hold of the window on the desk.)
+    if left && rim != 0 && !a.glass.hand {
         FrameSys.hold()
         a.drag = .Frame(rim)
         FrameSys.pull(rim)
         return
     }
     match h {
-        .Title => if left {
+        .Title => if left && !a.glass.hand {
             if clicks == 2 { FrameSys.maximize() } else {
                 FrameSys.hold()
                 a.drag = .Window
@@ -362,11 +363,8 @@ fn App.shortcut(mut a: App, name: str) -> bool needs { std.sys.Random, std.sys.F
         "snippets" => a.palette(.Snippets),
         "profiles" => a.open_profiles(),
         "streamerMode" => {
-            let v = a.set.get("streamer")
-            if !(v is .Map(_)) { v = .Map(Obj.new()) }
-            let on = !v.yes("enabled")
-            v.set("enabled", .Bool(on))
-            a.choose("streamer", v)
+            let on = !a.val("streamer.enabled").truth()
+            a.put("streamer.enabled", .Bool(on))
             a.say(if on { "Streamer mode on" } else { "Streamer mode off" })
         }
         "browserTab" => { let _ = a.add_web(g, "") }

@@ -293,6 +293,7 @@ fn run(state: str, temp: bool) needs { KeepSys, pty.PtySys, FrameSys, std.sys.Ne
         // (The letters are lent to what is done: a click finds the one it is on.)
         a.faces = std.mem.replace(mut cv.fonts, Fonts.none())
         while next_of(mut said) is .Some(e) { a.take(e) }
+        a.glass_does()
         cv.fonts = std.mem.replace(mut a.faces, Fonts.none())
         if a.now >= a.blink_at { if a.blinks(typing_in(cv)) || !a.blink_on { a.blink() } }
         a.motion_tick()
@@ -371,6 +372,7 @@ fn run(state: str, temp: bool) needs { KeepSys, pty.PtySys, FrameSys, std.sys.Ne
             let t = a.veil.clean(t, false)
             FrameSys.copy(std.bytes.of_str(t), 0)
             a.copied(t)
+            a.glass_copied(t)
         }
         if a.to_mark.clone() is .Some(t) { FrameSys.copy(std.bytes.of_str(a.veil.clean(t, false)), 1) }
         a.to_clip = .None
@@ -380,7 +382,8 @@ fn run(state: str, temp: bool) needs { KeepSys, pty.PtySys, FrameSys, std.sys.Ne
             a.from_clip = false
             a.from_mark = false
         }
-        if FrameSys.hidden() == 1 { continue }
+        a.glass_tick(cv)
+        if FrameSys.hidden() == 1 && !a.glass_on() { continue }
         if a.all && a.now >= painted + 7 {
             a.all = false
             let fade = a.before_paint(cv, cv.w != a.w || cv.h != a.h || painted == 0)
@@ -398,6 +401,7 @@ fn run(state: str, temp: bool) needs { KeepSys, pty.PtySys, FrameSys, std.sys.Ne
             a.after_paint(cv, move fade)
             a.show(cv)
             a.web_places(cv.over, cv.pages)
+            a.glass.stale = true
             painted = std.sys.Clock.now() / 1_000_000
             rested = false
             // What came under the mouse by itself explains itself only once the mouse moves.

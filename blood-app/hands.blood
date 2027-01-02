@@ -40,6 +40,13 @@ pub fn App.pilot_types(a: App) -> bool {
     let t = a.pilots.typing.clone()
     t != "" && t == a.active() && a.menu is .None && a.dialog is .None && a.sheet is .None && !a.finding() && a.web.editing == "" && a.shelf.typing == 0 && a.pilot_shows(t)
 }
+/// What the phone shows of a page's question box.
+pub fn App.pilot_told(a: App, tab: str) -> Json {
+    let i = a.pilot_at(tab) ?? return .Null
+    let b = a.pilots.bars[i].clone()
+    let w = a.pilot_who()
+    ob([("open", .Bool(b.open)), ("busy", .Bool(b.busy)), ("asked", js(if a.pilots.sent.len() > 0 && b.sent > 0 { a.pilots.sent[a.pilots.sent.len() - 1].text } else { "" })), ("says", js(b.says)), ("by", js(a.phone_model_name(w.harness, w.model, true))), ("agent", js(w.harness)), ("bad", .Bool(b.kind == 2))])
+}
 /// Opens the bar over a page, or puts it away.
 pub fn App.pilot_open(mut a: App, tab: str) {
     if a.pilot_types() && a.pilots.typing == tab { return a.pilot_shut(tab) }

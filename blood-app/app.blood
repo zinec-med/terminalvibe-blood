@@ -186,6 +186,8 @@ pub struct App {
     pub chats: Vec<Chat> = [], pub picker: Picker, pub viewer: Viewer = Viewer.new(), pub marking: Vec<Marking> = [], pub timed: Vec<SendLater> = [], pub timed_seen: u64 = 0, pub born: i64 = 0, pub drag_files: bool = false, pub checks: Vec<Pr> = [], pub checks_at: u64 = 0, pub cli_state: str = "", pub phone_info: Json = Json.Null, pub phone_renew: bool = false, pub phone_taps: Vec<PhoneTap> = [], pub phone_held: Vec<PhoneHeld> = [], pub phone_seen: Vec<(str, u64)> = [], pub phone_wants: Vec<str> = [],
     /// What agents ask over the control API: where it is, what waits and what is answered, and the secrets they were given.
     pub control_file: str = "", pub control_held: Vec<PageAsk> = [], pub control_done: Vec<CtlDone> = [], pub web_numbers: Vec<str> = [], pub tab_env: Vec<(str, str)> = [], pub secrets: Vec<Secret> = [], pub secret_asks: Vec<SecretAsk> = [], pub secret_runs: Vec<SecretRun> = [], pub upg: Upgrades = Upgrades {}, pub weigh: str = "", pub faces: Fonts,
+    /// What phones see of the window and do in it.
+    pub glass: Glass = Glass {},
     /// Chats that show their agent's own program in a terminal.
     pub cli: Vec<str> = [],
     /// The threads sidebar, and the chats that are in no tab.

@@ -1,0 +1,717 @@
+//! The window's own things on a phone: its workspaces and tabs, their menus, the questions it asks, its settings, snippets,
+//! history and web pages. The phone draws them; what they do, they do here, by the same code as a click does.
+namespace terminalvibe
+
+/// What there is, for a phone that asks before it offers it.
+const WINDOW_CAN: str = "look hand chosen clip state answer tree go menu pick commands run bind settings set themes import snippets snippet history page new profile secrets secret move picker star models quota"
+/// What of it only looks.
+const WINDOW_LOOKS: str = " can state tree refresh commands settings themes snippets history secrets clip picker models star cli "
+/// What a phone may ask of this computer besides.
+const PHONE_DOES: str = "profiles:list shell:list ssh:hosts fs:path-kind fs:list-dir fs:rename fs:create fs:trash shell:open-external shell:show-in-folder git:branch git:status git:branches git:checkout project:icon usage:limits"
+
+fn unmarked(t: str) -> str { std.text.replace(std.text.replace(t, "\u{1}", ""), "\u{2}", "") }
+fn named_or(t: str) -> Json { if t == "" { .Null } else { js(t) } }
+/// An item as the phone shows it. Its own menu comes with it.
+fn item_js(i: Item) -> Json {
+    let l: Vec<Json> = []
+    for s in i.sub { l.push(item_js(s)) }
+    ob([("label", js(i.label)), ("icon", if icon_name_of(i.icon) is .Some(n) { js(n) } else { .Null }), ("keys", js(i.keys)), ("bad", .Bool(i.danger)), ("sep", .Bool(i.sep)), ("on", .Bool(i.on)), ("off", .Bool(i.off || i.on && i.sub.len() == 0)),
+        ("check", if i.check == 0 { .Null } else { .Bool(i.check == 2) }), ("logo", named_or(i.logo)), ("sub", .List(l))])
+}
+fn asked_js(d: Dialog) -> Json {
+    let l: Vec<Json> = []
+    for p in d.procs { l.push(ob([("name", js(p.name)), ("bin", js("")), ("meta", js("")), ("tip", js(p.tip))])) }
+    let (hush, words): (bool, Json) = (false, .Null)
+    if d.field.clone() is .Some(f) {
+        hush = f.hush
+        words = js(if f.hush { "" } else { f.text })
+    }
+    ob([("title", if d.title == "" { .Null } else { js(unmarked(d.title)) }), ("label", js(unmarked(d.label))), ("text", words), ("ok", js(if d.ok == "" { "OK" } else { d.ok })), ("danger", .Bool(d.danger)),
+        ("hold", js(d.hold)), ("hint", js(d.hint)), ("need", .Bool(d.need)), ("secret", .Bool(hush)), ("color", if d.color.clone() is .Some(c) { js(c) } else { .Null }), ("tail", js(unmarked(d.tail))),
+        ("icon", if d.icon.clone() is .Some(i) { ob([("picture", .Bool(d.face)), ("value", i)]) } else { .Null }), ("procs", .List(l)), ("again", if d.again == "" { .Null } else { .Bool(d.ticked) })])
+}
+/// What waits for an answer after something was done: a question, a menu, a file, or what was copied.
+fn App.far_state(a: App) -> Json {
+    let o = Obj.new()
+    o.set("dialog", if a.dialog is .Some(d) { asked_js(d) } else { .Null })
+    if a.glass.menu is .Some(m) {
+        let l: Vec<Json> = []
+        for i in m.items { l.push(item_js(i)) }
+        o.set("menu", .List(l))
+    } else { o.set("menu", .Null) }
+    a.glass_asks(mut o)
+    o.set("secrets", jnum(a.secret_asks.len().to_i64()))
+    o.set("sheet", .Bool(!(a.sheet is .None)))
+    o.set("workspace", js(a.model.active))
+    o.set("tab", named_or(a.active()))
+    .Map(o)
+}
+fn App.far_tab(a: App, w: Ws, t: Tab) -> Json {
+    let web = t.web()
+    let chat = a.is_chat(t.id)
+    let o = Obj.new()
+    o.set("id", js(t.id))
+    o.set("label", js(if chat { a.thread_title(t.id) } else { t.label() }))
+    o.set("kind", js(if web { "web" } else if chat { "chat" } else { "term" }))
+    for k in ["color", "cwd", "shell"] { o.set(k, named_or(t.raw.str(k) ?? "")) }
+    o.set("locked", .Bool(t.raw.yes("locked")))
+    o.set("floats", .Bool(t.floats()))
+    o.set("lane", named_or(t.lane()))
+    o.set("on", .Bool(w.active == t.id))
+    if chat { o.set("thread", js(key_of(t.id, a.chat_of(t.id)))) }
+    if web {
+        o.set("url", js(t.raw.str("url") ?? ""))
+        if a.web_at(t.id) is .Some(i) {
+            let p = a.web.pages[i].clone()
+            o.set("url", js(p.url))
+            o.set("title", js(p.title))
+            o.set("loading", .Bool(p.loading))
+            o.set("back", .Bool(p.back >= 0))
+            o.set("forward", .Bool(p.fwd >= 0))
+            o.set("zoom", jnum(p.percent().to_i64()))
+            o.set("sound", .Bool(p.loud))
+            o.set("mute", .Bool(p.mute))
+            o.set("failed", .Bool(p.fault != 0))
+            o.set("found", if p.count >= 0 { .List([jnum(p.nth), jnum(p.count)]) } else { .Null })
+        }
+        o.set("ask", a.pilot_told(t.id))
+    }
+    .Map(o)
+}
+fn node_js(n: Node) -> Json {
+    if !n.split { return ob([("group", js(n.id))]) }
+    let (s, k): (Vec<Json>, Vec<Json>) = ([], [])
+    for x in n.sizes { s.push(jn(x)) }
+    for x in n.kids { k.push(node_js(x)) }
+    ob([("row", .Bool(n.row)), ("sizes", .List(s)), ("kids", .List(k))])
+}
+fn App.far_ws(a: App, w: Ws) -> Json {
+    let groups: Vec<Json> = []
+    for g in w.groups() {
+        let (tabs, lanes): (Vec<Json>, Vec<Json>) = ([], [])
+        for t in g.tabs { tabs.push(a.far_tab(w, t)) }
+        for l in g.lanes() {
+            let name = l.text("label")
+            if name == "" { name = l.text("title") }
+            if name == "" { name = l.text("name") }
+            lanes.push(ob([("id", l.of("id")), ("label", js(name)), ("color", l.of("color")), ("collapsed", .Bool(l.yes("collapsed")))]))
+        }
+        groups.push(ob([("id", js(g.id)), ("active", js(g.active)), ("tabs", .List(tabs)), ("lanes", .List(lanes))]))
+    }
+    ob([("id", js(w.id)), ("label", js(w.label())), ("color", w.raw.get("color")), ("icon", w.raw.get("icon").of("lucide")), ("cwd", w.raw.get("cwd")), ("pinned", .Bool(w.pinned())), ("folder", named_or(w.folder())), ("active", js(w.active)),
+        ("on", .Bool(w.id == a.model.active)), ("full", named_or(w.max)), ("groups", .List(groups)), ("layout", if w.layout is .Some(l) { node_js(l) } else { .Null })])
+}
+fn App.far_tree(a: App) -> Json {
+    let o = Obj.new()
+    for pinned in [true, false] {
+        let l: Vec<Json> = []
+        for t in a.model.tops(pinned) {
+            if !t.folder {
+                if a.model.find(t.id) is .Some(i) { l.push(ob([("workspace", a.far_ws(a.model.ws[i]))])) }
+                continue
+            }
+            let i = a.model.folder(t.id) ?? continue
+            let f = a.model.folders[i].clone()
+            let inside: Vec<Json> = []
+            for w in a.model.ws { if w.folder() == t.id { inside.push(a.far_ws(w)) } }
+            l.push(ob([("folder", ob([("id", js(t.id)), ("label", js(f.str("label") ?? "Folder")), ("color", f.get("color")), ("pinned", .Bool(f.yes("pinned"))), ("collapsed", .Bool(f.yes("collapsed")))])), ("workspaces", .List(inside))]))
+        }
+        o.set(if pinned { "pinned" } else { "list" }, .List(l))
+    }
+    o.set("active", js(a.model.active))
+    .Map(o)
+}
+fn App.ws_of_group(a: App, g: str) -> str {
+    for w in a.model.ws { for x in w.groups() { if x.id == g { return w.id.clone() } } }
+    ""
+}
+/// The menu the right button opens there, without opening it here. "": it is there.
+fn App.far_opens(mut a: App, kind: str, id: str, lane: str) -> str needs { std.sys.Random } {
+    let open = std.mem.replace(mut a.menu, .None)
+    let now = a.model.active.clone()
+    let at = match kind {
+        "tab" | "terminal" => if a.model.of_tab(id) is .Some(i) { a.model.ws[i].id.clone() } else { "" },
+        "group" | "more" | "lane" => a.ws_of_group(id),
+        _ => "",
+    }
+    if at != "" { a.model.active = at }
+    match kind {
+        "workspace" => a.open_menu(.Ws(id.clone())),
+        "folder" => a.open_menu(.Folder(id.clone())),
+        "tab" => a.open_menu(.Tab(id.clone())),
+        "terminal" => a.open_menu(.Term(id.clone())),
+        "group" => a.open_menu(.Plus(id.clone())),
+        "more" => a.open_menu(.More(id.clone())),
+        "lane" => a.open_menu(.Lane(id.clone(), lane.clone())),
+        "thread" => {
+            let t = a.phone_find(id)
+            if t != "" { a.shelf_menu(.Card(t)) }
+        }
+        "page" => if a.web_at(id) is .Some(_) { a.web_do(id, "more") },
+        _ => {}
+    }
+    a.model.active = now
+    a.glass.menu = std.mem.replace(mut a.menu, open)
+    if a.glass.menu is .Some(_) { "" } else if kind == "page" { "This page isn't open" } else if kind == "thread" { "Thread not found" } else { "Nothing there" }
+}
+/// The tab, seen and with the keyboard. False: there is none.
+fn App.far_go(mut a: App, tab: str) -> bool {
+    let i = a.model.of_tab(tab) ?? return false
+    a.go(a.model.ws[i].id.clone())
+    a.focus(tab)
+    a.all = true
+    true
+}
+/// Something of the page; what went wrong comes back.
+fn App.far_page(mut a: App, id: str, what: str, v: Json) -> str needs { std.sys.Random, std.sys.Fs } {
+    if !a.far_go(id) { return "Tab not found" }
+    a.layout()
+    let t = if v is .Str(s) { s.clone() } else { "" }
+    if a.web_at(id) is .None && what != "go" { return "This page isn't open yet" }
+    match what {
+        "go" => {
+            if t.trim() == "" { return "Not an address" }
+            a.web_open(id, web_address_of(t, a.val("searchEngine").words(), a.val("customSearchUrl").words()))
+        }
+        "back" => a.web_do(id, "back"),
+        "forward" => a.web_do(id, "fwd"),
+        "reload" => a.web_do(id, "reload"),
+        "mute" => if a.web_at(id) is .Some(i) { a.web_hush(id, !a.web.pages[i].mute) },
+        "zoom" => {
+            let n = v.number() ?? 0.0
+            a.web_zoom(id, if n > 0.0 { 1 } else if n < 0.0 { -1 } else { 0 })
+        }
+        "find" => a.web_seek(id, t, false, false),
+        "next" => a.web_seek(id, t, false, true),
+        "previous" => a.web_seek(id, t, true, true),
+        "ask" => {
+            a.pilot_open(id)
+            let i = a.pilot_at(id) ?? return "The browser can't be asked here"
+            a.pilots.bars[i].edit.set(t)
+            a.pilot_run(id, false)
+        }
+        "pick" => a.web_do(id, "pick"),
+        "tools" => a.web_do(id, "dock:${a.web.dock}"),
+        _ => return "Unknown action",
+    }
+    a.all = true
+    ""
+}
+/// All settings as the phone shows them: the same rows with the same words and choices as on the page here. What needs more
+/// than a row (themes, SSH hosts, shortcuts, skills, providers, pairing) is only named; the phone has a page for each.
+fn App.far_settings(a: App) -> Json {
+    let all: Vec<Json> = []
+    let chunks = read_chunks()
+    for c in 0..chunks.len() {
+        if c >= CATS.len() { break }
+        let heads: Vec<(str, Vec<Json>, Vec<Json>)> = []
+        for b in chunks[c] {
+            if b.kind == "Head" {
+                heads.push((b.name.clone(), [], []))
+                continue
+            }
+            let page = match b.kind { "Themes" => "themes", "Ssh" => "ssh", "Keys" => "shortcuts", "Skills" => "skills", "Providers" => "providers", "Phone" => "phone", "Usage" => "cli", _ => "" }
+            let rows: Vec<Json> = []
+            if b.kind == "Schemes" { rows.push(ob([("key", js("colorScheme")), ("name", js("Color scheme")), ("note", js("")), ("find", js("dark light system")), ("kind", js("pick")), ("there", .Bool(true)), ("value", a.val("colorScheme")),
+                ("options", .List([ob([("id", js("system")), ("name", js("System"))]), ob([("id", js("light")), ("name", js("Light"))]), ob([("id", js("dark")), ("name", js("Dark"))])]))])) }
+            for r in b.rows { rows.push(a.far_row(r)) }
+            if rows.len() == 0 && page == "" { continue }
+            if heads.len() == 0 { heads.push((CATS[c].1.clone(), [], [])) }
+            let n = heads.len() - 1
+            for r in rows { heads[n].1.push(r.clone()) }
+            if page != "" { heads[n].2.push(js(page)) }
+        }
+        let l: Vec<Json> = []
+        for h in heads { l.push(ob([("head", js(h.0)), ("rows", .List(h.1.clone())), ("pages", .List(h.2.clone()))])) }
+        if l.len() > 0 { all.push(ob([("id", js(CATS[c].0)), ("name", js(CATS[c].1)), ("icon", js(CATS[c].2)), ("groups", .List(l))])) }
+    }
+    .List(all)
+}
+fn App.far_row(a: App, r: Setting) -> Json {
+    let kind = match r.ctl { "Switch" => "switch", "Pick" => "pick", "Slide" => "slide", "Folder" => "folder", "Button" => "button", "Back" => "back", "ChatBack" => "chat-back", _ => "line" }
+    let o = Obj.new()
+    for p in [("key", r.key.clone()), ("name", r.name.clone()), ("note", r.note.clone()), ("find", r.find.clone()), ("kind", kind.clone())] { o.set(p.0, js(p.1)) }
+    o.set("value", a.val(r.key))
+    o.set("there", .Bool(a.there(a.sets, r.key)))
+    match r.ctl {
+        "Slide" => {
+            let p = std.text.split(r.arg, ";")
+            for i in 0..3 { if i < p.len() { o.set(["min", "max", "step"][i], .Num(p[i].clone())) } }
+        }
+        "Line" => o.set("hint", js(r.arg)),
+        "Tint" => o.set("hint", js("#7aa2f7, or nothing for the theme's own")),
+        "Button" => o.set("label", js(r.arg[0..r.arg.find(";") ?? r.arg.len()].clone())),
+        "Back" => {
+            o.set("picture", .Bool(a.val("globalBackgroundImage").words() != ""))
+            o.set("opacity", a.val("backgroundOpacity"))
+        }
+        "ChatBack" => {
+            o.set("picture", .Bool(a.val("chatBackgroundImage").words() != ""))
+            o.set("opacity", a.val("chatBackgroundOpacity"))
+        }
+        _ => {}
+    }
+    let l: Vec<Json> = []
+    if kind == "pick" || kind == "back" { for p in a.options(r.key) { if p.0 != "__custom__" { l.push(ob([("id", js(p.0)), ("name", js(p.1))])) } } }
+    if l.len() > 0 { o.set("options", .List(l)) }
+    .Map(o)
+}
+/// Whether a setting may be changed from the phone: only what has a row here.
+fn far_known(key: str) -> bool {
+    if key == "theme" || key == "colorScheme" || key == "backgroundOpacity" || key == "chatBackgroundOpacity" { return true }
+    for c in read_chunks() { for b in c { for r in b.rows { if r.key == key && r.ctl != "Button" { return true } } } }
+    false
+}
+fn App.far_themes(mut a: App) -> Json needs { std.sys.Fs } {
+    a.show_themes()
+    let now = a.val("theme").words()
+    let l: Vec<Json> = []
+    for s in a.sets.themes {
+        let own = true
+        for o in OWN_THEMES { if o.0 == s.id { own = false } }
+        let p: Vec<Json> = []
+        for c in s.t.palette { if p.len() < 16 { p.push(js(hex_of(c))) } }
+        l.push(ob([("id", js(s.id)), ("name", js(s.label)), ("on", .Bool(s.id == now)), ("own", .Bool(own)), ("bg", js(hex_of(s.t.bg))), ("fg", js(hex_of(s.t.fg))), ("accent", js(hex_of(s.t.accent))), ("palette", .List(p))]))
+    }
+    .List(l)
+}
+fn done_js() -> PhoneSays { phone_json(.Bool(true)) }
+fn no(why: str) -> PhoneSays { phone_fail(500, why) }
+
+/// `/api/window/<method>`. `v`: its arguments.
+fn App.phone_window(mut a: App, method: str, v: Json, late: bool) -> PhoneSays needs { FrameSys, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Process } {
+    let l = v.items()
+    while l.len() < 5 { l.push(.Null) }
+    let s: Vec<str> = []
+    for x in l { s.push(if x is .Str(t) { t.clone() } else { "" }) }
+    if !WINDOW_LOOKS.contains(" ${method} ") {
+        a.glass_touch()
+        a.all = true
+    }
+    match method {
+        "can" => return phone_json(a.window_can()),
+        "state" => {}
+        "tree" => return phone_json(a.far_tree()),
+        "hand" => {
+            a.glass_hand(l[0].items())
+            return done_js()
+        }
+        "chosen" => {
+            let p: Vec<str> = []
+            for x in l[0].items() { if x is .Str(t) { p.push(t.clone()) } }
+            a.glass_chosen(p, l[0] is .List(_))
+        }
+        "clip" => {
+            if l[0] is .Str(t) {
+                FrameSys.copy(std.bytes.of_str(t), 0)
+                a.copied(t)
+                return done_js()
+            }
+            return phone_json(js(clipboard(false)))
+        }
+        "refresh" => {
+            a.all = true
+            return done_js()
+        }
+        "go" => {
+            // What hangs over the window would hang over that, too.
+            a.sheet = .None
+            a.menu = .None
+            if s[1] != "" {
+                if a.model.of_tab(s[1]) is .None {
+                    let t = a.phone_find(s[1])
+                    if t == "" { return no("Tab not found") }
+                    a.open_thread(s[1])
+                } else { let _ = a.far_go(s[1]) }
+            } else if a.model.find(s[0]) is .Some(_) { a.go(s[0]) } else { return no("No such workspace") }
+        }
+        "quota" => {
+            let id = a.phone_find(s[0])
+            let c = a.chat_of(id)
+            let q = a.quota_of(id, c) ?? return phone_json(.Null)
+            if l[1] is .Bool(on) { if on != q.1 { a.quota_press(id) } }
+            return phone_json(ob([("at", jnum(q.0)), ("set", .Bool(a.chat_of(id).of("quotaResume") is .Map(_))), ("now", jnum(a.wall))]))
+        }
+        "menu" => {
+            let e = a.far_opens(s[0], s[1], s[2])
+            if e != "" { return no(e) }
+        }
+        "pick" => {
+            let m = std.mem.replace(mut a.glass.menu, .None) ?? return no("The menu is gone")
+            let n = (l[0].number() ?? -1.0).to_i64()
+            if n < 0 || n >= m.items.len().to_i64() { return no("The menu is gone") }
+            let at = n.to_u64()
+            let i = m.items[at].clone()
+            if l[1].number() is .Some(j) {
+                if j < 0.0 || j >= i.sub.len().to_f64() { return no("The menu is gone") }
+                i = i.sub[j.to_u64()].clone()
+            } else if i.sub.len() > 0 { return phone_json(a.far_state()) }
+            if !i.off && !i.on {
+                a.far_follow(i.act)
+                if i.check > 0 && l[1] is .Null {
+                    m.items[at].check = 3 - i.check
+                    a.act(i.act, false)
+                    a.glass.menu = .Some(move m)
+                } else { a.act(i.act, false) }
+            }
+        }
+        "answer" => {
+            let d = a.dialog.clone() ?? return phone_json(a.far_state())
+            if !(l[0] is .Bool(true)) { a.unask() } else {
+                if d.field is .Some(_) { if l[1].of("text") is .Str(t) {
+                    let hush = if d.field is .Some(f) { f.hush } else { false }
+                    let f = Field.new(t, false)
+                    f.hush = hush
+                    d.field = .Some(f)
+                } }
+                if d.color is .Some(_) { if l[1].of("color") is .Str(c) { d.color = .Some(c.clone()) } }
+                if d.again != "" { if l[1].of("again") is .Bool(b) { d.ticked = b } }
+                if d.icon is .Some(_) { if l[1].of("icon") is .Str(n) {
+                    d.icon = .Some(if d.face { js(n) } else if icon(n) != 0 { ob([("lucide", js(n)), ("cp", jnum(icon(n).to_i64()))]) } else { js("") })
+                } }
+                if !d.can() { return no("Something is still missing") }
+                a.dialog = .Some(move d)
+                a.answer()
+            }
+        }
+        "picker" => {
+            let id = a.phone_find(s[0])
+            if id == "" { return no("Thread not found") }
+            if a.agents is .None && !late { return phone_wait() }
+            let p = a.pick_of(id)
+            let (favs, m): (Vec<Json>, Vec<Json>) = (Json.parse(a.store.str(FAVS) ?? "").items(), [])
+            for g in a.offered() { m.push(ob([("id", js(g.id)), ("name", js(g.name)), ("bin", js(g.bin)), ("there", .Bool(true))])) }
+            return phone_json(ob([("pick", ob([("harness", js(p.harness)), ("model", js(p.model)), ("effort", js(p.effort)), ("access", js(p.access)), ("fast", .Bool(p.fast)), ("ultra", .Bool(p.ultra))])), ("fast", .Bool(p.harness == "claude")), ("ultra", .Bool(p.harness == "claude")), ("favs", .List(favs)), ("agents", .List(m))]))
+        }
+        "models" => {
+            let there = false
+            for g in a.offered() { if g.id == s[1] { there = true } }
+            if !there { return if a.agents is .None && !late { phone_wait() } else { no("No such agent") } }
+            if a.models_of(s[1]).len() == 0 && !late {
+                a.models_ask(s[1])
+                return phone_wait()
+            }
+            let out: Vec<Json> = []
+            for m in a.models_of(s[1]) {
+                let e: Vec<Json> = []
+                for x in m.efforts { e.push(ob([("id", js(x)), ("name", js(if x == "none" { "Reasoning off" } else { effort_name(x) }))])) }
+                let cut = at_of(m.name, "/")
+                out.push(ob([("id", js(m.id)), ("name", js(if cut is .Some(c) { m.name[c + 1..m.name.len()].clone() } else { m.name.clone() })), ("whose", js(if cut is .Some(c) { m.name[0..c].clone() } else { "" })), ("efforts", .List(e)), ("defaultEffort", js(m.own)), ("fast", .Bool(s[1] == "claude" || m.tier != ""))]))
+            }
+            return phone_json(ob([("models", .List(out)), ("failed", .Null)]))
+        }
+        "star" => {
+            let out: Vec<Json> = []
+            for x in Json.parse(a.store.str(FAVS) ?? "").items() { if x.words() != s[0] { out.push(x.clone()) } }
+            if l[1] is .Bool(true) && s[0].contains(":") { out.push(js(s[0])) }
+            a.keep_list(FAVS, out.clone())
+            return phone_json(.List(out))
+        }
+        "commands" => {
+            let out: Vec<Json> = []
+            for c in shortcuts() {
+                let now = a.keys_of(c)
+                let own: Json = if a.set.get("shortcuts").of(c.name) is .Map(b) { .Map(b.clone()) } else { keys_js(c.keys) }
+                out.push(ob([("id", js(c.name)), ("name", js(c.label)), ("keys", js(std.text.replace(now, "Arrow", ""))), ("bound", own), ("standard", js(std.text.replace(c.keys, "Arrow", ""))), ("own", .Bool(now != c.keys))]))
+            }
+            return phone_json(.List(out))
+        }
+        "run" => {
+            let known = false
+            for c in shortcuts() { if c.name == s[0] { known = true } }
+            if s[0] == "settings" { a.open_settings("", "") } else if known { let _ = a.shortcut(s[0]) } else { return no("No such command") }
+        }
+        "bind" => {
+            for c in shortcuts() { if c.name == s[0] {
+                let k = if l[1] is .Map(_) { l[1].clone() } else { keys_js(c.keys) }
+                a.bind(c.name, Press { key: .Escape, ctrl: k.yes("ctrl"), shift: k.yes("shift"), alt: k.yes("alt"), meta: k.yes("meta") }, k.text("key"))
+                return done_js()
+            } }
+            return no("No such command")
+        }
+        "settings" => return phone_json(a.far_settings()),
+        "cli" => return phone_json(js(CLI_USAGE)),
+        "set" => {
+            if !far_known(s[0]) { return no("No such setting") }
+            if s[0].starts_with("tint.") && s[1] != "" && (s[1].len() != 7 || !s[1].starts_with("#") || hex_bad(s[1])) { return no("Colors are written like #7aa2f7") }
+            a.put(s[0], l[1].clone())
+            return done_js()
+        }
+        "themes" => return phone_json(a.far_themes()),
+        "import" => {
+            let p = a.path_of(s[1])
+            match s[0] {
+                "theme" => {
+                    let n = a.import_theme(p)
+                    return phone_json(js(n))
+                }
+                "font" => a.import_font(p),
+                "back" => if p == "" { a.set_back("globalBackgroundImage", .Null) } else { a.picture_came("globalBackgroundImage", p) },
+                "chat-back" => if p == "" { a.set_back("chatBackgroundImage", .Null) } else { a.picture_came("chatBackgroundImage", p) },
+                "tab-back" => if p == "" { a.set_back("tab:${s[2]}", .Null) } else { a.picture_came("tab:${s[2]}", p) },
+                "workspace-back" => if p == "" { a.set_back("ws:${s[2]}", .Null) } else { a.picture_came("ws:${s[2]}", p) },
+                _ => return no("Unknown kind"),
+            }
+            return done_js()
+        }
+        "snippets" => {
+            if l[0] is .List(x) {
+                let out: Vec<Json> = []
+                for i in x { if i.of("name") is .Str(_) && i.of("cmd") is .Str(_) { out.push(ob([("name", i.of("name")), ("cmd", i.of("cmd"))])) } }
+                a.keep_list(SNIPPETS, out)
+            }
+            return phone_json(.List(a.snippets()))
+        }
+        "snippet" => {
+            let t = if s[0] == "" { a.active() } else { s[0].clone() }
+            if !a.phone_terminal(t) { return no(if s[0] == "" { "No terminal is active" } else { "Terminal not found" }) }
+            // Its shell starts first, and takes it then.
+            if a.phone_term(t, late) is .Some(w) { return w }
+            let i = a.screen(t) ?? return phone_wait()
+            let b = a.screens[i].vt.encode_paste(s[1])
+            a.send(t, b.view_of())
+            if l[2] is .Bool(true) { a.send(t, std.bytes.of_str("\r")) }
+            return done_js()
+        }
+        "history" => {
+            let h = Json.parse(a.store.str(WEB_PAST) ?? "").items()
+            let was = h.len()
+            if s[0] == "clear" { h.clear() } else if l[0].of("remove") is .Str(u) { h.retain({ x => x.text("url") != u }) }
+            if h.len() != was { a.keep_list(WEB_PAST, h.clone()) }
+            return phone_json(.List(h))
+        }
+        "new" => {
+            let w = if s[1] == "" { "" } else { a.ws_of_group(s[1]) }
+            if w != "" { a.go(w) }
+            match s[0] {
+                "web" => { let _ = a.add_web(s[1], if s[2] == "" { "" } else { web_address_of(s[2], a.val("searchEngine").words(), a.val("customSearchUrl").words()) }) }
+                "terminal" => a.add_tab(s[1]),
+                "workspace" => a.act(.AskWs, false),
+                "folder" => a.act(.AddFolder, false),
+                "chat" => a.new_chat(s[1]),
+                _ => return no("Unknown kind"),
+            }
+        }
+        "page" => {
+            let e = a.far_page(s[0], s[1], l[2])
+            if e != "" { return no(e) }
+        }
+        "move" => match s[0] {
+            "tab" => {
+                if a.model.of_tab(s[1]) is .None || a.model.find(s[2]) is .None { return no("Not found") }
+                if a.stays(s[1]) { return no(KEEPS) }
+                a.act(.Away(s[1].clone(), s[2].clone()), true)
+            }
+            "workspace" | "folder" => {
+                let to = (l[4].number() ?? 1.0).to_i64().to_i32()
+                if a.model.put(s[0] == "folder", s[1], l[3] is .Bool(true), s[2], lo(hi(to, -1), 1)) { a.touch() }
+            }
+            _ => return no("Unknown kind"),
+        },
+        "profile" => {
+            if s[1] == "delete" {
+                a.who_did("delete", s[0], "", "")
+                return phone_json(a.profiles.clone())
+            }
+            a.other_profile(s[0])
+        }
+        "secrets" => {
+            let out: Vec<Json> = []
+            for q in a.secret_asks { out.push(ob([("id", js(q.id)), ("from", js(a.tab_label(q.pane))), ("reason", js(if a.dialog is .Some(d) { unmarked(d.label) } else { "" })), ("name", js(q.name))])) }
+            return phone_json(.List(out))
+        }
+        "secret" => {
+            let there = false
+            for q in a.secret_asks { if q.id == s[0] { there = true } }
+            if !there { return no("It was answered already") }
+            if l[1] is .Bool(true) {
+                let bad = secret_name_no(s[2].trim())
+                if bad != "" { return no(bad) }
+                if s[3] == "" { return no("Enter a secret value") }
+                for i in 0..a.secret_asks.len() { if a.secret_asks[i].id == s[0] { a.secret_asks[i].name = s[2].trim().clone() } }
+                a.secret_given(s[0], s[3])
+            }
+            // (Its question goes; without an answer that is a no.)
+            if a.dialog is .Some(d) { if d.act is .Setup(w, x) { if w == "secret" && x == s[0] { a.unask() } } }
+            return done_js()
+        }
+        _ => return phone_fail(404, "Not found"),
+    }
+    phone_json(a.far_state())
+}
+pub fn App.window_can(a: App) -> Json {
+    let l: Vec<Json> = []
+    for x in std.text.split(WINDOW_CAN, " ") { l.push(js(x)) }
+    ob([("version", jnum(1)), ("methods", .List(l)), ("os", js("linux"))])
+}
+pub fn phone_does() -> Json {
+    let l: Vec<Json> = []
+    for x in std.text.split(PHONE_DOES, " ") { l.push(js(x)) }
+    .List(l)
+}
+fn hex_bad(c: str) -> bool {
+    for i in 1..c.len() { if phone_hex(c.byte(i)) > 15 { return true } }
+    false
+}
+/// "Ctrl+Shift+T", as it is kept.
+fn keys_js(t: str) -> Json {
+    let p = std.text.split(t, "+")
+    let last = p[p.len() - 1].clone()
+    ob([("ctrl", .Bool(p.contains("Ctrl"))), ("shift", .Bool(p.contains("Shift"))), ("alt", .Bool(p.contains("Alt"))), ("meta", .Bool(p.contains("Meta"))), ("key", if last == "" { .Null } else { js(if last.len() == 1 { std.text.ascii_lower_str(last) } else { last }) }), ("label", js(std.text.replace(t, "Arrow", "")))])
+}
+/// What is done to a tab or a pane is done where it can be seen.
+fn App.far_follow(mut a: App, act: Act) {
+    let w = match act {
+        .Full(g) | .SplitRight(g) | .SplitDown(g) | .NewTab(g) | .NewChat(g) | .NewWeb(g) => a.ws_of_group(std.text.split(g, "|")[0]),
+        .Rename(t) | .Lock(t) | .Float(t) | .Dock(t) | .Join(t, _) | .Part(t) | .CloseTab(t) | .Copy(t) | .Paste(t) | .All(t) | .Clear(t) | .Find(t) => if a.model.of_tab(t) is .Some(i) { a.model.ws[i].id.clone() } else { "" },
+        _ => "",
+    }
+    if w != "" { a.go(w) }
+}
+
+// ── Of this computer ──
+const GIT_STATUS: str = "cd \"$$1\" 2>/dev/null || exit 0\ntop=$$(git rev-parse --show-toplevel 2>/dev/null) || exit 0\nprintf '%s\\n' \"$$top\"\ngit -c core.quotePath=false status --porcelain --untracked-files=all 2>/dev/null"
+/// `/api/do`: what the phone's pages ask besides the window.
+fn App.phone_do(mut a: App, q: str, b: Json, late: bool) -> PhoneSays needs { FrameSys, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Process } {
+    let what = b.text("what")
+    if what == "" || !" ${PHONE_DOES} ".contains(" ${what} ") { return phone_fail(404, "Not found") }
+    let l = b.of("args").items()
+    while l.len() < 3 { l.push(.Null) }
+    let p = a.path_of(if l[0] is .Str(t) { if t == "~" { a.pilots.userdir.clone() } else { t.clone() } } else { "" })
+    let name = if l[1] is .Str(t) { t.clone() } else { "" }
+    let plain = name != "" && name != "." && name != ".." && !name.contains("/")
+    match what {
+        "profiles:list" => return phone_json(a.profiles.clone()),
+        "shell:list" => {
+            let out: Vec<Json> = []
+            for s in a.shells { out.push(ob([("id", js(s)), ("label", js(end_of_path(s))), ("command", js(s))])) }
+            for h in a.ssh_names { out.push(ob([("id", js("ssh:${h}")), ("label", js("ssh ${h}")), ("ssh", js(h))])) }
+            return phone_json(.List(out))
+        }
+        "ssh:hosts" => {
+            let out: Vec<Json> = []
+            for h in a.ssh_names { out.push(ob([("name", js(h)), ("hostName", js("")), ("user", js("")), ("port", js("")), ("editable", .Bool(false))])) }
+            return phone_json(.List(out))
+        }
+        "usage:limits" => return phone_json(a.usage.limits.clone()),
+        "fs:path-kind" => return phone_json(if phone_folder(p) { js("dir") } else if std.sys.Fs.exists(p) ?? false { js("file") } else { .Null }),
+        "fs:list-dir" => {
+            if !p.starts_with("/") { return phone_json(.Null) }
+            let found = std.sys.Fs.list(p) catch { _ => return phone_json(.Null) }
+            let (dirs, files): (Vec<str>, Vec<str>) = ([], [])
+            for e in found { if e.name != ".git" { if e.kind is .Dir { dirs.push(e.name.clone()) } else { files.push(e.name.clone()) } } }
+            let out: Vec<Json> = []
+            for dir in [true, false] {
+                let names = if dir { dirs.clone() } else { files.clone() }
+                names.sort_by({ x, y => std.text.cmp(std.text.ascii_lower_str(x), std.text.ascii_lower_str(y)) })
+                for n in names { out.push(ob([("name", js(n)), ("path", js("${if p == "/" { "" } else { p }}/${n}")), ("dir", .Bool(dir))])) }
+            }
+            return phone_json(.List(out))
+        }
+        "fs:create" => {
+            let to = "${p}/${name}"
+            if !p.starts_with("/") || !plain || (std.sys.Fs.exists(to) ?? true) { return phone_json(.Bool(false)) }
+            if l[2] is .Bool(true) { std.sys.Fs.create_dir(to) catch { _ => return phone_json(.Bool(false)) } } else if !write_text(to, "") { return phone_json(.Bool(false)) }
+            return phone_json(js(to))
+        }
+        "fs:rename" => {
+            let cut = std.text.rfind(p, "/") ?? return phone_json(.Bool(false))
+            let to = "${p[0..cut]}/${name}"
+            if !p.starts_with("/") || !plain || (std.sys.Fs.exists(to) ?? true) { return phone_json(.Bool(false)) }
+            std.sys.Fs.rename(p, to) catch { _ => return phone_json(.Bool(false)) }
+            return phone_json(.Bool(true))
+        }
+        "shell:open-external" | "shell:show-in-folder" => {
+            let to = p.clone()
+            if what == "shell:show-in-folder" { to = p[0..std.text.rfind(p, "/") ?? 0].clone() } else if !to.starts_with("http://") && !to.starts_with("https://") { return phone_json(.Null) }
+            a.chores.push((to, "open"))
+            return phone_json(.Null)
+        }
+        _ => {}
+    }
+    // The rest is done by programs: it is started once, and answered when it is through.
+    for i in 0..a.glass.jobs.len() { if a.glass.jobs[i].0 == q && a.glass.jobs[i].1 {
+        let t = a.glass.jobs[i].2.clone()
+        let _ = a.glass.jobs.remove(i) catch { _ => return phone_wait() }
+        return phone_json(did_js(what, t))
+    } }
+    if late {
+        a.glass.jobs.retain({ j => j.0 != q })
+        return no("It took too long")
+    }
+    for j in a.glass.jobs { if j.0 == q { return phone_wait() } }
+    if !p.starts_with("/") || what == "git:checkout" && (name == "" || name.starts_with("-")) { return phone_json(if what == "git:checkout" { ob([("ok", .Bool(false)), ("error", js("Invalid branch"))]) } else if what == "fs:trash" { .Bool(false) } else { .Null }) }
+    if what == "project:icon" {
+        let pic = project_pic(p) ?? return phone_json(.Null)
+        let out = image.png_encode(image.Image { w: pic.w.to_u32(), h: pic.h.to_u32(), pixels: pic.px.clone() }) catch { _ => return phone_json(.Null) }
+        return phone_json(js("data:image/png;base64,${base64(out)}"))
+    }
+    a.glass.jobs.push((q.clone(), false, ""))
+    let run = match what {
+        "git:branch" => "cd \"$$1\" && { git symbolic-ref --short -q HEAD || git rev-parse --short=7 HEAD; } 2>/dev/null",
+        "git:branches" => "cd \"$$1\" && git for-each-ref --sort=-committerdate --format='%(refname:short)' refs/heads 2>/dev/null",
+        "git:checkout" => "cd \"$$1\" && e=$$(git switch \"$$2\" 2>&1) && echo ok || printf '%s' \"$$e\"",
+        "git:status" => GIT_STATUS,
+        _ => "gio trash -- \"$$1\" >/dev/null 2>&1 && echo ok",
+    }
+    a.errand("phone", q, run, [p, name])
+    phone_wait()
+}
+pub fn App.phone_did(mut a: App, q: str, t: str) { for i in 0..a.glass.jobs.len() { if a.glass.jobs[i].0 == q {
+    a.glass.jobs[i].1 = true
+    a.glass.jobs[i].2 = t.clone()
+} } }
+/// What a program said, as the phone wants to have it.
+fn did_js(what: str, t: str) -> Json {
+    match what {
+        "git:branch" => return named_or(t.trim().clone()),
+        "git:branches" => {
+            let l: Vec<Json> = []
+            for x in std.text.split(t, "\n") { if x.trim() != "" { l.push(js(x.trim())) } }
+            return .List(l)
+        }
+        "git:checkout" => return if t.trim() == "ok" { ob([("ok", .Bool(true))]) } else { ob([("ok", .Bool(false)), ("error", js(t.trim()))]) },
+        "git:status" => {
+            let o = Obj.new()
+            let l = std.text.split(t, "\n")
+            for i in 1..l.len() {
+                if l[i].len() < 4 { continue }
+                let xy = l[i][0..2].clone()
+                let f = l[i][3..l[i].len()].clone()
+                if at_of(f, " -> ") is .Some(c) { f = f[c + 4..f.len()].clone() }
+                if f.len() > 1 && f.starts_with("\"") && f.ends_with("\"") { f = f[1..f.len() - 1].clone() }
+                o.set("${l[0]}/${f}", js(if xy == "??" { "U" } else if xy.contains("D") { "D" } else if xy.contains("A") { "A" } else { "M" }))
+            }
+            return .Map(o)
+        }
+        _ => return .Bool(t.trim() == "ok"),
+    }
+}
+/// What of a thread stops, or opens: `stop-task`, `stop-proc` and `subagent`. None: it is none of these.
+fn App.phone_runs(mut a: App, key: str, action: str, b: Json, late: bool) -> Option<PhoneSays> needs { FrameSys, std.sys.Fs, std.sys.Random, std.sys.Process } {
+    if action != "stop-task" && action != "stop-proc" && action != "subagent" { return .None }
+    let id = a.phone_chat(key)
+    if id == "" { return .Some(phone_fail(404, "Thread not found")) }
+    if action == "stop-task" {
+        a.edge_does(id, "edge-stop:${b.text("task")}")
+        return .Some(done_js())
+    }
+    if action == "stop-proc" {
+        a.edge_does(id, "edge-pid:${(b.of("pid").number() ?? 0.0).to_i64()}")
+        return .Some(done_js())
+    }
+    let call = b.of("sub").text("subCall")
+    if call == "" { return .Some(phone_fail(400, "Bad request")) }
+    for e in a.every_chat() { if e.chat.of("subagent").text("call") == call {
+        a.glass.jobs.retain({ j => j.0 != "sub:${call}" })
+        return .Some(phone_one("id", js(key_of(e.id, e.chat))))
+    } }
+    for j in a.glass.jobs { if j.0 == "sub:${call}" {
+        if !late { return .Some(phone_wait()) }
+        a.glass.jobs.retain({ x => x.0 != "sub:${call}" })
+        return .Some(no("This subagent can't be opened"))
+    } }
+    a.glass.jobs.push(("sub:${call}", false, ""))
+    a.edge_does(id, "edge-sub:${call}")
+    .Some(phone_wait())
+}
