@@ -478,6 +478,8 @@ pub fn App.chat_act(mut a: App, id: str, what: str) needs { std.sys.Random } {
         "micuse" => a.mic_use(id, v),
         "micget" => a.mic_models(id, false),
         "pickcwd" => a.chores.push((id.clone(), "pickcwd")),
+        "worktree" => a.tree_choose(id, v != ""),
+        "treesetup" => a.tree_ask(id),
         "branch" => {
             let cwd = a.chat_cwd(id)
             for j in 0..a.chats.len() { if a.chats[j].work() is .Some(_) && a.chat_cwd(a.chats[j].id.clone()) == cwd { return a.say("Wait for the active thread in this folder to finish before switching branches.") } }
@@ -649,7 +651,7 @@ pub fn App.chat_tip(a: App, id: str, on: On) -> str {
             "send" => match a.send_mode(a.chats[i], v).0 { "Save queued message" => "Save queued message (Enter)", "Queue message" => "Queue for next turn (Ctrl+Enter)", "Stop" => "Stop (Esc in the agent)", "Steer" => "Steer (Enter) · Queue (Ctrl+Enter)", "Continue" => "Continue (Enter)", _ => "Send (Enter)" },
             "cwd" => if v.yes("scratch") || a.chat_cwd(id) == "" { "Working folder: a new scratch folder" } else { "Working folder: ${a.veil.path(a.chat_cwd(id))}" },
             "where" => a.veil.path(a.chat_cwd(id)),
-            "branch" => "Switch branch",
+            "branch" => if v.of("worktree") is .Bool(true) { "A new worktree and branch from ${if a.chats[i].branch == "" { "HEAD" } else { a.chats[i].branch }}, made when you send" } else if v.of("worktree").text("root") != "" { "Worktree: ${a.veil.path(a.chat_cwd(id))}" } else if v.text("branch") != "" && a.chats[i].branch != "" && v.text("branch") != a.chats[i].branch { "Thread branch: ${v.text("branch")}. Project branch: ${a.chats[i].branch}." } else { "Switch branch" },
             "sum" => a.with_key("Uncommitted changes", "openWork"),
             "about" => "Folder, editor, branch, changes",
             _ => "",
@@ -730,10 +732,14 @@ pub fn App.branches_came(mut a: App, id: str, t: str) {
         l.push(chat_item(id, "git-branch", "${b}${if on { " (current)" } else { "" }}${if saved == b { " (thread)" } else { "" }}", if on && (saved == b || saved == "") { "none:" } else { "branch:${b}" }))
     } }
     if l.len() == 0 { l.push(chat_item(id, "git-branch", "No branches", "none:")) }
+    let found = l.len()
+    a.tree_items(id, mut l)
+    let tail = l.len() - found
     a.open_over(id, "branch", l)
     if a.menu.clone() is .Some(m) {
         m.find = .Some(Field.new("", false))
         m.hold = "Search branches…"
+        m.tail = tail
         a.menu = .Some(move m)
     }
 }

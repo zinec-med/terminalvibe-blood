@@ -11,7 +11,7 @@ pub struct Going { pub since: i64, pub sent: i64, pub awaiting: bool }
 pub struct Chat {
     pub id: str, pub edit: Quill, pub files: Vec<Json>, heavy: Vec<(str, str)>, weighed: u64, flash: Option<(str, u64, u64, u64)>, chip: Option<u64>, pub talks: Vec<Talk>, pub slabs: Vec<Slab>, lives: Vec<(Rect, str, str, str, u64)>, pub waits: Vec<(str, str, str, f32, u32)>, pan: Option<(str, i32, i32)>, rolled: u64, pub open: Vec<str>, slid: Vec<(str, i32, i32)>, pub pending: Vec<Pending>, pub live: Option<Kid>, pub going: Option<Going>, todo: Vec<Note>,
     most: u64, next: u64, seen: u64, pub loaded: bool, stale: bool, laid: (i32, i32, i64), top: i32, stick: bool, barred: bool, tall: i32, body: Rect, col: (i32, i32), input: Rect, bar: Rect, grab: i32,
-    zones: Vec<(Rect, Deed)>, tips: Vec<(Rect, str)>, tray: Option<(Rect, Sheaf)>, sel: Option<((u64, u64), (u64, u64))>, cite: Option<(i32, i32, i32)>, moved: bool, down: Option<Deed>, folded: bool, idea: str, recall: Option<(u64, str)>, editing: str, pub force: str = "", wake: u64 = 0,
+    zones: Vec<(Rect, Deed)>, tips: Vec<(Rect, str)>, tray: Option<(Rect, Sheaf)>, sel: Option<((u64, u64), (u64, u64))>, cite: Option<(i32, i32, i32)>, moved: bool, down: Option<Deed>, folded: bool, idea: str, recall: Option<(u64, str)>, editing: str, pub force: str = "", wake: u64 = 0, pub held: Vec<Note> = [], pub tree: str = "",
     moves: bool, frame: u64, halt: bool, paths: str, pub branch: str, branch_at: u64, pub sums: Option<(i64, i64)>, sums_at: u64, over: i32,
 }
 pub fn Chat.new(id: str, draft: str) -> Chat {
@@ -106,7 +106,7 @@ pub fn Chat.work(c: Chat) -> Option<Doing> {
         if c.going is .None && !k.busy { return .None }
         return .Some(Doing { label: if k.compacting { "Compacting context" } else if !k.heard { "Starting ${maker_name(k.pick.harness)}" } else { "Thinking" }, since, wait: false })
     }
-    if c.going is .None { .None } else { .Some(Doing { label: "Starting", since, wait: false }) }
+    if c.going is .None { .None } else { .Some(Doing { label: if c.tree != "" { c.tree.clone() } else { "Starting" }, since, wait: false }) }
 }
 fn has_queue(v: Json) -> bool { v.of("queuedMessages").items().len() > 0 }
 /// Which of those that wait goes now; -1: none.
@@ -252,6 +252,9 @@ pub fn App.chat_stop(mut a: App, id: str) {
     a.chats[i].halt = true
     let lost = a.chats[i].pending.clone()
     for n in a.chats[i].todo { lost.push(Pending { id: n.id.clone(), text: n.text.clone(), at: n.at, steer: false, head: "" }) }
+    for n in a.chats[i].held { lost.push(Pending { id: n.id.clone(), text: n.text.clone(), at: n.at, steer: false, head: "" }) }
+    a.chats[i].held = []
+    a.chats[i].tree = ""
     a.chats[i].todo = []
     a.chats[i].pending = []
     a.chats[i].going = .None
@@ -582,6 +585,12 @@ fn App.deliver(mut a: App, mut c: Chat, n: Note) needs { FrameSys, std.sys.Proce
         o.drop("interruptedAt")
         o.drop("stopped")
     } })
+    // A thread that is to have a worktree gets it before its agent starts.
+    if c.tree != "" {
+        c.held.push(Note { id: n.id.clone(), text: n.text.clone(), at: n.at, steer: false, files: n.files.clone() })
+        return
+    }
+    if c.live is .None && a.chat_of(id).of("worktree") is .Bool(true) { return a.tree_make(mut c, n) }
     // Another model or level: the same talk goes on with a new program.
     if c.live.clone() is .Some(k) { if k.pick.harness != p.harness || !n.steer && p.harness != "claude" && k.w.fixed(k.pick, p) { a.let_kid_go(mut c) } else if p.harness != "claude" {
         k.pick = p.clone()
@@ -1583,15 +1592,17 @@ fn App.chat_foot(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, c: Chat, r: Rect,
     let saved = v.text("branch")
     let shown = if saved == "" { c.branch.clone() } else { saved.clone() }
     if shown != "" && !v.yes("scratch") && a.chat_cwd(id) != "" {
-        let l = limited(shown, (r.w.to_f32() / 3.0 / (6.9 * k)).to_u64())
-        let w = a.z(31.0) + round_i(letters_in(l).to_f32() * 6.9 * k)
+        let new = v.of("worktree") is .Bool(true)
+        let tree = v.of("worktree").text("root") != ""
+        let l = if new { "New worktree" } else { limited(shown, (r.w.to_f32() / 3.0 / (6.9 * k)).to_u64()) }
+        let w = a.z(31.0) + if new { cv.width(l, REGULAR, 12.0 * k) } else { round_i(letters_in(l).to_f32() * 6.9 * k) }
         right -= w
         let b = rect(right, r.y, w, a.z(24.0))
         let hot = on_it(a, id, .Btn("branch"))
         if hot { cv.round(b, 10.0 * k, t.hover, 1.0, 4.0) }
         let ink = if hot { t.fg } else { t.muted }
-        cv.icon(b.x.to_f32() + 12.5 * k, b.cy(), icon(if saved != "" && c.branch != saved { "warning" } else { "git-branch" }), 13.0 * k, ink, false)
-        cv.mono(b.x + a.z(25.0), r.y + a.z(16.0), w - a.z(28.0), l, 11.5 * k, ink)
+        cv.icon(b.x.to_f32() + 12.5 * k, b.cy(), icon(if new { "git-fork" } else if saved != "" && c.branch != saved { "warning" } else if tree { "git-fork" } else { "git-branch" }), 13.0 * k, ink, false)
+        if new { cv.fit(b.x + a.z(25.0), r.y + a.z(16.2), w - a.z(30.0), l, REGULAR, 12.0 * k, ink) } else { cv.mono(b.x + a.z(25.0), r.y + a.z(16.0), w - a.z(28.0), l, 11.5 * k, ink) }
         add(mut hits, b, .Chat(id.clone(), .Btn("branch")))
         right -= a.z(4.0)
     }

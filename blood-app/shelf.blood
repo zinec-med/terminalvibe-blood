@@ -132,7 +132,16 @@ fn App.thread_rows(a: App) -> Vec<Thread> {
             } }
             if h != "" && !there { agents.push((h, s.text("model"))) }
         } }
-        let folder = rack_folder(e.cwd)
+        // A worktree's thread is listed with its project.
+        let home = e.cwd.clone()
+        if e.cwd.contains("/worktrees/") { for o in all {
+            let w = o.chat.of("worktree")
+            if w.text("root") != "" && w.text("project") != "" && e.cwd.starts_with(w.text("root")) {
+                home = w.text("project")
+                break
+            }
+        } }
+        let folder = rack_folder(home)
         let updated = updated_at(c)
         let busy = work is .Some(_)
         let parent = ""
@@ -147,7 +156,7 @@ fn App.thread_rows(a: App) -> Vec<Thread> {
         if branch == "" { if a.chat_at(e.id) is .Some(i) { branch = a.chats[i].branch.clone() } }
         if branch == "" { for h in a.shelf.heads { if h.0 == e.cwd { branch = h.1.clone() } } }
         out.push(Thread {
-            id: e.id.clone(), key, title: if c.text("title") != "" { c.text("title") } else if !has { first_letters(std.text.split(draft, "\n")[0], 80) } else { e.label.clone() }, folder: folder.clone(), cwd: e.cwd.clone(), project: if folder == "No project" { "" } else { e.cwd.clone() }, branch,
+            id: e.id.clone(), key, title: if c.text("title") != "" { c.text("title") } else if !has { first_letters(std.text.split(draft, "\n")[0], 80) } else { e.label.clone() }, folder: folder.clone(), cwd: e.cwd.clone(), project: if folder == "No project" { "" } else { home }, branch,
             draft: !e.open && !has, unsent: draft != "", updated, work, pinned: c.yes("pinned"), open: c.yes("kidsOpen"), done: !busy && c.yes("unseenCompletion"), failed: !busy && (c.yes("lastFailed") || c.yes("unseenError")),
             settled: if busy { 0 } else { settled_at(c, updated, now) }, unread: !busy && c.yes("unread"), off: if busy { 0 } else { put_off(c, updated, now) }, parent, forked: c.text("forkOf") != "", agents, room: e.room.clone(), kids,
         })
@@ -540,7 +549,24 @@ pub fn App.thread_sure(mut a: App, what: str, id: str, said: str) {
         if n <= 0 || n > 10000 || one == 0 { return a.say("Write a time like 2h, 45m or 3d") }
         return a.snooze(id, a.wall + n * one)
     }
+    if what == "thread-treesetup" { return a.tree_setup_set(id, said) }
     let key = key_of(id, a.thread_chat(id))
+    // A worktree: another thread that works in it takes it over, else it is removed.
+    let w = a.thread_chat(id).of("worktree")
+    let root = w.text("root")
+    if root != "" {
+        let heir = ""
+        let side = true
+        for e in a.every_chat() {
+            if e.id == id || !e.cwd.starts_with(root) { continue }
+            let s = !(e.chat.of("side") is .Null)
+            if heir == "" || side && !s {
+                heir = e.id.clone()
+                side = s
+            }
+        }
+        if heir != "" { a.thread_set(heir, { mut o => o.set("worktree", w.clone()) }) } else { a.chores.push(("${root}\t${w.text("project")}\t${w.text("branch")}", "tree-remove")) }
+    }
     if a.model.of_tab(id) is .Some(_) { a.chores.push((id.clone(), "drop-thread")) }
     a.closed.retain({ x => key_of(x.text("id"), x.of("chat")) != key })
     a.shelf.key = (0, 0)

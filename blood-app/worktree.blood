@@ -1,0 +1,137 @@
+//! A thread's own worktree: a folder and a branch of its own, made when its first message is sent.
+namespace terminalvibe
+
+/// `$1`: the project's folder; `$2`: how its branch's name starts; `$3`: where worktrees are. It says
+/// "ok<TAB>root<TAB>path<TAB>branch<TAB>warning" or "error why". With the files that Git leaves out and
+/// .worktreeinclude names.
+const TREE_ADD: str = "cwd=$$1; prefix=$$2; base=$$3\ncd \"$$cwd\" 2>/dev/null || { echo 'error The project folder no longer exists.'; exit; }\nroot=$$(git rev-parse --show-toplevel 2>/dev/null) || { echo 'error The project folder is not a git repository.'; exit; }\ngit rev-parse --verify -q HEAD >/dev/null 2>&1 || { echo 'error The project has no commits yet.'; exit; }\ngit worktree prune >/dev/null 2>&1\nsub=$$(git rev-parse --show-prefix)\nid=$$(od -An -N4 -tx1 /dev/urandom | tr -d ' \\n')\nbranch=$$prefix$$id\ndir=$$base/$$id/$$(basename \"$$root\")\nmkdir -p \"$$base/$$id\" || { echo 'error The folder for it could not be made.'; exit; }\nout=$$(git worktree add -b \"$$branch\" \"$$dir\" HEAD 2>&1) || { rmdir \"$$base/$$id\" 2>/dev/null; printf 'error %s\\n' \"$$(printf '%s\\n' \"$$out\" | tail -n 1 | tr '\\t' ' ')\"; exit; }\npath=$$dir; [ -n \"$$sub\" ] && [ -d \"$$dir/$$sub\" ] && path=$$dir/$${sub%/}\nwarn=\nif [ -f \"$$root/.worktreeinclude\" ]; then\n  cd \"$$root\" && seen=$$(mktemp) && {\n    git -c core.quotePath=false ls-files --others --exclude-standard >\"$$seen\"\n    warn=$$(git -c core.quotePath=false ls-files --others --ignored --exclude-from=.worktreeinclude | grep -vxF -f \"$$seen\" | while IFS= read -r f; do\n      case $$root/$$f in \"$$dir\"/*) continue;; esac\n      [ -e \"$$dir/$$f\" ] && continue\n      { mkdir -p \"$$(dirname \"$$dir/$$f\")\" && cp -P -- \"$$f\" \"$$dir/$$f\"; } >/dev/null 2>&1 || printf '%s\\n' \"$$f\"\n    done | tail -n 1)\n    unlink \"$$seen\"\n  }\n  [ -n \"$$warn\" ] && warn=\"Not all files of .worktreeinclude were copied: $$warn\"\nfi\nprintf 'ok\\t%s\\t%s\\t%s\\t%s\\n' \"$$dir\" \"$$path\" \"$$branch\" \"$$warn\""
+
+/// `$1`: the worktree's folder to run in; `$2`: the command; `$3`: the project; `$4`: the worktree's root. It says
+/// what went wrong, or nothing.
+const TREE_SETUP: str = "cd \"$$1\" || exit\nout=$$(TERMINALVIBE_PROJECT=\"$$3\" TERMINALVIBE_WORKTREE=\"$$4\" timeout 900 /bin/sh -c \"$$2\" 2>&1 </dev/null); s=$$?\n[ $$s = 0 ] && exit\nif [ $$s = 124 ]; then echo 'The set-up command took too long, and was stopped'; else printf 'The set-up command failed: %s\\n' \"$$(printf '%s\\n' \"$$out\" | grep -v '^[[:space:]]*$$' | tail -n 1 | cut -c1-300)\"; fi"
+
+/// Only a worktree TerminalVibe made (`$4`: where they are). Git refuses one with uncommitted or untracked files, and
+/// its branch goes only when it is merged. `$1`: its root; `$2`: its project; `$3`: its branch. It says why it stays.
+const TREE_REMOVE: str = "dir=$${1%/}; project=$$2; branch=$$3; base=$$4\ncase $$dir in \"$$base\"/[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]/*) ;; *) exit;; esac\ncase $$dir in */..|*/../*) exit;; esac\nours() { printf %s \"$$1\" | grep -qE '[0-9a-f]{8}$$'; }\nif [ ! -d \"$$dir\" ]; then\n  [ -d \"$$project\" ] && git -C \"$$project\" worktree prune >/dev/null 2>&1 && ours \"$$branch\" && git -C \"$$project\" branch -d \"$$branch\" >/dev/null 2>&1\n  rmdir \"$$(dirname \"$$dir\")\" 2>/dev/null; exit\nfi\ntop=$$(git -C \"$$dir\" rev-parse --show-toplevel 2>&1) || { printf '%s\\n' \"$$top\"; exit; }\ncommon=$$(cd \"$$dir\" && cd \"$$(git rev-parse --git-common-dir)\" && pwd) || exit\nb=$$(git -C \"$$dir\" rev-parse --abbrev-ref HEAD)\nout=$$(git -C \"$$common\" worktree remove \"$$top\" 2>&1) || { case $$out in *'modified or untracked'*) echo 'it has uncommitted changes';; *) printf '%s\\n' \"$$out\";; esac; exit; }\nrmdir \"$$(dirname \"$$dir\")\" 2>/dev/null\nours \"$$b\" && git -C \"$$common\" branch -d \"$$b\" >/dev/null 2>&1"
+
+/// What is run in a project's new worktrees.
+fn App.tree_setup(a: App, cwd: str) -> str { a.set.get("worktreeSetup").text(cwd) }
+
+/// The first message of a thread that is to have a worktree: it waits until there is one.
+pub fn App.tree_make(mut a: App, mut c: Chat, n: Note) needs { std.sys.Process } {
+    let cwd = a.chat_cwd(c.id)
+    c.held = [Note { id: n.id.clone(), text: n.text.clone(), at: n.at, steer: false, files: n.files.clone() }]
+    c.tree = "Making a worktree"
+    c.going = .Some(Going { since: a.wall, sent: a.wall, awaiting: true })
+    c.stale = true
+    a.all = true
+    a.errand("tree-add", "${c.id}\t${cwd}", TREE_ADD, [cwd, a.val("thread.branchPrefix").words().trim().clone(), "${a.home}/worktrees"])
+}
+/// It is there, or it couldn't be made.
+pub fn App.tree_made(mut a: App, about: str, t: str) needs { std.sys.Process } {
+    let p = std.text.split(about, "\t")
+    if p.len() < 2 { return }
+    let id = p[0].clone()
+    let project = p[1].clone()
+    let i = a.chat_at(id) ?? return
+    let line = ""
+    for l in std.text.split(t, "\n") { if l.starts_with("ok\t") || l.starts_with("error ") { line = l.clone() } }
+    if !line.starts_with("ok\t") {
+        if a.chats[i].tree == "" { return }
+        a.tree_dropped(i)
+        return a.toast(.Bad, "Could not create the worktree", if line == "" { "git did not answer" } else { line[6..line.len()].clone() }, "")
+    }
+    let f = std.text.split(line, "\t")
+    if f.len() < 4 { return }
+    let root = f[1].clone()
+    let path = f[2].clone()
+    let branch = f[3].clone()
+    let w = Obj.new()
+    w.set("root", js(root))
+    w.set("branch", js(branch))
+    w.set("project", js(project))
+    a.chat_set(id, { mut o => {
+        o.set("cwd", js(path))
+        o.set("branch", js(branch))
+        o.set("worktree", .Map(w.clone()))
+    } })
+    a.change_tab(id, { mut x => x.raw.set("cwd", js(path)) })
+    a.chats[i].branch_at = 0
+    a.chats[i].sums_at = 0
+    a.touch()
+    if f.len() > 4 && f[4] != "" { a.toast(.Info, "The new worktree", f[4], "") }
+    // It was stopped while it was made: the folder stays with the thread.
+    if a.chats[i].tree == "" { return }
+    let setup = a.tree_setup(project).trim().clone()
+    if setup == "" { return a.tree_go(i) }
+    a.chats[i].tree = "Setting up the worktree"
+    a.chats[i].stale = true
+    a.errand("tree-setup", id, TREE_SETUP, [path, setup, project, root])
+}
+pub fn App.tree_set_up(mut a: App, id: str, t: str) {
+    let i = a.chat_at(id) ?? return
+    if t.trim() != "" { a.toast(.Info, "The new worktree", t.trim(), "") }
+    if a.chats[i].tree != "" { a.tree_go(i) }
+}
+/// The message that waited goes now.
+fn App.tree_go(mut a: App, i: u64) {
+    a.chats[i].tree = ""
+    a.chats[i].going = .None
+    for n in a.chats[i].held { a.chats[i].todo.push(Note { id: n.id.clone(), text: n.text.clone(), at: a.wall, steer: false, files: n.files.clone() }) }
+    a.chats[i].held = []
+    a.chats[i].stale = true
+    a.all = true
+}
+/// It can't be: what was written is back in the composer.
+fn App.tree_dropped(mut a: App, i: u64) {
+    a.chats[i].tree = ""
+    a.chats[i].going = .None
+    if a.chats[i].held.len() > 0 && a.chats[i].edit.text.trim() == "" {
+        let text = a.chats[i].held[0].text.clone()
+        let files = a.chats[i].held[0].files.clone()
+        a.chats[i].take_back(text, .List(files))
+        a.keep_draft(i)
+    }
+    a.chats[i].held = []
+    a.chats[i].stale = true
+    a.all = true
+}
+
+/// The worktree of a thread that was deleted: root, project, branch.
+pub fn App.tree_remove(mut a: App, about: str) needs { std.sys.Process } {
+    let p = std.text.split(about, "\t")
+    if p.len() < 3 { return }
+    a.errand("tree-remove", p[0].clone(), TREE_REMOVE, [p[0].clone(), p[1].clone(), p[2].clone(), "${a.home}/worktrees"])
+}
+pub fn App.tree_left(mut a: App, root: str, t: str) {
+    if t.trim() != "" { a.toast(.Info, "Kept its worktree, ${std.text.split(t.trim(), "\n")[0]}", root, "") }
+}
+
+/// The items of the branch menu for a thread that has said nothing yet.
+pub fn App.tree_items(a: App, id: str, mut l: Vec<Item>) {
+    let i = a.chat_at(id) ?? return
+    let v = a.chat_of(id)
+    if !a.chats[i].fresh() || a.chats[i].branch == "" || !(v.of("side") is .Null) || !(v.of("subagent") is .Null) || v.of("worktree").text("root") != "" { return }
+    let on = v.yes("worktree")
+    l.push(item(icon("folder"), "Project folder${if on { "" } else { " (thread)" }}", .Chat(id.clone(), "worktree:")).ruled())
+    l.push(item(icon("git-fork"), "New worktree${if on { " (thread)" } else { "" }}", .Chat(id.clone(), "worktree:1")))
+    if on { l.push(item(icon("wrench"), if a.tree_setup(a.chat_cwd(id)) != "" { "Change the set-up command…" } else { "Add a set-up command…" }, .Chat(id.clone(), "treesetup:"))) }
+}
+pub fn App.tree_choose(mut a: App, id: str, on: bool) {
+    a.chat_set(id, { mut o => if on { o.set("worktree", .Bool(true)) } else { o.drop("worktree") } })
+    if a.chat_at(id) is .Some(i) { a.chats[i].stale = true }
+    a.all = true
+}
+pub fn App.tree_ask(mut a: App, id: str) {
+    let d = Dialog.line("Run in each new worktree of this project", a.tree_setup(a.chat_cwd(id)), .Setup("thread-treesetup", id.clone()))
+    d.ok = "Save"
+    d.hold = "npm install"
+    a.ask(move d)
+}
+pub fn App.tree_setup_set(mut a: App, id: str, t: str) {
+    let cwd = a.chat_cwd(id)
+    let m = a.set.get("worktreeSetup").obj()
+    if t.trim() == "" { m.drop(cwd) } else { m.set(cwd, js(t.trim())) }
+    a.choose("worktreeSetup", .Map(m))
+    a.say(if t.trim() == "" { "New worktrees of this project are only copies again" } else { "Runs in each new worktree of this project, before the agent starts" })
+}

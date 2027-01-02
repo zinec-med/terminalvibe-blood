@@ -23,7 +23,7 @@ pub struct Menu { pub x: i32, pub y: i32, pub items: Vec<Item>, pub sel: Option<
     /// Where it opens to, whether one of them is the one chosen now and stays lit, and the button of a chat that opened it.
     pub up: bool = false, pub right: bool = false, pub pick: bool = false, pub chip: Spot1 = Spot1 { chat: "", button: "" },
     /// What is written over the items, to find one, and what it says while empty.
-    pub find: Option<Field> = Option<Field>.None, pub hold: str = "",
+    pub find: Option<Field> = Option<Field>.None, pub hold: str = "", pub tail: u64 = 0,
 }
 
 pub fn item(glyph: u32, label: str, move act: Act) -> Item { Item { icon: glyph, label: label.clone(), act: move act } }
@@ -86,7 +86,7 @@ pub fn App.menu_click(mut a: App, n: u32) needs { std.sys.Random } {
     a.act(i.act, false)
     a.all = true
 }
-fn Menu.shows(m: Menu, n: u64) -> bool { if m.find is .Some(f) { f.text.trim() == "" || std.text.ascii_lower_str(m.items[n].label).contains(std.text.ascii_lower_str(f.text.trim())) } else { true } }
+fn Menu.shows(m: Menu, n: u64) -> bool { if n + m.tail >= m.items.len() { true } else if m.find is .Some(f) { f.text.trim() == "" || std.text.ascii_lower_str(m.items[n].label).contains(std.text.ascii_lower_str(f.text.trim())) } else { true } }
 fn Menu.seek(mut m: Menu) {
     m.sel = .None
     for i in 0..m.items.len() { if m.sel is .None && m.shows(i) { m.sel = .Some(i.to_u32()) } }
