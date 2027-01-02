@@ -212,6 +212,7 @@ pub fn App.do_chores(mut a: App) needs { FrameSys, std.sys.Fs, std.sys.Clock, st
             "diffs-pull" => a.pull_run(tab),
             "diffs-gather" => a.write_gather(tab),
             "url-out" => open_outside(tab),
+            "seek" => a.pal_seek(),
             "side-new" => { let _ = a.side_chat(tab, "", []) }
             "side-ask" => a.side_asked(tab),
             "side-back" => a.side_asks(tab, "side-back"),

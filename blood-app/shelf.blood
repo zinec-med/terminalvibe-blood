@@ -452,6 +452,8 @@ fn App.shelf_menu(mut a: App, on: Rack) {
                 let days = if to == 0 { 7 } else { to }
                 if days > 1 { times.push(("Next Monday", day + days * DAY + 32400000)) }
                 for t in times { m.sub.push(rack_item("clock", t.0, "snooze:${t.1}", id).key(until_name(t.1, a.wall, a.zone))) }
+                let reset = a.reset_of(id)
+                if reset > a.wall { m.sub.push(rack_item("gauge", "When the limit resets", "snooze:${reset + 60000}", id).key(until_name(reset, a.wall, a.zone))) }
                 m.sub.push(rack_item("timer", "Another time…", "snooze", id).ruled())
                 l.push(move m)
             }
@@ -529,6 +531,26 @@ pub fn App.shelf_act(mut a: App, what: str, id: str) needs { std.sys.Random, Fra
     }
 }
 pub fn App.thread_read(mut a: App, id: str) { a.thread_set(id, { mut o => for k in ["unread", "unseenCompletion", "unseenError", "lastFailed"] { o.drop(k) } }) }
+/// When the limit that a thread's agent runs into first is reset. 0: not known.
+fn App.reset_of(a: App, id: str) -> i64 {
+    let p = a.pick_of(id)
+    let now = a.wall.to_f64()
+    // The ones that are used up count, the last of them; else the shortest.
+    let full_: f64 = 0.0
+    let short_: f64 = 0.0
+    let mins: f64 = 0.0
+    for w in a.plan_of(p.harness, p.model) {
+        let at = w.num("resetsAt", 0.0)
+        if at <= now { continue }
+        if w.num("used", 0.0) >= 100.0 && at > full_ { full_ = at }
+        let m = w.num("mins", 0.0)
+        if short_ == 0.0 || m < mins {
+            short_ = at
+            mins = m
+        }
+    }
+    (if full_ > 0.0 { full_ } else { short_ }).to_i64()
+}
 /// Put a thread off, or with 0 take it back.
 fn App.snooze(mut a: App, id: str, until: i64) {
     let now = a.wall

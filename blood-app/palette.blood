@@ -10,8 +10,8 @@ const GO_BACK: u32 = 2
 /// A row has two parts: itself, and its bin.
 const ROW: u32 = 100
 enum Run { Key(str), Settings, NewWs, Mode(Mode), Tab(str, str), Ws(str), Snippet(u64), NewSnippet, Page(str), Forget, Clip(u64), Thread(str), In(str), Folder, NewProject(str) }
-struct Found { label: str, meta: str = "", code: bool = false, glyph: str, search: str, run: Run, del: Option<u64> = Option<u64>.None, last: bool = false, sub: str = "" }
-pub struct Palette { mode: Mode, field: Field, all: Vec<Found>, list: Vec<u64>, sel: u64, top: i32, tall: i32, follow: bool }
+struct Found { label: str, meta: str = "", code: bool = false, glyph: str, search: str, run: Run, del: Option<u64> = Option<u64>.None, last: bool = false, sub: str = "", was_sub: str = "", was_meta: str = "" }
+pub struct Palette { mode: Mode, field: Field, all: Vec<Found>, list: Vec<u64>, sel: u64, top: i32, tall: i32, follow: bool, pub seek_q: str = "", pub seen: Vec<SeekHit> = [] }
 fn Palette.high(p: Palette, i: u64, k: f32) -> i32 { round_i(if p.all[i].sub != "" { 48.0 } else if p.mode is .Projects || p.all[i].del is .Some(_) { 36.0 } else { 34.0 } * k) }
 pub fn Palette.new() -> Palette { Palette { mode: .Tabs, field: Field.new("", false), all: [], list: [], sel: 0, top: 0, tall: 0, follow: false } }
 fn found(label: str, glyph: str, move run: Run) -> Found { Found { label: label.clone(), glyph: glyph.clone(), search: label.clone(), run: move run } }
@@ -94,6 +94,8 @@ fn App.pal_gather(mut a: App) {
             r.sub = t.place.clone()
             r.meta = t.ago.clone()
             r.search = t.text.clone()
+            r.was_sub = t.place.clone()
+            r.was_meta = t.ago.clone()
             l.push(move r)
         },
         .Projects => {
@@ -212,7 +214,18 @@ fn App.pal_look(mut a: App) {
     for i in 0..a.pal.all.len() {
         let r = a.pal.all[i].clone()
         let s: u32 = 1_000_000_000
-        if r.last { if q != "" && !(a.pal.mode is .Projects) { continue } } else if q == "" { s = 0 } else { s = score(q, r.search) ?? continue }
+        // A thread whose talk has the words stands among the good ones, and says where.
+        let hit = false
+        if a.pal.mode is .Threads && r.run is .Thread(tid) {
+            a.pal.all[i].sub = r.was_sub.clone()
+            a.pal.all[i].meta = r.was_meta.clone()
+            if q.trim() == a.pal.seek_q { for x in a.pal.seen { if x.id == tid {
+                hit = true
+                a.pal.all[i].sub = x.sub.clone()
+                a.pal.all[i].meta = "${if x.n >= 99 { "99+" } else { "${x.n}" }} \u{b7} ${r.was_meta}"
+            } } }
+        }
+        if r.last { if q != "" && !(a.pal.mode is .Projects) { continue } } else if q == "" { s = 0 } else if hit { s = std.num.min(score(q, r.search) ?? 50u32, 50u32) } else { s = score(q, r.search) ?? continue }
         let n = if by_name { std.text.ascii_lower_str(r.label) } else { "" }
         // Put where it belongs, after those that are as good.
         let lo: u64 = 0
@@ -229,6 +242,7 @@ fn App.pal_look(mut a: App) {
     a.pal.sel = 0
     a.pal.top = 0
     a.all = true
+    if a.pal.mode is .Threads && q.trim().len() >= 2 && q.trim() != a.pal.seek_q { a.chores.push(("", "seek")) }
 }
 fn App.pal_to(mut a: App, m: Mode) {
     a.pal.mode = m

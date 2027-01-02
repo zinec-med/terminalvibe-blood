@@ -1,0 +1,118 @@
+//! The palette's search inside threads: what was said in them, found in the agents' own files. A grep picks the
+//! files and lines; only those lines are read here, so nothing large is held.
+namespace terminalvibe
+
+pub struct SeekHit { pub id: str, pub sub: str, pub n: i32 }
+/// What the best line of one thread was so far.
+struct Best { n: i32 = 0, rank: i32 = 9, text: str = "" }
+
+const SEEK: str = "q=$$1; c=$$2; h=$$3; LC_ALL=C.UTF-8; export LC_ALL; grep -rliF --include='*.jsonl' -e \"$$q\" \"$$c/projects\" \"$${CODEX_HOME:-$$HOME/.codex}/sessions\" \"$$h/acp\" | head -n 400 | while IFS= read -r f; do printf '\\036%s\\n' \"$$f\"; grep -iF -m 20 -e \"$$q\" \"$$f\" | head -c 60000; echo; done | head -c 4000000"
+
+/// The words as they stand inside a JSON file.
+fn seek_escaped(q: str) -> str { std.text.replace(std.text.replace(q, "\\", "\\\\"), "\"", "\\\"") }
+pub fn App.pal_seek(mut a: App) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if !(a.sheet is .Palette) || !(a.pal.mode is .Threads) { return }
+    let q = a.pal.field.text.trim().clone()
+    if q.len() < 2 || q == a.pal.seek_q { return }
+    // One at a time: the next is asked when it is back.
+    for e in a.errands { if e.what == "seek" { return } }
+    let d = maker_config(a.home).of("claude").text("configDir")
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let dir = if d.starts_with("~/") { "${home}${d[1..d.len()]}" } else if d != "" { d } else { std.sys.Env.var_non_empty("CLAUDE_CONFIG_DIR") ?? "${home}/.claude" }
+    a.errand("seek", q.clone(), SEEK, [seek_escaped(q), dir, a.home.clone()])
+}
+/// How near to what was said a part of a line is: your words, the reply, a tool, a thought.
+fn rank_of(o: Json, was: i32) -> i32 {
+    let t = o.text("type")
+    let role = o.text("role")
+    if t == "tool_use" || t == "tool_result" || t == "function_call" || t == "function_call_output" { 2 }
+    else if t == "thinking" || t == "reasoning" { 3 }
+    else if role == "user" || t == "user" || t == "user_message" { 0 }
+    else if role == "assistant" || t == "assistant" || t == "agent_message" { 1 }
+    else { was }
+}
+fn dig(v: Json, rank: i32, q: str, mut b: Best) {
+    match v {
+        .Str(s) => {
+            if rank == 0 && s.starts_with("<") { return }
+            if !std.text.contains(s.lower(), q) { return }
+            if b.n < 99 { b.n += 1 }
+            if rank < b.rank {
+                b.rank = rank
+                b.text = s.clone()
+            }
+        }
+        .List(l) => for x in l { dig(x, rank, q, mut b) },
+        .Map(o) => {
+            let r = rank_of(v, rank)
+            for i in 0..o.keys.len() {
+                let k = o.keys[i].clone()
+                if k == "cwd" || k == "sessionId" || k == "uuid" || k == "parentUuid" || k == "gitBranch" || k == "signature" || k == "toolUseResult" || k == "timestamp" || k == "type" || k == "role" { continue }
+                dig(o.values[i], r, q, mut b)
+            }
+        }
+        _ => {}
+    }
+}
+/// A little before the words that were found, and more after.
+fn seek_around(t: str, q: str) -> str {
+    let s = flat_line(t)
+    let at = find_at(std.text.ascii_lower_str(s.clone()), std.text.ascii_lower_str(q.clone()), 0) ?? 0
+    let from = if at > 30 { at - 30 } else { 0 }
+    while from > 0 && (s.byte(from) & 0xc0) == 0x80 { from -= 1 }
+    let end = if from + 110 < s.len() { from + 110 } else { s.len() }
+    while end < s.len() && (s.byte(end) & 0xc0) == 0x80 { end += 1 }
+    "${if from > 0 { "\u{2026}" } else { "" }}${s[from..end]}${if end < s.len() { "\u{2026}" } else { "" }}"
+}
+fn seen_of(id: str, b: Best, q: str) -> SeekHit {
+    let who = match b.rank { 0 => "You", 1 => "Reply", 2 => "Tool", 3 => "Thought", _ => "Match" }
+    SeekHit { id: id.clone(), sub: "${who}: ${seek_around(b.text, q)}", n: b.n }
+}
+/// The lines came back.
+pub fn App.seek_came(mut a: App, q: str, t: str) {
+    // Each conversation's id, and the thread it belongs to.
+    let whose: Vec<(str, str)> = []
+    for e in a.every_chat() { for s in e.chat.of("segments").items() {
+        let sid = s.text("sessionId")
+        if sid.len() >= 8 { whose.push((sid, e.id.clone())) }
+    } }
+    let plain = q.lower()
+    let found_: Vec<(str, Best)> = []
+    let at: Option<u64> = .None
+    let from: u64 = 0
+    while from < t.len() {
+        let high = find_at(t, "\n", from) ?? t.len()
+        let line = t[from..high].clone()
+        from = high + 1
+        if line.starts_with("\x1e") {
+            at = .None
+            let name = end_of_path(line[1..line.len()].clone())
+            if name.ends_with(".jsonl") {
+                name = name[0..name.len() - 6].clone()
+                for w in whose { if name == w.0 || name.ends_with(w.0) {
+                    let has = false
+                    for i in 0..found_.len() { if found_[i].0 == w.1 {
+                        at = .Some(i)
+                        has = true
+                    } }
+                    if !has {
+                        at = .Some(found_.len())
+                        found_.push((w.1.clone(), Best {}))
+                    }
+                    break
+                } }
+            }
+            continue
+        }
+        let i = at ?? continue
+        if line == "" { continue }
+        let v = Json.parse(line)
+        if v is .Null { continue }
+        dig(v, 5, plain, mut found_[i].1)
+    }
+    let seen: Vec<SeekHit> = []
+    for f in found_ { if f.1.n > 0 { seen.push(seen_of(f.0, f.1, q)) } }
+    a.pal.seek_q = q.clone()
+    a.pal.seen = move seen
+    if a.sheet is .Palette && a.pal.mode is .Threads { a.pal_look() }
+}
