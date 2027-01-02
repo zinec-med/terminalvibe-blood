@@ -17,7 +17,11 @@ pub struct Diffs {
     pub files: Vec<DFile> = [],
     pub top: i32 = 0, pub tall: i32 = 0, pub side: i32 = 0, pub wide: i32 = 0, pub room: i32 = 0,
     pub known: bool = false, pub error: str = "", pub branch: str = "", pub ahead: i32 = 0, pub upstream: bool = false, pub remote: bool = false,
-    pub msg: Field, pub typing: bool = false, pub busy: bool = false,
+    pub msg: Quill, pub typing: bool = false, pub busy: bool = false,
+    /// What is asked for when it is not what the chat's replies changed: "git", "base", "base:x", "commit:x". Of a
+    /// branch: what it is compared with, its own commits, files not committed, and its pull request.
+    pub what: str = "", pub base: str = "", pub own: u64 = 0, pub dirty: u64 = 0, pub draft: bool = false, pub writing: bool = false, pub room_msg: Rect = rect(0, 0, 0, 0),
+    pub pr_number: str = "", pub pr_url: str = "", pub pr_title: str = "",
     /// A review: since when it goes on, whether it waits for the changes, and what it found.
     pub since: u64 = 0, pub waits: bool = false, pub finds: Vec<ReviewFind> = [], pub goto: bool = false,
     /// What was drawn that can be pressed: its kind, its file and its hunk.
@@ -47,6 +51,8 @@ const DF_MSG: i32 = 11
 const DF_COMMIT: i32 = 12
 const DF_PUSH: i32 = 13
 const DF_ROW: i32 = 14
+/// The button with what a branch is compared with (see diff_scopes.blood).
+const DG_BASE_N: i32 = 40
 /// The find bar's field (see diff_find.blood).
 const DS_FIELD_N: i32 = 30
 /// For a hunk's number: all of the file.
@@ -86,25 +92,36 @@ fn App.diff_flip(mut a: App, word_: str) {
     a.state.set(DF_STATE, js(std.text.join(out, " ")))
     a.touch()
     a.all = true
-    if word_ == "space" { for i in 0..a.diffs.len() { if a.diffs[i].key == "git" { a.chores.push(("${a.diffs[i].host}\ngit", "diffs-load")) } } }
+    if word_ == "space" { for i in 0..a.diffs.len() { if asks_git(a.diffs[i].what) { a.diffs_ask_load(i) } } }
 }
 
 /// Opens the changes beside a chat: "git" for what isn't committed, "all" for what its replies changed, else the
 /// reply's own card.
-pub fn App.open_changes(mut a: App, id: str, key: str) {
+pub fn App.open_changes(mut a: App, id: str, what: str) {
     let h = a.chat_over(id)
     let host = if h == "" { id.clone() } else { h }
+    let key = page_of(what)
     let i = a.diffs_at(host, key) ?? {
-        a.diffs.push(Diffs { host: host.clone(), key: key.clone(), msg: Field.new("", false) })
+        a.diffs.push(Diffs { host: host.clone(), key: key.clone(), msg: Quill.new() })
         a.diffs.len() - 1
     }
     a.diffs[i].cwd = a.chat_cwd(host)
-    if key == "git" {
+    if asks_git(what) {
         if a.diffs[i].cwd == "" { return a.say("This chat has no folder") }
-        a.chores.push(("${host}\ngit", "diffs-load"))
+        if a.diffs[i].what != what {
+            a.diffs[i].what = what.clone()
+            a.diffs[i].files = []
+            a.diffs[i].finds = []
+            a.diffs[i].notes = []
+            a.diffs[i].on = -1
+            a.diffs[i].top = 0
+            a.diffs[i].known = false
+        }
+        a.diffs_ask_load(i)
     } else {
-        let files = a.changed_by(host, key)
+        let files = a.changed_by(host, what)
         if files.len() == 0 { return a.say("No reply changed a file") }
+        a.diffs[i].what = what.clone()
         a.diffs[i].files = move files
         a.notes_follow(i)
         a.diffs[i].opened = -1
@@ -259,6 +276,7 @@ pub fn App.diffs_load(mut a: App, arg: str) needs { std.sys.Process } {
     if p.len() < 2 { return }
     let i = a.diffs_at(p[0], p[1]) ?? return
     if a.diffs[i].cwd == "" { return }
+    if p[1] != "git" { return a.diffs_scope_load(arg, a.diffs[i].cwd, a.diffs[i].what) }
     a.errand("diffs", arg, DIFF_LOAD, [a.diffs[i].cwd.clone(), if a.diff_how("space") { "-w" } else { "" }])
 }
 pub fn App.diffs_came(mut a: App, about: str, t: str) {
@@ -273,6 +291,9 @@ pub fn App.diffs_came(mut a: App, about: str, t: str) {
     a.diffs[i].ahead = 0
     a.diffs[i].upstream = false
     a.diffs[i].remote = false
+    a.diffs[i].base = ""
+    a.diffs[i].own = 0
+    a.diffs[i].dirty = 0
     for l in std.text.split(t, "\n") {
         if l.starts_with("=== ") || l.starts_with("diff --") {
             read_file_patch(block, stage == 1, stage == 3, root, mut files)
@@ -289,6 +310,9 @@ pub fn App.diffs_came(mut a: App, about: str, t: str) {
                 a.diffs[i].upstream = true
             }
             else if k == 'M' { a.diffs[i].remote = true }
+            else if k == 'X' { a.diffs[i].base = v }
+            else if k == 'O' { a.diffs[i].own = digits_of(v) }
+            else if k == 'D' { a.diffs[i].dirty = digits_of(v) }
             else if k == 'S' { stage = 1 }
             else if k == 'U' { stage = 2 }
             else if k == 'N' { stage = 3 }
@@ -316,13 +340,14 @@ pub fn App.diffs_came(mut a: App, about: str, t: str) {
     if root != "" { a.diffs[i].cwd = root }
     a.diffs[i].known = true
     if a.diffs[i].waits { a.chores.push((p[0].clone(), "review-run")) }
+    if p[1] == "base" && a.diffs[i].remote { a.chores.push((about.clone(), "diffs-pr")) }
     a.all = true
 }
 /// A folder's counts changed: what shows of it is read again.
 pub fn App.diffs_stale(mut a: App, dir: str) {
     for i in 0..a.diffs.len() {
-        if a.diffs[i].key != "git" || !(a.diffs[i].cwd == dir || dir.starts_with("${a.diffs[i].cwd}/")) { continue }
-        if a.diffs_shown(a.diffs[i].host) is .Some(_) { a.chores.push(("${a.diffs[i].host}\ngit", "diffs-load")) }
+        if a.diffs[i].key != "git" && a.diffs[i].key != "base" || !(a.diffs[i].cwd == dir || dir.starts_with("${a.diffs[i].cwd}/")) { continue }
+        if a.diffs_shown(a.diffs[i].host) is .Some(_) { a.diffs_ask_load(i) }
     }
 }
 /// `arg`: host, key, what, file, hunk.
@@ -350,7 +375,7 @@ pub fn App.diffs_done(mut a: App, about: str, t: str) {
     let i = a.diffs_at(p[0], p[1]) ?? return
     a.diffs[i].busy = false
     if !t.trim().ends_with("=== OK") { a.toast(.Bad, "Git couldn't do it", first_letters(t.trim(), 300), "") } else if p[2] == "commit" || p[2] == "commit-all" {
-        a.diffs[i].msg = Field.new("", false)
+        a.diffs[i].msg = Quill.new()
         a.diffs[i].typing = false
         a.say("Committed")
     } else if p[2] == "push" || p[2] == "publish" { a.say("Pushed") }
@@ -360,11 +385,6 @@ fn App.diff_git(mut a: App, i: u64, what: str, f: u64, h: u64) {
     a.chores.push(("${a.diffs[i].host}\n${a.diffs[i].key}\n${what}\n${f}\n${h}", "diffs-do"))
 }
 
-fn diff_name(d: Diffs) -> str {
-    if d.key == "git" { return "Uncommitted changes" }
-    if d.key == "all" { return "This chat" }
-    "One turn"
-}
 fn App.diff_commit(mut a: App, i: u64) {
     if a.diffs[i].busy { return }
     if a.diffs[i].msg.text.trim() == "" {
@@ -388,20 +408,14 @@ pub fn App.diff_press(mut a: App, host: str, n: u64) {
     let h = e.2
     a.all = true
     match e.0 {
-        1 => {
-            let key = a.diffs[i].key.clone()
-            a.open_items([
-                Item { icon: icon("file-diff"), label: "Uncommitted changes", on: key == "git", act: .Panel(host.clone(), "scope|git") },
-                Item { icon: icon("chat-circle-dots"), label: "This chat", on: key == "all", act: .Panel(host.clone(), "scope|all") },
-            ])
-        }
-        2 => a.chores.push(("${host}\ngit", "diffs-load")),
+        1 => a.scope_ask(i),
+        2 => a.diffs_ask_load(i),
         3 => {
             let l: Vec<Item> = []
             let how = [("split", "Side by side"), ("nowrap", "Don't break long lines"), ("space", "Hide whitespace changes"), ("notests", "Hide test files"), ("tree", "List of files")]
             for j in 0..how.len() { l.push(Item { label: how[j].1.clone(), check: if a.diff_how(how[j].0) { 2 } else { 1 }, act: .Panel(host.clone(), "how|${j}") }) }
             l.push(Item { icon: icon("magnifying-glass"), label: "Find in changes", keys: "Ctrl+F", sep: true, act: .Panel(host.clone(), "find|") })
-            l.push(Item { icon: icon("list-checks"), label: "Review with the agent", off: a.diffs[i].since != 0, act: .Panel(host.clone(), "review|") })
+            l.push(Item { icon: icon("list-checks"), label: "Review with the agent", off: a.diffs[i].since != 0 || a.diffs[i].key == "commit", act: .Panel(host.clone(), "review|") })
             a.open_items(move l)
         }
         4 => {
@@ -426,7 +440,9 @@ pub fn App.diff_press(mut a: App, host: str, n: u64) {
         10 => a.diff_git(i, if f == 1 { "unstage-all" } else { "stage-all" }, 0, DF_WHOLE),
         11 => {
             a.diffs[i].typing = true
-            a.diffs[i].msg.cur = a.diffs[i].msg.text.len()
+            let r = a.diffs[i].room_msg
+            let at = a.diffs[i].msg.place(a.faces, (a.mx - r.x - a.z(11.0)).to_f32(), (a.my - r.y - a.z(7.0) + a.diffs[i].msg.top).to_f32(), 20.0 * a.scale)
+            a.diffs[i].msg.take(at, 1, a.shift)
             a.caret()
         }
         12 => a.diff_commit(i),
@@ -439,6 +455,7 @@ pub fn App.diff_press(mut a: App, host: str, n: u64) {
         30 | 31 | 32 | 33 => a.look_press(i, e.0),
         34 | 35 => a.tree_press(i, e.0, f),
         36 => a.more_press(i, f, h),
+        40 | 41 | 42 | 43 | 44 => a.scopes_press(i, e.0),
         _ => {}
     }
 }
@@ -472,13 +489,17 @@ pub fn App.diff_key(mut a: App, k: Press) -> bool {
     if a.look_key(i, k) { return true }
     if a.note_key(i, k) { return true }
     if a.diffs[i].typing {
-        if k.key is .Escape { a.diffs[i].typing = false }
-        else if k.key is .Enter { a.diff_commit(i) }
-        else {
-            let w = a.diffs[i].msg.press(k)
-            a.wants(w)
-            a.caret()
+        match k.key {
+            .Escape => a.diffs[i].typing = false,
+            .Enter => if !k.ctrl && !k.meta { a.diffs[i].msg.put("\n", a.now) } else if a.diffs[i].key == "base" { a.pull_new(i) } else { a.diff_commit(i) },
+            _ => match a.diffs[i].msg.press(a.faces, k, a.now) {
+                .Copy(t) => a.to_clip = .Some(t),
+                .Paste => a.from_clip = true,
+                .Not => return false,
+                _ => {}
+            },
         }
+        a.caret()
         return true
     }
     let page = hi(a.diffs[i].room - a.z(40.0), a.z(20.0))
@@ -504,7 +525,7 @@ pub fn App.diff_text(mut a: App, t: str) {
         return
     }
     if !a.diffs[i].typing { return }
-    a.diffs[i].msg.put(std.text.replace(std.text.replace(t, "\r", ""), "\n", " "))
+    a.diffs[i].msg.put(std.text.replace(t, "\r", ""), a.now)
     a.caret()
 }
 fn App.diff_scroll(mut a: App, i: u64, by: i32) {
@@ -528,6 +549,9 @@ pub fn App.diff_tip(a: App, host: str, n: u64) -> str {
         3 => "View options",
         4 => "Fold or unfold all",
         5 => if f == 0 { "Side by side" } else if f == 1 { "Break long lines" } else if f == 2 { "Hide whitespace changes" } else if f == 3 { "Hide test files" } else { "List of files" },
+        40 => "What it is compared with",
+        41 => "The chat's agent writes it from the changes",
+        42 => "Push the branch and open a pull request (Ctrl+Enter)",
         36 => if e.2 % 4 == 0 { "Show them" } else if e.2 % 4 == 1 { "Show 20 more below" } else { "Show 20 more above" },
         35 => if f < a.diffs[i].files.len() { a.diffs[i].files[f].rel.clone() } else { "" },
         7 => if f < a.diffs[i].files.len() { if a.diffs[i].files[f].staged { if hunk { "Unstage these lines" } else { "Unstage" } } else if hunk { "Stage these lines" } else { "Stage" } } else { "" },
@@ -573,6 +597,14 @@ fn App.diff_bar(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, i: u64, r: Rec
     if a.diff_el(mut hits, i, b, cv.clip, DF_SCOPE, 0, 0) { cv.round(b, 10.0 * k, t.hover, 1.0, 4.0) }
     cv.fit(b.x + a.z(9.0), r.y + a.z(24.5), b.w - a.z(30.0), name, MEDIUM, 13.0 * k, t.fg)
     cv.icon((b.right() - a.z(13.0)).to_f32(), b.cy(), icon("caret-down"), 12.0 * k, t.muted, false)
+    if a.diffs[i].key == "base" && a.diffs[i].base != "" {
+        let l = if r.w > a.z(620.0) && a.diffs[i].branch != "" { "${a.diffs[i].branch} \u{2192} ${a.diffs[i].base}" } else { "vs ${a.diffs[i].base}" }
+        let b2 = rect(b.right() + a.z(2.0), b.y, lo(cv.width(l, MEDIUM, 13.0 * k) + a.z(32.0), r.w * 2 / 5), b.h)
+        if a.diff_el(mut hits, i, b2, cv.clip, DG_BASE_N, 0, 0) { cv.round(b2, 10.0 * k, t.hover, 1.0, 4.0) }
+        cv.fit(b2.x + a.z(9.0), r.y + a.z(24.5), b2.w - a.z(30.0), l, MEDIUM, 13.0 * k, t.fg)
+        cv.icon((b2.right() - a.z(13.0)).to_f32(), b2.cy(), icon("caret-down"), 12.0 * k, t.muted, false)
+        b = rect(b.x, b.y, b2.right() - b.x, b.h)
+    }
     let right = r.right() - a.z(8.0)
     let y = r.y + a.z(6.0)
     let q = a.z(28.0)
@@ -585,7 +617,7 @@ fn App.diff_bar(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, i: u64, r: Rec
     l.push(("text-wrap", DF_HOW, 1, !a.diff_how("nowrap")))
     l.push(("columns-2", DF_HOW, 0, a.diff_how("split")))
     l.push(("chevrons-down-up", DF_FOLD, 0, false))
-    if a.diffs[i].key == "git" { l.push(("arrow-clockwise", DF_AGAIN, 0, false)) }
+    if asks_git(a.diffs[i].what) { l.push(("arrow-clockwise", DF_AGAIN, 0, false)) }
     let add_: i64 = 0
     let del: i64 = 0
     for f in a.diffs[i].files {
@@ -617,18 +649,9 @@ fn App.diff_commit_box(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, i: u64,
     if a.diffs[i].key != "git" || a.diffs[i].error != "" || n == 0 && ahead == 0 && !publish && a.diffs[i].msg.text == "" { return 0 }
     let y = r.y + a.z(10.0)
     if n > 0 {
-        let q = rect(r.x + a.z(12.0), y, r.w - a.z(24.0), a.z(34.0))
-        let on = a.diffs[i].typing && a.inside(a.diffs[i].host)
-        let _ = a.diff_el(mut hits, i, q, cv.clip, DF_MSG, 0, 0)
-        cv.round(q, 10.0 * k, mix(t.bg, t.fg, 0.04), 1.0, 4.0)
-        cv.frame(q, 10.0 * k, k, if on { mix(t.bg, t.accent, 0.7) } else { mix(t.bg, t.fg, 0.14) })
-        let base = q.y + a.z(22.0)
-        if a.diffs[i].msg.text == "" { let _ = cv.text(q.x + a.z(11.0), base, "What changed on ${if a.diffs[i].branch == "" { "this branch" } else { a.diffs[i].branch }}", REGULAR, 13.0 * k, t.dim) }
-        let was = cv.clip
-        cv.clip = q.inset(a.z(4.0)).cut(was)
-        if on && a.blink_on { a.diffs[i].msg.paint(mut cv, q.x + a.z(11.0), base, q.w - a.z(22.0), 13.0 * k, t, k) } else { let _ = cv.text(q.x + a.z(11.0), base, a.diffs[i].msg.text, REGULAR, 13.0 * k, t.fg) }
-        cv.clip = was
-        y += a.z(42.0)
+        let hold = "What changed on ${if a.diffs[i].branch == "" { "this branch" } else { a.diffs[i].branch.clone() }}"
+        y += a.message_box(mut cv, mut hits, i, r.x + a.z(12.0), y, r.w - a.z(24.0), 1, 8, r.h / 2, hold) + a.z(8.0)
+        let _ = a.write_word(mut cv, mut hits, i, r.x + a.z(12.0), y)
     }
     let right = r.right() - a.z(12.0)
     let busy = a.diffs[i].busy
@@ -909,7 +932,7 @@ pub fn App.paint_diffs(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, host: s
     let wide_ = whole.w - list_w
     if list_w == 0 { a.diffs[i].list = rect(0, 0, 0, 0) }
     let low = a.z(40.0)
-    let box_ = a.diff_commit_box(mut cv, mut hits, i, rect(whole.x, whole.y + low, wide_, whole.h - low))
+    let box_ = if a.diffs[i].key == "base" { a.pull_box(mut cv, mut hits, i, rect(whole.x, whole.y + low, wide_, whole.h - low)) } else { a.diff_commit_box(mut cv, mut hits, i, rect(whole.x, whole.y + low, wide_, whole.h - low)) }
     if box_ > 0 {
         low += box_
         cv.fill(rect(whole.x, whole.y + low - one, wide_, one), t.line)

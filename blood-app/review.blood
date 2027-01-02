@@ -28,21 +28,21 @@ fn cut_lines(t: str, n: u64) -> str {
     t[0..e].clone()
 }
 /// The changes, not more than an agent needs: of a long file its beginning.
-fn brief_of(files: Vec<DFile>) -> str {
+pub fn brief_of(files: Vec<DFile>, all: u64, most: u64) -> str {
     let t = ""
     for f in files {
         t.push("${if f.made { "new" } else if f.gone { "deleted" } else { "changed" }} ${f.rel} (+${f.add} -${f.del})\n")
-        if t.len() > RV_ALL / 3 {
+        if t.len() > all / 3 {
             t.push("\u{2026}\n")
             break
         }
     }
     let n = if files.len() > 0 { files.len() } else { 1u64 }
-    let one = RV_ALL / n
-    if one > RV_ONE { if n >= 4 { one = RV_ONE } }
+    let one = all / n
+    if one > most { if n >= 4 { one = most } }
     if one < 400 { one = 400 }
     for f in files {
-        if t.len() > RV_ALL { break }
+        if t.len() > all { break }
         if f.lines.len() == 0 { continue }
         let d = ""
         for l in f.lines {
@@ -86,7 +86,7 @@ pub fn App.review_run(mut a: App, host: str) needs { std.sys.Process, std.sys.Fs
     }
     let p = a.pick_of(host)
     let h = p.harness.clone()
-    let q = std.text.replace("${RV_ASK}${brief_of(a.diffs[i].files)}", "\0", "")
+    let q = std.text.replace("${RV_ASK}${brief_of(a.diffs[i].files, RV_ALL, RV_ONE)}", "\0", "")
     let named = p.model != "" && p.model != "default" && !p.model.starts_with("-")
     let words: Vec<str> = []
     let with = ""

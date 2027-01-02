@@ -1,0 +1,368 @@
+//! Which changes the panel shows: what isn't committed, all that the branch adds, one commit, or what the chat's
+//! replies changed. For a branch there is the box that opens its pull request, and for a commit or a pull request the
+//! chat's agent can write the words.
+namespace terminalvibe
+
+const DG_BASE: i32 = 40
+const DG_WRITE: i32 = 41
+const DG_NEW: i32 = 42
+const DG_DRAFT: i32 = 43
+const DG_SEE: i32 = 44
+
+/// The changes since the branch left the one it came from ("base", "base:x": x), or of one commit ("commit:x").
+const DIFF_SCOPE_LOAD: str = "cd \"$$1\" 2>/dev/null || { echo '=== E No such folder'; exit 0; }\nr=$$(git rev-parse --show-toplevel 2>/dev/null) || { echo '=== E Not a Git repository'; exit 0; }\ncd \"$$r\"\necho \"=== R $$r\"\necho \"=== B $$(git symbolic-ref --short -q HEAD || git rev-parse --short HEAD)\"\nu=$$(git rev-list --count '@{u}..HEAD' 2>/dev/null) && echo \"=== A $$u\"\n[ -n \"$$(git remote)\" ] && echo '=== M'\ng() { git -c core.quotepath=off -c diff.noprefix=false -c diff.mnemonicprefix=false \"$$@\"; }\ncase $$3 in\ncommit:*) c=$${3#commit:}; case $$c in ''|*[!0-9a-f]*) echo '=== E No such commit'; exit 0;; esac\n  from=$$(git rev-parse -q --verify \"$$c^\") || from=$$(git hash-object -t tree /dev/null)\n  { echo '=== U'; g diff -M --no-color --no-ext-diff $$2 \"$$from\" \"$$c\"; } | head -c 3000000 ;;\n*) to=$${3#base}; to=$${to#:}; at=\n  if [ -z \"$$to\" ]; then for b in \"$$(git rev-parse --abbrev-ref origin/HEAD 2>/dev/null)\" origin/main origin/master main master; do case $$b in ''|origin/HEAD) continue;; esac; at=$$(git merge-base HEAD \"$$b\" 2>/dev/null) && { to=$$b; break; }; done\n  else case $$to in -*) ;; *) at=$$(git merge-base HEAD \"$$to\" 2>/dev/null);; esac; fi\n  [ -n \"$$at\" ] || { echo '=== E No main branch to compare with was found.'; exit 0; }\n  echo \"=== X $$to\"\n  echo \"=== O $$(git rev-list --count \"$$at..HEAD\")\"\n  echo \"=== D $$(git status --porcelain --untracked-files=all | wc -l | tr -d ' ')\"\n  { echo '=== U'; g diff -M --no-color --no-ext-diff $$2 \"$$at\"\n  echo '=== N'\n  git ls-files --others --exclude-standard -z | head -z -n 100 | xargs -0 -r sh -c 'for f; do [ \"$$(stat -c %s -- \"$$f\" 2>/dev/null || echo 2000000)\" -lt 1048576 ] && git -c core.quotepath=off -c diff.noprefix=false -c diff.mnemonicprefix=false diff --no-color --no-ext-diff --no-index -- /dev/null \"$$f\"; done' x; } | head -c 3000000 ;;\nesac"
+const DIFF_COMMITS: str = "cd \"$$1\" 2>/dev/null || exit 0\ngit rev-parse --show-toplevel >/dev/null 2>&1 || exit 0\necho G\ngit log -n 40 --no-merges --format='%h%x1f%s%x1f%cr' 2>/dev/null"
+const DIFF_BRANCHES: str = "cd \"$$1\" 2>/dev/null || exit 0\ngit for-each-ref --format='%(refname:short)' refs/heads refs/remotes 2>/dev/null | grep -v '/HEAD$$' | head -n 60"
+const DIFF_PR: str = "cd \"$$1\" 2>/dev/null || exit 0\ncommand -v gh >/dev/null || exit 0\ntimeout 20 gh pr view --json number,url,state,title -q '[.number,.url,.state,.title]|@tsv' 2>/dev/null"
+/// Pushes the branch and opens its pull request. $$2: the base, $$3: title, $$4: text, $$5: draft.
+const DIFF_PULL: str = "cd \"$$1\" 2>/dev/null || { printf 'E\\tNo such folder\\n'; exit; }\nbr=$$(git symbolic-ref --short -q HEAD) || { printf 'E\\tNo branch.\\n'; exit; }\nbase=$${2#origin/}\n[ \"$$br\" = \"$$base\" ] && { printf 'E\\tYou are on %s itself. Make a branch first.\\n' \"$$base\"; exit; }\nexport GIT_TERMINAL_PROMPT=0\nif git rev-parse --verify -q '@{upstream}' >/dev/null; then o=$$(git push 2>&1); else to=$$(git remote | grep -x origin || git remote | head -n 1); o=$$(git push -u \"$$to\" \"$$br\" 2>&1); fi || { printf 'E\\t%s\\n' \"$$(printf '%s\\n' \"$$o\" | grep -v '^hint:' | tail -n 3 | tr '\\n' ' ')\"; exit; }\ncommand -v gh >/dev/null || { printf 'E\\tInstall the GitHub CLI (gh) to open pull requests.\\n'; exit; }\no=$$(gh pr create \"--title=$$3\" \"--body=$$4\" \"--base=$$base\" \"--head=$$br\" $${5:+--draft} 2>&1) || { printf 'E\\t%s\\n' \"$$(printf '%s\\n' \"$$o\" | tail -n 3 | tr '\\n' ' ')\"; exit; }\nprintf 'ok\\t%s\\n' \"$$(printf '%s\\n' \"$$o\" | grep '^https://' | tail -n 1)\""
+/// What the words are written from: $$2 "pull" (the branch's commits since $$3, the template, the changes) or "commit"
+/// (recent messages, then what is staged, or else all).
+const DIFF_GATHER: str = "cd \"$$1\" 2>/dev/null || exit 0\ng() { git -c core.quotepath=off -c diff.noprefix=false -c diff.mnemonicprefix=false \"$$@\"; }\nif [ \"$$2\" = pull ]; then\n  at=$$(git merge-base HEAD \"$$3\" 2>/dev/null) || exit 0\n  echo '=== L'; git log --no-merges --format='- %s%n%b' \"$$at..HEAD\" | head -c 3000\n  echo '=== F'; for p in .github/pull_request_template.md .github/PULL_REQUEST_TEMPLATE.md pull_request_template.md PULL_REQUEST_TEMPLATE.md docs/pull_request_template.md docs/PULL_REQUEST_TEMPLATE.md; do [ -s \"$$p\" ] && { head -c 3000 -- \"$$p\"; echo; break; }; done\n  { echo '=== U'; g diff -M --no-color --no-ext-diff \"$$at\" HEAD; } | head -c 600000\nelse\n  echo '=== L'; git log -12 --no-merges --format='- %s' 2>/dev/null | head -c 1500\n  if git diff --cached --quiet 2>/dev/null; then\n    { echo '=== U'; g diff -M --no-color --no-ext-diff; echo '=== N'; git ls-files --others --exclude-standard -z | head -z -n 100 | xargs -0 -r sh -c 'for f; do [ \"$$(stat -c %s -- \"$$f\" 2>/dev/null || echo 2000000)\" -lt 1048576 ] && git -c core.quotepath=off -c diff.noprefix=false -c diff.mnemonicprefix=false diff --no-color --no-ext-diff --no-index -- /dev/null \"$$f\"; done' x; } | head -c 600000\n  else { echo '=== S'; g diff --cached -M --no-color --no-ext-diff; } | head -c 600000; fi\nfi"
+
+fn asks_git(what: str) -> bool { what == "git" || what == "base" || what.starts_with("base:") || what.starts_with("commit:") }
+fn page_of(what: str) -> str { if what.starts_with("base") { "base" } else if what.starts_with("commit:") { "commit" } else { what.clone() } }
+
+/// The folder of the chat a page is beside, as Git knows it once it was read.
+pub fn App.diffs_ask_load(mut a: App, i: u64) { a.chores.push(("${a.diffs[i].host}\n${a.diffs[i].key}", "diffs-load")) }
+pub fn App.diffs_scope_load(mut a: App, about: str, cwd: str, what: str) needs { std.sys.Process } {
+    a.errand("diffs", about, DIFF_SCOPE_LOAD, [cwd.clone(), if a.diff_how("space") { "-w" } else { "" }, what.clone()])
+}
+/// The name of what is shown.
+pub fn diff_name(d: Diffs) -> str {
+    if d.key == "git" { return "Uncommitted changes" }
+    if d.key == "base" { return "Branch" }
+    if d.key == "commit" { return "Commit ${d.what[7..d.what.len()]}" }
+    if d.key == "all" { return "This chat" }
+    "One turn"
+}
+/// The replies of a chat that changed files: what their page is called, and of how many files.
+fn App.changed_turns(a: App, host: str) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    let c = a.chat_at(host) ?? return out
+    for i in 0..a.chats[c].talks.len() {
+        let gone = a.chats[c].talks[i].gone
+        let n = a.chats[c].talks[i].items.len()
+        let from: u64 = 0
+        while from < n {
+            let to = from + 1
+            while to < n && !a.chats[c].talks[i].items[to].starts() { to += 1 }
+            let seen: Vec<str> = []
+            for j in from..to { for f in a.chats[c].talks[i].items[j].files { if f.patch != "" && !seen.contains(f.path) { seen.push(f.path.clone()) } } }
+            if seen.len() > 0 { out.push(("turn:${i}:${from + gone}", seen.len())) }
+            from = to
+        }
+    }
+    out
+}
+/// The button with the name was pressed: ask for the commits, then the menu opens.
+pub fn App.scope_ask(mut a: App, i: u64) {
+    a.chores.push(("${a.diffs[i].host}\n${a.diffs[i].what}", "diffs-scopes"))
+}
+pub fn App.scope_load(mut a: App, about: str) needs { std.sys.Process } {
+    let p = std.text.split(about, "\n")
+    if p.len() < 2 { return }
+    a.errand("diff-scopes", about, DIFF_COMMITS, [a.chat_cwd(p[0])])
+}
+pub fn App.scope_came(mut a: App, about: str, t: str) {
+    let p = std.text.split(about, "\n")
+    if p.len() < 2 { return }
+    let host = p[0].clone()
+    let now = p[1].clone()
+    let lines = std.text.split(t, "\n")
+    let git = lines.len() > 0 && lines[0].trim() == "G"
+    let l: Vec<Item> = []
+    if git {
+        l.push(Item { label: "Uncommitted changes", on: now == "git", act: .Panel(host.clone(), "scope|git") })
+        l.push(Item { label: "All of this branch", on: now.starts_with("base"), act: .Panel(host.clone(), "scope|base") })
+    }
+    l.push(Item { label: "What this chat changed", on: now == "all", sep: git, act: .Panel(host.clone(), "scope|all") })
+    let turns = a.changed_turns(host)
+    if turns.len() > 0 { l.push(Item { label: "Latest turn", on: now == turns[turns.len() - 1].0, act: .Panel(host.clone(), "scope|${turns[turns.len() - 1].0}") }) }
+    if turns.len() > 1 {
+        let sub: Vec<Item> = []
+        for n in 0..std.num.min(turns.len(), 30) {
+            let x = turns.len() - 1 - n
+            sub.push(Item { label: "Turn ${x + 1}  \u{b7}  ${turns[x].1} file${if turns[x].1 == 1 { "" } else { "s" }}", on: now == turns[x].0, act: .Panel(host.clone(), "scope|${turns[x].0}") })
+        }
+        l.push(Item { label: "Turns", sub: move sub })
+    }
+    if git {
+        let sub: Vec<Item> = []
+        for n in 1..lines.len() {
+            let c = std.text.split(lines[n], "\x1f")
+            if c.len() < 3 { continue }
+            sub.push(Item { label: first_letters(c[1], 52), keys: c[2].clone(), on: now == "commit:${c[0]}", act: .Panel(host.clone(), "scope|commit:${c[0]}") })
+        }
+        if sub.len() > 0 { l.push(Item { label: "Commits", sep: true, sub: move sub }) }
+    }
+    a.open_items(move l)
+    a.all = true
+}
+pub fn App.base_load(mut a: App, host: str) needs { std.sys.Process } { a.errand("diff-branches", host, DIFF_BRANCHES, [a.chat_cwd(host)]) }
+pub fn App.base_came(mut a: App, host: str, t: str) {
+    let i = a.diffs_shown(host) ?? return
+    let now = a.diffs[i].base.clone()
+    let l: Vec<Item> = []
+    for b in std.text.split(t, "\n") {
+        let n = b.trim().clone()
+        if n == "" { continue }
+        l.push(Item { label: n.clone(), on: n == now || now == "origin/${n}", act: .Panel(host.clone(), "scope|base:${n}") })
+    }
+    if l.len() > 0 { a.open_items(move l) }
+    a.all = true
+}
+/// The pull request there already is for the branch.
+pub fn App.pull_load(mut a: App, about: str) needs { std.sys.Process } {
+    let p = std.text.split(about, "\n")
+    if p.len() < 2 { return }
+    let i = a.diffs_at(p[0], p[1]) ?? return
+    a.errand("diff-pr", about, DIFF_PR, [a.diffs[i].cwd.clone()])
+}
+pub fn App.pull_came(mut a: App, about: str, t: str) {
+    let p = std.text.split(about, "\n")
+    if p.len() < 2 { return }
+    let i = a.diffs_at(p[0], p[1]) ?? return
+    let f = std.text.split(t.trim(), "\t")
+    let open_ = f.len() >= 4 && f[2] == "OPEN"
+    a.diffs[i].pr_number = if open_ { f[0].clone() } else { "" }
+    a.diffs[i].pr_url = if open_ { f[1].clone() } else { "" }
+    a.diffs[i].pr_title = if open_ { f[3].clone() } else { "" }
+    a.all = true
+}
+fn App.own_branch(a: App, i: u64) -> bool {
+    let base = a.diffs[i].base.clone()
+    if base.starts_with("origin/") { base = base[7..base.len()].clone() }
+    a.diffs[i].key == "base" && a.diffs[i].error == "" && a.diffs[i].known && a.diffs[i].remote && a.diffs[i].own > 0 && a.diffs[i].branch != base
+}
+/// The box of a message: how tall it is for what is written, between `least` and `most` lines.
+pub fn App.message_box(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, i: u64, x: i32, y: i32, w: i32, least: u64, most: u64, highest: i32, hold: str) -> i32 {
+    let t = a.theme.clone()
+    let k = a.scale
+    a.diffs[i].msg.lay(a.faces, (w - a.z(22.0)).to_f32(), 13.0 * k)
+    let rows = std.num.max(least, std.num.min(most, a.diffs[i].msg.rows.len()))
+    let tall = lo(rows.to_u32().to_i32() * a.z(20.0) + a.z(14.0), highest)
+    let q = rect(x, y, w, tall)
+    let on = a.diffs[i].typing && a.inside(a.diffs[i].host)
+    let _ = a.diff_el(mut hits, i, q, cv.clip, DF_MSG, 0, 0)
+    cv.round(q, 10.0 * k, mix(t.bg, t.fg, 0.04), 1.0, 4.0)
+    cv.frame(q, 10.0 * k, k, if on { mix(t.bg, t.accent, 0.7) } else { mix(t.bg, t.fg, 0.14) })
+    a.diffs[i].room_msg = q
+    let text = rect(q.x + a.z(11.0), q.y + a.z(7.0), q.w - a.z(22.0), q.h - a.z(10.0))
+    if a.diffs[i].msg.text == "" { let _ = cv.text(text.x, text.y + a.z(14.0), hold, REGULAR, 13.0 * k, t.dim) }
+    paint_quill(mut cv, mut a.diffs[i].msg, text, 20.0 * k, 13.0 * k, t, mix(t.bg, t.fg, 0.04), on && a.blink_on, hi(a.z(1.0), 1))
+    tall
+}
+/// The pull request of the branch: the one there is, or a new one. Returns how tall it is; 0: nothing to show.
+pub fn App.pull_box(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, i: u64, r: Rect) -> i32 {
+    if !a.own_branch(i) { return 0 }
+    let t = a.theme.clone()
+    let k = a.scale
+    let y = r.y + a.z(10.0)
+    let right = r.right() - a.z(12.0)
+    if a.diffs[i].pr_number != "" {
+        let left = a.diff_word(mut cv, mut hits, i, right, y, "Show #${a.diffs[i].pr_number}", false, false, DG_SEE, 0)
+        cv.fit(r.x + a.z(12.0), y + a.z(17.5), hi(left - r.x - a.z(20.0), 0), a.diffs[i].pr_title, MEDIUM, 13.0 * k, t.fg)
+        return a.z(46.0)
+    }
+    y += a.message_box(mut cv, mut hits, i, r.x + a.z(12.0), y, r.w - a.z(24.0), 3, 12, r.h / 2, "Title of the pull request, then what it does") + a.z(8.0)
+    let busy = a.diffs[i].busy
+    let empty = a.diffs[i].msg.text.trim() == ""
+    let end = a.diff_word(mut cv, mut hits, i, right, y, if busy { "Working\u{2026}" } else { "Create pull request" }, true, busy || empty, DG_NEW, 0)
+    let x = a.write_word(mut cv, mut hits, i, r.x + a.z(12.0), y) + a.z(14.0)
+    let wide = cv.width("Draft", REGULAR, 12.0 * k)
+    if x + wide + a.z(24.0) < end {
+        let b = rect(x, y, wide + a.z(24.0), a.z(26.0))
+        let _ = a.diff_el(mut hits, i, b, cv.clip, DG_DRAFT, 0, 0)
+        let m = rect(x, y + a.z(5.5), a.z(15.0), a.z(15.0))
+        if a.diffs[i].draft {
+            cv.round(m, 4.5 * k, t.accent, 1.0, 4.0)
+            cv.icon(m.cx(), m.cy(), icon("check"), 10.0 * k, 0x0d1017, true)
+        } else { cv.frame(m, 4.5 * k, k, t.line) }
+        let _ = cv.text(x + a.z(22.0), y + a.z(17.5), "Draft", REGULAR, 12.0 * k, t.fg)
+    }
+    if a.diffs[i].dirty > 0 {
+        y += a.z(30.0)
+        let l = if a.diffs[i].dirty == 1 { "One file isn't committed, and stays out of it" } else { "${a.diffs[i].dirty} files aren't committed, and stay out of it" }
+        cv.fit(r.x + a.z(14.0), y + a.z(14.0), hi(r.w - a.z(28.0), 0), l, REGULAR, 12.0 * k, t.muted)
+        y -= a.z(6.0)
+    }
+    y + a.z(36.0) - r.y
+}
+/// "Write it", starting at `x`; where it ends.
+pub fn App.write_word(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, i: u64, x: i32, y: i32) -> i32 {
+    let t = a.theme.clone()
+    let k = a.scale
+    let l = if a.diffs[i].writing { "Writing\u{2026}" } else { "Write it" }
+    let b = rect(x, y, cv.width(l, MEDIUM, 12.0 * k) + a.z(38.0), a.z(26.0))
+    let off = a.diffs[i].busy || a.diffs[i].writing
+    let hot = !off && a.diff_el(mut hits, i, b, cv.clip, DG_WRITE, 0, 0)
+    cv.round(b, 9.0 * k, mix(t.bg, t.fg, if hot { 0.14 } else { 0.08 }), 1.0, 4.0)
+    cv.icon((b.x + a.z(15.0)).to_f32(), b.cy(), icon("magic-wand"), 12.0 * k, if off { t.dim } else { t.fg }, false)
+    let _ = cv.text(b.x + a.z(28.0), b.y + a.z(17.5), l, MEDIUM, 12.0 * k, if off { t.dim } else { t.fg })
+    b.right()
+}
+pub fn App.pull_new(mut a: App, i: u64) {
+    if a.diffs[i].busy { return }
+    if a.diffs[i].msg.text.trim() == "" {
+        a.diffs[i].typing = true
+        a.caret()
+        return
+    }
+    a.diffs[i].busy = true
+    a.chores.push(("${a.diffs[i].host}\n${a.diffs[i].key}", "diffs-pull"))
+}
+pub fn App.pull_run(mut a: App, about: str) needs { std.sys.Process } {
+    let p = std.text.split(about, "\n")
+    if p.len() < 2 { return }
+    let i = a.diffs_at(p[0], p[1]) ?? return
+    let text = a.diffs[i].msg.text.trim().clone()
+    let cut = at_of(text, "\n") ?? text.len()
+    let title = text[0..cut].trim().clone()
+    while title.starts_with("#") || title.starts_with(" ") { title = title[1..title.len()].clone() }
+    let body = text[cut..text.len()].trim().clone()
+    a.errand("diff-pulled", about, DIFF_PULL, [a.diffs[i].cwd.clone(), a.diffs[i].base.clone(), title, body, if a.diffs[i].draft { "1" } else { "" }])
+}
+pub fn App.pull_done(mut a: App, about: str, t: str) {
+    let p = std.text.split(about, "\n")
+    if p.len() < 2 { return }
+    let i = a.diffs_at(p[0], p[1]) ?? return
+    a.diffs[i].busy = false
+    a.all = true
+    let f = std.text.split(t.trim(), "\t")
+    if f.len() >= 1 && f[0] == "ok" {
+        let url = if f.len() > 1 { f[1].clone() } else { "" }
+        a.diffs[i].msg = Quill.new()
+        a.diffs[i].typing = false
+        a.toast(.Good, "The pull request is open", url, "")
+        a.diffs_ask_load(i)
+    } else { a.toast(.Bad, "No pull request was made", first_letters(if f.len() > 1 { f[1].clone() } else { t.trim().clone() }, 300), "") }
+}
+/// "Write it": first what it is written from is read.
+pub fn App.write_ask(mut a: App, i: u64) {
+    if a.diffs[i].writing { return }
+    a.diffs[i].writing = true
+    a.chores.push(("${a.diffs[i].host}\n${a.diffs[i].key}", "diffs-gather"))
+}
+pub fn App.write_gather(mut a: App, about: str) needs { std.sys.Process } {
+    let p = std.text.split(about, "\n")
+    if p.len() < 2 { return }
+    let i = a.diffs_at(p[0], p[1]) ?? return
+    a.errand("diff-gathered", about, DIFF_GATHER, [a.diffs[i].cwd.clone(), if p[1] == "base" { "pull" } else { "commit" }, a.diffs[i].base.clone()])
+}
+pub fn App.write_gathered(mut a: App, about: str, t: str) needs { std.sys.Process, std.sys.Fs } {
+    let p = std.text.split(about, "\n")
+    if p.len() < 2 { return }
+    let i = a.diffs_at(p[0], p[1]) ?? return
+    let host = p[0].clone()
+    let files: Vec<DFile> = []
+    let block: Vec<str> = []
+    let part = 0u8
+    let log = ""
+    let form = ""
+    for l in std.text.split(t, "\n") {
+        if l.starts_with("=== ") || l.starts_with("diff --") {
+            read_file_patch(block, part == 'S', part == 'N', "", mut files)
+            block = []
+        }
+        if l.starts_with("=== ") {
+            part = if l.len() > 4 { l.byte(4) } else { 0u8 }
+            continue
+        }
+        if part == 'L' {
+            log.push(l)
+            log.push("\n")
+        } else if part == 'F' {
+            form.push(l)
+            form.push("\n")
+        } else if block.len() > 0 || l.starts_with("diff --") { if l != "" { block.push(l.clone()) } }
+    }
+    read_file_patch(block, part == 'S', part == 'N', "", mut files)
+    if files.len() == 0 {
+        a.diffs[i].writing = false
+        a.all = true
+        return a.say("There are no changes to write about.")
+    }
+    let d = brief_of(files, 12000, 3000)
+    let q = if p[1] == "base" {
+        let with = if form.trim() == "" { "" } else { " Use the headings of the repository's template, and leave out the parts that you know nothing about:\n\n${form.trim()}\n\n" }
+        "Write a pull request for the changes below. The first line is its title: what it does, at most 70 characters, no Markdown. Then an empty line, then the description in Markdown: what changes for whoever reads it and why, short, only what the changes show; say nothing about tests that weren't run.${with} Reply only with it, between <message> and </message>.\n\nCommits:\n${log}\n\nChanges:\n${d}"
+    } else {
+        let had = if log.trim() == "" { "(none yet)" } else { log.clone() }
+        "Write a Git commit message for the changes below. The first line says what the commit does, at most 72 characters, no full stop, in the way the recent commits are written. Only if that doesn't say enough: an empty line, and a few short lines about what and why. Reply only with the message, between <message> and </message>.\n\nRecent commits:\n${had}\n\nChanges:\n${d}"
+    }
+    q = std.text.replace(q, "\0", "")
+    // The agent that titles chats, else the chat's own, with a small model.
+    let s = a.val("thread.titles").words()
+    let cut = at_of(s, "|") ?? s.len()
+    let h = s[0..cut].clone()
+    let m = if cut < s.len() { s[cut + 1..s.len()].clone() } else { "" }
+    if h != "claude" && h != "codex" && h != "antigravity" && h != "opencode" && h != "cursor-agent" {
+        h = a.pick_of(host).harness.clone()
+        m = ""
+    }
+    let named = m != "" && m != "default" && !m.starts_with("-")
+    let words: Vec<str> = []
+    match h {
+        "claude" => for w in ["-p", "--output-format", "text", "--model", if named { m.clone() } else { "haiku" }, "--effort", "low", "--tools", "", "--no-session-persistence", "--setting-sources", ""] { words.push(w.clone()) },
+        "codex" => {
+            for w in ["exec", "--ephemeral", "--skip-git-repo-check", "-s", "read-only", "-c", "model_reasoning_effort=\"low\""] { words.push(w.clone()) }
+            if named { for w in ["-m", m.clone()] { words.push(w.clone()) } }
+        }
+        "antigravity" => {
+            for w in ["-p", "--output-format", "text", "--mode", "plan", "--disable-slash-commands"] { words.push(w.clone()) }
+            if named { for w in ["--model", m.clone()] { words.push(w.clone()) } }
+        }
+        "opencode" => {
+            for w in ["run", "--agent", "plan"] { words.push(w.clone()) }
+            if named { for w in ["-m", m.clone()] { words.push(w.clone()) } }
+        }
+        "cursor-agent" => {
+            for w in ["-p", "--output-format", "text", "--mode", "ask", "--trust"] { words.push(w.clone()) }
+            if named { for w in ["--model", m.clone()] { words.push(w.clone()) } }
+        }
+        _ => {
+            a.diffs[i].writing = false
+            return a.say("This agent can't be asked for the words")
+        }
+    }
+    words.push(move q)
+    let own = maker_config(a.home).of(h).text("path")
+    let bin = if own != "" { own } else if h == "antigravity" { "agy" } else { h.clone() }
+    let l: Vec<str> = [a.home.clone(), a.env_file(h, "write-${host}"), "/dev/null", "/tmp", bin]
+    for w in words { l.push(w.clone()) }
+    a.errand("diff-written", about, START, l)
+}
+pub fn App.write_came(mut a: App, about: str, t: str) {
+    let p = std.text.split(about, "\n")
+    if p.len() < 2 { return }
+    let i = a.diffs_at(p[0], p[1]) ?? return
+    a.diffs[i].writing = false
+    a.all = true
+    let s = t.trim().clone()
+    let open_ = std.text.rfind(s, "<message>") ?? s.len()
+    let shut = std.text.rfind(s, "</message>") ?? s.len()
+    if open_ < shut && shut < s.len() { s = s[open_ + 9..shut].trim().clone() }
+    if s.starts_with("```") {
+        let first = at_of(s, "\n") ?? s.len()
+        s = s[first..s.len()].trim().clone()
+        while s.ends_with("`") { s = s[0..s.len() - 1].clone() }
+        s = s.trim().clone()
+    }
+    if s == "" { return a.say("The agent gave no answer. Is it signed in?") }
+    a.diffs[i].msg = Quill.new()
+    a.diffs[i].msg.put(s, a.now)
+    a.diffs[i].typing = true
+    a.caret()
+}
+pub fn App.scopes_press(mut a: App, i: u64, what: i32) {
+    a.all = true
+    match what {
+        40 => a.chores.push((a.diffs[i].host.clone(), "diffs-branches")),
+        41 => a.write_ask(i),
+        42 => a.pull_new(i),
+        43 => a.diffs[i].draft = !a.diffs[i].draft,
+        44 => if a.diffs[i].pr_url.starts_with("https://") { a.chores.push((a.diffs[i].pr_url.clone(), "url-out")) },
+        _ => {}
+    }
+}

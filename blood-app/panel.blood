@@ -795,7 +795,7 @@ fn App.page_name(a: App, host: str, p: u64) -> (str, str, str) {
     }
     if kind == PG_CHANGES {
         let key = a.besides[i].pages[p].key.clone()
-        return ("file-diff", "", if key == "d:git" { "Changes" } else if key == "d:all" { "This chat" } else { "One turn" })
+        return ("file-diff", "", if key == "d:git" { "Changes" } else if key == "d:all" { "This chat" } else if key == "d:base" { "Branch" } else if key == "d:commit" { "Commit" } else { "One turn" })
     }
     let tab = a.besides[i].pages[p].tab.clone()
     let w = a.model.of_tab(tab) ?? return ("globe", "", "Page")

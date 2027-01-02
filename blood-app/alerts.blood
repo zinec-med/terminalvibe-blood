@@ -206,6 +206,12 @@ pub fn App.do_chores(mut a: App) needs { FrameSys, std.sys.Fs, std.sys.Clock, st
             "mic-del" => a.mic_delete(tab),
             "mic-look" => a.speech_ask(tab),
             "diffs-lines" => a.more_load(tab),
+            "diffs-scopes" => a.scope_load(tab),
+            "diffs-branches" => a.base_load(tab),
+            "diffs-pr" => a.pull_load(tab),
+            "diffs-pull" => a.pull_run(tab),
+            "diffs-gather" => a.write_gather(tab),
+            "url-out" => open_outside(tab),
             "vscode" => a.errand("said", "", "command -v code >/dev/null || { echo 'VS Code was not found'; exit; }; code -- \"$$1\" 2>&1", [tab.clone()]),
             "reveal" => {
                 let d = tab.clone()
