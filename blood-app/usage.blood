@@ -170,11 +170,15 @@ pub fn paint_plan(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: L
     let t = a.theme.clone()
     let k = a.scale
     let id = a.weigh.clone()
-    let pick = a.pick_of(id)
+    let page = if id.starts_with("ask:") { id[4..id.len()].clone() } else { "" }
+    let pick = if page != "" { a.pilot_who() } else { a.pick_of(id) }
     let wins = a.plan_of(pick.harness, pick.model)
     let plan = a.usage.limits.of(pick.harness).text("plan")
     let chip = rect(a.w / 2, a.h - a.z(60.0), 0, 0)
-    for h in hits { if h.hit is .Chat(i, .Btn(x)) { if i == id && x == "ring" { chip = h.r } } }
+    for h in hits {
+        if h.hit is .Chat(i, .Btn(x)) { if i == id && x == "ring" { chip = h.r } }
+        if h.hit is .Page(tab, w) { if tab == page && w == "ask:ring" { chip = h.r } }
+    }
     add(mut hits, rect(0, 0, a.w, a.h), .Outside)
     let one = hi(a.z(1.0), 1)
     let tall: i32 = 0

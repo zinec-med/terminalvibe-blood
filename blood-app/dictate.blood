@@ -39,8 +39,10 @@ fn Mic.one(m: Mic, id: str) -> Option<OwnModel> {
     for o in m.own { if o.id == id { return .Some(o.clone()) } }
     .None
 }
+/// The tab whose bar is spoken into, where it is not a chat.
+fn mic_page(id: str) -> str { if id.starts_with("ask:") { id[4..id.len()].clone() } else { "" } }
 fn App.voice_can(a: App, id: str) -> bool {
-    if id == "" || a.pick_of(id).harness != "claude" { return false }
+    if id == "" || (if mic_page(id) != "" { a.pilot_who() } else { a.pick_of(id) }).harness != "claude" { return false }
     let l = a.agents.clone() ?? return true
     for x in l { if x.0 == "claude" { return true } }
     false
@@ -92,6 +94,7 @@ pub fn App.mic_press(mut a: App, id: str) {
 /// Its shortcut.
 pub fn App.mic_toggle(mut a: App) {
     if a.mic.run is .Some(_) { return a.mic_stop(true) }
+    if a.pilot_types() { return a.chores.push(("ask:${a.pilots.typing}", "mic")) }
     if a.chat_here() is .Some(i) { a.chores.push((a.chats[i].id.clone(), "mic")) }
 }
 fn App.mic_scan(mut a: App) needs { std.sys.Fs } {
@@ -160,7 +163,10 @@ fn App.mic_over(mut a: App) {
     a.all = true
     if a.chat_at(r.chat) is .Some(i) { a.keep_draft(i) }
     a.caret()
-    if r.then { a.chores.push((r.chat.clone(), if r.later { "mic-later" } else { "mic-send" })) }
+    if r.then {
+        let page = mic_page(r.chat)
+        if page != "" { a.chores.push((page, "ask-run")) } else { a.chores.push((r.chat.clone(), if r.later { "mic-later" } else { "mic-send" })) }
+    }
 }
 fn App.mic_failed(mut a: App, denied: bool, why: str) {
     a.mic.run = .None
@@ -173,7 +179,7 @@ fn blank_end(t: str) -> bool { t.len() > 0 && t.byte(t.len() - 1) <= 32 }
 /// The words so far, where the cursor was when it began.
 fn App.mic_write(mut a: App, done: str, part: str) {
     let r = a.mic.run.clone() ?? return
-    let i = a.chat_at(r.chat) ?? return
+    let page = mic_page(r.chat)
     let t = if done != "" && part != "" { "${done} ${part}" } else { "${done}${part}" }
     let b = r.before.trim_end().clone()
     if t != "" && (b == "" || b.ends_with(".") || b.ends_with("!") || b.ends_with("?") || r.before[b.len()..r.before.len()].contains("\n")) {
@@ -183,6 +189,17 @@ fn App.mic_write(mut a: App, done: str, part: str) {
     let head = "${r.before}${if r.before != "" && !blank_end(r.before) && t != "" { " " } else { "" }}${t}"
     let all = "${head}${if r.after != "" && r.after.byte(0) > 32 && t != "" { " " } else { "" }}${r.after}"
     // One undo takes all of it back.
+    if page != "" {
+        let i = a.pilot_at(page) ?? return
+        if !r.wrote { a.pilots.bars[i].edit.set(all) } else { a.pilots.bars[i].edit.text = all }
+        a.pilots.bars[i].edit.cur = head.len()
+        a.pilots.bars[i].edit.from = head.len()
+        r.wrote = true
+        a.mic.run = .Some(r)
+        a.all = true
+        return
+    }
+    let i = a.chat_at(r.chat) ?? return
     if !r.wrote { a.chats[i].edit.set(all) } else { a.chats[i].edit.text = all }
     r.wrote = true
     a.chats[i].edit.cur = head.len()
@@ -193,11 +210,22 @@ fn App.mic_write(mut a: App, done: str, part: str) {
 fn App.mic_live(mut a: App) {
     let r = a.mic.run.clone() ?? return
     if r.at != 1 { return }
-    let i = a.chat_at(r.chat) ?? return
-    let (p, q) = a.chats[i].edit.span()
+    let page = mic_page(r.chat)
+    let (before, after) = ("", "")
+    if page != "" {
+        let i = a.pilot_at(page) ?? return
+        let (p, q) = a.pilots.bars[i].edit.span()
+        before = a.pilots.bars[i].edit.text[0..p].clone()
+        after = a.pilots.bars[i].edit.text[q..a.pilots.bars[i].edit.text.len()].clone()
+    } else {
+        let i = a.chat_at(r.chat) ?? return
+        let (p, q) = a.chats[i].edit.span()
+        before = a.chats[i].edit.text[0..p].clone()
+        after = a.chats[i].edit.text[q..a.chats[i].edit.text.len()].clone()
+    }
     r.at = 2
-    r.before = a.chats[i].edit.text[0..p].clone()
-    r.after = a.chats[i].edit.text[q..a.chats[i].edit.text.len()].clone()
+    r.before = before
+    r.after = after
     a.mic.run = .Some(r)
     a.all = true
     if a.set.at("notificationSound") is .None || a.set.yes("notificationSound") { a.chores.push(("", "mic-sound")) }
@@ -290,7 +318,8 @@ pub fn App.mic_tick(mut a: App) needs { FrameSys, std.sys.Fs } {
     }
     if a.mic.pid == 0 || a.mic.sleep <= a.now { a.mic.sleep = 0 }
     let r = a.mic.run.clone() ?? return
-    if a.chat_at(r.chat) is .None || a.cli.contains(r.chat) { return a.mic_stop(false) }
+    let page = mic_page(r.chat)
+    if page != "" { if !a.pilot_shows(page) { return a.mic_stop(false) } } else if a.chat_at(r.chat) is .None || a.cli.contains(r.chat) { return a.mic_stop(false) }
     if r.until != 0 && r.until <= a.now {
         a.mic_kill()
         return a.mic_over()
@@ -299,7 +328,7 @@ pub fn App.mic_tick(mut a: App) needs { FrameSys, std.sys.Fs } {
         r.shown += (r.level - r.shown) * 0.25
         r.past.push(r.shown)
         if r.past.len() > 400 { r.past = r.past[200..r.past.len()].to_vec() }
-        if a.pane(r.chat) is .Some(_) { a.all = true }
+        if page != "" || a.pane(r.chat) is .Some(_) { a.all = true }
         a.mic.run = .Some(r)
     }
 }

@@ -379,6 +379,7 @@ fn App.chat_button(mut a: App, i: u64, b: str) needs { std.sys.Random, FrameSys 
 }
 fn App.chip_at(a: App, id: str, b: str) -> Rect {
     for h in a.hits { if h.hit is .Chat(i, .Btn(x)) { if i == id && x == b { return h.r } } }
+    if id.starts_with("ask:") { for h in a.hits { if h.hit is .Page(t, w) { if "ask:${t}" == id && w == "ask:${b}" { return h.r } } } }
     rect(a.mx, a.my, 0, 0)
 }
 /// A menu above a button of the composer, their right edges one under the other.
@@ -451,6 +452,12 @@ pub fn App.plain_ui(a: App, id: str) -> bool {
     v is .Bool(false) || (if v is .Str(s) { s == "off" } else { false })
 }
 pub fn App.chat_act(mut a: App, id: str, what: str) needs { std.sys.Random, std.sys.Fs } {
+    // The mic's list over the bar of a page.
+    if id.starts_with("ask:") {
+        if what.starts_with("micuse:") { a.mic_use(id, what[7..what.len()].clone()) } else if what.starts_with("micget:") { a.mic_models(id, false) }
+        a.all = true
+        return
+    }
     let i = a.chat_at(id) ?? return
     let n = std.text.find(what, ":") catch { _ => return }
     let v = what[n + 1..what.len()].clone()

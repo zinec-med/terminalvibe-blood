@@ -374,6 +374,7 @@ fn past_x(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, tab: str, b: Rect, what:
 pub fn App.web_tip(a: App, tab: str, what: str) -> str {
     if what.starts_with("past:") { if a.web.past is .Some(d) { return d.all[sum_num(what[5..what.len()].clone()).to_u64()].text("url") } }
     if what.starts_with("pdel:") { return "Remove from history" }
+    if what.starts_with("ask:") { return a.pilot_tip(tab, what) }
     match what {
         "back" => "Back (Alt+Left)", "fwd" => "Forward (Alt+Right)", "reload" => if a.web_at(tab) is .Some(i) { if a.web.pages[i].loading { "Stop" } else { "Reload (Ctrl+R)" } } else { "" },
         "ask" => "Ask the browser", "pick" => "Pick an element", "out" => "Open in new tab", "float" => "Float", "more" => "More", "zoom" => "Reset zoom (Ctrl+0)", "past-close" => "Close", _ => "",
@@ -383,6 +384,7 @@ pub fn App.web_press(mut a: App, tab: str, what: str, button: Button) needs { st
     if !(tab.ends_with("#tools")) { a.focus(tab) }
     if a.web.editing != "" && what != "url" { a.web_unedit() }
     if what != "past" && what != "past-field" && !what.starts_with("p") { a.web.past = .None }
+    if what == "ask:mic" && button is .Right { return a.chores.push(("ask:${tab}", "mic-menu")) }
     if !(button is .Left) { return }
     a.web_do(tab, what)
 }

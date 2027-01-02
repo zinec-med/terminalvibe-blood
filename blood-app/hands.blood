@@ -53,6 +53,8 @@ pub fn App.pilot_open(mut a: App, tab: str) {
     a.pilots.typing = tab.clone()
     a.web.past = .None
     a.caret()
+    // For the plan's ring.
+    a.ask_limits(false)
     // The agent is started now, so the first question isn't kept waiting.
     let who = a.pilot_who()
     if who.harness == "claude" {
@@ -211,6 +213,14 @@ pub fn App.pilot_do(mut a: App, tab: str, what: str) needs { std.sys.Random } {
         }
         "ask:hide" => a.pilots.bars[i].hid = !a.pilots.bars[i].hid,
         "ask:who" => a.pilot_who_menu(tab),
+        "ask:mic" => a.mic_press("ask:${tab}"),
+        // The plan's card, for the agent that answers here.
+        "ask:ring" => {
+            a.weigh = "ask:${tab}"
+            a.weigh_ring = true
+            a.sheet = .Weigh
+            a.ask_limits(false)
+        }
         "ask:wipe" => a.ask(Dialog { title: "Clear this history?", label: "What was asked of pages, and what came of it, is forgotten. This can't be undone.", ok: "Clear", danger: true, act: .Web(tab.clone(), "ask:wiped") }),
         "ask:talk" => a.pilot_talk_press(tab),
         _ => {}
@@ -291,6 +301,10 @@ pub fn App.pilot_key(mut a: App, k: Press) -> bool {
     let short = a.shortcut_of(k)
     if short != "" && short != "copy" && short != "paste" { return false }
     let plain = !k.ctrl && !k.alt && !k.meta
+    if a.mic_on("ask:${tab}") > 1 && k.key is .Escape {
+        a.mic_stop(true)
+        return true
+    }
     // The list of suggestions has some of them first.
     if !k.shift && a.hint_press("ask:${tab}", k) { return true }
     match k.key {
@@ -322,6 +336,33 @@ pub fn App.pilot_key(mut a: App, k: Press) -> bool {
     a.caret()
     a.ask_hint(tab)
     true
+}
+/// What is said of what the mouse is over in the bar.
+pub fn App.pilot_tip(a: App, tab: str, what: str) -> str {
+    let i = a.pilot_at(tab) ?? return ""
+    let files = a.pilots.bars[i].files.len()
+    if what.starts_with("ask:gone:") { return if sum_num(what[9..what.len()].clone()).to_u64() < files { "Remove" } else { "Don't ask this" } }
+    if what.starts_with("ask:chip:") {
+        let n = sum_num(what[9..what.len()].clone()).to_u64()
+        if n < files { return a.veil.path(a.pilots.bars[i].files[n].path.clone()) }
+        return if n - files < a.pilots.bars[i].queue.len() { "Asked next: ${first_letters(a.pilots.bars[i].queue[n - files].text, 300)}" } else { "" }
+    }
+    match what {
+        "ask:attach" => "Attach files (or drop / paste them)",
+        "ask:mic" => match a.mic_on("ask:${tab}") { 1 => "Starting dictation…", 2 => a.with_key("Stop dictation", "dictation"), 3 => "Writing down the rest…", _ => "${a.with_key("Dictate", "dictation")} · right-click to change model" },
+        "ask:ring" => {
+            let who = a.pilot_who()
+            let q = a.plan_top(who.harness, who.model)
+            if q < 0.0 { return "" }
+            let rem = (a.set.str("thread.usageDisplay") ?? "") == "remaining"
+            "Plan: ${std.f64.round(if rem { 100.0 - q } else { q }).to_i64()}%${if rem { " left" } else { " used" }}"
+        }
+        "ask:send" => {
+            let some = a.pilots.bars[i].edit.text.trim() != "" || files > 0
+            if !a.pilots.bars[i].busy { "Send (Enter)" } else if some { "Steer (Enter) · Queue (Ctrl+Enter)" } else { "Stop" }
+        }
+        _ => "",
+    }
 }
 /// A skill that goes with the question.
 pub fn App.pilot_skill(mut a: App, tab: str, name: str, path: str) {
@@ -384,6 +425,7 @@ pub fn App.pilot_run(mut a: App, tab: str, wait: bool) needs { std.sys.Fs } {
         }
         return
     }
+    if a.mic_on("ask:${tab}") > 1 { return a.mic_then(false) }
     a.unhint()
     let files = std.mem.replace(mut a.pilots.bars[i].files, [])
     a.pilots.bars[i].edit.set("")
@@ -1039,7 +1081,8 @@ pub fn paint_pilot(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: 
     let rows = a.pilots.bars[bi].edit.rows.len()
     let most = held((r.h.to_f32() / k * 0.35 / ASK_LINE).to_i32(), 1, 6).to_u64()
     let shown = if rows < most { rows } else { most }
-    let high = round_i(shown.to_f32() * lh)
+    let heard = a.mic_on("ask:${tab}") == 2
+    let high = if heard { hi(round_i(shown.to_f32() * lh), a.z(34.0)) } else { round_i(shown.to_f32() * lh) }
     // What goes along: files, then questions that wait.
     let labels: Vec<(str, str)> = []
     for f in a.pilots.bars[bi].files { labels.push((f.name.clone(), if f.skill { "lightning" } else if f.image { "image" } else { "file-text" })) }
@@ -1098,12 +1141,12 @@ pub fn paint_pilot(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: 
     // What is written.
     add(mut hits, rect(all.x, all.y + above, all.w, y - all.y - above), .Page(tab.clone(), "ask:text"))
     let on = a.pilot_types() && a.pilots.typing == tab
-    if a.pilots.bars[bi].edit.text == "" {
+    if a.pilots.bars[bi].edit.text == "" && !heard {
         let say = if a.pilots.bars[bi].busy { "Say what it should do instead" } else if all.w < a.z(420.0) { "Ask the browser" } else { "Ask the browser. @ files, $$ skills" }
         cv.fit(text.x, text.y + floor_i((lh - 1.14 * size) / 2.0) + round_i(0.92 * size), text.w, say, REGULAR, size, t.dim)
     }
     let blink = on && a.focused && a.blink_on
-    paint_quill(mut cv, mut a.pilots.bars[bi].edit, text, lh, size, t, t.surface, blink, one)
+    if heard { a.mic_wave(mut cv, text) } else { paint_quill(mut cv, mut a.pilots.bars[bi].edit, text, lh, size, t, t.surface, blink, one) }
     if on {
         cv.typed.push(text)
         cv.spot = .Some(Spot { r: text, x: text.x, skip: 0, size, step: 0.0, off: false })
@@ -1117,8 +1160,27 @@ pub fn paint_pilot(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: 
     let effort = if w < a.z(400.0) || who.effort == "default" { "" } else { effort_shown(who) }
     let left = hi(past.x, hide.x) + past.w
     let wide = a.z(33.0) + if name == "" { 0 } else { a.z(7.0) + cv.width(name, MEDIUM, 13.0 * k) } + if effort == "" { 0 } else { a.z(7.0) + cv.width(effort, REGULAR, 13.0 * k) }
-    let n = lo(wide, send.x - left - a.z(8.0))
-    let box_ = rect(send.x - a.z(4.0) - n, y, n, a.z(28.0))
+    let mic = if w < a.z(280.0) { rect(send.x, y, 0, send.h) } else { rect(send.x - a.z(32.0), y, send.w, send.h) }
+    let n = lo(wide, mic.x - left - a.z(8.0))
+    let box_ = rect(mic.x - a.z(4.0) - n, y, n, a.z(28.0))
+    if mic.w > 0 {
+        let live = a.mic_on("ask:${tab}") > 0
+        let hit = Hit.Page(tab.clone(), "ask:mic")
+        let hot = a.hover == hit
+        if hot || live { cv.round(mic, 13.0 * k, t.hover, 1.0, 4.0) }
+        cv.icon(mic.cx(), mic.cy(), icon("microphone"), 16.0 * k, if live { t.error } else if hot { t.fg } else { t.muted }, false)
+        add(mut hits, mic, hit)
+    }
+    let quota = a.plan_top(who.harness, who.model)
+    if quota >= 0.0 && box_.x - left > a.z(68.0) {
+        let ring = rect(box_.x - a.z(60.0), y, a.z(56.0), a.z(28.0))
+        let hit = Hit.Page(tab.clone(), "ask:ring")
+        if a.hover == hit { cv.round(ring, 13.0 * k, t.hover, 1.0, 4.0) }
+        let used = std.num.min(quota, 100.0f64)
+        let rem = (a.set.str("thread.usageDisplay") ?? "") == "remaining"
+        pill(mut cv, rect(ring.x + a.z(8.0), ring.y + a.z(12.0), ring.w - a.z(16.0), a.z(4.0)), (if rem { 100.0 - used } else { used }) / 100.0, heat(used, t.palette[3], t.palette[1], t.fg), mix(t.surface, t.fg, 0.16))
+        add(mut hits, ring, hit)
+    }
     let hit = Hit.Page(tab.clone(), "ask:who")
     if a.hover == hit { cv.round(box_, 13.0 * k, t.hover, 1.0, 4.0) }
     let m = a.maker(who.harness)
