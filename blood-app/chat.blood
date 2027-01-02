@@ -364,7 +364,7 @@ pub fn App.chats_tick(mut a: App, mut room: Vec<u8>) needs { FrameSys, std.sys.F
 fn App.let_kid_go(mut a: App, mut c: Chat) needs { FrameSys } {
     if c.live.clone() is .Some(k) {
         k.close(false)
-        if !is_tty(k.w.harness) { a.dying.push(k.pid) } else if !a.cli.contains(c.id) { a.tty_end(c.id) }
+        if is_tty(k.w.harness) { if !a.cli.contains(c.id) { a.tty_end(c.id) } } else if k.pid > 0 { a.dying.push(k.pid) }
     }
     c.live = .None
 }
@@ -397,7 +397,10 @@ fn App.chat_round(mut a: App, mut c: Chat, mut room: Vec<u8>) needs { FrameSys, 
         let l: Vec<Heard> = []
         let was = k.ask is .Some(_)
         let term = is_tty(k.w.harness)
-        let alive = if term { a.tty_round(c.id.clone(), mut k, mut l) } else { k.pump(now, mut l) }
+        let alive = true
+        if term { alive = a.tty_round(c.id.clone(), mut k, mut l) }
+        else if k.w.harness == "zcode" { a.zcode_round(c.id.clone(), mut k, mut l) }
+        else { alive = k.pump(now, mut l) }
         if k.w.rows != "" && k.w.thread != "" {
             keep_rows(a.home, k.w.thread, k.w.rows)
             k.w.rows = ""
@@ -443,6 +446,12 @@ fn App.chat_round(mut a: App, mut c: Chat, mut room: Vec<u8>) needs { FrameSys, 
         }
         // It doesn't listen: it is ended.
         let stuck = k.stopping > 0 && now > k.stopping + 8000
+        // Between turns it has no process; one that doesn't stop is ended.
+        if k.w.harness == "zcode" && stuck && k.pid > 0 {
+            FrameSys.kid_end(k.pid, -1, 2)
+            stuck = false
+            k.stopping = now
+        } else if k.w.harness == "zcode" { stuck = false }
         if term && !alive {
             if c.going is .Some(_) { a.chat_wrong(mut c, "${a.maker(k.w.harness).name} exited before it was done") }
             a.tty_end(c.id)
@@ -690,7 +699,7 @@ fn App.deliver(mut a: App, mut c: Chat, n: Note) needs { FrameSys, std.sys.Proce
             if fork != "" { for x in ["--resume", fork.clone(), "--fork-session"] { more.push(x.clone()) } }
             c.live = start_kid(a.home, a.env_file("claude", c.id), a.program_of("claude"), more, cwd, sid, resume, p, now)
         } else {
-            if is_tty(p.harness) { c.live = a.start_tty(c.id.clone(), cwd, sid, p) } else {
+            if is_tty(p.harness) { c.live = a.start_tty(c.id.clone(), cwd, sid, p) } else if p.harness == "zcode" { c.live = a.start_zcode(sid, cwd, p) } else {
                 let w = a.words_for(p)
                 if w.len() == 0 { return a.chat_wrong(mut c, "It is not ready: see Settings, Providers") }
                 c.live = start_wire(a.home, a.env_file(p.harness, c.id), w, cwd, c.id, sid, p, now)

@@ -52,7 +52,7 @@ fn pick_from(o: Json) -> Pick {
         let p = Pick { harness: h.clone(), model: if o.text("model") == "" { "default" } else { o.text("model") }, effort: if o.text("effort") == "" { "default" } else { o.text("effort") }, access: o.text("access"), fast: o.yes("fast"), ultra: false, title: o.text("title"), tier: o.text("tier") }
         let may = false
         for x in access_of(h) { if x.0 == p.access { may = true } }
-        if !may { p.access = "full" }
+        if !may { p.access = if p.harness == "zcode" { "yolo" } else { "full" } }
         return p
     }
     let p = Pick { harness: "claude", model: o.text("model"), effort: o.text("effort"), access: o.text("access"), fast: o.yes("fast"), ultra: o.yes("ultra") }
@@ -195,7 +195,7 @@ pub fn Kid.control(mut k: Kid, move r: Obj) {
 }
 /// What may be done from now on.
 pub fn Kid.allow(mut k: Kid, access: str) {
-    if is_tty(k.w.harness) {
+    if is_tty(k.w.harness) || k.w.harness == "zcode" {
         k.pick.access = access.clone()
         return
     }

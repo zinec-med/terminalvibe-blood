@@ -1,0 +1,240 @@
+//! ZCode: its command line has no protocol for a session, so each turn runs headless and goes on with --resume. The
+//! transcript is written here, as for the agents of the Agent Client Protocol.
+namespace terminalvibe
+
+/// Its models go by names like these: "*" stands for any run of letters, "|" parts choices.
+fn like_name(pattern: str, name: str) -> bool {
+    let plain = std.text.replace(std.text.replace(std.text.replace(pattern, "\\.", "."), "(", ""), ")", "")
+    let low = std.text.ascii_lower_str(name)
+    for one in std.text.split(std.text.ascii_lower_str(plain), "|") {
+        let parts = std.text.split(std.text.replace(one, ".*", "*"), "*")
+        if parts.len() == 1 {
+            if low == parts[0] { return true }
+            continue
+        }
+        if !low.starts_with(parts[0]) { continue }
+        let at = parts[0].len()
+        let all = true
+        for i in 1..parts.len() {
+            let p = parts[i].clone()
+            if i + 1 == parts.len() { if low.len() < at + p.len() || !low.ends_with(p) { all = false } }
+            else if p != "" {
+                match find_at(low, p, at) {
+                    .Some(x) => at = x + p.len(),
+                    .None => all = false,
+                }
+            }
+        }
+        if all { return true }
+    }
+    false
+}
+fn zcode_home() -> str needs { std.sys.Env } { "${std.sys.Env.var("HOME") ?? "/"}/.zcode/v2" }
+/// ZCode's own rules for the levels of reasoning: those of its newest copy.
+fn zcode_rules() -> Vec<Json> needs { std.sys.Fs, std.sys.Env } {
+    let dirs: Vec<str> = ["${zcode_home()}/runtime/provider"]
+    for _ in 0..3 {
+        let next: Vec<str> = []
+        for d in dirs { for e in std.sys.Fs.list(d) catch { _ => [] } { if next.len() < 200 { next.push("${d}/${e.name}") } } }
+        dirs = next
+    }
+    // Their folders are named by version: the last name is the newest.
+    let best = ""
+    for d in dirs {
+        let f = "${d}/zcode-builtin.json"
+        if (std.sys.Fs.exists(f) ?? false) && (best == "" || by_number(f).cmp(by_number(best)) is .Greater) { best = f }
+    }
+    if best == "" { return [] }
+    Json.parse(std.sys.Fs.read_text(best) catch { _ => "" }).of("config").of("modelConfigRules").of("modelRules").items()
+}
+fn zcode_levels(rules: Vec<Json>, model: str) -> Vec<str> {
+    let i = rules.len()
+    while i > 0 {
+        i -= 1
+        let v = rules[i].of("config").of("optionSpecs").of("reasoningLevel").of("values").items()
+        if v.len() == 0 || !like_name(rules[i].text("modelMatch"), model) { continue }
+        let out: Vec<str> = []
+        for x in v { out.push(x.words()) }
+        return out
+    }
+    ["disabled", "enabled"]
+}
+/// The user's own providers. Account plans are left out: the command line doesn't see the desktop's account.
+pub fn zcode_models() -> Vec<Mod> needs { std.sys.Fs, std.sys.Env } {
+    let c = Json.parse(std.sys.Fs.read_text("${zcode_home()}/provider_config.json") catch { _ => "" })
+    let rules = zcode_rules()
+    let out: Vec<Mod> = []
+    for p in c.of("config").of("providerConfigRules").of("providerRules").items() {
+        let id = p.text("providerId")
+        if id == "" || id.contains("/") || p.of("enabled") is .Bool(false) { continue }
+        let conf = p.of("config")
+        let l = conf.of("modelOrder").items()
+        if l.len() == 0 { l = conf.of("personalModelIds").items() }
+        let who = if p.text("providerName") == "" { "ZCode" } else { p.text("providerName") }
+        for x in l {
+            let m = x.words()
+            let v = zcode_levels(rules, m)
+            // On or off is the model's own default: only real levels are offered.
+            let e: Vec<str> = []
+            let own = "default"
+            if v.contains("disabled") { e.push("default") } else {
+                own = v[v.len() - 1].clone()
+                e = v
+            }
+            out.push(Mod { id: "${id}/${m}", name: "${m} · ${who}", efforts: e, own })
+        }
+    }
+    out
+}
+/// A copy of the provider file with "provider/model" picked. Only the user can read it: it holds their keys.
+fn zcode_file(file: str, model: str, effort: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let parts = std.text.split(model, "/")
+    if parts.len() < 2 || parts[0] == "" { return false }
+    let p = parts[0].clone()
+    let m = model[p.len() + 1..model.len()].clone()
+    let v = zcode_levels(zcode_rules(), m)
+    let level = if v.contains(effort) { effort.clone() } else { v[v.len() - 1].clone() }
+    let read = Json.parse(std.sys.Fs.read_text("${zcode_home()}/provider_config.json") catch { _ => "" })
+    let c = read.obj()
+    if !(read is .Map(_)) {
+        c.set("schemaVersion", .Num("1"))
+        c.set("config", Json.parse("{\"providerConfigRules\":{\"providerRules\":[]},\"modelConfigRules\":{\"modelRules\":[]}}"))
+    }
+    let conf = c.get("config").obj()
+    conf.set("defaultModelSelection", ob([("providerId", js(p)), ("modelId", js(m)), ("options", ob([("reasoningLevel", js(level))]))]))
+    c.set("config", .Map(conf))
+    std.sys.Fs.remove(file) catch { _ => {} }
+    private_text(file, Json.Map(c).write())
+}
+
+pub fn App.start_zcode(a: App, sid: str, cwd: str, p: Pick) -> Option<Kid> {
+    let k = Kid.new(0, -1, -1, sid, p, a.wall, "")
+    k.w = Wire.new("zcode")
+    k.w.cwd = cwd.clone()
+    k.w.thread = sid.clone()
+    .Some(k)
+}
+pub fn Kid.zcode_tell(mut k: Kid, t: str, id: str, now: i64, steer: bool) {
+    k.record([("role", js("user")), ("text", js(t))], now)
+    let none: Vec<Json> = []
+    k.w.hold.push((t.clone(), id.clone(), none))
+    if !k.busy { k.since = now }
+    k.busy = true
+    // One prompt for each process: a steer ends the running turn, and goes on with the session right away.
+    if steer && k.pid > 0 { k.zcode_halt(now) }
+}
+/// The process is told to stop at the next round.
+fn Kid.zcode_halt(mut k: Kid, now: i64) {
+    k.w.halt = true
+    k.stopping = now
+}
+pub fn Kid.zcode_stop(mut k: Kid, now: i64) {
+    k.w.hold = []
+    if k.pid > 0 { k.zcode_halt(now) } else { k.busy = false }
+}
+pub fn Kid.zcode_line(mut k: Kid, r: Json, now: i64, mut out: Vec<Heard>) {
+    k.heard = true
+    let sid = r.text("sessionId")
+    if sid != "" && k.w.thread == "" {
+        k.w.thread = sid.clone()
+        out.push(.Session(sid.clone()))
+    }
+    let p = r.of("payload")
+    let kind = p.text("kind")
+    let call = p.text("toolCallId")
+    match r.text("type") {
+        "model.streaming" => {
+            if kind == "text_delta" || kind == "reasoning_delta" {
+                let role = if kind == "text_delta" { "assistant" } else { "thinking" }
+                if k.w.role != role { k.flush(now) }
+                k.w.role = role
+                k.w.said.push(p.text("delta"))
+            } else if kind == "tool_call" && call != "" {
+                k.flush(now)
+                let name = if p.text("toolName") == "" { "tool" } else { p.text("toolName") }
+                let input = p.of("input")
+                if input is .Null { input = ob([]) }
+                k.w.calls.push(Deed_ { id: call.clone(), name, title: "", input, out: .Null, came: false })
+            }
+        }
+        "tool.updated" => if kind == "result" {
+            for i in 0..k.w.calls.len() {
+                if k.w.calls[i].id != call { continue }
+                let c = k.w.calls.remove(i) catch { _ => return }
+                c.out = p.of("result").of("content")
+                if c.out is .Null { c.out = js("") }
+                k.record_call(c, p.of("result").of("success") is .Bool(false), now)
+                break
+            }
+        },
+        "turn.failed" => { k.w.failed = if p.of("error").text("message") == "" { "The turn failed" } else { p.of("error").text("message") } }
+        "turn.completed" => { k.w.failed = "" }
+        _ => {}
+    }
+}
+/// The process of a turn: started when something waits, read, and closed when it ends.
+pub fn App.zcode_round(mut a: App, id: str, mut k: Kid, mut out: Vec<Heard>) needs { FrameSys, std.sys.Fs, std.sys.Env } {
+    let now = a.wall
+    if k.pid > 0 {
+        if k.w.halt {
+            FrameSys.kid_end(k.pid, -1, 3)
+            k.w.halt = false
+        }
+        if k.pump(now, mut out) { return }
+        let code = FrameSys.kid_over(k.pid)
+        // It has closed its output but not yet ended.
+        if code < 0 { return }
+        FrameSys.kid_end(0, k.from, 0)
+        k.from = -1
+        k.pid = 0
+        let why = k.w.failed.clone()
+        if why == "" && code != 0 && k.stopping == 0 {
+            why = "exited with code ${code}"
+            for l in std.text.split(std.sys.Fs.read_text(k.err) catch { _ => "" }, "\n") { if std.text.ascii_lower_str(l).contains("error") {
+                why = l.trim().clone()
+                break
+            } }
+        }
+        std.sys.Fs.remove(k.err) catch { _ => {} }
+        k.w.failed = ""
+        k.finish(why, now, mut out)
+        return
+    }
+    if k.w.hold.len() == 0 { return }
+    let m = k.w.hold.remove(0) catch { _ => return }
+    let cwd = if k.w.cwd == "" { std.sys.Env.var("HOME") ?? "/" } else { k.w.cwd.clone() }
+    let env = a.env_file("zcode", id)
+    if k.pick.model != "" && k.pick.model != "default" {
+        let file = "${a.home}/zcode-${id}.json"
+        if zcode_file(file, k.pick.model, k.pick.effort) { append(env, std.bytes.of_str("export ZCODE_PERSONAL_PROVIDER_CONFIG_FILE=${quoted(file)}\n")) }
+    }
+    let mode = k.pick.access.clone()
+    if mode != "plan" && mode != "build" && mode != "edit" && mode != "guarded" { mode = "yolo" }
+    // --prompt=… so that a message starting with "-" isn't read as a flag. No tools that would wait for an answer.
+    let words: Vec<str> = [a.program_of("zcode"), "--prompt=${m.0}", "--output-format", "stream-json", "--no-color", "--mode", mode, "--cwd", cwd.clone(), "--disallowed-tools", "AskUserQuestion EnterPlanMode ExitPlanMode"]
+    if k.w.thread != "" {
+        words.push("--resume")
+        words.push(k.w.thread.clone())
+    }
+    for x in words_in(maker_config(a.home).of("zcode").of("args")) { words.push(x.clone()) }
+    let err = "${a.home}/chat-${id}.err"
+    let l: Vec<str> = ["/bin/sh", "-c", START.clone(), "sh", a.home.clone(), env, err.clone(), cwd]
+    for w in words { l.push(w.clone()) }
+    let bytes: Vec<u8> = []
+    for x in l {
+        bytes.push_str(x)
+        bytes.push(0)
+    }
+    let to: i32 = -1
+    let from: i32 = -1
+    let pid = FrameSys.kid(bytes, mut to, mut from)
+    if pid <= 0 { return k.finish("It could not be started", now, mut out) }
+    // It reads nothing.
+    FrameSys.kid_end(0, to, 0)
+    k.pid = pid
+    k.from = from
+    k.err = err.clone()
+    k.stopping = 0
+    k.w.halt = false
+    k.w.turning = true
+}

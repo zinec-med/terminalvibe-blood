@@ -1024,7 +1024,7 @@ int32_t tv_kid_start(const uint8_t *words, uint64_t n, int32_t *to, int32_t *fro
 int64_t tv_kid_read(int32_t fd, uint8_t *b, uint64_t n) { ssize_t r = read(fd, b, n); return r > 0 ? r : r == 0 ? -1 : errno == EAGAIN || errno == EINTR ? 0 : -1; }
 int64_t tv_kid_write(int32_t fd, const uint8_t *b, uint64_t n) { ssize_t r = write(fd, b, n); return r >= 0 ? r : errno == EAGAIN || errno == EINTR ? 0 : -1; }
 // Ends it and all it started; `kind` 0 only closes what it reads, 1 asks, 2 makes it.
-void tv_kid_end(int32_t pid, int32_t fd, int32_t kind) { if (fd >= 0) close(fd); if (kind && pid > 1) kill(-pid, kind == 1 ? SIGTERM : SIGKILL); }
+void tv_kid_end(int32_t pid, int32_t fd, int32_t kind) { if (fd >= 0) close(fd); if (kind && pid > 1) kill(-pid, kind == 1 ? SIGTERM : kind == 3 ? SIGINT : SIGKILL); }
 // Its exit code once it has ended, -1 until then.
 int32_t tv_kid_over(int32_t pid) { int s; pid_t r = waitpid(pid, &s, WNOHANG); return r == 0 ? -1 : r < 0 ? 0 : WIFEXITED(s) ? WEXITSTATUS(s) : 128 + WTERMSIG(s); }
 // A piece of a file from a place on; -1 without one. How long the whole is comes back too.

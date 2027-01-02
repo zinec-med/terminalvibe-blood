@@ -835,7 +835,7 @@ fn App.phone_send(mut a: App, key: str, b: Json) -> PhoneSays needs { std.sys.Fs
     a.chats[i].stale = true
     phone_json(.Bool(true))
 }
-fn App.phone_agents(mut a: App, thread: str, h: str, light: bool, late: bool) -> PhoneSays needs { FrameSys, std.sys.Fs } {
+fn App.phone_agents(mut a: App, thread: str, h: str, light: bool, late: bool) -> PhoneSays needs { FrameSys, std.sys.Fs, std.sys.Env } {
     if a.agents is .None && !late { return phone_wait() }
     let offered = a.offered()
     let one = false

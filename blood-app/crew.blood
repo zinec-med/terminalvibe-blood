@@ -183,6 +183,7 @@ pub fn App.models_of(a: App, h: str) -> Vec<Mod> {
     let none: Vec<str> = ["default"]
     for x in a.mods { if x.0 == h && x.1.len() > 0 {
         if h == "opencode" { l.push(Mod { id: "default", name: "OpenCode default", efforts: none.clone(), own: "default" }) }
+        if h == "zcode" { l.push(Mod { id: "default", name: "ZCode default", efforts: none.clone(), own: "default" }) }
         for m in x.1 { l.push(m.clone()) }
         return l
     } }
@@ -194,7 +195,7 @@ pub fn App.levels(a: App, p: Pick) -> (Vec<str>, str) {
     for m in a.models_of(p.harness) { if m.id == p.model { return (m.efforts.clone(), m.own.clone()) } }
     (["default"], "default")
 }
-pub fn App.models_ask(mut a: App, h: str) needs { std.sys.Fs, FrameSys } {
+pub fn App.models_ask(mut a: App, h: str) needs { std.sys.Fs, std.sys.Env, FrameSys } {
     if !(a.sheet is .Models) || h == "claude" { return }
     let there = false
     for x in a.mods { if x.0 == h { there = true } }
@@ -202,6 +203,7 @@ pub fn App.models_ask(mut a: App, h: str) needs { std.sys.Fs, FrameSys } {
         a.mods.push((h.clone(), read_mods(std.sys.Fs.read_text(mods_file(a.home, h)) catch { _ => "" })))
         a.picker_again()
     }
+    if h == "zcode" { return a.models_came(h, zcode_models()) }
     if a.probe is .Some(_) || is_tty(h) || !talks_here(a.maker(h)) { return }
     let p = pick_from(ob([("harness", js(h)), ("access", js("default"))]))
     let w = a.words_for(p)
