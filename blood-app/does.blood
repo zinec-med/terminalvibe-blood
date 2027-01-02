@@ -199,7 +199,7 @@ pub fn App.act(mut a: App, what: Act, sure: bool) needs { std.sys.Random } {
             }
         } else { a.open_settings("", k) },
         .Setup(w, v) => a.set_sure(w, v, "", ""),
-        .Sheet(w, id) => if a.sheet is .Tasks { a.tasks_did(w, id) } else if a.sheet is .Usage { a.usage_did(w, id) } else { a.who_did(w, id, "", "") },
+        .Sheet(w, id) => if w == "voice-drop" { a.chores.push(("", "voice-drop")) } else if a.sheet is .Tasks { a.tasks_did(w, id) } else if a.sheet is .Usage { a.usage_did(w, id) } else { a.who_did(w, id, "", "") },
         .Quit => if sure { a.quit = true } else { a.ask_quit() },
     }
 }

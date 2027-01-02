@@ -193,6 +193,7 @@ fn App.chat_does(mut a: App, i: u64, d: Deed) needs { std.sys.Random, FrameSys }
         }
         .Say(t) => {
             let n = std.text.find(t, ":") catch { _ => return }
+            if t[0..n] == "speak" { return a.chores.push((t[n + 1..t.len()].clone(), "speak")) }
             a.chat_word(i, t[0..n].clone(), t[n + 1..t.len()].clone())
         }
         _ => {}

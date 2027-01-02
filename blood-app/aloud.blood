@@ -1,0 +1,653 @@
+//! Reading an answer aloud: the voices of the system (Speech Dispatcher, eSpeak NG), and NeuTTS Mini 1, which is fetched
+//! from its makers and runs in a process of its own. Everything is read on this computer.
+namespace terminalvibe
+
+/// The word this program is started with to read with NeuTTS; the folder and the language come after it.
+pub const SAY_WORD: str = "read-this-aloud"
+pub extern service SaySys {
+    fn open(words: [u8]) -> i32 = "tv_say_open"
+    fn piece(text: [u8]) -> i32 = "tv_say_piece"
+    fn close() -> i32 = "tv_say_close"
+    fn why(mut b: [u8]) -> i64 = "tv_say_why"
+}
+
+/// Id, name, and what is said of it.
+const READERS: [(str, str, str); 3] = [
+    ("neutts", "NeuTTS Mini 1", "Sounds natural · 8 languages · 85 MB"),
+    ("speech-dispatcher", "Speech Dispatcher", "Uses the voice your system is set to"),
+    ("espeak", "eSpeak NG", "Small and quick, sounds robotic · over 100 languages"),
+]
+/// The first voice of each language NeuTTS speaks. (Japanese needs a dictionary of another 107 MB, which isn't fetched.)
+const NEU_VOICES: [(str, str); 8] = [("en", "amelia"), ("fr", "camille"), ("de", "jonas"), ("es", "lucia"), ("it", "giulia"), ("pt", "rafael"), ("ko", "minji"), ("zh", "wei")]
+const NEU_SPEAKS: str = "neutts-backbone-q8_0.gguf"
+const NEU_SOUNDS: str = "neutts-decoder-q8_0.gguf"
+/// All it takes to fetch it, about.
+const NEU_SIZE: u64 = 89729109
+const NEU_PAGE: str = "https://huggingface.co/neuphonic/neutts-mini-1"
+const NEU_TOKENS: str = "https://huggingface.co/settings/tokens"
+
+pub struct VoiceGet { pid: i32, to: i32, from: i32, said: str, part: str, had: u64, got: u64, all: u64, stop: bool, next: u64 }
+pub struct Aloud {
+    path: str = "", env_token: str = "", token_file: str = "",
+    /// The one that speaks now: its process, what it reads, and what it has still to be told.
+    pid: i32 = 0, to: i32 = -1, from: i32 = -1, by: str = "", text: str = "", left: Vec<u8> = [], said: str = "", next: u64 = 0,
+    /// The sheet: which voices are here, what was to be read once there is one, and the download of NeuTTS.
+    known: bool = false, pub have: Vec<str> = [], then: str = "", token: Option<Field> = .None, found: str = "", wrong: str = "", cannot: str = "", get: Option<VoiceGet> = .None
+}
+pub fn Aloud.new(path: str, env_token: str, token_file: str) -> Aloud { Aloud { path: path.clone(), env_token: env_token.clone(), token_file: token_file.clone() } }
+
+// ── What there is ──
+fn neu_dir(home: str) -> str { "${home}/voices/neutts-mini-1" }
+fn program_in(path: str, name: str) -> bool needs { std.sys.Fs } {
+    for d in std.text.split(path, ":") { if d != "" && (std.sys.Fs.exists("${d}/${name}") ?? false) { return true } }
+    false
+}
+fn neu_here(home: str) -> bool needs { std.sys.Fs } {
+    let d = neu_dir(home)
+    for f in ["libneutts.so", "voices/voices.json", NEU_SPEAKS.clone(), NEU_SOUNDS.clone()] { if !(std.sys.Fs.exists("${d}/${f}") ?? false) { return false } }
+    true
+}
+fn App.voices_scan(mut a: App) needs { std.sys.Fs } {
+    let l: Vec<str> = []
+    if neu_here(a.home) { l.push("neutts") }
+    if program_in(a.aloud.path, "spd-say") { l.push("speech-dispatcher") }
+    if program_in(a.aloud.path, "espeak-ng") || program_in(a.aloud.path, "espeak") { l.push("espeak") }
+    a.aloud.have = l
+    a.aloud.known = true
+}
+pub fn voice_name(id: str) -> str {
+    for r in READERS { if r.0 == id { return r.1.clone() } }
+    ""
+}
+fn speaks_lang(id: str, lang: str) -> bool {
+    if id != "neutts" { return true }
+    for v in NEU_VOICES { if v.0 == lang { return true } }
+    false
+}
+/// The chosen one if it is here and knows the language, else the best that does.
+fn pick_voice(chosen: str, lang: str, here: Vec<str>) -> str {
+    for r in here { if r == chosen && speaks_lang(r, lang) { return r.clone() } }
+    for r in here { if speaks_lang(r, lang) { return r.clone() } }
+    ""
+}
+pub fn App.voice_now(a: App) -> str {
+    let chosen = a.set.str("thread.readAloud") ?? ""
+    for r in a.aloud.have { if r == chosen { return voice_name(r) } }
+    if a.aloud.have.len() > 0 { voice_name(a.aloud.have[0]) } else { "None yet" }
+}
+
+// ── What is heard of an answer ──
+fn heard(t: str) -> str {
+    let l: Vec<Piece> = []
+    for p in reply_blocks(t) { if !(p is .Code(_, _, _) | .Html(_, _) | .Math(_) | .Rule) { l.push(p.clone()) } }
+    words_of(l).trim().clone()
+}
+fn point_len(t: str, i: u64) -> u64 {
+    let b = t.byte(i).to_u32()
+    if b < 0x80 { 1 } else if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else { 4 }
+}
+fn a_letter(c: u32) -> bool {
+    c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 0xc0 && c <= 0x24f && c != 0xd7 && c != 0xf7 || c >= 0x370 && c <= 0x52f || c >= 0x620 && c <= 0x6d3 || c >= 0x3040 && c <= 0x30ff || c >= 0x4e00 && c <= 0x9fff || c >= 0xac00 && c <= 0xd7af
+}
+/// Small words that give a language away.
+const SMALL_WORDS: [(str, str); 6] = [
+    ("en", " the and is of to in that it for you with this are was not "), ("fr", " le la les des et est une que dans pour vous pas sur avec ce du au "),
+    ("es", " el los las y es una que por para con del se no como esta "), ("de", " der die das und ist ein eine nicht mit auf für den von zu sie "),
+    ("it", " il lo gli e è una che di per con non della sono questo "), ("pt", " o os as e é uma que para com não do da em você isso "),
+]
+fn tongue(t: str) -> str {
+    let (all, arabic, kana, hangul, han) = (0u64, 0u64, 0u64, 0u64, 0u64)
+    let words: Vec<str> = []
+    let word = ""
+    let i: u64 = 0
+    while i < t.len() {
+        let c = letter_from(t, i)
+        let n = std.num.min(point_len(t, i), t.len() - i)
+        if c >= 0x600 && c <= 0x6ff { arabic += 1 }
+        if c >= 0x3040 && c <= 0x30ff { kana += 1 }
+        if c >= 0xac00 && c <= 0xd7af { hangul += 1 }
+        if c >= 0x4e00 && c <= 0x9fff { han += 1 }
+        if a_letter(c) {
+            all += 1
+            word.push(t[i..i + n])
+        } else if word != "" {
+            if words.len() < 400 { words.push(" ${word.lower()} ") }
+            word = ""
+        }
+        i += n
+    }
+    if word != "" && words.len() < 400 { words.push(" ${word.lower()} ") }
+    if arabic > 0 && arabic * 3 > all { return "ar" }
+    let far = kana + hangul + han
+    if far > 0 && far * 3 > all { return if hangul > kana + han { "ko" } else if kana * 10 > han { "ja" } else { "zh" } }
+    let (best, most) = ("en", 0u64)
+    for l in SMALL_WORDS {
+        let n: u64 = 0
+        for w in words { if std.text.contains(l.1, w) { n += 1 } }
+        if n > most {
+            best = l.0.clone()
+            most = n
+        }
+    }
+    best
+}
+/// Cut where a breath can be, so that the first of it is heard soon.
+fn pieces_to_say(t: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in std.text.split(t, "\n") {
+        let now = ""
+        let weight: u64 = 0
+        let (from, i) = (0u64, 0u64)
+        let w: u64 = 0
+        let breath: u64 = 0
+        while i < line.len() {
+            let c = letter_from(line, i)
+            let n = std.num.min(point_len(line, i), line.len() - i)
+            let wide = c >= 0x2e80 && c <= 0x9fff || c >= 0xac00 && c <= 0xd7af
+            i += n
+            w += if wide { 4u64 } else { 1u64 }
+            let next = if i < line.len() { letter_from(line, i) } else { 32u32 }
+            let stop = c == 0x3002 || c == 0xff01 || c == 0xff1f || (c == '.' || c == '!' || c == '?' || c == ';' || c == ':') && next == 32
+            let soft = c == 32 || c == 0xff0c || c == 0x3001 || c == 0xff1b
+            if soft || wide && !stop { breath = i }
+            if stop || i >= line.len() {
+                if weight + w > 260 && weight > 0 {
+                    say_into(mut out, now)
+                    now = ""
+                    weight = 0
+                }
+                now.push(line[from..i])
+                weight += w
+                from = i
+                w = 0
+                breath = 0
+            } else if w >= 260 {
+                // One long sentence: at the last breath in it, else right here.
+                let to = if breath > from { breath } else { i }
+                say_into(mut out, now)
+                now = ""
+                weight = 0
+                say_into(mut out, line[from..to])
+                from = to
+                i = to
+                w = 0
+                breath = 0
+            }
+        }
+        say_into(mut out, now)
+    }
+    out
+}
+fn say_into(mut out: Vec<str>, s: str) {
+    let s = s.trim().clone()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = letter_from(s, i)
+        if a_letter(c) || c >= 48 && c <= 57 {
+            out.push(s.clone())
+            return
+        }
+        i += point_len(s, i)
+    }
+}
+
+// ── Speaking ──
+pub fn App.hush(mut a: App) needs { FrameSys, std.sys.Process } {
+    if a.aloud.pid > 0 {
+        FrameSys.kid_end(a.aloud.pid, a.aloud.to, 1)
+        FrameSys.kid_end(0, a.aloud.from, 0)
+        a.dying.push(a.aloud.pid)
+        if a.aloud.by == "speech-dispatcher" { a.errand("hush", "", "spd-say -C", []) }
+    }
+    a.aloud.pid = 0
+    a.aloud.to = -1
+    a.aloud.from = -1
+    a.aloud.text = ""
+    a.aloud.left = []
+    a.toasts.retain({ t => t.show != "hush" })
+    a.all = true
+}
+/// Said again for the same one: it stops.
+pub fn App.speak(mut a: App, text: str) needs { FrameSys, std.sys.Fs, std.sys.Process } {
+    let same = a.aloud.pid > 0 && a.aloud.text == text
+    a.hush()
+    if same { return }
+    let t = heard(text)
+    if t == "" { return a.say("There is nothing to read in this answer") }
+    let lang = tongue(t)
+    a.voices_scan()
+    let by = pick_voice(a.set.str("thread.readAloud") ?? "", lang, a.aloud.have)
+    if by == "" {
+        if a.aloud.have.len() == 0 { return a.voices_open(text) }
+        return a.toast(.Info, "This voice doesn't know the language", "Get another one to have this answer read aloud.", "voices")
+    }
+    a.read_with(by, text, t, lang)
+}
+fn App.try_voice(mut a: App, by: str) needs { FrameSys, std.sys.Fs, std.sys.Process } {
+    let same = a.aloud.pid > 0 && a.aloud.text == by
+    a.hush()
+    if !same { a.read_with(by, by, "Hello! This is how answers sound when I read them to you.", "en") }
+}
+fn App.read_with(mut a: App, by: str, asked: str, said: str, lang: str) needs { FrameSys, std.sys.Fs, std.sys.Process } {
+    let w: Vec<str> = []
+    if by == "neutts" {
+        w = [std.sys.Fs.read_link("/proc/self/exe") ?? "terminalvibe", SAY_WORD.clone(), a.home.clone(), lang.clone()]
+    } else if by == "speech-dispatcher" {
+        w = ["spd-say", "-w", "-e", "-l", lang.clone()]
+    } else {
+        w = [if program_in(a.aloud.path, "espeak-ng") { "espeak-ng" } else { "espeak" }, "-v", if lang == "zh" { "cmn" } else { lang.clone() }, "--stdin"]
+    }
+    let bytes: Vec<u8> = []
+    for x in w {
+        bytes.push_str(x)
+        bytes.push(0)
+    }
+    let to: i32 = -1
+    let from: i32 = -1
+    let pid = FrameSys.kid(bytes, mut to, mut from)
+    if pid <= 0 { return a.toast(.Bad, "Could not read this aloud", "${voice_name(by)} isn't here any more.", "") }
+    let left: Vec<u8> = []
+    left.push_str(said)
+    a.aloud.pid = pid
+    a.aloud.to = to
+    a.aloud.from = from
+    a.aloud.by = by.clone()
+    a.aloud.text = asked.clone()
+    a.aloud.left = left
+    a.aloud.said = ""
+    a.aloud.next = a.now
+    a.toast(.Info, "Reading aloud", "", "hush")
+    if a.toasts.len() > 0 { a.toasts[0].left = 86400000 }
+}
+fn App.speak_tick(mut a: App) needs { FrameSys } {
+    if a.aloud.pid <= 0 || a.now < a.aloud.next { return }
+    a.aloud.next = a.now + 100
+    if a.aloud.to >= 0 {
+        let n = if a.aloud.left.len() > 0 { FrameSys.kid_write(a.aloud.to, a.aloud.left) } else { 0 }
+        if n > 0 {
+            let rest: Vec<u8> = []
+            for i in n.to_u64()..a.aloud.left.len() { rest.push(a.aloud.left[i]) }
+            a.aloud.left = rest
+        }
+        // All of it is said: its input ends.
+        if n < 0 || a.aloud.left.len() == 0 {
+            FrameSys.kid_end(0, a.aloud.to, 0)
+            a.aloud.to = -1
+        }
+    }
+    let b: Vec<u8> = Vec.filled(600, 0)
+    let n = FrameSys.kid_read(a.aloud.from, mut b)
+    if n > 0 && a.aloud.said.len() < 600 { a.aloud.said.push(std.text.from_utf8_lossy(b[0..n.to_u64()])) }
+    let code = FrameSys.kid_over(a.aloud.pid)
+    if code < 0 { return }
+    FrameSys.kid_end(0, a.aloud.to, 0)
+    FrameSys.kid_end(0, a.aloud.from, 0)
+    let (by, why) = (a.aloud.by.clone(), a.aloud.said.trim().clone())
+    a.aloud.pid = 0
+    a.aloud.to = -1
+    a.aloud.from = -1
+    a.aloud.text = ""
+    a.toasts.retain({ t => t.show != "hush" })
+    if code != 0 { a.toast(.Bad, "The voice could not read this", if by == "neutts" { why } else { "" }, "") }
+    a.all = true
+}
+/// The process of its own: the text comes in, and out comes why it didn't work, or nothing.
+pub fn run_say(home: str, lang: str) -> u8 needs { SaySys, FrameSys, std.sys.Fs, std.sys.Stdio } {
+    // All that comes in, until the end of it.
+    let text: Vec<u8> = []
+    let b: Vec<u8> = Vec.filled(4096, 0)
+    while true {
+        let n = FrameSys.kid_read(0, mut b)
+        if n < 0 { break }
+        for i in 0..n.to_u64() { text.push(b[i]) }
+    }
+    let dir = neu_dir(home)
+    let voice = ""
+    for v in NEU_VOICES { if v.0 == lang { voice = v.1.clone() } }
+    if voice == "" { return say_failed("There is no voice for this language.") }
+    let transcript = Json.parse(std.sys.Fs.read_text("${dir}/voices/voices.json") ?? "").of(voice).text("transcript")
+    if transcript == "" { return say_failed("That voice isn't here.") }
+    let words: Vec<u8> = []
+    for x in [dir.clone(), "voices/${voice}.mtv", transcript, lang.clone(), NEU_SPEAKS.clone(), NEU_SOUNDS.clone()] {
+        words.push_str(x)
+        words.push(0)
+    }
+    if SaySys.open(words) != 0 { return say_failed(say_why()) }
+    for p in pieces_to_say(std.text.from_utf8_lossy(text)) {
+        let b: Vec<u8> = []
+        b.push_str(p)
+        if SaySys.piece(b) != 0 { return say_failed(say_why()) }
+    }
+    if SaySys.close() != 0 { return say_failed(say_why()) }
+    0
+}
+fn say_why() -> str needs { SaySys } {
+    let b: Vec<u8> = Vec.filled(512, 0)
+    let n = SaySys.why(mut b)
+    std.text.from_utf8_lossy(b[0..std.num.max(n, 0i64).to_u64()])
+}
+fn say_failed(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(why) catch { _ => {} }
+    1
+}
+
+// ── Fetching NeuTTS ──
+/// `$0`: the folder; `$1`: this program. The token comes on its input, and goes to curl on its input: it is in no list
+/// of processes. Says: part FILE HAD, ok, bad WHY.
+const GET_VOICE: str = "d=$$0; me=$$1; read -r t\np=$$d/neutts-mini-1.part; to=$$d/neutts-mini-1\nmkdir -p \"$$p\" || { echo 'bad The folder for it could not be made.'; exit; }\nkept='What came is kept: try again to go on from there.'\nsum() { [ \"$$(sha256sum \"$$1\" | cut -d' ' -f1)\" = \"$$2\" ]; }\n# URL FILE SUM HAD TOKEN\nget() {\n  [ -f \"$$2\" ] && sum \"$$2\" \"$$3\" && return 0\n  echo \"part $$2.part $$4\"\n  c=$$(printf '%s\\n' \"$$5\" | curl -sSL -H @- --connect-timeout 20 --retry 3 -C - -o \"$$2.part\" -w '%{http_code}' \"$$1\" 2>/dev/null); r=$$?\n  case $$c in\n    401) unlink \"$$2.part\" 2>/dev/null; echo \"bad Hugging Face doesn't know that token. Copy it again, or make a new one with read access.\"; exit;;\n    403) unlink \"$$2.part\" 2>/dev/null; echo \"bad This account can't open the model yet. Accept its licence on Hugging Face with the same account, and give the token read access to gated repositories.\"; exit;;\n    2*) [ $$r = 0 ] || { echo \"bad The connection broke off. $$kept\"; exit; };;\n    416) ;;\n    000) echo \"bad The connection broke off. $$kept\"; exit;;\n    *) echo \"bad Download failed (HTTP $$c). $$kept\"; exit;;\n  esac\n  sum \"$$2.part\" \"$$3\" || { unlink \"$$2.part\"; echo \"bad What came isn't the file it should be. Try again.\"; exit; }\n  mv \"$$2.part\" \"$$2\"\n}\ncase $$(uname -m) in\n  x86_64) grep -q ' avx2' /proc/cpuinfo && grep -q ' fma' /proc/cpuinfo || { echo 'bad Needs a processor with AVX2.'; exit; }\n    w=1a/12/829998f8c98b59d02ef16d8d37abf54298c004bf969e349a823a224c41ff/neutts-2.0.1-py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl; s=fcd679b7a0c96fd3c76f417a00dfbf998758d9ea111354b85f90563f12f3c3d9;;\n  aarch64) grep -q ' asimddp' /proc/cpuinfo || { echo 'bad Needs a newer ARM processor.'; exit; }\n    w=8b/d8/4aa650addd3a9dd88bc37ac219073641a58855db69f19ce49734ac17bf4a/neutts-2.0.1-py3-none-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl; s=0342b5bb11134322873d29cf8ab0f118139b65dd06a362fc28c40d9a77aa3dc7;;\n  *) echo \"bad It isn't made for this kind of computer.\"; exit;;\nesac\nm=https://huggingface.co/neuphonic/neutts-mini-1/resolve/0d00c58515ae2063ef41a9781a64005a0bab6ed0\nget $$m/neutts-decoder-q8_0.gguf \"$$p/neutts-decoder-q8_0.gguf\" 3d08dd4dc9ba827b15aa14dc6e3f84bf5fee78d72f4e70ceb204090025bdc72d 0 \"Authorization: Bearer $$t\"\nget $$m/neutts-backbone-q8_0.gguf \"$$p/neutts-backbone-q8_0.gguf\" 03385d49ed39ff33cb560cb996b4d687c2bd504d9f9cc4bc1e829ee6deb7c119 24452704 \"Authorization: Bearer $$t\"\nget https://files.pythonhosted.org/packages/$$w \"$$p/engine.whl\" $$s 78536544 'Accept: */*'\n\"$$me\" unzip-to \"$$p/engine.whl\" \"$$p/all\" neutts/ 0 >/dev/null 2>&1\n\"$$me\" unzip-to \"$$p/engine.whl\" \"$$p/licenses\" neutts-2.0.1.dist-info/licenses/ 0 >/dev/null 2>&1\nfor x in libneutts.so neutts-data voices; do [ -e \"$$p/all/$$x\" ] && [ ! -e \"$$p/$$x\" ] && mv \"$$p/all/$$x\" \"$$p/$$x\"; done\n[ -s \"$$p/libneutts.so\" ] && [ -s \"$$p/voices/voices.json\" ] || { echo \"bad The voice engine isn't in what was downloaded.\"; exit; }\nrm -rf \"$$p/all\" \"$$p/engine.whl\"\n[ -d \"$$to\" ] && rm -rf \"$$to\"\nmv \"$$p\" \"$$to\" && echo ok || echo 'bad The disk is full.'\n"
+
+fn token_ok(t: str) -> bool {
+    if t.len() < 8 || t.len() >= 200 { return false }
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c == '-') { return false }
+    }
+    true
+}
+fn App.voice_fetch(mut a: App) needs { FrameSys, std.sys.Fs } {
+    let f = a.aloud.token.clone() ?? return
+    let t = f.text.trim().clone()
+    if t == "" { t = a.aloud.found.clone() }
+    if t == "" || a.aloud.get is .Some(_) { return }
+    a.aloud.token = .None
+    if !token_ok(t) {
+        a.aloud.wrong = "That isn't a Hugging Face token. It begins with hf_."
+        return
+    }
+    a.aloud.wrong = ""
+    let bytes: Vec<u8> = []
+    for x in ["/bin/sh", "-c", GET_VOICE.clone(), "${a.home}/voices", std.sys.Fs.read_link("/proc/self/exe") ?? "terminalvibe"] {
+        bytes.push_str(x)
+        bytes.push(0)
+    }
+    let to: i32 = -1
+    let from: i32 = -1
+    let pid = FrameSys.kid(bytes, mut to, mut from)
+    if pid <= 0 { return }
+    let line: Vec<u8> = []
+    line.push_str("${t}\n")
+    let _ = FrameSys.kid_write(to, line)
+    FrameSys.kid_end(0, to, 0)
+    a.aloud.get = .Some(VoiceGet { pid, to: -1, from, said: "", part: "", had: 0, got: 0, all: NEU_SIZE, stop: false, next: 0 })
+    a.all = true
+}
+fn App.voice_halt(mut a: App) needs { FrameSys } {
+    let d = a.aloud.get.clone() ?? return
+    FrameSys.kid_end(d.pid, d.to, 1)
+    FrameSys.kid_end(0, d.from, 0)
+    a.dying.push(d.pid)
+    a.aloud.get = .None
+    a.all = true
+}
+fn App.voice_get_tick(mut a: App) needs { FrameSys, std.sys.Fs, std.sys.Process } {
+    let d = a.aloud.get.clone() ?? return
+    if a.now < d.next { return }
+    d.next = a.now + 200
+    let b: Vec<u8> = Vec.filled(2048, 0)
+    let n = FrameSys.kid_read(d.from, mut b)
+    if n > 0 { d.said.push(std.text.from_utf8_lossy(b[0..n.to_u64()])) }
+    let end = ""
+    for l in std.text.split(d.said, "\n") {
+        if l.starts_with("part ") {
+            let w = std.text.split(l, " ")
+            d.had = sum_num(w[w.len() - 1].clone()).to_u64()
+            d.part = l[5..l.len() - w[w.len() - 1].len() - 1].clone()
+        } else if l == "ok" || l.starts_with("bad ") { end = l.clone() }
+    }
+    if d.part != "" {
+        let got = d.had + weight_of_file(d.part).to_u64()
+        if got > d.got { d.got = std.num.min(got, d.all) }
+    }
+    a.all = true
+    if n >= 0 && end == "" {
+        a.aloud.get = .Some(d)
+        return
+    }
+    FrameSys.kid_end(0, d.from, 0)
+    a.dying.push(d.pid)
+    a.aloud.get = .None
+    a.voices_scan()
+    let seen = a.sheet is .Voices
+    if end == "ok" {
+        a.choose("thread.readAloud", js("neutts"))
+        if !seen { return a.toast(.Good, "NeuTTS Mini 1 is ready", "Answers are read aloud with it from now on.", "") }
+        return a.voice_then()
+    }
+    let why = if end == "" { "It stopped by itself." } else { end[4..end.len()].clone() }
+    a.aloud.wrong = why.clone()
+    if !seen { a.toast(.Bad, "Could not download the voice", why, "voices") }
+}
+pub fn App.aloud_tick(mut a: App) needs { FrameSys, std.sys.Fs, std.sys.Process } {
+    if !a.aloud.known { a.voices_scan() }
+    a.speak_tick()
+    a.voice_get_tick()
+}
+pub fn App.aloud_due(a: App) -> u64 {
+    let d: u64 = if a.aloud.pid > 0 { a.aloud.next } else { 0 }
+    if a.aloud.get.clone() is .Some(g) { if d == 0 || g.next < d { d = g.next } }
+    d
+}
+
+// ── The sheet ──
+const AL_SHUT: u32 = 1
+const AL_BACK: u32 = 2
+const AL_FIELD: u32 = 3
+const AL_FETCH: u32 = 4
+const AL_LICENCE: u32 = 5
+const AL_TOKENS: u32 = 6
+const AL_STOP: u32 = 7
+const AL_USE: u32 = 10
+const AL_DROP: u32 = 20
+const AL_TRY: u32 = 30
+const AL_GET: u32 = 40
+
+/// `then`: the answer that was to be read, once there is a voice.
+pub fn App.voices_open(mut a: App, then: str) needs { std.sys.Fs } {
+    a.voices_scan()
+    a.aloud.then = then.clone()
+    a.aloud.token = .None
+    a.aloud.wrong = ""
+    a.menu = .None
+    a.sheet = .Voices
+    a.all = true
+}
+fn App.voice_then(mut a: App) needs { std.sys.Fs, std.sys.Process } {
+    if a.aloud.then == "" { return }
+    let t = a.aloud.then.clone()
+    a.aloud.then = ""
+    a.sheet = .None
+    a.chores.push((t, "speak"))
+}
+/// How a system voice is installed here, with the package manager there is.
+fn install_line(path: str, id: str) -> str needs { std.sys.Fs } {
+    if id == "neutts" { return "" }
+    let sudo = if program_in(path, "sudo") { "sudo " } else if program_in(path, "doas") { "doas " } else { "" }
+    for m in [("pacman", "pacman -S --needed", "speech-dispatcher espeak-ng"), ("apt", "apt install", "speech-dispatcher speech-dispatcher-espeak-ng"), ("dnf", "dnf install", "speech-dispatcher speech-dispatcher-utils speech-dispatcher-espeak-ng"), ("zypper", "zypper install", "speech-dispatcher"), ("apk", "apk add", "speech-dispatcher espeak-ng"), ("xbps-install", "xbps-install -S", "speech-dispatcher espeak-ng")] {
+        if program_in(path, m.0) { return "${sudo}${m.1} ${if id == "espeak" { "espeak-ng" } else { m.2.clone() }}" }
+    }
+    ""
+}
+fn reader_at(part: u32, from: u32) -> str { if part >= from && part - from < 3 { READERS[(part - from).to_u64()].0.clone() } else { "" } }
+/// A click in the sheet, which the chores bring here with all that it needs.
+pub fn App.voices_do(mut a: App, part: u32) needs { FrameSys, std.sys.Fs, std.sys.Process } {
+    a.all = true
+    if part == AL_SHUT { a.sheet = .None } else if part == AL_BACK { a.aloud.token = .None } else if part == AL_FETCH { a.voice_fetch() } else if part == AL_LICENCE { open_outside(NEU_PAGE) } else if part == AL_TOKENS { open_outside(NEU_TOKENS) } else if part == AL_STOP { a.voice_halt() } else if part >= AL_GET {
+        let id = reader_at(part, AL_GET)
+        if id == "neutts" {
+            a.aloud.wrong = ""
+            a.aloud.token = .Some(Field.new("", false))
+            let t = a.aloud.env_token.trim().clone()
+            if t == "" { t = (std.sys.Fs.read_text(a.aloud.token_file) ?? "").trim() }
+            a.aloud.found = if token_ok(t) { t } else { "" }
+        } else {
+            let line = install_line(a.aloud.path, id)
+            if line != "" {
+                a.sheet = .None
+                a.chores.push(("Install ${voice_name(id)}\x01${line}\r", "run-tab"))
+            }
+        }
+    } else if part >= AL_TRY {
+        let id = reader_at(part, AL_TRY)
+        if id != "" { a.try_voice(id) }
+    } else if part >= AL_DROP {
+        a.ask(Dialog { ready: true, title: "Delete NeuTTS Mini 1?", label: "To use it again, it has to be downloaded again.", ok: "Delete", danger: true, act: .Sheet("voice-drop", "") })
+    } else if part >= AL_USE {
+        let id = reader_at(part, AL_USE)
+        if id != "" {
+            a.choose("thread.readAloud", js(id))
+            a.voice_then()
+        }
+    }
+}
+pub fn App.voice_drop(mut a: App) needs { FrameSys, std.sys.Fs, std.sys.Process } {
+    a.hush()
+    std.sys.Fs.remove_tree(neu_dir(a.home)) catch { _ => a.toast(.Bad, "Could not delete it", "", "") }
+    a.voices_scan()
+    if (a.set.str("thread.readAloud") ?? "") == "neutts" { a.choose("thread.readAloud", js("")) }
+}
+pub fn App.voices_click(mut a: App, p: u32) { a.chores.push(("${p}", "voices-do")) }
+pub fn App.voices_key(mut a: App, k: Press) {
+    let f = a.aloud.token.clone()
+    if f is .Some(d) {
+        match k.key {
+            .Escape => a.aloud.token = .None,
+            .Enter => a.voices_click(AL_FETCH),
+            _ => {
+                let w = d.press(k)
+                a.aloud.token = .Some(d)
+                a.wants(w)
+            }
+        }
+    } else if k.key is .Escape { a.sheet = .None }
+}
+pub fn App.voices_text(mut a: App, t: str) {
+    if a.aloud.token.clone() is .Some(f) {
+        f.put(t.trim().clone())
+        a.aloud.token = .Some(f)
+    }
+}
+pub fn App.voices_tip(a: App, p: u32) -> str {
+    if p == AL_SHUT { "Close (Esc)" } else if p == AL_BACK { "Back to the voices (Esc)" } else if p == AL_STOP { "Stop the download" } else if p >= AL_USE && p < AL_DROP { "Use this voice" } else if p >= AL_DROP && p < AL_TRY { "Delete" } else if p >= AL_TRY && p < AL_GET { "Hear it" } else { "" }
+}
+fn paint_token(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, move f: Field) {
+    let t = a.theme.clone()
+    let k = a.scale
+    let tw = lo(a.z(460.0), a.w - a.z(32.0)) - a.z(42.0)
+    let why = voice_lines(mut cv, "Its makers, Neuphonic, give it to anyone who accepted their licence with a free Hugging Face account. Companies with a revenue of $$1 million or more need a paid licence.", tw, 13.0 * k)
+    let end = voice_lines(mut cv, "The token is used for this download only and isn't saved.", tw, 13.0 * k)
+    let step = a.z(18.2)
+    let h = a.z(61.0) + why.len().to_i32() * step + a.z(14.0) + a.z(80.0) + a.z(44.0) + end.len().to_i32() * step + a.z(16.0) + a.z(45.0)
+    let r = speech_page(mut a, mut cv, mut hits, h)
+    let (x, w) = (r.x + a.z(21.0), r.w - a.z(42.0))
+    let _ = cv.text(x, r.y + a.z(40.2), "Get NeuTTS Mini 1", SEMIBOLD, 15.0 * k, t.fg)
+    speech_button(a, mut cv, mut hits, rect(x + w - a.z(28.0), r.y + a.z(21.0), a.z(28.0), a.z(28.0)), "x", AL_SHUT, false)
+    let y = r.y + a.z(61.0)
+    for l in why {
+        let _ = cv.text(x, y + a.z(13.4), l, REGULAR, 13.0 * k, t.muted)
+        y += step
+    }
+    y += a.z(14.0)
+    let rows: [(str, str, str, u32); 2] = [("1", "Accept the licence", "Open the model's page", AL_LICENCE), ("2", if a.aloud.found != "" { "Token: the one of this computer's hf login" } else { "Make a token with read access" }, "Open tokens", AL_TOKENS)]
+    for row in rows {
+        let c = rect(x, y + a.z(4.0), a.z(20.0), a.z(20.0))
+        cv.round(c, 10.0 * k, mix(t.bg, t.fg, 0.1), 1.0, 2.0)
+        let nw = cv.width(row.0, MEDIUM, 12.0 * k)
+        let _ = cv.text(c.x + (c.w - nw) / 2, c.y + a.z(14.2), row.0, MEDIUM, 12.0 * k, t.fg)
+        let bw = speech_word(a, mut cv, mut hits, x + w, y + a.z(2.0), row.2, row.3)
+        cv.fit(x + a.z(30.0), y + a.z(18.6), w - a.z(42.0) - bw, row.1, REGULAR, 13.0 * k, t.fg)
+        y += a.z(40.0)
+    }
+    let b = rect(x, y, w, a.z(32.0))
+    entry(mut cv, b, t, k, 10.0, true, 0.0, false)
+    f.hush = true
+    let base = b.y + a.z(20.6)
+    if f.text == "" { cv.fit(b.x + a.z(13.0), base, b.w - a.z(26.0), if a.aloud.found != "" { "Leave empty to use that one, or paste another" } else { "Paste the token here (hf_…)" }, REGULAR, 13.0 * k, t.dim) }
+    f.paint(mut cv, b.x + a.z(13.0), base, b.w - a.z(26.0), 13.0 * k, t, k)
+    add(mut hits, b, .Sheet(AL_FIELD))
+    y += a.z(44.0)
+    for l in end {
+        let _ = cv.text(x, y + a.z(13.4), l, REGULAR, 13.0 * k, t.dim)
+        y += step
+    }
+    let foot = speech_foot(a, mut cv, r)
+    let can = f.text.trim() != "" || a.aloud.found != ""
+    let l = "Download 85 MB"
+    let n = cv.width(l, MEDIUM, 13.0 * k) + a.z(22.0)
+    let o = rect(r.right() - a.z(13.0) - n, foot.y + a.z(10.5), n, a.z(24.0))
+    cv.round(o, 10.0 * k, if can { t.fg } else { mix(t.surface, t.fg, 0.3) }, 1.0, 4.0)
+    let _ = cv.text(o.x + a.z(11.0), o.y + a.z(16.6), l, MEDIUM, 13.0 * k, t.bg)
+    if can { add(mut hits, o, .Sheet(AL_FETCH)) }
+    let _ = speech_word(a, mut cv, mut hits, o.x - a.z(8.0), o.y, "Back", AL_BACK)
+    cv.frame(r, 19.0 * k, k, mix(t.bg, t.fg, 0.14))
+    a.aloud.token = .Some(f)
+}
+pub fn paint_voices(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>) {
+    if a.aloud.token.clone() is .Some(f) { return paint_token(mut a, mut cv, mut hits, move f) }
+    let t = a.theme.clone()
+    let k = a.scale
+    let one = hi(a.z(1.0), 1)
+    let have = a.aloud.have.clone()
+    let chosen = a.set.str("thread.readAloud") ?? ""
+    let now = if have.contains(chosen) { chosen.clone() } else if have.len() > 0 { have[0].clone() } else { "" }
+    let w0 = lo(a.z(460.0), a.w - a.z(32.0))
+    let bad = a.aloud.wrong != ""
+    let top = if bad { "Could not download the voice. ${a.aloud.wrong}" } else if have.len() == 0 { "No voice was found on this computer. Get one of these to have answers read aloud." } else { "" }
+    let lines: Vec<str> = if top == "" { [] } else { voice_lines(mut cv, top, w0 - a.z(42.0) - if bad { a.z(24.0) } else { 0 }, 13.0 * k) }
+    let step = a.z(18.2)
+    let said = if lines.len() == 0 { 0 } else { lines.len().to_i32() * step + a.z(14.0) }
+    let row = a.z(56.0) + one
+    let r = speech_page(mut a, mut cv, mut hits, a.z(61.0) + said + 3 * row + a.z(45.0))
+    let (x, w) = (r.x + a.z(21.0), r.w - a.z(42.0))
+    let _ = cv.text(x, r.y + a.z(40.2), "Voices for reading aloud", SEMIBOLD, 15.0 * k, t.fg)
+    speech_button(a, mut cv, mut hits, rect(x + w - a.z(28.0), r.y + a.z(21.0), a.z(28.0), a.z(28.0)), "x", AL_SHUT, false)
+    let y = r.y + a.z(61.0)
+    if bad { cv.icon(x.to_f32() + 8.0 * k, y.to_f32() + 8.0 * k, icon("warning-circle"), 14.0 * k, t.error, false) }
+    for l in lines {
+        let _ = cv.text(x + if bad { a.z(24.0) } else { 0 }, y + a.z(13.4), l, REGULAR, 13.0 * k, t.muted)
+        y += step
+    }
+    if said > 0 { y += a.z(14.0) }
+    let down = a.aloud.get.clone()
+    for i in 0..3u64 {
+        let v = READERS[i]
+        let n = i.to_u32()
+        cv.fill(rect(x, y, w, one), t.line)
+        let y0 = y + one
+        y += row
+        let mid = y0 + a.z(28.0)
+        let on = have.contains(v.0)
+        let at = x + w
+        let about = v.2.clone()
+        let s = a.z(28.0)
+        if i == 0 && down is .Some(_) {
+            let d = down.clone() ?? VoiceGet { pid: 0, to: -1, from: -1, said: "", part: "", had: 0, got: 0, all: 1, stop: false, next: 0 }
+            speech_button(a, mut cv, mut hits, rect(at - s, mid - s / 2, s, s), "x", AL_STOP, true)
+            at -= a.z(36.0)
+            about = if d.got == 0 { "Asking Hugging Face…" } else { "${memory_word(d.got)} of ${memory_word(d.all)} · ${d.got * 100 / std.num.max(d.all, 1u64)}%" }
+            let b = rect(x + a.z(2.0), y0 + a.z(48.0), w - a.z(2.0), hi(a.z(3.0), 2))
+            cv.round(b, 1.5 * k, mix(t.bg, t.fg, 0.1), 1.0, 2.0)
+            let g = (b.w.to_f64() * d.got.to_f64() / std.num.max(d.all, 1u64).to_f64()).to_i32()
+            if g > 2 { cv.round(rect(b.x, b.y, g, b.h), 1.5 * k, t.fg, 1.0, 2.0) }
+        } else if on {
+            if now == v.0 {
+                let b = rect(at - s, mid - s / 2, s, s)
+                cv.icon(b.cx(), b.cy(), icon("check-circle"), 16.0 * k, success(t), false)
+            } else { speech_button(a, mut cv, mut hits, rect(at - s, mid - s / 2, s, s), "check", AL_USE + n, false) }
+            at -= a.z(30.0)
+            speech_button(a, mut cv, mut hits, rect(at - s, mid - s / 2, s, s), "speaker-high", AL_TRY + n, false)
+            at -= a.z(30.0)
+            if i == 0 {
+                speech_button(a, mut cv, mut hits, rect(at - s, mid - s / 2, s, s), "trash", AL_DROP + n, true)
+                at -= a.z(30.0)
+            }
+        } else if i == 0 {
+            at -= speech_word(a, mut cv, mut hits, at, mid - a.z(12.0), "Download…", AL_GET + n)
+        } else { at -= speech_word(a, mut cv, mut hits, at, mid - a.z(12.0), "Install", AL_GET + n) }
+        let room = at - a.z(10.0) - x
+        cv.fit(x + a.z(2.0), y0 + a.z(24.0), room, v.1, MEDIUM, 13.0 * k, t.fg)
+        cv.fit(x + a.z(2.0), y0 + a.z(41.6), room, about, REGULAR, 12.0 * k, t.muted)
+    }
+    let foot = speech_foot(a, mut cv, r)
+    cv.fit(x, foot.y + a.z(26.6), w, "Everything is read on this computer. No text is sent anywhere.", REGULAR, 12.0 * k, t.dim)
+    cv.frame(r, 19.0 * k, k, mix(t.bg, t.fg, 0.14))
+}

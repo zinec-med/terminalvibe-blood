@@ -279,6 +279,8 @@ fn Page.actions(p: Page, mut l: Lay, f: Fonts, zone: Rect, left: bool, at: i64, 
         x += n
         l.tool(zone, rect(x, y, n, n), "reply", 13.0, "Reply", .Reply(copy.clone()))
         x += n
+        l.tool(zone, rect(x, y, n, n), "speaker-high", 13.0, "Read aloud", .Say("speak:${copy}"))
+        x += n
     }
     let base = l.base(l.y, 24.0, 11.0, false)
     l.p.ops.push(.Over(zone, [.Text(x.to_f32() + 5.5 * k, base, t, REGULAR, 11.0 * k, p.t.dim, NO_TEXT)], []))

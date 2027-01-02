@@ -172,6 +172,11 @@ pub fn App.do_chores(mut a: App) needs { FrameSys, std.sys.Fs, std.sys.Clock, st
                     a.say("Copied the last command's output")
                 }
             },
+            "speak" => a.speak(tab),
+            "hush" => a.hush(),
+            "voices" => a.voices_open(""),
+            "voice-drop" => a.voice_drop(),
+            "voices-do" => a.voices_do(sum_num(tab.clone()).to_u64().to_u32()),
             "mic" => a.mic_start(tab),
             "mic-send" => a.chat_submit(tab),
             "mic-sound" => a.play(.Ready),
