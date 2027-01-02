@@ -1,0 +1,137 @@
+//! Antigravity CLI's plan and quotas, out of what `agy -p /usage` and its ACP server say.
+namespace terminalvibe
+
+fn agy_pick(o: Obj, keys: Vec<str>) -> Json {
+    for k in keys { let v = o.get(k); if !(v is .Null) { return v } }
+    .Null
+}
+fn agy_number(v: Json) -> Option<f64> {
+    if v is .Str(s) { return if Json.parse(s.trim()).number() is .Some(n) { .Some(n) } else { .None } }
+    v.number()
+}
+/// Quotas, wherever they are in the answer. Only stated numbers count: a reset time alone is no usage.
+fn agy_walk(v: Json, name0: str, now: i64, mut out: Vec<Json>) {
+    if v is .List(l) {
+        for x in l { agy_walk(x.clone(), name0, now, mut out) }
+        return
+    }
+    if !(v is .Map(_)) { return }
+    let o = v.obj()
+    if o.get("disabled") is .Bool(b) { if b { return } }
+    let own = agy_pick(o, ["display_name", "displayName", "label", "model_name", "modelName", "model", "name"]).words()
+    let name = if own != "" { own.clone() } else { name0.clone() }
+    let window = o.str("window") ?? ""
+    let mins: Json = .Null
+    let group = ""
+    // Buckets all share a name like "Weekly Limit Remaining": named by their id and window instead.
+    let id = o.str("bucketId") ?? if window != "" { o.str("id") ?? "" } else { "" }
+    if id != "" {
+        let family = if id.starts_with("gemini-argon-") { "Gemini Argon" } else if id.starts_with("gemini-carbon-") { "Gemini Carbon" } else if id.starts_with("gemini-") { "Gemini" } else if id.starts_with("3p-") { "Claude & GPT" } else { "" }
+        let span = if window == "weekly" { "Weekly" } else if window == "5h" { "Session" } else if own != "" { own.clone() } else { "Quota" }
+        mins = if window == "5h" { .Num("300") } else if window == "weekly" { .Num("10080") } else { .Null }
+        group = if id.starts_with("gemini-") { "gemini" } else if id.starts_with("3p-") { "3p" } else { "" }
+        name = if family != "" { "${family} · ${span}" } else if own != "" { own.clone() } else { id.clone() }
+    }
+    let frac = agy_pick(o, ["remaining_fraction", "remainingFraction"])
+    let left = agy_pick(o, ["remaining_percentage", "remainingPercentage"])
+    let raw: Option<f64> = .None
+    if !(frac is .Null) { if agy_number(frac) is .Some(f) { if f >= 0.0 && f <= 1.0 { raw = .Some(100.0 - f * 100.0) } } }
+    else if !(left is .Null) { if agy_number(left) is .Some(x) { if x >= 0.0 && x <= 100.0 { raw = .Some(100.0 - x) } } }
+    else { raw = agy_number(agy_pick(o, ["used_percentage", "usedPercentage", "used_percent", "usedPercent"])) }
+    if raw is .Some(r) { if r >= 0.0 && r <= 100.0 && name != "" {
+        let there = false
+        for w in out { if w.text("label") == name { there = true } }
+        if !there {
+            let at = moment_of(agy_pick(o, ["reset_time", "resetTime", "resets_at", "resetsAt"]))
+            if at is .Null { if agy_number(agy_pick(o, ["reset_in_seconds", "resetInSeconds"])) is .Some(s) { if s >= 0.0 { at = jn(now.to_f64() + s * 1000.0) } } }
+            let w = window_json(name, std.f64.floor(r + 0.5), at, mins)
+            if group != "" { w.set("group", js(group)) }
+            out.push(w)
+        }
+    } }
+    // Models by id: the key names the child, and its weekly quota is a window of its own.
+    for i in 0..o.keys.len() {
+        let k = o.keys[i].clone()
+        let child = o.values[i].clone()
+        let keyed = false
+        if child is .Map(_) {
+            let c = child.obj()
+            keyed = (c.has("quotaInfo") || c.has("weeklyQuotaInfo")) && !truthy(agy_pick(c, ["display_name", "displayName", "label", "name"]))
+        }
+        let next = if keyed { k.clone() } else if k == "weeklyQuotaInfo" { "${name} · Weekly" } else { name.clone() }
+        agy_walk(child, next, now, mut out)
+    }
+}
+fn agy_tier_of(r: Json) -> str {
+    let own = r.of("_meta").of("antigravity").of("tier")
+    let t = if own is .Null { r.of("tier") } else { own }
+    if t is .Str(s) { return s.trim().clone() }
+    let n = t.text("name").trim().clone()
+    if n != "" { return n }
+    let i = t.text("id").trim().clone()
+    if i != "" {
+        if i.starts_with("g1-") { i = i[3..i.len()].clone() }
+        if i.ends_with("-tier") { i = i[0..i.len() - 5].clone() }
+        return std.text.replace(std.text.replace(i, "-", " "), "_", " ").trim().clone()
+    }
+    let p = r.of("plan_tier")
+    if p is .Null { p = r.of("command").of("data").of("plan_tier") }
+    p.words().trim().clone()
+}
+/// The lines of the script: "C code", "R" (not signed in), "E email of its log", "T email of its token", "A line of its
+/// ACP server", "J line of the usage answer".
+pub fn agy_limits(lines: Vec<str>, now: i64) -> Json {
+    let code = ""
+    let refused = false
+    let logged = ""
+    let token = ""
+    let answer = ""
+    let rows: Vec<Json> = []
+    let tier = ""
+    for l in lines {
+        if l.len() < 1 { continue }
+        let rest = if l.len() > 2 { l[2..l.len()].clone() } else { "" }
+        match l[0..1].clone() {
+            "C" => code = rest,
+            "R" => refused = true,
+            "E" => logged = rest,
+            "T" => token = rest,
+            "A" => {
+                let j = Json.parse(rest)
+                let r = j.of("result")
+                let t = agy_tier_of(r.of("agentCapabilities"))
+                if t == "" { t = agy_tier_of(r) }
+                if t != "" { tier = t }
+            }
+            "J" => {
+                answer.push("${rest}\n")
+                let j = Json.parse(rest)
+                if truthy(j) { rows.push(j) }
+            }
+            _ => {}
+        }
+    }
+    let r = Json.parse(answer.trim())
+    if r is .Null { r = .List(rows) }
+    let w: Vec<Json> = []
+    agy_walk(r, "", now, mut w)
+    let ok = code == "0"
+    let signed = ok && (r.text("status") == "SUCCESS" || w.len() > 0)
+    let mail = if logged != "" { logged } else if refused { "" } else { token }
+    if w.len() == 0 && mail == "" && !signed { return .Null }
+    let plan = if w.len() > 0 { agy_tier_of(r) } else { "" }
+    if plan == "" && !refused { plan = tier }
+    let o = Obj.new()
+    o.set("plan", if plan == "" { .Null } else { js(plan) })
+    o.set("windows", .List(w))
+    o.set("email", if mail == "" { .Null } else { js(mail) })
+    if signed && mail == "" { o.set("signedIn", .Bool(true)) }
+    .Map(o)
+}
+
+test "reads Antigravity's quotas" {
+    let v = agy_limits(["C 0", "J {\"models\":[{\"label\":\"Gemini 3 Pro\",\"quotaInfo\":{\"remainingFraction\":0.25,\"resetTime\":\"2030-01-01T00:00:00Z\"}},{\"label\":\"No quota\"}]}"], 0)
+    let w = v.of("windows").items()
+    assert w.len() == 1 && w[0].text("label") == "Gemini 3 Pro" && w[0].num("used", 0.0) == 75.0
+    assert w[0].num("resetsAt", 0.0) == 1893456000000.0
+}
