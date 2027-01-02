@@ -873,6 +873,18 @@ fn App.side_strip(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: L
         let q = rect(x, y, wide[p], a.z(28.0))
         let l = names[p]
         a.side_tab(mut cv, mut hits, mut logos, host, q, p == a.besides[i].at, l.0, l.1, l.2, 100 + p.to_i32())
+        // A page that sounds can be hushed where its icon is.
+        if a.besides[i].pages[p].kind == PG_WEB {
+            let tab = a.besides[i].pages[p].tab.clone()
+            if a.web_sounds(tab) is .Some(mute) {
+                let b = rect(q.x + a.z(7.0), q.y + (q.h - a.z(20.0)) / 2, a.z(20.0), a.z(20.0))
+                let lit = p == a.besides[i].at || a.hot_part(host, 100 + p.to_i32()) || a.hot_part(host, 200 + p.to_i32())
+                let over = a.hover == Hit.Sound(tab.clone())
+                cv.round(b, 6.0 * a.scale, if over { mix(a.theme.hover, a.theme.fg, 0.1) } else if lit { a.theme.hover } else { a.theme.bg }, 1.0, 4.0)
+                cv.icon(b.cx(), b.cy(), icon(if mute { "speaker-x" } else { "speaker-high" }), 14.0 * a.scale, if !mute { a.theme.accent } else if over { a.theme.fg } else { a.theme.muted }, false)
+                add(mut hits, b, .Sound(tab))
+            }
+        }
         x += wide[p] + gap
     }
     cv.clip = r.cut(was)
