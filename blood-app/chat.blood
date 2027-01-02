@@ -1723,7 +1723,7 @@ fn App.chat_head(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, c: Chat, r: Rect,
             let b = rect(x - a.z(6.0), r.y + a.z(6.0), n + a.z(if fresh { 51.0 } else { 35.0 }), a.z(28.0))
             let hot = fresh && on_it(a, id, .Btn(btn.clone()))
             if hot { cv.round(b, 10.0 * k, t.hover, 1.0, 4.0) }
-            project_mark(a, mut cv, none, x.to_f32() + 8.0 * k, cy, if none { 15.0 } else { 14.0 }, 1.0, t.bg)
+            project_mark(a, mut cv, cwd, none, x.to_f32() + 8.0 * k, cy, if none { 15.0 } else { 14.0 }, 1.0, t.bg)
             x += a.z(23.0)
             cv.fit(x, base, n + 1, name, REGULAR, 13.0 * k, if hot { t.fg } else { t.muted })
             x += n

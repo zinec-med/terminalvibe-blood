@@ -377,7 +377,7 @@ fn list(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, r: Rect,
         if lit { cv.round(b, 10.0 * k, if i.danger && !m.pick { mix(ground, t.error, 0.14) } else { t.hover }, 1.0, 4.0) }
         let c = if red { t.error } else if i.off { t.dim } else if i.on && !m.pick { t.muted } else { t.fg }
         let faint = if m.pick { t.muted } else { mix(ground, t.muted, 0.7) }
-        let logo = i.logo != "" && logos.put(mut cv, i.logo, b.x + a.z(8.0), b.y + a.z(7.0), a.z(14.0), i.tint ?? t.muted)
+        let logo = i.logo != "" && if i.logo.starts_with("project:") { cv.shown(rect(b.x + a.z(8.0), b.y + a.z(7.0), a.z(14.0), a.z(14.0)), js(i.logo), 3.0 * k, 4.0) } else { logos.put(mut cv, i.logo, b.x + a.z(8.0), b.y + a.z(7.0), a.z(14.0), i.tint ?? t.muted) }
         if i.icon == SLASHED { cv.slashed(b.x.to_f32() + 15.0 * k, b.y.to_f32() + 14.0 * k, 14.0 * k, faint, if lit { t.hover } else { ground }) } else if i.icon != 0 && !logo { cv.icon(b.x.to_f32() + 15.0 * k, b.y.to_f32() + 14.0 * k, i.icon, 14.0 * k, i.tint ?? if red { t.error } else if lit && !m.pick { t.fg } else { faint }, false) }
         cv.fit(b.x + a.z(30.0), b.y + a.z(18.4), b.w - a.z(38.0), i.label, REGULAR, 12.5 * k, c)
         let mark = if i.sub.len() > 0 { icon("caret-right") } else if i.on && !m.pick || i.check == 2 { CHECK } else { 0 }

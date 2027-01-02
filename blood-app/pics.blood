@@ -104,6 +104,10 @@ pub fn App.back_of(a: App, mut cv: Canvas, tab: str, area: Rect) -> Option<Back>
 fn plain_name_of(s: str) -> bool { s != "" && !std.text.contains(s, "/") && !s.starts_with(".") }
 fn load_pic(home: str, src: Json) -> Option<Pic> needs { std.sys.Fs } {
     let none: Vec<u8> = []
+    if where_it_is(src).starts_with("project:") {
+        let s = where_it_is(src)
+        return project_pic(s[8..s.len()].clone())
+    }
     let file = src.text("file")
     if src.text("image") != "" {
         if !plain_name_of(src.text("image")) { return .None }

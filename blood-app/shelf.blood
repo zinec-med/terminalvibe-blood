@@ -404,6 +404,7 @@ fn App.shelf_filter(mut a: App) {
     for r in a.shelf.rows { if !seen.contains(r.project) {
         seen.push(r.project.clone())
         let m = rack_item(if r.project == "" { "selection" } else { "folder" }, if r.project == "" { "No project" } else { a.veil.path(r.folder) }, "only", r.project)
+        if r.project != "" && !is_scratch(r.project) { m.logo = "project:${r.project}" }
         m.on = a.shelf.only == .Some(r.project.clone())
         l.push(move m)
     } }
@@ -723,7 +724,16 @@ fn rack_button(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, b: Rect, glyph: str
     add(mut hits, b, .Shelf(on.clone()))
 }
 /// A folder in its colour, or that there is none.
-pub fn project_mark(a: App, mut cv: Canvas, none: bool, cx: f32, cy: f32, size: f32, dim: f32, ground: u32) {
+pub fn project_mark(a: App, mut cv: Canvas, cwd: str, none: bool, cx: f32, cy: f32, size: f32, dim: f32, ground: u32) {
+    if !none && cwd != "" && !is_scratch(cwd) {
+        let n = round_i((size + 2.0) * a.scale)
+        if cv.pics.find(js("project:${cwd}"), n, n, .None, 0.0) is .Some(i) {
+            if cv.pics.l[i].pic.clone() is .Some(p) {
+                cv.picture(rect(round_i(cx - n.to_f32() / 2.0), round_i(cy - n.to_f32() / 2.0), n, n), p, 3.0 * a.scale, 4.0, dim)
+                return
+            }
+        }
+    }
     let c = if none { a.theme.muted } else if is_dark(a.theme.bg) { 0xdcb67a } else { 0xb88428 }
     if dim < 1.0 {
         let g = ((c >> 16 & 255) * 3 + (c >> 8 & 255) * 6 + (c & 255)) / 10
@@ -847,7 +857,7 @@ fn App.rack(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, 
         let base = y0 + l.z(20.4)
         let x = r.x + l.z(8.0)
         if project {
-            project_mark(a, mut cv, list[0].project == "", x.to_f32() + 6.25 * k, y0.to_f32() + 16.0 * k, 12.5, 1.0, t.sidebar)
+            project_mark(a, mut cv, list[0].project, list[0].project == "", x.to_f32() + 6.25 * k, y0.to_f32() + 16.0 * k, 12.5, 1.0, t.sidebar)
             x += l.z(20.5)
         }
         let s = "${list.len()}"
@@ -965,7 +975,7 @@ fn App.card(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, 
     end -= l.z(8.0)
     let none = r.project == ""
     if slim {
-        project_mark(a, mut cv, none, x0.to_f32() + 8.0 * k, mid.to_f32(), 15.0, if hot || active { 1.0 } else { 0.4 }, bg)
+        project_mark(a, mut cv, r.project, none, x0.to_f32() + 8.0 * k, mid.to_f32(), 15.0, if hot || active { 1.0 } else { 0.4 }, bg)
         let x = x0 + l.z(26.0)
         if unsent {
             cv.icon(x.to_f32() + 6.5 * k, mid.to_f32(), icon("note-pencil"), 13.0 * k, warn, false)
@@ -992,7 +1002,7 @@ fn App.card(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, 
         }
         a.card_title(mut cv, l, r, x, mid + l.z(5.0), end - x, 14.0, title_c)
     } else {
-        project_mark(a, mut cv, none, x.to_f32() + 6.5 * k, mid.to_f32(), 13.0, 1.0, bg)
+        project_mark(a, mut cv, r.project, none, x.to_f32() + 6.5 * k, mid.to_f32(), 13.0, 1.0, bg)
         x += l.z(18.0)
         let pin = if r.pinned { l.z(28.0) } else { 0 }
         let name = if none { r.folder.clone() } else { end_of_path(a.veil.path(r.cwd)) }

@@ -1,0 +1,74 @@
+//! A project's own icon: a well-known file of it first, then the one its page declares.
+namespace terminalvibe
+
+const ICON_MOST: u64 = 524288
+const WELL_KNOWN: [str; 21] = ["favicon.svg", "favicon.ico", "favicon.png", "public/favicon.svg", "public/favicon.ico", "public/favicon.png", "app/favicon.ico", "app/favicon.png", "app/icon.svg",
+    "app/icon.png", "app/icon.ico", "src/favicon.ico", "src/favicon.svg", "src/app/favicon.ico", "src/app/icon.svg", "src/app/icon.png", "assets/icon.svg", "assets/icon.png", "assets/logo.svg", "assets/logo.png", ".idea/icon.svg"]
+const PAGES: [str; 7] = ["index.html", "public/index.html", "src/index.html", "app/routes/__root.tsx", "src/routes/__root.tsx", "app/root.tsx", "src/root.tsx"]
+
+/// A file of the project that can be a picture, small enough. Nothing outside the project is read.
+fn icon_file(root: str, rel: str) -> Option<Pic> needs { std.sys.Fs } {
+    if rel == "" || rel.starts_with("/") || std.text.contains("/${rel}/", "/../") { return .None }
+    let low = std.text.ascii_lower_str(rel)
+    if !(low.ends_with(".svg") || low.ends_with(".png") || low.ends_with(".ico") || low.ends_with(".jpg") || low.ends_with(".jpeg") || low.ends_with(".webp") || low.ends_with(".gif")) { return .None }
+    let path = "${root}/${rel}"
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let b = std.sys.Fs.read(path) catch { _ => return .None }
+    if b.len() > ICON_MOST { return .None }
+    decode_pic(b)
+}
+/// What stands after `name=` or `name:` in quotes, from a place on.
+fn quoted_after(s: str, name: str) -> str {
+    let low = std.text.ascii_lower_str(s)
+    let i = at_of(low, name) ?? return ""
+    i += name.len()
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '=' || s.byte(i) == ':') { i += 1 }
+    if i >= s.len() || s.byte(i) != '"' && s.byte(i) != '\'' { return "" }
+    let q = s.byte(i)
+    let e = i + 1
+    while e < s.len() && s.byte(e) != q { e += 1 }
+    if e >= s.len() { return "" }
+    s[i + 1..e].clone()
+}
+/// The address a page gives for its icon: a <link> tag, or `rel:` and `href:` in a list of links.
+fn declared(src: str) -> str {
+    for piece in std.text.split(src, "<") {
+        let end = at_of(piece, ">") ?? piece.len()
+        let tag = piece[0..end].clone()
+        if !std.text.ascii_lower_str(tag).starts_with("link") { continue }
+        let rel = std.text.ascii_lower_str(quoted_after(tag, "rel"))
+        if rel == "icon" || rel == "shortcut icon" { return quoted_after(tag, "href") }
+    }
+    for piece in std.text.split(src, "{") {
+        let end = at_of(piece, "}") ?? piece.len()
+        let obj = piece[0..end].clone()
+        let rel = std.text.ascii_lower_str(quoted_after(obj, "rel"))
+        if rel == "icon" || rel == "shortcut icon" { return quoted_after(obj, "href") }
+    }
+    ""
+}
+pub fn project_pic(root: str) -> Option<Pic> needs { std.sys.Fs } {
+    if root == "" { return .None }
+    for i in 0..21 { if icon_file(root, WELL_KNOWN[i]) is .Some(p) { return .Some(p) } }
+    for i in 0..7 {
+        let rel = PAGES[i]
+        if !(std.sys.Fs.exists("${root}/${rel}") ?? false) { continue }
+        let src = std.sys.Fs.read_text("${root}/${rel}") catch { _ => continue }
+        let h = declared(src)
+        for cut in ["?", "#"] { if at_of(h, cut) is .Some(n) { h = h[0..n].clone() } }
+        h = h.trim().clone()
+        // Not an address elsewhere.
+        if h == "" || h.starts_with("//") || std.text.contains(h, ":") { continue }
+        if h.starts_with("/") { h = h[1..h.len()].clone() }
+        let beside = if at_of(rel, "/") is .Some(_) {
+            let parts = std.text.split(rel, "/")
+            let dir = ""
+            for k in 0..parts.len() - 1 { dir.push("${parts[k]}/") }
+            "${dir}${h}"
+        } else { h.clone() }
+        if icon_file(root, "public/${h}") is .Some(p) { return .Some(p) }
+        if icon_file(root, beside) is .Some(p) { return .Some(p) }
+        if icon_file(root, h) is .Some(p) { return .Some(p) }
+    }
+    .None
+}
