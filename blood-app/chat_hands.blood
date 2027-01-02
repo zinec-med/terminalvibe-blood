@@ -439,6 +439,7 @@ fn App.chat_button(mut a: App, i: u64, b: str) needs { std.sys.Random, FrameSys 
         "sum" => a.open_changes(id, "git"),
         "cwd" => a.cwd_menu(i),
         "branch" => a.chores.push((id.clone(), "branches")),
+        "pr" => a.chores.push((id.clone(), "pulls")),
         "about" => a.chores.push((id.clone(), "about-menu")),
         _ => {}
     }
@@ -539,6 +540,7 @@ pub fn App.chat_act(mut a: App, id: str, what: str) needs { std.sys.Random, std.
             o.set("genui", js(v))
             a.chat_set(id, { mut c => c.set("opts", .Map(o.clone())) })
         }
+        "pull" | "merge" => a.pulls_does(id, what[0..n].clone(), v),
         "undo" => a.chores.push(("${id}\t${v}", "turn-undo")),
         "access" => {
             let p = a.pick_of(id)
@@ -763,10 +765,13 @@ pub fn App.chat_tip(a: App, id: str, on: On) -> str {
             "genui" => if a.plain_ui(id) { "Plain text" } else { "Interactive UI" },
             "ring" => "Plan limits",
             "ctx" => { let n = a.chat_full(a.chats[i]); if n > 0.0 { "Context ${std.f64.round(n).to_i64()}%" } else { "Context: counted at the next reply" } },
-            "send" => match a.send_mode(a.chats[i], v).0 { "Save queued message" => "Save queued message (Enter)", "Queue message" => "Queue for next turn (Ctrl+Enter)", "Stop" => "Stop (Esc in the agent)", "Steer" => "Steer (Enter) · Queue (Ctrl+Enter)", "Continue" => "Continue (Enter)", _ => "Send (Enter)" },
+            "send" => match a.send_mode(a.chats[i], v).0 { "Save queued message" => "Save queued message (Enter)", "Queue message" => "Queue for next turn (Ctrl+Enter)", "Stop" => "Stop (Esc in the agent)", "Schedule message" => "Schedule message (Alt+Enter)", "Steer" => "Steer (Enter) · Queue (Ctrl+Enter) · Schedule (Alt+Enter)", "Continue" => "Continue (Enter)", _ => "Send (Enter)" },
             "cwd" => if v.yes("scratch") || a.chat_cwd(id) == "" { "Working folder: a new scratch folder" } else { "Working folder: ${a.veil.path(a.chat_cwd(id))}" },
             "where" => a.veil.path(a.chat_cwd(id)),
             "branch" => if v.of("worktree") is .Bool(true) { "A new worktree and branch from ${if a.chats[i].branch == "" { "HEAD" } else { a.chats[i].branch }}, made when you send" } else if v.of("worktree").text("root") != "" { "Worktree: ${a.veil.path(a.chat_cwd(id))}" } else if v.text("branch") != "" && a.chats[i].branch != "" && v.text("branch") != a.chats[i].branch { "Thread branch: ${v.text("branch")}. Project branch: ${a.chats[i].branch}." } else { "Switch branch" },
+            "pr" => a.pulls_tip(a.chat_cwd(id)),
+            "unreply" => "Cancel reply",
+            "replied" => "Go to message",
             "sum" => a.with_key("Uncommitted changes", "openWork"),
             "about" => "Folder, editor, branch, changes",
             "goal-clear" => if a.goal_state(v) == "met" { "Put away" } else { "Give up the goal" },
@@ -830,10 +835,10 @@ pub fn App.chat_shortcut(mut a: App, name: str) needs { std.sys.Random, std.sys.
         }
         "chatDetail" => {
             let d = a.val("thread.detail").words()
-            let n = if d == "steps" { "all" } else if d == "all" { "reply" } else { "steps" }
+            let n = if d == "steps" { "all" } else if d == "all" { "answers" } else { "steps" }
             a.put("thread.detail", js(n))
             for c in 0..a.chats.len() { a.chats[c].stale = true }
-            a.say(if n == "steps" { "Steps open" } else if n == "all" { "Everything open" } else { "Only the replies" })
+            a.say(if n == "steps" { "Steps and thoughts are shown" } else if n == "all" { "Everything is shown" } else { "Only answers are shown" })
         }
         _ => {}
     }

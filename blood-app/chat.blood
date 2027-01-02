@@ -548,6 +548,7 @@ fn App.chat_round(mut a: App, mut c: Chat, mut room: Vec<u8>) needs { FrameSys, 
                 c.branch = b
                 a.all = true
             }
+            if c.branch != "" && a.focused { a.pulls_tick(c.id, d) }
             if c.branch != "" && a.focused && a.now >= c.sums_at {
                 c.sums_at = a.now + 20000
                 a.errand("sums", d, "cd \"$$1\" && { git diff HEAD --numstat; git ls-files --others --exclude-standard -z :/ | head -z -n 100 | xargs -0 -r sh -c 'for f; do [ -f \"$$f\" ] && [ \"$$(stat -c %s \"$$f\")\" -lt 1048576 ] && grep -Ihc \"\" \"./$$f\"; done' x | sed 's/$$/ 0/'; }", [d.clone()])
@@ -1920,6 +1921,12 @@ fn App.chat_foot(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, c: Chat, r: Rect,
     }
     let pr = a.pr_chip(mut cv, mut hits, id, a.chat_cwd(id), right, r.x + a.z(150.0), r.y, v)
     if pr > 0 { right -= pr + a.z(4.0) }
+    if c.branch != "" && !v.yes("scratch") {
+        let mine: i64 = 0
+        if pr > 0 { if a.pr_of(a.chat_cwd(id)) is .Some(i) { mine = count(a.checks[i].v, "number") } }
+        let n = a.pulls_chip(mut cv, mut hits, id, a.chat_cwd(id), right, r.x + a.z(90.0), r.y, mine)
+        if n > 0 { right -= n + a.z(4.0) }
+    }
     let p = a.chat_full(c)
     let l = "${std.f64.round(p).to_i64()}%"
     let w = a.z(96.0) + cv.width(l, REGULAR, 11.5 * k)

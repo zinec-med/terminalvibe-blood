@@ -1,0 +1,127 @@
+//! The open pull requests of a chat's project: a button under the composer, and a menu to open one or have the agent
+//! merge it.
+namespace terminalvibe
+
+/// `$1`: the folder. Through the user's own gh; it needs a login even for what is public, GitHub's own API doesn't.
+const PULLS_ASK: str = "cd \"$$1\" 2>/dev/null || exit\nr=$$(git remote get-url origin 2>/dev/null | sed -nE 's#^.*github\\.com[:/]([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/?$$#\\1/\\2#p' | sed 's/\\.git$$//')\n[ -n \"$$r\" ] || { echo 'E No github.com origin remote found for this project.'; exit; }\ne=$$(mktemp) || exit\nif o=$$(GH_PROMPT_DISABLED=1 NO_COLOR=1 timeout 20 gh api --hostname github.com --paginate --jq '.[] | {number,title,url:.html_url,draft}' \"repos/$$r/pulls?state=open&per_page=100\" 2>\"$$e\"); then printf 'L\\n%s\\n' \"$$o\"\nelif j=$$(curl -fsSL -m 15 -H 'Accept: application/vnd.github+json' \"https://api.github.com/repos/$$r/pulls?state=open&per_page=100\" 2>/dev/null); then printf 'J\\n%s\\n' \"$$j\"\nelif ! command -v gh >/dev/null; then echo 'E Install the GitHub CLI (gh) to see pull requests.'\nelif grep -q 'gh auth login' \"$$e\"; then echo A\nelse printf 'E %s\\n' \"$$(head -n 1 \"$$e\")\"; fi\nrm -f \"$$e\""
+
+pub struct OpenPull { n: i64, title: str, url: str, draft: bool }
+/// `at`: when they were asked for. `auth`: one has to sign in to see them.
+pub struct OpenPulls { pub cwd: str, pub l: Vec<OpenPull>, at: u64, busy: bool, auth: bool, why: str, known: bool }
+
+fn App.pulls_of(a: App, cwd: str) -> Option<u64> {
+    for i in 0..a.pulls.len() { if a.pulls[i].cwd == cwd { return .Some(i) } }
+    .None
+}
+/// Asked for now and then, while its chat shows.
+pub fn App.pulls_tick(mut a: App, id: str, cwd: str) needs { std.sys.Process } {
+    if a.pulls_of(cwd) is .Some(i) { if a.pulls[i].busy && a.now < a.pulls[i].at + 60000 || a.now < a.pulls[i].at + 120000 { return } }
+    a.pulls_look(id, cwd, false)
+}
+fn App.pulls_look(mut a: App, id: str, cwd: str, show: bool) needs { std.sys.Process } {
+    if a.pulls_of(cwd) is .Some(i) {
+        a.pulls[i].at = a.now
+        a.pulls[i].busy = true
+    } else {
+        // (Only so many projects are remembered.)
+        if a.pulls.len() > 20 { let _ = a.pulls.swap_remove(0) catch { _ => OpenPulls { cwd: "", l: [], at: 0, busy: false, auth: false, why: "", known: false } } }
+        a.pulls.push(OpenPulls { cwd: cwd.clone(), l: [], at: a.now, busy: true, auth: false, why: "", known: false })
+    }
+    a.errand("pulls", "${id}\t${if show { "1" } else { "" }}\t${cwd}", PULLS_ASK, [cwd.clone()])
+}
+fn pulls_read(t: str) -> Vec<OpenPull> {
+    let l: Vec<OpenPull> = []
+    let all: Vec<Json> = []
+    let n = at_of(t, "\n") ?? return l
+    let rest = t[n + 1..t.len()].clone()
+    if t.starts_with("J") { all = Json.parse(rest).items() } else { for x in std.text.split(rest, "\n") { if x.trim() != "" { all.push(Json.parse(x)) } } }
+    for p in all {
+        let url = if p.text("html_url") != "" { p.text("html_url") } else { p.text("url") }
+        if !url.starts_with("https://") || p.num("number", 0.0) <= 0.0 { continue }
+        l.push(OpenPull { n: p.num("number", 0.0).to_i64(), title: p.text("title"), url, draft: p.yes("draft") })
+    }
+    l
+}
+pub fn App.pulls_came(mut a: App, about: str, t: str) {
+    let p = std.text.split(about, "\t")
+    if p.len() < 3 { return }
+    let i = a.pulls_of(p[2]) ?? return
+    a.pulls[i].busy = false
+    a.pulls[i].known = true
+    a.pulls[i].auth = t.starts_with("A")
+    a.pulls[i].why = if t.starts_with("E ") { t[2..t.len()].trim().clone() } else if t.trim() == "" { "Could not load pull requests." } else { "" }
+    a.pulls[i].l = pulls_read(t)
+    a.all = true
+    if p[1] != "" && a.active() == p[0] && a.sheet is .None { a.pulls_menu(p[0]) }
+}
+fn App.pulls_menu(mut a: App, id: str) {
+    let i = a.pulls_of(a.chat_cwd(id)) ?? return
+    let l: Vec<Item> = []
+    for p in a.pulls[i].l {
+        let name = "#${p.n} ${if p.draft { "Draft · " } else { "" }}${p.title}"
+        l.push(Item { icon: icon("git-pull-request"), label: name.clone(), tip: name.clone(), act: .Chat(id.clone(), "pull:${p.n}|${p.url}"), aside: "Merge", aside_act: .Chat(id.clone(), "merge:${p.n}|${p.url}") })
+    }
+    if l.len() == 0 { return a.say(if a.pulls[i].why != "" { a.pulls[i].why.clone() } else { "No open pull requests" }) }
+    a.open_over(id, "pr", move l)
+}
+/// The button was pressed.
+pub fn App.pulls_press(mut a: App, id: str) needs { std.sys.Process } {
+    let cwd = a.chat_cwd(id)
+    if a.pulls_of(cwd) is .Some(i) {
+        if a.pulls[i].auth { return a.sign_in() }
+        if a.pulls[i].l.len() > 0 && a.now < a.pulls[i].at + 120000 { return a.pulls_menu(id) }
+    }
+    a.pulls_look(id, cwd, true)
+}
+/// One was chosen: it is opened as a page, or the agent is asked to merge it. `v`: its number and address.
+pub fn App.pulls_does(mut a: App, id: str, what: str, v: str) needs { std.sys.Random } {
+    let n = at_of(v, "|") ?? return
+    let url = v[n + 1..v.len()].clone()
+    if what == "pull" {
+        let t = a.add_web("", url)
+        if t != "" { a.change_tab(t, { mut x => x.raw.set("label", js("PR #${v[0..n]}")) }) }
+        return
+    }
+    let text = "Please merge GitHub PR #${v[0..n]} (${url}). If GitHub blocks the merge, tell me why."
+    let i = a.chat_at(id) ?? return
+    if a.chats[i].work() is .Some(_) {
+        let m = ob([("id", js(uuid())), ("text", js(text)), ("typed", js(text)), ("files", .List([])), ("at", jnum(a.wall))])
+        a.chat_set(id, { mut o =>
+            let l = o.get("queuedMessages").items()
+            l.push(m.clone())
+            o.set("queuedMessages", .List(l))
+        })
+    } else { a.chats[i].todo.push(Note { id: uuid(), text, at: a.wall, steer: false, files: [] }) }
+    a.chats[i].stale = true
+    a.all = true
+}
+pub fn App.pulls_tip(a: App, cwd: str) -> str {
+    let i = a.pulls_of(cwd) ?? return ""
+    if a.pulls[i].auth { "Sign in to GitHub to see pull requests" } else { "Show open pull requests" }
+}
+/// `mine`: the pull request of its branch, which has a button of its own. How wide it is; 0: there is nothing to show.
+pub fn App.pulls_chip(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, id: str, cwd: str, right: i32, left: i32, y: i32, mine: i64) -> i32 {
+    let i = a.pulls_of(cwd) ?? return 0
+    let n = a.pulls[i].l.len()
+    if n == 0 && !a.pulls[i].auth || n == 1 && a.pulls[i].l[0].n == mine { return 0 }
+    let k = a.scale
+    let t = a.theme
+    let l = if n == 0 { "Pull requests" } else if n == 1 { "PR #${a.pulls[i].l[0].n}" } else { "${n} PRs" }
+    let w = a.z(31.0) + cv.width(l, REGULAR, 12.0 * k)
+    if right - w <= left { return 0 }
+    let b = rect(right - w, y, w, a.z(24.0))
+    let hot = on_it(a, id, .Btn("pr"))
+    if hot { cv.round(b, 10.0 * k, t.hover, 1.0, 4.0) }
+    let c = if hot { t.fg } else { t.muted }
+    cv.icon(b.x.to_f32() + 12.5 * k, b.cy(), icon("git-pull-request"), 13.0 * k, c, false)
+    cv.fit(b.x + a.z(25.0), y + a.z(16.2), w - a.z(30.0), l, REGULAR, 12.0 * k, c)
+    add(mut hits, b, .Chat(id.clone(), .Btn("pr")))
+    w
+}
+test "pull requests as they come" {
+    let l = pulls_read("L\n{\"number\":7,\"title\":\"One\",\"url\":\"https://github.com/a/b/pull/7\",\"draft\":true}\n{\"number\":8,\"title\":\"x\",\"url\":\"javascript:1\"}\n")
+    assert l.len() == 1 && l[0].n == 7 && l[0].draft
+    let j = pulls_read("J\n[{\"number\":3,\"title\":\"T\",\"html_url\":\"https://github.com/a/b/pull/3\",\"url\":\"https://api.github.com/x\",\"draft\":false}]")
+    assert j.len() == 1 && j[0].url == "https://github.com/a/b/pull/3"
+    assert pulls_read("A\n").len() == 0
+}

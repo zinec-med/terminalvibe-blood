@@ -167,6 +167,7 @@ pub fn App.pointed(a: App, cv: Canvas) -> i32 {
         .Grip(_, d) => of_grip(d),
         .Term(_) => if a.address_here() is .Some(_) { 1 } else { 2 },
         .Sheet(2) if a.sheet is .Html => a.block_cursor(),
+        .Sheet(p) if a.sheet is .Mark => a.mark_cursor(p),
         .Sheet(p) | .Ask(p) => if on_text(a, cv) { 2 } else if p == 0 { 0 } else { 1 },
         .Chat(t, on) => a.chat_cursor(t, on),
         .Live(_) => a.block_cursor(),

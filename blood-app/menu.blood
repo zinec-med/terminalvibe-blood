@@ -2,6 +2,8 @@
 namespace terminalvibe
 
 pub const SUB: u32 = 1000
+/// The button at the right of an item.
+pub const ASIDE: u32 = 2000
 pub const PENCIL: u32 = 0xe1f9
 pub const COPY: u32 = 0xe09e
 pub const PASTE: u32 = 0xe086
@@ -17,7 +19,8 @@ pub enum Act {
 }
 /// `on`: it is what is chosen now: nothing to do. `check`: 1 off, 2 on, and the menu stays.
 pub const SLASHED: u32 = 0xffffffff
-pub struct Item { pub icon: u32 = 0, pub label: str = "", pub keys: str = "", pub act: Act = Act.Nothing, pub danger: bool = false, pub sep: bool = false, pub sub: Vec<Item> = [], pub tint: Option<u32> = Option<u32>.None, pub logo: str = "", pub on: bool = false, pub off: bool = false, pub check: u32 = 0, pub tip: str = "" }
+/// `aside`: a second thing to do with it, a button at its right while the mouse is there.
+pub struct Item { pub aside: str = "", pub aside_act: Act = Act.Nothing, pub icon: u32 = 0, pub label: str = "", pub keys: str = "", pub act: Act = Act.Nothing, pub danger: bool = false, pub sep: bool = false, pub sub: Vec<Item> = [], pub tint: Option<u32> = Option<u32>.None, pub logo: str = "", pub on: bool = false, pub off: bool = false, pub check: u32 = 0, pub tip: str = "" }
 pub struct Spot1 { pub chat: str, pub button: str }
 pub struct Menu { pub x: i32, pub y: i32, pub items: Vec<Item>, pub sel: Option<u32>, pub open: Option<u64>, pub top: i32, pub by_key: bool,
     /// Where it opens to, whether one of them is the one chosen now and stays lit, and the button of a chat that opened it.
@@ -67,6 +70,12 @@ pub fn App.open_items(mut a: App, move items: Vec<Item>) {
 pub fn App.menu_click(mut a: App, n: u32) needs { std.sys.Random, std.sys.Fs } {
     a.untip()
     let m = a.menu.clone() ?? return
+    if n >= ASIDE {
+        if (n - ASIDE).to_u64() >= m.items.len() { return }
+        a.menu = .None
+        a.all = true
+        return a.act(m.items[(n - ASIDE).to_u64()].aside_act, false)
+    }
     let i = m.item(n) ?? return
     if i.on || i.off { return }
     if i.check > 0 && n < SUB {
@@ -387,6 +396,15 @@ fn list(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, r: Rect,
         }
         if opened { at = b.y }
         add(mut hits, b.cut(cv.clip), .Item(id))
+        if i.aside != "" && lit {
+            let w = cv.width(i.aside, SEMIBOLD, 11.0 * k) + a.z(10.0)
+            let q = rect(b.right() - a.z(6.0) - w, b.y + a.z(5.0), w, a.z(18.0))
+            let on = a.hover is .Item(x) && x == id + ASIDE
+            cv.fill(rect(q.x - a.z(6.0), b.y + a.z(2.0), w + a.z(6.0), b.h - a.z(4.0)), t.hover)
+            cv.round(q, 6.0 * k, if on { mix(t.accent, 0xffffff, 0.15) } else { t.accent }, 1.0, 4.0)
+            let _ = cv.text(q.x + a.z(5.0), q.y + a.z(12.8), i.aside, SEMIBOLD, 11.0 * k, 0x0d1017)
+            add(mut hits, q.cut(cv.clip), .Item(id + ASIDE))
+        }
         y += a.z(28.0)
     }
     cv.clip = was

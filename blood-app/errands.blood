@@ -53,6 +53,7 @@ fn App.errand_done(mut a: App, what: str, about: str, t: str) needs { std.sys.Fs
         "sums" => a.sums_came(about, t),
         "diffs" => a.diffs_came(about, t),
         "upg-check" => a.upgrades_looked(t),
+        "pulls" => a.pulls_came(about, t),
         "turn-snap" => a.turn_snapped(about, t),
         "turn-end" => a.turn_ended(about, t),
         "turn-diffs" => a.turn_diffs_came(about, t),

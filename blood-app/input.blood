@@ -594,7 +594,7 @@ pub fn App.hovers(mut a: App) {
         if h is .Sheet(p) { a.sheet_hover(p) }
         if h is .Turn(n) { a.turn_at(n, false) }
         if h is .Item(n) { if a.menu.clone() is .Some(m) {
-            m.over(n)
+            m.over(if n >= ASIDE { n - ASIDE } else { n })
             a.menu = .Some(move m)
         } }
         a.tip_soon()
