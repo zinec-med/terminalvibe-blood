@@ -332,6 +332,7 @@ fn Kid.record_call(mut k: Kid, c: Deed_, bad: bool, now: i64) {
     let l: Vec<(str, Json)> = [("role", js("tool")), ("name", js(c.name)), ("summary", js(limited(if c.title == "" { call_line(c.input) } else { c.title.clone() }, 200))), ("detail", js(call_detail(c.input)))]
     if c.out is .Null {} else { l.push(("output", js(limited(output_text(c.out, 0), 64000)))) }
     if bad { l.push(("error", .Bool(true))) }
+    if is_delegate(c.name) { l.push(("input", c.input.clone())) }
     // What it changed, where it says so.
     let files: Vec<Json> = []
     for x in c.out.items() { if x.text("type") == "diff" {
@@ -617,7 +618,7 @@ pub fn Talk.kept_row(mut k: Talk, r: Json) {
         "user" => k.push(Said { who: .User, text: strip_note(r.text("text")), at }),
         "assistant" | "thinking" => if r.text("text") != "" { k.push(Said { who: if role == "thinking" { Who.Thought } else { Who.Agent }, text: r.text("text"), at }) },
         "event" => k.push(Said { who: .Event, kind: r.text("kind"), status: r.text("status"), title: r.text("title"), text: r.text("text"), in_turn: r.yes("inTurn"), at }),
-        "tool" => k.push(Said { who: .Tool, name: r.text("name"), sum: clipped(r.text("summary")), detail: r.text("detail"), out: if r.of("output") is .Null { Option<str>.None } else { .Some(output_text(r.of("output"), 0)) }, bad: r.yes("error"), files: files_in(r.of("files")), at }),
+        "tool" => k.push(Said { who: .Tool, helper: delegate_helper(r.text("name"), r.of("input")), name: r.text("name"), sum: clipped(r.text("summary")), detail: r.text("detail"), out: if r.of("output") is .Null { Option<str>.None } else { .Some(output_text(r.of("output"), 0)) }, bad: r.yes("error"), files: files_in(r.of("files")), at }),
         "interrupt" => if k.items.len() > 0 {
             let n = k.items.len() - 1
             k.items[n].broke = "reply"
@@ -692,7 +693,12 @@ pub fn Talk.codex_row(mut k: Talk, r: Json) {
                         }
                         k.push(Said { who: .Tool, name: "apply_patch", sum: clipped(std.text.join(c.keys, ", ")), detail: std.text.join(c.keys, "\n"), files: l, at })
                     }
-                    "McpToolCall" => k.push(Said { who: .Tool, name: "${it.text("server")}.${it.text("tool")}", sum: call_line(it.of("arguments")), detail: call_detail(it.of("arguments")), bad: it.text("status") == "failed", at }),
+                    "McpToolCall" => {
+                        let name = "${it.text("server")}.${it.text("tool")}"
+                        let helper = delegate_helper(name, it.of("arguments"))
+                        let said = if helper is .Some(_) && !(it.of("result") is .Null) { Option<str>.Some(output_text(it.of("result").of("content"), 0)) } else { Option<str>.None }
+                        k.push(Said { who: .Tool, name, sum: call_line(it.of("arguments")), detail: call_detail(it.of("arguments")), bad: it.text("status") == "failed", helper, out: said, at })
+                    }
                     "ContextCompaction" => k.push(Said { who: .Event, kind: "compact", at }),
                     "ImageView" => k.push(Said { who: .Tool, name: "view_image", sum: clipped(it.text("path")), detail: it.text("path"), at }),
                     _ => {}
@@ -729,7 +735,8 @@ pub fn Talk.codex_row(mut k: Talk, r: Json) {
                 if v is .Str(s) { if s.starts_with("{") { v = Json.parse(s) } }
                 let t = if v is .Str(s) { s.clone() } else if v.text("input") != "" { v.text("input") } else { v.text("patch") }
                 k.calls.push((p.text("call_id"), k.gone + k.items.len()))
-                k.push(Said { who: .Tool, name: name.clone(), sum: call_line(v), detail: call_detail(v), files: if name == "apply_patch" { patch_files(t) } else { [] }, at })
+                let full = if p.text("namespace") == "" { name.clone() } else { "${p.text("namespace")}.${name}" }
+                k.push(Said { who: .Tool, name: name.clone(), sum: call_line(v), detail: call_detail(v), files: if name == "apply_patch" { patch_files(t) } else { [] }, helper: delegate_helper(full, v), at })
             }
             "function_call_output" | "custom_tool_call_output" => {
                 let i = k.call_at(p.text("call_id")) ?? return
@@ -737,6 +744,7 @@ pub fn Talk.codex_row(mut k: Talk, r: Json) {
                 if o is .Str(s) { if s.starts_with("{") { o = Json.parse(s) } }
                 k.items[i].out = .Some(kept_output(output_text(o, 0)))
                 k.items[i].bad = o.of("metadata").num("exit_code", 0.0) != 0.0
+                delegate_said(mut k.items[i])
                 k.touch(i)
             }
             _ => {}

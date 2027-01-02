@@ -126,6 +126,7 @@ fn App.away_round(mut a: App, mut c: Chat) needs { std.sys.Fs } {
 /// Looked at now and then while its agent's process is there, or one of its servers was.
 pub fn App.procs_round(mut a: App, mut c: Chat) needs { std.sys.Fs } {
     a.away_round(mut c)
+    a.runs_round_of(mut c)
     if c.live is .None && c.procs.len() == 0 { return }
     if a.now < c.procs_at { return }
     c.procs_at = a.now + 5000
@@ -165,6 +166,7 @@ fn Chat.tasks_of(c: Chat) -> Vec<Json> {
         for t in k.tasks { if t.text("kind") == "subagent" { l.push(t.clone()) } }
         for t in k.tasks { if t.text("kind") != "subagent" { l.push(t.clone()) } }
     }
+    for t in c.runs { l.insert(0, t.clone()) catch { _ => {} } }
     l
 }
 fn ran_for(since: i64, now: i64) -> str {
@@ -346,7 +348,7 @@ pub fn App.edge_paint(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, c: Chat, bx:
     }
 }
 /// What a press on any of it asks for.
-pub fn App.edge_does(mut a: App, id: str, what: str) needs { std.sys.Random, std.sys.Process, FrameSys } {
+pub fn App.edge_does(mut a: App, id: str, what: str) needs { std.sys.Random, std.sys.Process, FrameSys, std.sys.Fs } {
     let cut = at_of(what, ":") ?? what.len()
     let w = what[0..cut].clone()
     let v = if cut < what.len() { what[cut + 1..what.len()].clone() } else { "" }
@@ -361,7 +363,7 @@ pub fn App.edge_does(mut a: App, id: str, what: str) needs { std.sys.Random, std
             a.open_thread(v)
         }
         "edge-bin" => a.shelf_act("delete", v),
-        "edge-stop" => if a.chats[i].live.clone() is .Some(k0) {
+        "edge-stop" => if a.stop_run(i, v) {} else if a.chats[i].live.clone() is .Some(k0) {
             let live = k0.clone()
             live.stop_task(v)
             a.chats[i].live = .Some(move live)

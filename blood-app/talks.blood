@@ -11,7 +11,8 @@ pub struct Reply { pub q: str, pub a: Option<str> }
 /// A command left running.
 pub struct Behind { pub command: str, pub about: str, pub status: str, pub task: str, pub file: str, pub began: i64 }
 /// Another agent it started.
-pub struct Helper { pub about: str, pub status: str, pub ms: f64 }
+/// `harness`, `key`, `sid`: of one started with delegate_task.
+pub struct Helper { pub about: str, pub status: str, pub ms: f64, pub harness: str = "", pub key: str = "", pub sid: str = "" }
 pub struct Said {
     pub who: Who, pub text: str = "", pub at: i64 = 0, pub ver: u32 = 0,
     pub name: str = "", pub sum: str = "", pub detail: str = "", pub out: Option<str> = Option<str>.None, pub files: Vec<Change> = [], pub bad: bool = false,
@@ -184,6 +185,7 @@ fn Talk.push(mut k: Talk, move m0: Said) {
     let m = move m0
     k.tick += 1
     m.ver = k.tick
+    delegate_said(mut m)
     k.items.push(move m)
 }
 fn Talk.touch(mut k: Talk, i: u64) {
@@ -194,6 +196,13 @@ fn Talk.touch(mut k: Talk, i: u64) {
 pub fn Talk.call_of(k: Talk, n: u64) -> str {
     for c in k.calls { if c.1 == n { return c.0.clone() } }
     ""
+}
+/// The item with this number among all there ever were, if it is a delegate_task call.
+pub fn Talk.delegate_at(k: Talk, n: u64) -> Option<(Helper, i64)> {
+    if n < k.gone || n - k.gone >= k.items.len() { return .None }
+    let i = n - k.gone
+    if k.items[i].helper is .Some(h) { if h.key != "" { return .Some((h.clone(), k.items[i].at)) } }
+    .None
 }
 /// What the subagent of a call was asked to do.
 pub fn Talk.helper_about(k: Talk, call: str) -> str {
@@ -284,6 +293,7 @@ fn Talk.call(mut k: Talk, b: Json, at: i64) {
     if name == "AskUserQuestion" { for q in input.of("questions").items() { m.qa.push(Reply { q: if q.text("question") != "" { q.text("question") } else { q.text("header") }, a: .None }) } }
     if name == "Bash" && input.yes("run_in_background") { m.bg = .Some(Behind { command: input.text("command"), about: input.text("description"), status: "running", task: "", file: "", began: at }) }
     if name == "Agent" || name == "Task" { m.helper = .Some(Helper { about: input.text("description"), status: "running", ms: 0.0 }) }
+    if delegate_helper(name, input) is .Some(h) { m.helper = .Some(h) }
     k.calls.push((b.text("id"), k.gone + k.items.len()))
     k.push(move m)
 }
@@ -300,7 +310,7 @@ fn Talk.result(mut k: Talk, b: Json, res: Json) {
         if n.file != "" { n.file.push(".output") }
         k.items[i].bg = .Some(n)
     }
-    if k.items[i].helper.clone() is .Some(h) {
+    if k.items[i].helper.clone() is .Some(h) { if h.key == "" {
         let n = h.clone()
         let st = res.text("status")
         n.status = if bad { "failed" } else if st == "" || st == "completed" { "completed" } else if st == "async_launched" { "running" } else { st }
@@ -314,7 +324,7 @@ fn Talk.result(mut k: Talk, b: Json, res: Json) {
             t.push(s)
         }
         if t != "" { out = t }
-    }
+    } }
     for n in 0..k.items[i].qa.len() {
         let v = res.of("answers").of(k.items[i].qa[n].q.clone())
         if v is .Null { continue }
@@ -324,6 +334,7 @@ fn Talk.result(mut k: Talk, b: Json, res: Json) {
     }
     if !bad { k.items[i].files = claude_files(res) }
     k.items[i].out = .Some(out)
+    delegate_said(mut k.items[i])
     k.touch(i)
 }
 fn Talk.row(mut k: Talk, r: Json) {

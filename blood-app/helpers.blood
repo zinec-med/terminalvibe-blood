@@ -24,6 +24,10 @@ pub fn App.open_helper(mut a: App, id: str, what: str) needs { std.sys.Random, s
     if seg >= l.len() { seg = l.len() - 1 }
     let call = ""
     let title = ""
+    if !rest.starts_with("@") && seg < a.chats[i].talks.len() { if a.chats[i].talks[seg].delegate_at(sum_num(rest).to_u64()) is .Some(d) {
+        let (h, at) = d
+        return a.open_delegate(id, seg, at, h)
+    } }
     if rest.starts_with("@") { call = rest[1..rest.len()].clone() } else {
         let item = sum_num(rest).to_u64()
         if seg < a.chats[i].talks.len() { call = a.chats[i].talks[seg].call_of(item) }

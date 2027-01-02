@@ -1,0 +1,210 @@
+//! delegate_task as a chat shows it: a subagent on another harness. Its call is drawn as a subagent, its run file
+//! (~/.terminalvibe/subagents) says how far it is and which session is its thread, and background ones can be stopped.
+namespace terminalvibe
+
+pub fn is_delegate(name: str) -> bool {
+    if !name.ends_with("delegate_task") { return false }
+    let t = name[0..name.len() - 13].clone()
+    let n = t.len()
+    while n > 0 && (t.byte(n - 1) == '.' || t.byte(n - 1) == '_') { n -= 1 }
+    n < t.len() && t[0..n].ends_with("terminalvibe")
+}
+/// The helper of a delegate_task call, if that is what this is.
+pub fn delegate_helper(name: str, input: Json) -> Option<Helper> {
+    if !is_delegate(name) { return .None }
+    let h = std.text.ascii_lower_str(input.text("harness").trim())
+    let harness = if h == "codex" { "codex" } else if h == "claude" || h == "claude-code" || h == "claude code" || h == "claude_code" { "claude" } else if h == "opencode" || h == "open-code" || h == "open code" { "opencode" } else { return .None }
+    let prompt = input.text("prompt").trim().clone()
+    if prompt == "" { return .None }
+    let about = input.text("description")
+    if about == "" { about = first_letters(flat_line(prompt), 80) }
+    .Some(Helper { about, status: "running", ms: 0.0, harness: harness.clone(), key: delegate_key(harness, prompt), sid: "" })
+}
+/// Takes the session line and the run footer off what a call said, and reads how it ended from it.
+pub fn delegate_said(mut m: Said) {
+    let h = m.helper.clone() ?? return
+    if h.key == "" { return }
+    let out = m.out.clone() ?? return
+    let n = h.clone()
+    // Answered at once: it goes on, and its run file tells the rest.
+    if out.starts_with("[terminalvibe subagent ") && out.contains(" started]") { return }
+    let body = out.clone()
+    if out.starts_with("[") {
+        let parts = std.text.split(out, "]\n")
+        if parts.len() > 1 && parts[0].contains(" session ") {
+            let words = std.text.split(std.text.split(parts[0], " session ")[1], " ")
+            n.sid = words[0].clone()
+            body = out[parts[0].len() + 2..out.len()].clone()
+        }
+    }
+    let foot = std.text.split(body, "\n[terminalvibe subagent ")
+    if foot.len() > 1 { body = foot[0].clone() }
+    n.status = if body.starts_with("The subagent failed: Stopped") { "stopped" } else if body.starts_with("The subagent failed:") || m.bad { "failed" } else { "completed" }
+    m.out = .Some(body)
+    m.helper = .Some(n)
+}
+
+/// The run files of the calls with these keys.
+fn runs_keyed(home: str, keys: Vec<str>) -> Vec<(str, Obj)> needs { std.sys.Fs } {
+    let l: Vec<(str, Obj)> = []
+    for e in std.sys.Fs.list("${home}/subagents") catch { _ => [] } {
+        if !e.name.ends_with(".json") { continue }
+        let key = std.text.split(e.name, ".")[0].clone()
+        if !keys.contains(key) { continue }
+        let o = Json.parse(std.sys.Fs.read_text("${home}/subagents/${e.name}") catch { _ => "" }).obj()
+        if o.has("harness") { l.push((key, o)) }
+    }
+    l
+}
+/// The run of a call: the one of its session, else the earliest started after it that no other call has.
+fn run_of(l: Vec<(str, Obj)>, h: Helper, at: i64, taken: Vec<str>) -> Option<Obj> {
+    let best: Option<Obj> = .None
+    let when: i64 = 0
+    for r in l {
+        if r.0 != h.key { continue }
+        let sid = r.1.str("sessionId") ?? ""
+        if h.sid != "" {
+            if sid == h.sid { return .Some(r.1.clone()) }
+            continue
+        }
+        let began = r.1.num("startedAt", 0.0).to_i64()
+        if began < at - 5000 || taken.contains(r.1.str("id") ?? "") { continue }
+        if best is .None || began < when {
+            when = began
+            best = .Some(r.1.clone())
+        }
+    }
+    best
+}
+fn gone_run(o: Obj) -> bool needs { std.sys.Fs } {
+    let pid = o.num("pid", 0.0).to_i64()
+    pid <= 1 || !(std.sys.Fs.exists("/proc/${pid}") ?? true)
+}
+/// Calls that went on in the background are looked up in their run files.
+fn settle_talk(home: str, mut t: Talk) -> bool needs { std.sys.Fs } {
+    let keys: Vec<str> = []
+    for m in t.items { if m.helper is .Some(h) { if h.key != "" && h.status == "running" { keys.push(h.key.clone()) } } }
+    if keys.len() == 0 { return false }
+    let runs = runs_keyed(home, keys)
+    let taken: Vec<str> = []
+    let came = false
+    for i in 0..t.items.len() {
+        let h = t.items[i].helper.clone() ?? continue
+        if h.key == "" || h.status != "running" { continue }
+        let r = run_of(runs, h, t.items[i].at, taken) ?? continue
+        taken.push(r.str("id") ?? "")
+        let n = h.clone()
+        let st = r.str("status") ?? ""
+        if st == "running" && gone_run(r) { st = "stopped" }
+        n.sid = r.str("sessionId") ?? h.sid.clone()
+        if st != "running" {
+            n.status = if st == "completed" { "completed" } else if st == "stopped" { "stopped" } else { "failed" }
+            let began = r.num("startedAt", 0.0)
+            let ended = r.num("endedAt", 0.0)
+            if began > 0.0 && ended > 0.0 { n.ms = ended - began }
+            let said = if st == "completed" { r.str("report") ?? "" } else { r.str("error") ?? "" }
+            t.items[i].out = .Some(said)
+        }
+        if n.status != h.status || n.sid != h.sid {
+            t.items[i].helper = .Some(n)
+            t.touch(i)
+            came = true
+        }
+    }
+    came
+}
+/// The background subagents of a chat that still run, the oldest first.
+fn runs_of_chat(home: str, pane: str, now: i64) -> Vec<Json> needs { std.sys.Fs } {
+    let l: Vec<Json> = []
+    let when: Vec<i64> = []
+    for e in std.sys.Fs.list("${home}/subagents") catch { _ => [] } {
+        let p = std.text.split(e.name, ".")
+        if !e.name.ends_with(".json") || p.len() < 3 { continue }
+        // None runs for more than a day: older files are not read.
+        if now - sum_num(p[1].clone()) > 86400000 { continue }
+        let o = Json.parse(std.sys.Fs.read_text("${home}/subagents/${e.name}") catch { _ => "" }).obj()
+        if (o.str("status") ?? "") != "running" || !o.yes("background") || (o.str("pane") ?? "") != pane || gone_run(o) { continue }
+        let about = o.str("description") ?? ""
+        if about == "" { about = o.str("promptHead") ?? "Subagent" }
+        let began = o.num("startedAt", 0.0).to_i64()
+        let n: u64 = 0
+        while n < when.len() && when[n] <= began { n += 1 }
+        when.insert(n, began) catch { _ => {} }
+        l.insert(n, ob([("id", js(o.str("id") ?? "")), ("description", js(about)), ("startedAt", .Num("${began}")), ("toolUseId", js("")), ("kind", js("subagent")), ("pid", o.get("pid")), ("run", .Bool(true))])) catch { _ => {} }
+    }
+    l
+}
+/// Looked at every few seconds while the chat's agent runs, or a subagent of it still does.
+pub fn App.runs_round_of(mut a: App, mut c: Chat) needs { std.sys.Fs } {
+    if a.now < c.runs_at { return }
+    let waits = false
+    for t in c.talks { for m in t.items { if m.helper is .Some(h) { if h.key != "" && h.status == "running" { waits = true } } } }
+    if c.live is .None && c.runs.len() == 0 && !waits { return }
+    c.runs_at = a.now + 3000
+    let l = runs_of_chat(a.home, c.id, a.wall)
+    let same = l.len() == c.runs.len()
+    if same { for i in 0..l.len() { if l[i].text("id") != c.runs[i].text("id") { same = false } } }
+    if !same {
+        c.runs = move l
+        c.stale = true
+    }
+    for i in 0..c.talks.len() { if settle_talk(a.home, mut c.talks[i]) { c.stale = true } }
+    if c.wake == 0 || c.wake > c.runs_at { c.wake = c.runs_at }
+}
+/// Stop from the chat. The run belongs to the agent's own server: the note tells it this was the user, not a crash.
+/// Whether `id` was such a run.
+pub fn App.stop_run(mut a: App, i: u64, id: str) -> bool needs { std.sys.Fs, FrameSys } {
+    for r in a.chats[i].runs {
+        if r.text("id") != id { continue }
+        let pid = r.num("pid", 0.0).to_i64().to_i32()
+        let _ = private_text("${a.home}/subagents/${id}.stop", "")
+        if pid > 1 { FrameSys.kid_end(pid, -1, 1) }
+        a.chats[i].runs_at = a.now + 300
+        return true
+    }
+    false
+}
+/// The thread of a delegate_task call: the session its run is in, opened as its own chat.
+pub fn App.open_delegate(mut a: App, id: str, seg: u64, at: i64, h: Helper) needs { std.sys.Random, std.sys.Fs } {
+    let v = a.chat_of(id)
+    let l = v.of("segments").items()
+    if seg >= l.len() { return }
+    let run = run_of(runs_keyed(a.home, [h.key.clone()]), h, at, [])
+    let sid = h.sid.clone()
+    let since: f64 = at.to_f64()
+    if run is .Some(r) {
+        if sid == "" { sid = r.str("sessionId") ?? "" }
+        since = r.num("startedAt", since)
+    }
+    if sid == "" { return a.say("This subagent has no thread yet") }
+    let call = "tv-${h.key}-${at}"
+    for e in a.every_chat() { if e.open && e.chat.of("subagent").text("call") == call { return a.go_to(e.id) } }
+    let cwd = if l[seg].text("cwd") != "" { l[seg].text("cwd") } else { a.chat_cwd(id) }
+    let name = first_letters(if h.about == "" { "Subagent" } else { h.about.clone() }, 80)
+    let g = Obj.new()
+    g.set("harness", js(h.harness))
+    g.set("sessionId", js(sid))
+    g.set("since", .Num("${since.to_i64()}"))
+    g.set("cwd", js(cwd))
+    g.set("used", .Bool(true))
+    g.set("subagent", js(call))
+    let o = Obj.new()
+    o.set("createdAt", .Num("${a.wall}"))
+    o.set("storeId", js(uuid()))
+    o.set("title", js(name))
+    o.set("segments", .List([.Map(g)]))
+    o.set("subagent", ob([("call", js(call)), ("parentId", js(key_of(id, v)))]))
+    if cwd != "" { o.set("cwd", js(cwd)) }
+    let group = if a.pane(id) is .Some(p) { a.panes[p].group.clone() } else { "" }
+    a.add_chat(group, o, cwd)
+    let tab = a.active()
+    a.change_tab(tab, { mut x => x.raw.set("label", js(first_letters(name, 28))) })
+}
+
+test "reads how a delegate call ended" {
+    assert is_delegate("mcp__terminalvibe__delegate_task") && is_delegate("terminalvibe.delegate_task") && !is_delegate("delegate_task")
+    let m = Said { who: .Tool, out: .Some("[Codex session abc-123 · run 9f.1]\nAll done"), helper: delegate_helper("terminalvibe_delegate_task", ob([("harness", js("codex")), ("prompt", js("go"))])) }
+    delegate_said(mut m)
+    assert (m.out ?? "") == "All done"
+    if m.helper is .Some(h) { assert h.status == "completed" && h.sid == "abc-123" } else { assert false }
+}
