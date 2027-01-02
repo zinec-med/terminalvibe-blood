@@ -294,6 +294,7 @@ pub fn App.end_beside(mut a: App, host: str) {
 fn App.page_gone(mut a: App, host: str, kind: i32) {
     if kind == PG_FILES { if a.files_at(host) is .Some(f) { let _ = a.explorers.remove(f) catch { _ => return } } }
     if kind == PG_CHANGES { for i in 0..a.diffs.len() { if a.diffs[i].host == host {
+        if a.diffs[i].since != 0 { a.chores.push((a.review_pid(host), "review-stop")) }
         let _ = a.diffs.remove(i) catch { _ => return }
         return
     } } }
@@ -682,7 +683,7 @@ pub fn App.panel_does(mut a: App, host: str, what: str) needs { std.sys.Random }
     let v = if l.len() > 1 { l[1].clone() } else { "" }
     let p = digits_of(v)
     let i = a.beside_make(host)
-    if k == "scope" || k == "how" || k == "take" { return a.diff_does(host, k, v) }
+    if k == "scope" || k == "how" || k == "take" || k == "review" { return a.diff_does(host, k, v) }
     if k == "dir" || k == "file" || k == "at" || k == "askfile" || k == "askdir" || k == "askrename" || k == "trash" || k == "bin" || k == "code" || k == "reveal" || k == "copy" || k == "copysel" || k == "allsel" || k == "find" || k == "redo" { return a.files_does(host, k, rest_of(what), "") }
     match k {
         "start" => a.start_on(host, p.to_i32()),

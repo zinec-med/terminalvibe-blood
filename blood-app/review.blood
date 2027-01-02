@@ -1,0 +1,337 @@
+//! A review of the changes beside a chat: the chat's agent reads them, without changing anything, and what it finds
+//! stands under the lines it is about. A finding, or all of them, can be given to the chat to be fixed.
+namespace terminalvibe
+
+pub struct ReviewFind { pub path: str, pub line: u32, pub level: u8, pub title: str, pub body: str }
+
+const RV_FIX: i32 = 15
+const RV_DROP: i32 = 16
+const RV_HALT: i32 = 17
+const RV_MEND: i32 = 18
+const RV_WIPE: i32 = 19
+/// So much of the changes is given, and so much of one file.
+const RV_ALL: u64 = 22000
+const RV_ONE: u64 = 8000
+/// The agent's number is kept, so that it can be stopped.
+const RV_PID: str = "echo $$$$ > \"$$1\"; shift\n"
+const RV_ASK: str = "Review the changes below like a careful engineer who knows this repository. Read its files where you need to know more; change nothing. Report only real problems that these changes bring: wrong behaviour, cases that were missed, security, lost data, much slower code. No matters of taste, no praise, nothing that was there before. At most 12, the worst first, and only what you are sure enough of to say when it goes wrong.\n\nReply only with a JSON array between <findings> and </findings>, empty if there is nothing. Each one: {\"path\": file from the root of the repository, \"line\": number of a line in the new file that the changes show, \"level\": \"bug\", \"risk\" or \"small\", \"title\": what is wrong in under 80 characters, \"body\": one to three sentences: when it goes wrong, and what happens then}.\n\nChanges:\n"
+
+/// The beginning of `t`, up to a whole line.
+fn cut_lines(t: str, n: u64) -> str {
+    if t.len() <= n { return t.clone() }
+    let e = n
+    while e > 0 && t.byte(e) != '\n' { e -= 1 }
+    if e == 0 {
+        e = n
+        while e > 0 && t.byte(e) >= 128 && t.byte(e) < 192 { e -= 1 }
+    }
+    t[0..e].clone()
+}
+/// The changes, not more than an agent needs: of a long file its beginning.
+fn brief_of(files: Vec<DFile>) -> str {
+    let t = ""
+    for f in files {
+        t.push("${if f.made { "new" } else if f.gone { "deleted" } else { "changed" }} ${f.rel} (+${f.add} -${f.del})\n")
+        if t.len() > RV_ALL / 3 {
+            t.push("\u{2026}\n")
+            break
+        }
+    }
+    let n = if files.len() > 0 { files.len() } else { 1u64 }
+    let one = RV_ALL / n
+    if one > RV_ONE { if n >= 4 { one = RV_ONE } }
+    if one < 400 { one = 400 }
+    for f in files {
+        if t.len() > RV_ALL { break }
+        if f.lines.len() == 0 { continue }
+        let d = ""
+        for l in f.lines {
+            if l.op == '@' { d.push("@@ +${l.new} @@ ${l.text}\n") } else {
+                d.push_byte(l.op)
+                d.push(l.text)
+                d.push("\n")
+            }
+            if d.len() > one { break }
+        }
+        let c = cut_lines(d, one)
+        t.push("\n--- ${f.rel}\n${c}\n")
+        if c.len() < d.len() { t.push("\u{2026} (more)\n") }
+    }
+    t
+}
+
+/// The agent is asked about what the page shows.
+pub fn App.review_start(mut a: App, host: str) {
+    let i = a.diffs_shown(host) ?? return
+    if a.diffs[i].since != 0 { return }
+    if a.diffs[i].known && a.diffs[i].files.len() == 0 { return a.say("There are no changes to look at.") }
+    a.diffs[i].since = if a.now == 0 { 1u64 } else { a.now }
+    a.diffs[i].finds = []
+    a.all = true
+    a.chores.push((host.clone(), "review-run"))
+}
+fn App.review_pid(a: App, host: str) -> str { "${a.home}/review-${std.text.replace(host, "/", "_")}.pid" }
+pub fn App.review_run(mut a: App, host: str) needs { std.sys.Process, std.sys.Fs } {
+    let i = a.diffs_shown(host) ?? return
+    if a.diffs[i].since == 0 { return }
+    // The changes may not have come yet.
+    if !a.diffs[i].known {
+        a.diffs[i].waits = true
+        return
+    }
+    a.diffs[i].waits = false
+    if a.diffs[i].files.len() == 0 {
+        a.diffs[i].since = 0
+        return a.say("There are no changes to look at.")
+    }
+    let p = a.pick_of(host)
+    let h = p.harness.clone()
+    let q = std.text.replace("${RV_ASK}${brief_of(a.diffs[i].files)}", "\0", "")
+    let named = p.model != "" && p.model != "default" && !p.model.starts_with("-")
+    let words: Vec<str> = []
+    let with = ""
+    match h {
+        "claude" => {
+            for w in ["-p", "--output-format", "text", "--tools", "Read,Grep,Glob", "--no-session-persistence"] { words.push(w.clone()) }
+            with = "--model"
+        }
+        "codex" => {
+            for w in ["exec", "--ephemeral", "--skip-git-repo-check", "-s", "read-only"] { words.push(w.clone()) }
+            with = "-m"
+        }
+        "antigravity" => {
+            for w in ["-p", "--output-format", "text", "--mode", "plan", "--disable-slash-commands"] { words.push(w.clone()) }
+            with = "--model"
+        }
+        "opencode" => {
+            for w in ["run", "--agent", "plan"] { words.push(w.clone()) }
+            with = "-m"
+        }
+        "cursor-agent" => {
+            for w in ["-p", "--output-format", "text", "--mode", "ask", "--trust"] { words.push(w.clone()) }
+            with = "--model"
+        }
+        _ => {
+            a.diffs[i].since = 0
+            return a.say("This agent can't be asked for a review")
+        }
+    }
+    if named {
+        words.push(with.clone())
+        words.push(p.model.clone())
+    }
+    words.push(q)
+    let own = maker_config(a.home).of(h).text("path")
+    let bin = if own != "" { own } else if h == "antigravity" { "agy" } else { h.clone() }
+    let err = "${a.home}/review.err"
+    std.sys.Fs.remove(err) catch { _ => {} }
+    let l: Vec<str> = ["${RV_PID}${START}", a.review_pid(host), a.home.clone(), a.env_file(h, "review-${host}"), err, a.diffs[i].cwd.clone(), bin]
+    for w in words { l.push(w.clone()) }
+    a.errand("review", "${host}\n${a.diffs[i].key}\n${a.diffs[i].since}", "s=$$1; shift; exec /bin/sh -c \"$$s\" sh \"$$@\"", l)
+}
+/// The JSON between the marks, or the first list there is.
+fn finds_text(t: str) -> str {
+    let s = t.clone()
+    let open_ = std.text.rfind(s, "<findings>") ?? s.len()
+    if open_ < s.len() {
+        s = s[open_ + 10..s.len()].clone()
+        let shut = std.text.rfind(s, "</findings>") ?? s.len()
+        if shut < s.len() { s = s[0..shut].clone() }
+    }
+    let from = at_of(s, "[") ?? return ""
+    let to = std.text.rfind(s, "]") catch { _ => return "" }
+    if to < from { return "" }
+    s[from..to + 1].clone()
+}
+/// What the agent answered.
+pub fn App.review_came(mut a: App, about: str, t: str) needs { std.sys.Fs } {
+    let p = std.text.split(about, "\n")
+    if p.len() < 3 { return }
+    std.sys.Fs.remove(a.review_pid(p[0])) catch { _ => {} }
+    let i = a.diffs_at(p[0], p[1]) ?? return
+    // Stopped, or asked again since.
+    if "${a.diffs[i].since}" != p[2] { return }
+    a.diffs[i].since = 0
+    a.all = true
+    let j = finds_text(t)
+    if j == "" {
+        let why = std.sys.Fs.read_text("${a.home}/review.err") catch { _ => "" }
+        let l = ""
+        for s in std.text.split(why, "\n") { if s.trim() != "" { l = s.trim().clone() } }
+        return a.toast(.Bad, "No review", if l != "" { first_letters(l, 160) } else if t.trim() == "" { "The agent gave no answer. Is it signed in?" } else { "The agent's answer could not be read." }, "")
+    }
+    let v = Json.parse(j)
+    let finds: Vec<ReviewFind> = []
+    for f in v.items() {
+        let path = f.text("path").trim().clone()
+        let title = f.text("title").trim().clone()
+        if path == "" || title == "" || finds.len() >= 30 { continue }
+        let n = digits_of(f.of("line").words())
+        let line: u32 = if n > 0 { n.to_u32() } else { std.num.max(f.num("line", 0.0).to_f32(), 0.0f32).to_i32_sat().to_u64().to_u32() }
+        let level: u8 = if f.text("level") == "bug" { 0 } else if f.text("level") == "small" { 2 } else { 1 }
+        finds.push(ReviewFind { path: path, line: line, level: level, title: first_letters(title, 200), body: first_letters(f.text("body"), 1500) })
+    }
+    if finds.len() == 0 { return a.toast(.Good, "The review found nothing wrong", "", "") }
+    a.diffs[i].finds = move finds
+    let places = a.review_places(i)
+    let missing = a.diffs[i].finds.len() - places.len()
+    // Their files are opened, and the first is brought into sight.
+    for x in places { a.diffs[i].files[x.0].open = true }
+    a.diffs[i].goto = true
+    if missing > 0 { a.say(if missing == 1 { "One finding is about a file that isn't here" } else { "${missing} findings are about files that aren't here" }) }
+}
+/// Where each finding stands: its file, the line under which, and itself.
+pub fn App.review_places(a: App, i: u64) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    for n in 0..a.diffs[i].finds.len() {
+        let path = a.diffs[i].finds[n].path.clone()
+        if path.starts_with("./") { path = path[2..path.len()].clone() }
+        let line = a.diffs[i].finds[n].line
+        let found = false
+        let best: u32 = 0
+        let at: (u64, u64) = (0, 0)
+        for f in 0..a.diffs[i].files.len() {
+            let rel = a.diffs[i].files[f].rel.clone()
+            if rel != path && a.diffs[i].files[f].path != path && !path.ends_with("/${rel}") && !rel.ends_with("/${path}") { continue }
+            for j in 0..a.diffs[i].files[f].lines.len() {
+                let new = a.diffs[i].files[f].lines[j].new
+                if new == 0 || a.diffs[i].files[f].lines[j].op == '@' { continue }
+                let far = if new > line { new - line } else { line - new }
+                if !found || far < best {
+                    found = true
+                    best = far
+                    at = (f, j)
+                }
+            }
+        }
+        if found { out.push((at.0, at.1, n)) }
+    }
+    out
+}
+fn App.review_told(a: App, i: u64, n: u64) -> str {
+    let f = a.diffs[i].finds[n].path.clone()
+    "**${a.diffs[i].finds[n].title}**\n`${f}:${std.num.max(a.diffs[i].finds[n].line, 1u32)}`\n${a.diffs[i].finds[n].body}"
+}
+/// A button of the review.
+pub fn App.review_press(mut a: App, i: u64, what: i32, n: u64) {
+    let host = a.diffs[i].host.clone()
+    a.all = true
+    match what {
+        15 => if n < a.diffs[i].finds.len() {
+            a.chores.push(("${host}\nA review of the changes found this. See whether it is right; if it is, fix it.\n\n${a.review_told(i, n)}", "chat-hand"))
+            let _ = a.diffs[i].finds.remove(n) catch { _ => return }
+        },
+        16 => if n < a.diffs[i].finds.len() { let _ = a.diffs[i].finds.remove(n) catch { _ => return } },
+        17 => {
+            a.diffs[i].since = 0
+            a.chores.push((a.review_pid(host), "review-stop"))
+        }
+        18 => {
+            let count = a.diffs[i].finds.len()
+            if count == 0 { return }
+            let t = if count == 1 { "A review of the changes found this. See whether it is right; if it is, fix it.\n\n${a.review_told(i, 0)}" } else { "A review of the changes found these ${count} things. See of each whether it is right, and fix those that are." }
+            if count > 1 { for j in 0..count { t.push("\n\n${j + 1}. ${std.text.replace(a.review_told(i, j), "\n", "\n   ")}") } }
+            a.chores.push(("${host}\n${t}", "chat-hand"))
+            a.diffs[i].finds = []
+        }
+        19 => a.diffs[i].finds = [],
+        _ => {}
+    }
+}
+/// Gives words to a chat: sent at once when nothing is written there, else added to what is.
+pub fn App.chat_hand(mut a: App, arg: str) needs { std.sys.Random } {
+    let e = at_of(arg, "\n") ?? return
+    let host = arg[0..e].clone()
+    let t = arg[e + 1..arg.len()].clone()
+    let c = a.chat_at(host) ?? return
+    if a.chats[c].edit.text.trim() == "" {
+        a.chats[c].edit.put(t, a.now)
+        a.chat_submit(host)
+    } else {
+        a.chats[c].edit.put("\n\n${t}", a.now)
+        a.keep_draft(c)
+        a.say("Added to your message")
+    }
+    a.all = true
+}
+pub fn App.review_stop(a: App, pidfile: str) needs { std.sys.Process } {
+    let _ = std.sys.Process.run(std.sys.Command { program: "/bin/sh", args: ["-c", "p=$$(cat \"$$1\" 2>/dev/null) || exit 0; case $$p in ''|*[!0-9]*) exit 0;; esac; pkill -P \"$$p\"; kill \"$$p\"; rm -f \"$$1\"", "sh", pidfile.clone()], cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 3_000_000_000 }) catch { _ => return }
+}
+/// The seconds of a review that goes on are shown.
+pub fn App.review_tick(mut a: App) {
+    for d in a.diffs { if d.since != 0 { a.all = true } }
+}
+
+// ── Painting ──
+/// What a review is doing or found, above the files. How high it is.
+pub fn App.review_bar(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, i: u64, r: Rect) -> i32 {
+    let since = a.diffs[i].since
+    let count = a.diffs[i].finds.len()
+    if since == 0 && count == 0 { return 0 }
+    let t = a.theme.clone()
+    let k = a.scale
+    let y = r.y + a.z(7.0)
+    let right = r.right() - a.z(12.0)
+    let words = ""
+    if since != 0 {
+        let n = (if a.now > since { a.now - since } else { 0u64 }) / 1000
+        words = if n < 60 { "The agent reads the changes\u{2026} ${n}s" } else { "The agent reads the changes\u{2026} ${n / 60}m ${n % 60}s" }
+        right = a.diff_word(mut cv, mut hits, i, right, y, "Stop", false, false, RV_HALT, 0)
+    } else {
+        words = if count == 1 { "One finding" } else { "${count} findings" }
+        right = a.diff_word(mut cv, mut hits, i, right, y, "Dismiss all", false, false, RV_WIPE, 0) - a.z(8.0)
+        right = a.diff_word(mut cv, mut hits, i, right, y, if count == 1 { "Fix it" } else { "Fix all" }, true, false, RV_MEND, 0)
+    }
+    cv.icon((r.x + a.z(20.0)).to_f32(), (y + a.z(13.0)).to_f32(), icon("list-checks"), 14.0 * k, t.muted, false)
+    cv.fit(r.x + a.z(34.0), y + a.z(17.5), hi(right - r.x - a.z(42.0), 0), words, REGULAR, 12.5 * k, t.fg)
+    a.z(40.0)
+}
+/// Words broken into lines no wider than `w`.
+fn wrapped(mut cv: Canvas, t: str, size: f32, w: i32) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in std.text.split(t, "\n") {
+        let line = ""
+        for word_ in std.text.split(part, " ") {
+            let next = if line == "" { word_.clone() } else { "${line} ${word_}" }
+            if line != "" && cv.width(next, REGULAR, size) > w {
+                out.push(line)
+                line = word_.clone()
+            } else { line = next }
+        }
+        out.push(line)
+    }
+    out
+}
+/// A finding under its line, at `y`; how high it is.
+pub fn App.found_card(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, i: u64, n: u64, x: i32, y: i32, w: i32, top: i32, bottom: i32) -> i32 {
+    let t = a.theme.clone()
+    let k = a.scale
+    let one = hi(a.z(1.0), 1)
+    let size = 12.5 * k
+    let body = wrapped(mut cv, a.diffs[i].finds[n].body, size, hi(w - a.z(32.0), a.z(60.0)))
+    let high = a.z(36.0) + body.len().to_i32() * a.z(18.0) + a.z(44.0)
+    if y + high <= top || y >= bottom { return high }
+    let level = a.diffs[i].finds[n].level
+    let (c, name) = if level == 0 { (t.error, "Bug") } else if level == 1 { (warning(t), "Risk") } else { (t.muted, "Small") }
+    let q = rect(x, y, w, high)
+    cv.fill(q, t.sidebar)
+    cv.fill(rect(q.x, q.y, q.w, one), t.line)
+    cv.fill(rect(q.x, q.bottom() - one, q.w, one), t.line)
+    cv.fill(rect(q.x, q.y, a.z(3.0), q.h), c)
+    cv.icon((q.x + a.z(23.0)).to_f32(), (y + a.z(19.0)).to_f32(), icon(if level == 2 { "info" } else { "warning-circle" }), 15.0 * k, c, false)
+    let nw = cv.width(name, REGULAR, 11.0 * k)
+    let _ = cv.text(q.right() - a.z(14.0) - nw, y + a.z(23.0), name, REGULAR, 11.0 * k, t.muted)
+    cv.fit(q.x + a.z(38.0), y + a.z(23.5), hi(q.w - a.z(66.0) - nw, 0), a.diffs[i].finds[n].title, MEDIUM, 13.0 * k, t.fg)
+    let ty = y + a.z(36.0)
+    for l in body {
+        cv.fit(q.x + a.z(16.0), ty + a.z(13.0), hi(q.w - a.z(28.0), 0), l, REGULAR, size, t.muted)
+        ty += a.z(18.0)
+    }
+    let by = ty + a.z(8.0)
+    let bx = q.x + a.z(16.0)
+    let w1 = cv.width("Fix this one", MEDIUM, 12.0 * k) + a.z(20.0)
+    let w2 = cv.width("Dismiss", MEDIUM, 12.0 * k) + a.z(20.0)
+    let _ = a.diff_word(mut cv, mut hits, i, bx + w1, by, "Fix this one", false, false, RV_FIX, n)
+    let _ = a.diff_word(mut cv, mut hits, i, bx + w1 + a.z(8.0) + w2, by, "Dismiss", false, false, RV_DROP, n)
+    high
+}

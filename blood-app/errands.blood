@@ -45,6 +45,7 @@ fn App.errand_done(mut a: App, what: str, about: str, t: str) needs { std.sys.Fs
         "sums" => a.sums_came(about, t),
         "diffs" => a.diffs_came(about, t),
         "diffs-do" => a.diffs_done(about, t),
+        "review" => a.review_came(about, t),
         "files-git" => a.files_git(about, t),
         "files-all" => a.files_all_came(about, t),
         "files-did" => a.files_did(about, t),

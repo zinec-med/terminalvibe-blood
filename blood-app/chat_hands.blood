@@ -616,6 +616,13 @@ pub fn App.chat_cursor(a: App, id: str, on: On) -> i32 {
 }
 pub fn App.chat_shortcut(mut a: App, name: str) needs { std.sys.Random } {
     if name == "newChat" { return a.new_chat("") }
+    if name == "openWork" || name == "reviewWork" {
+        let h = if a.chat_here() is .Some(c) { a.chats[c].id.clone() } else { a.chat_over(a.inner) }
+        if h == "" { return }
+        a.open_changes(h, "git")
+        if name == "reviewWork" { a.review_start(h) }
+        return
+    }
     let i = a.chat_here() ?? return
     let id = a.chats[i].id.clone()
     let p = a.pick_of(id)
@@ -645,7 +652,7 @@ pub fn App.chat_shortcut(mut a: App, name: str) needs { std.sys.Random } {
             for c in 0..a.chats.len() { a.chats[c].stale = true }
             a.say(if n == "steps" { "Steps open" } else if n == "all" { "Everything open" } else { "Only the replies" })
         }
-        _ => a.later("The view of uncommitted changes"),
+        _ => {}
     }
 }
 /// The folder that was chosen for a chat.

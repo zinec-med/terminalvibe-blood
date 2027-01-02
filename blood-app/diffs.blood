@@ -16,6 +16,8 @@ pub struct Diffs {
     pub top: i32 = 0, pub tall: i32 = 0, pub side: i32 = 0, pub wide: i32 = 0, pub room: i32 = 0,
     pub known: bool = false, pub error: str = "", pub branch: str = "", pub ahead: i32 = 0, pub upstream: bool = false, pub remote: bool = false,
     pub msg: Field, pub typing: bool = false, pub busy: bool = false,
+    /// A review: since when it goes on, whether it waits for the changes, and what it found.
+    pub since: u64 = 0, pub waits: bool = false, pub finds: Vec<ReviewFind> = [], pub goto: bool = false,
     /// What was drawn that can be pressed: its kind, its file and its hunk.
     pub els: Vec<(i32, u64, u64)> = [],
     /// What is next to be brought into sight.
@@ -47,7 +49,7 @@ const DIFF_LOAD: str = "cd \"$$1\" 2>/dev/null || { echo '=== E No such folder';
 /// `$1` the repository, `$2` what to do, `$3` a file, a patch or the words of a commit.
 const DIFF_DO: str = "cd \"$$1\" || exit 0\nact() { case \"$$1\" in\nstage) git add -A -- \"$$2\";;\nunstage) git restore --staged -- \"$$2\" || git reset -q HEAD -- \"$$2\";;\nrevert) git checkout -- \"$$2\";;\ntrash) gio trash -- \"$$2\" || { mkdir -p \"$$HOME/.local/share/Trash/files\" && mv --backup=numbered -- \"$$2\" \"$$HOME/.local/share/Trash/files/\"; };;\nstage-hunk) git apply --cached --recount --whitespace=nowarn -- \"$$2\";;\nunstage-hunk) git apply --cached -R --recount --whitespace=nowarn -- \"$$2\";;\nrevert-hunk) git apply -R --recount --whitespace=nowarn -- \"$$2\";;\nstage-all) git add -A;;\nunstage-all) git reset -q;;\ncommit) git commit -q -m \"$$2\";;\ncommit-all) git add -A && git commit -q -m \"$$2\";;\npush) git push -q;;\npublish) git push -q -u \"$$(git remote | head -n 1)\" HEAD;;\nesac; }\nif act \"$$2\" \"$$3\" 2>&1; then echo '=== OK'; fi\ncase \"$$2\" in *-hunk) rm -f -- \"$$3\";; esac"
 
-fn App.diffs_at(a: App, host: str, key: str) -> Option<u64> {
+pub fn App.diffs_at(a: App, host: str, key: str) -> Option<u64> {
     for i in 0..a.diffs.len() { if a.diffs[i].host == host && a.diffs[i].key == key { return .Some(i) } }
     .None
 }
@@ -286,6 +288,7 @@ pub fn App.diffs_came(mut a: App, about: str, t: str) {
     a.diffs[i].files = move files
     if root != "" { a.diffs[i].cwd = root }
     a.diffs[i].known = true
+    if a.diffs[i].waits { a.chores.push((p[0].clone(), "review-run")) }
     a.all = true
 }
 /// A folder's counts changed: what shows of it is read again.
@@ -368,6 +371,7 @@ pub fn App.diff_press(mut a: App, host: str, n: u64) {
             let l: Vec<Item> = []
             let how = [("split", "Side by side"), ("nowrap", "Don't break long lines"), ("space", "Hide whitespace changes"), ("notests", "Hide test files")]
             for j in 0..how.len() { l.push(Item { label: how[j].1.clone(), check: if a.diff_how(how[j].0) { 2 } else { 1 }, act: .Panel(host.clone(), "how|${j}") }) }
+            l.push(Item { icon: icon("list-checks"), label: "Review with the agent", sep: true, off: a.diffs[i].since != 0, act: .Panel(host.clone(), "review|") })
             a.open_items(move l)
         }
         4 => {
@@ -404,12 +408,14 @@ pub fn App.diff_press(mut a: App, host: str, n: u64) {
             let up = a.diffs[i].upstream
             a.diff_git(i, if up { "push" } else { "publish" }, 0, DF_WHOLE)
         }
+        15 | 16 | 17 | 18 | 19 => a.review_press(i, e.0, f),
         _ => {}
     }
 }
 /// What a menu or a question about the changes said.
 pub fn App.diff_does(mut a: App, host: str, what: str, v: str) {
     if what == "scope" { return a.open_changes(host, v) }
+    if what == "review" { return a.review_start(host) }
     if what == "how" { return a.diff_flip(if v == "0" { "split" } else if v == "1" { "nowrap" } else if v == "2" { "space" } else { "notests" }) }
     let i = a.diffs_shown(host) ?? return
     if what == "take" {
@@ -850,6 +856,11 @@ pub fn App.paint_diffs(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, host: s
         low += box_
         cv.fill(rect(whole.x, whole.y + low - one, whole.w, one), t.line)
     }
+    let rbar = a.review_bar(mut cv, mut hits, i, rect(whole.x, whole.y + low, whole.w, whole.h - low))
+    if rbar > 0 {
+        low += rbar
+        cv.fill(rect(whole.x, whole.y + low - one, whole.w, one), t.line)
+    }
     let b = rect(whole.x, whole.y + low, whole.w, hi(whole.h - low, 0))
     a.diffs[i].room = b.h
     if a.diffs[i].files.len() == 0 {
@@ -881,6 +892,8 @@ pub fn App.paint_diffs(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, host: s
     let widest: u64 = 0
     let side_of: i32 = -1
     let pinned: Option<(u64, i32, i32)> = .None
+    let places = a.review_places(i)
+    let seen_at: i32 = -1
     for f in 0..a.diffs[i].files.len() {
         if notests && is_test_file(a.diffs[i].files[f].rel) { continue }
         let staged = a.diffs[i].files[f].staged
@@ -963,6 +976,12 @@ pub fn App.paint_diffs(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, host: s
                     if y + tall > b.y && y < b.bottom() { a.diff_cell(mut cv, i, f, j, ext, rect(b.x, y, b.w, tall), gut, cols, op == '-') }
                     y += tall
                     total += tall
+                    for p in places { if p.0 == f && p.1 == j {
+                        if a.diffs[i].goto && p.2 == 0 { seen_at = total }
+                        let h2 = a.found_card(mut cv, mut hits, i, p.2, b.x, y, b.w, b.y, b.bottom())
+                        y += h2
+                        total += h2
+                    } }
                     j += 1
                     continue
                 }
@@ -982,6 +1001,12 @@ pub fn App.paint_diffs(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, host: s
                     }
                     y += tall
                     total += tall
+                    for p in places { if p.0 == f && p.1 == j {
+                        if a.diffs[i].goto && p.2 == 0 { seen_at = total }
+                        let h2 = a.found_card(mut cv, mut hits, i, p.2, b.x, y, b.w, b.y, b.bottom())
+                        y += h2
+                        total += h2
+                    } }
                     j += 1
                     continue
                 }
@@ -1002,6 +1027,12 @@ pub fn App.paint_diffs(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, host: s
                     }
                     y += tall
                     total += tall
+                    for fp in places { if fp.0 == f && (l >= 0 && fp.1 == l.to_u64() || r >= 0 && fp.1 == r.to_u64() && r != l) {
+                        if a.diffs[i].goto && fp.2 == 0 { seen_at = total }
+                        let h2 = a.found_card(mut cv, mut hits, i, fp.2, b.x, y, b.w, b.y, b.bottom())
+                        y += h2
+                        total += h2
+                    } }
                 }
                 j = adds
             }
@@ -1019,6 +1050,11 @@ pub fn App.paint_diffs(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, host: s
     a.diffs[i].tall = total + a.z(24.0)
     a.diffs[i].wide = if nowrap { hi(round_i(widest.to_f32() * step) + a.z(16.0) - (half - gut), 0) } else { 0 }
     a.diffs[i].side = lo(a.diffs[i].side, a.diffs[i].wide)
+    if seen_at >= 0 {
+        a.diffs[i].goto = false
+        a.diffs[i].top = seen_at - b.h / 3
+        a.all = true
+    }
     a.diffs[i].top = held(a.diffs[i].top, 0, hi(a.diffs[i].tall - b.h, 0))
     cv.bar(b, a.diffs[i].top, a.diffs[i].tall, k, t.fg)
     cv.clip = was

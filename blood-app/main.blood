@@ -236,6 +236,7 @@ fn run() needs { pty.PtySys, FrameSys, std.os.Libc, std.sys.Env, std.sys.Fs, std
             if a.now >= a.ticked + 1000 {
                 a.ticked = a.now
                 a.finishes(shells)
+                a.review_tick()
                 a.ask_look()
             }
             let big = FrameSys.maximized() == 1
