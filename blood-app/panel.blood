@@ -435,6 +435,7 @@ fn App.plain_tab(a: App, id: str) -> bool {
 pub fn App.panel_key(mut a: App, k: Press) needs { std.sys.Random } {
     let host = a.chat_over(a.inner)
     let i = a.beside_at(host) ?? return
+    if a.diff_key(k) { return }
     if !k.ctrl && !k.alt && a.besides[i].pages.len() == 0 && k.key is .Char { ch } {
         for s in a.starts(host) { if s.3.byte(0) == ch || s.3.byte(0) + 32 == ch { return a.start_on(host, s.0) } }
     }
@@ -455,10 +456,15 @@ fn App.show_page(mut a: App, host: str, p: u64) {
     }
 }
 /// What can be opened there: its number, icon, name and the letter for it.
-fn App.starts(a: App, host: str) -> Vec<(i32, str, str, str)> { [(2, "globe", "Browser", "B"), (5, "terminal", "Terminal", "T")] }
+fn App.starts(a: App, host: str) -> Vec<(i32, str, str, str)> {
+    let l: Vec<(i32, str, str, str)> = [(2, "globe", "Browser", "B"), (5, "terminal", "Terminal", "T")]
+    if a.chat_cwd(host) != "" { l.push((4, "file-diff", "Uncommitted changes", "D")) }
+    l
+}
 fn App.start_on(mut a: App, host: str, what: i32) needs { std.sys.Random } {
     match what {
         2 => a.panel_web(host, "", "", false),
+        4 => a.open_changes(host, "git"),
         5 => {
             let i = a.beside_make(host)
             if !a.besides[i].low && a.besides[i].terms.len() > 0 { a.toggle_low(host) } else { a.new_low(host, "", "") }
@@ -474,6 +480,16 @@ fn App.start_on(mut a: App, host: str, what: i32) needs { std.sys.Random } {
 pub fn App.beside_press(mut a: App, host: str, part: i32, button: Button, clicks: i32) needs { std.sys.Random } {
     let left = button is .Left
     let middle = button is .Middle
+    if part >= 1000 {
+        if left {
+            if a.beside_at(host) is .Some(j) {
+                let id = page_id(a.besides[j], a.besides[j].at)
+                let _ = a.focus_inside(id)
+            }
+            a.diff_press(host, (part - 1000).to_u64())
+        }
+        return
+    }
     if part >= 500 { return if left { a.start_on(host, part - 500) } }
     let i = a.beside_make(host)
     if part >= 300 {
@@ -570,10 +586,12 @@ fn App.carry_in_row(mut a: App, host: str, part: i32, p: i32) {
 }
 pub fn App.beside_wheel(mut a: App, host: str, part: i32, by: i32) {
     let i = a.beside_at(host) ?? return
+    if part >= 1000 || part == 2 { return a.diff_wheel(host, by) }
     if part >= 300 && part < 500 || part == 8 { a.besides[i].slid_low += by } else if part == 3 || part >= 100 && part < 300 { a.besides[i].slid += by }
     a.all = true
 }
 pub fn App.beside_tip(a: App, host: str, part: i32) -> str {
+    if part >= 1000 { return a.diff_tip(host, (part - 1000).to_u64()) }
     if part == 0 { return "Toggle terminal (Ctrl+J)" }
     if part == 1 { return "Toggle side panel (Ctrl+Alt+B)" }
     if part == 6 { return "Open something new" }
@@ -621,6 +639,7 @@ pub fn App.panel_does(mut a: App, host: str, what: str) needs { std.sys.Random }
     let v = if l.len() > 1 { l[1].clone() } else { "" }
     let p = digits_of(v)
     let i = a.beside_make(host)
+    if k == "scope" || k == "how" || k == "take" { return a.diff_does(host, k, v) }
     match k {
         "start" => a.start_on(host, p.to_i32()),
         "shut" => a.shut_page(host, p),
@@ -713,7 +732,10 @@ fn App.page_name(a: App, host: str, p: u64) -> (str, str, str) {
     let i = a.beside_at(host) ?? return ("", "", "")
     let kind = a.besides[i].pages[p].kind
     if kind == PG_FILES { return ("file", "", "Files") }
-    if kind == PG_CHANGES { return ("file-diff", "", "Changes") }
+    if kind == PG_CHANGES {
+        let key = a.besides[i].pages[p].key.clone()
+        return ("file-diff", "", if key == "d:git" { "Changes" } else if key == "d:all" { "This chat" } else { "One turn" })
+    }
     let tab = a.besides[i].pages[p].tab.clone()
     let w = a.model.of_tab(tab) ?? return ("globe", "", "Page")
     let t = a.model.ws[w].tab(tab) ?? return ("globe", "", "Page")
@@ -877,6 +899,7 @@ pub fn App.paint_beside(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut lo
         cv.clip = r.cut(was)
         if n == 0 { a.side_start(mut cv, mut hits, host, r) } else {
             let tab = a.besides[i].pages[a.besides[i].at].tab.clone()
+            if a.besides[i].pages[a.besides[i].at].kind == PG_CHANGES { a.paint_diffs(mut cv, mut hits, host, r) }
             if tab != "" { if a.pane(tab) is .Some(j) {
                 let p = a.panes[j].clone()
                 paint_web(mut a, mut cv, mut hits, mut logos, p)

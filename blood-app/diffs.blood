@@ -1,0 +1,1035 @@
+//! The changes beside a chat: what Git has that isn't committed, staged and not, or what the replies of a chat
+//! changed. Files can be staged and taken back, whole or hunk by hunk, and committed and pushed.
+namespace terminalvibe
+
+/// A line of a patch. `op`: ' ', '+', '-', '@' for a hunk's head, '\'.
+pub struct DLine { pub op: u8, pub old: u32, pub new: u32, pub text: str, pub hunk: u32 }
+pub struct DFile {
+    pub path: str, pub rel: str, pub lines: Vec<DLine> = [], pub add: i64 = 0, pub del: i64 = 0,
+    pub staged: bool = false, pub made: bool = false, pub gone: bool = false, pub clash: bool = false, pub binary: bool = false, pub untracked: bool = false, pub open: bool = true,
+    /// What a patch of one hunk begins with, and the hunks as they came.
+    pub head: str = "", pub hunks: Vec<str> = [],
+}
+pub struct Diffs {
+    pub host: str, pub key: str, pub cwd: str = "",
+    pub files: Vec<DFile> = [],
+    pub top: i32 = 0, pub tall: i32 = 0, pub side: i32 = 0, pub wide: i32 = 0, pub room: i32 = 0,
+    pub known: bool = false, pub error: str = "", pub branch: str = "", pub ahead: i32 = 0, pub upstream: bool = false, pub remote: bool = false,
+    pub msg: Field, pub typing: bool = false, pub busy: bool = false,
+    /// What was drawn that can be pressed: its kind, its file and its hunk.
+    pub els: Vec<(i32, u64, u64)> = [],
+    /// What is next to be brought into sight.
+    pub seek: i32 = -1,
+}
+
+const DF_SCOPE: i32 = 1
+const DF_AGAIN: i32 = 2
+const DF_MENU: i32 = 3
+const DF_FOLD: i32 = 4
+const DF_HOW: i32 = 5
+const DF_HEAD: i32 = 6
+const DF_MOVE: i32 = 7
+const DF_BACK: i32 = 8
+const DF_PATH: i32 = 9
+const DF_ALL: i32 = 10
+const DF_MSG: i32 = 11
+const DF_COMMIT: i32 = 12
+const DF_PUSH: i32 = 13
+const DF_ROW: i32 = 14
+/// For a hunk's number: all of the file.
+const DF_WHOLE: u64 = 0xffffff
+/// A file with more lines than this starts folded.
+const DF_LONG: u64 = 1500
+const DF_STATE: str = "terminalvibe.changes"
+
+/// Reads the top level and both kinds of change, and what is new.
+const DIFF_LOAD: str = "cd \"$$1\" 2>/dev/null || { echo '=== E No such folder'; exit 0; }\nr=$$(git rev-parse --show-toplevel 2>/dev/null) || { echo '=== E Not a Git repository'; exit 0; }\ncd \"$$r\"\necho \"=== R $$r\"\necho \"=== B $$(git symbolic-ref --short -q HEAD || git rev-parse --short HEAD)\"\nu=$$(git rev-list --count '@{u}..HEAD' 2>/dev/null) && echo \"=== A $$u\"\n[ -n \"$$(git remote)\" ] && echo '=== M'\n{ echo '=== S'\ngit -c core.quotepath=off -c diff.noprefix=false -c diff.mnemonicprefix=false diff --cached -M --no-color --no-ext-diff $$2\necho '=== U'\ngit -c core.quotepath=off -c diff.noprefix=false -c diff.mnemonicprefix=false diff --no-color --no-ext-diff $$2\necho '=== N'\ngit ls-files --others --exclude-standard -z | head -z -n 100 | xargs -0 -r sh -c 'for f; do [ \"$$(stat -c %s -- \"$$f\" 2>/dev/null || echo 2000000)\" -lt 1048576 ] && git -c core.quotepath=off -c diff.noprefix=false -c diff.mnemonicprefix=false diff --no-color --no-ext-diff --no-index -- /dev/null \"$$f\"; done' x\n} | head -c 3000000"
+/// `$1` the repository, `$2` what to do, `$3` a file, a patch or the words of a commit.
+const DIFF_DO: str = "cd \"$$1\" || exit 0\nact() { case \"$$1\" in\nstage) git add -A -- \"$$2\";;\nunstage) git restore --staged -- \"$$2\" || git reset -q HEAD -- \"$$2\";;\nrevert) git checkout -- \"$$2\";;\ntrash) gio trash -- \"$$2\" || { mkdir -p \"$$HOME/.local/share/Trash/files\" && mv --backup=numbered -- \"$$2\" \"$$HOME/.local/share/Trash/files/\"; };;\nstage-hunk) git apply --cached --recount --whitespace=nowarn -- \"$$2\";;\nunstage-hunk) git apply --cached -R --recount --whitespace=nowarn -- \"$$2\";;\nrevert-hunk) git apply -R --recount --whitespace=nowarn -- \"$$2\";;\nstage-all) git add -A;;\nunstage-all) git reset -q;;\ncommit) git commit -q -m \"$$2\";;\ncommit-all) git add -A && git commit -q -m \"$$2\";;\npush) git push -q;;\npublish) git push -q -u \"$$(git remote | head -n 1)\" HEAD;;\nesac; }\nif act \"$$2\" \"$$3\" 2>&1; then echo '=== OK'; fi\ncase \"$$2\" in *-hunk) rm -f -- \"$$3\";; esac"
+
+fn App.diffs_at(a: App, host: str, key: str) -> Option<u64> {
+    for i in 0..a.diffs.len() { if a.diffs[i].host == host && a.diffs[i].key == key { return .Some(i) } }
+    .None
+}
+/// The changes that show beside a chat.
+pub fn App.diffs_shown(a: App, host: str) -> Option<u64> {
+    let i = a.beside_at(host) ?? return .None
+    let p = a.besides[i].at
+    if p >= a.besides[i].pages.len() || a.besides[i].pages[p].kind != PG_CHANGES { return .None }
+    let k = a.besides[i].pages[p].key.clone()
+    a.diffs_at(host, k[2..k.len()].clone())
+}
+fn App.diff_how(a: App, word_: str) -> bool {
+    for w in std.text.split(a.state.str(DF_STATE) ?? "", " ") { if w == word_ { return true } }
+    false
+}
+fn App.diff_flip(mut a: App, word_: str) {
+    let out: Vec<str> = []
+    let had = false
+    for w in std.text.split(a.state.str(DF_STATE) ?? "", " ") {
+        if w == word_ { had = true } else if w != "" { out.push(w.clone()) }
+    }
+    if !had { out.push(word_.clone()) }
+    a.state.set(DF_STATE, js(std.text.join(out, " ")))
+    a.touch()
+    a.all = true
+    if word_ == "space" { for i in 0..a.diffs.len() { if a.diffs[i].key == "git" { a.chores.push(("${a.diffs[i].host}\ngit", "diffs-load")) } } }
+}
+
+/// Opens the changes beside a chat: "git" for what isn't committed, "all" for what its replies changed, else the
+/// reply's own card.
+pub fn App.open_changes(mut a: App, id: str, key: str) {
+    let h = a.chat_over(id)
+    let host = if h == "" { id.clone() } else { h }
+    let i = a.diffs_at(host, key) ?? {
+        a.diffs.push(Diffs { host: host.clone(), key: key.clone(), msg: Field.new("", false) })
+        a.diffs.len() - 1
+    }
+    a.diffs[i].cwd = a.chat_cwd(host)
+    if key == "git" {
+        if a.diffs[i].cwd == "" { return a.say("This chat has no folder") }
+        a.chores.push(("${host}\ngit", "diffs-load"))
+    } else {
+        let files = a.changed_by(host, key)
+        if files.len() == 0 { return a.say("No reply changed a file") }
+        a.diffs[i].files = move files
+        a.diffs[i].known = true
+        a.diffs[i].top = 0
+    }
+    a.put_page(host, PG_CHANGES, "d:${key}", "")
+}
+/// What one reply changed ("chg:talk:item"), or all of them ("all").
+fn App.changed_by(a: App, host: str, key: str) -> Vec<DFile> {
+    let out: Vec<DFile> = []
+    let c = a.chat_at(host) ?? return out
+    let parts = std.text.split(key, ":")
+    for i in 0..a.chats[c].talks.len() {
+        if parts.len() > 2 && digits_of(parts[1]) != i { continue }
+        let gone = a.chats[c].talks[i].gone
+        let n = a.chats[c].talks[i].items.len()
+        let from: u64 = 0
+        let to = n
+        if parts.len() > 2 {
+            let pj = digits_of(parts[2])
+            if pj < gone || pj - gone >= n { continue }
+            from = pj - gone
+            to = from + 1
+            while to < n && !a.chats[c].talks[i].items[to].starts() { to += 1 }
+        }
+        for j in from..to {
+            for f in a.chats[c].talks[i].items[j].files {
+                if f.patch == "" { continue }
+                let at = out.len()
+                for x in 0..out.len() { if out[x].path == f.path { at = x } }
+                if at == out.len() { out.push(DFile { path: f.path.clone(), rel: cut_root(f.path, a.chat_cwd(host)) }) }
+                out[at].add += f.add
+                out[at].del += f.del
+                read_patch(f.patch, mut out[at])
+            }
+        }
+    }
+    for x in 0..out.len() { if out[x].lines.len() > DF_LONG { out[x].open = false } }
+    out
+}
+fn cut_root(path: str, dir: str) -> str {
+    if dir != "" && path.starts_with("${dir}/") { path[dir.len() + 1..path.len()].clone() } else { path.clone() }
+}
+/// "@@ -a,b +c,d @@ words": where the two sides start, and the words.
+fn hunk_head(l: str) -> (u32, u32, str) {
+    let i: u64 = 4
+    let old: u32 = 0
+    while i < l.len() && l.byte(i) >= '0' && l.byte(i) <= '9' {
+        old = old * 10 + (l.byte(i) - '0').to_u32()
+        i += 1
+    }
+    while i < l.len() && l.byte(i) != '+' { i += 1 }
+    i += 1
+    let new: u32 = 0
+    while i < l.len() && l.byte(i) >= '0' && l.byte(i) <= '9' {
+        new = new * 10 + (l.byte(i) - '0').to_u32()
+        i += 1
+    }
+    while i + 1 < l.len() && !(l.byte(i) == '@' && l.byte(i + 1) == '@') { i += 1 }
+    let rest = if i + 2 < l.len() { l[i + 2..l.len()].trim().clone() } else { "" }
+    (old, new, rest)
+}
+/// The lines of one file's patch, appended to it.
+fn read_patch(patch: str, mut f: DFile) {
+    let old: u32 = 1
+    let new: u32 = 1
+    let seen = false
+    for l in std.text.split(patch, "\n") {
+        if l.starts_with("@@") {
+            let h = hunk_head(l)
+            old = if h.0 == 0 { 1 } else { h.0 }
+            new = if h.1 == 0 { 1 } else { h.1 }
+            seen = true
+            f.hunks.push("${l}\n")
+            f.lines.push(DLine { op: '@', old, new, text: h.2, hunk: (f.hunks.len() - 1).to_u32() })
+            continue
+        }
+        if !seen && (l.starts_with("---") || l.starts_with("+++")) { continue }
+        if l == "" { continue }
+        let op = l.byte(0)
+        let known = op == '+' || op == '-' || op == ' ' || op == '\\'
+        let text = if known { l[1..l.len()].clone() } else { l.clone() }
+        if f.hunks.len() > 0 {
+            f.hunks[f.hunks.len() - 1].push(l)
+            f.hunks[f.hunks.len() - 1].push("\n")
+        }
+        let hunk = if f.hunks.len() > 0 { (f.hunks.len() - 1).to_u32() } else { 0u32 }
+        let x = DLine { op: if known { op } else { ' ' }, old: 0, new: 0, text, hunk }
+        if x.op == '-' {
+            x.old = old
+            old += 1
+        } else if x.op == '+' {
+            x.new = new
+            new += 1
+        } else if x.op == ' ' {
+            x.old = old
+            x.new = new
+            old += 1
+            new += 1
+        }
+        f.lines.push(move x)
+    }
+}
+fn without_tab(s: str) -> str {
+    let e = s.len()
+    while e > 0 && (s.byte(e - 1) == '\t' || s.byte(e - 1) == '\r') { e -= 1 }
+    s[0..e].clone()
+}
+/// One "diff --git" part, whole.
+fn read_file_patch(block: Vec<str>, staged: bool, untracked: bool, root: str, mut out: Vec<DFile>) {
+    if block.len() == 0 { return }
+    let f = DFile { path: "", rel: "", staged, untracked }
+    let head = ""
+    let body = ""
+    let in_body = false
+    let path = ""
+    for l in block {
+        if l.starts_with("@@") { in_body = true }
+        if in_body {
+            body.push(l)
+            body.push("\n")
+            if l.starts_with("+") { f.add += 1 } else if l.starts_with("-") { f.del += 1 }
+            continue
+        }
+        head.push(l)
+        head.push("\n")
+        if l.starts_with("new file mode") { f.made = true }
+        else if l.starts_with("deleted file mode") { f.gone = true }
+        else if l.starts_with("Binary files") || l.starts_with("GIT binary patch") { f.binary = true }
+        else if l.starts_with("diff --cc") || l.starts_with("diff --combined") { f.clash = true }
+        else if l.starts_with("+++ b/") { path = without_tab(l[6..l.len()].clone()) }
+        else if l.starts_with("--- a/") && path == "" { path = without_tab(l[6..l.len()].clone()) }
+        else if l.starts_with("rename to ") { path = without_tab(l[10..l.len()].clone()) }
+    }
+    if path == "" {
+        let l = block[0].clone()
+        if at_of(l, " b/") is .Some(i) { path = l[i + 3..l.len()].clone() }
+        else if l.starts_with("diff --cc ") { path = l[10..l.len()].clone() }
+    }
+    if path == "" { return }
+    f.path = "${root}/${path}"
+    f.rel = path
+    f.head = head
+    if body != "" { read_patch(body, mut f) }
+    f.open = f.lines.len() <= DF_LONG
+    out.push(move f)
+}
+pub fn App.diffs_load(mut a: App, arg: str) needs { std.sys.Process } {
+    let p = std.text.split(arg, "\n")
+    if p.len() < 2 { return }
+    let i = a.diffs_at(p[0], p[1]) ?? return
+    if a.diffs[i].cwd == "" { return }
+    a.errand("diffs", arg, DIFF_LOAD, [a.diffs[i].cwd.clone(), if a.diff_how("space") { "-w" } else { "" }])
+}
+pub fn App.diffs_came(mut a: App, about: str, t: str) {
+    let p = std.text.split(about, "\n")
+    if p.len() < 2 { return }
+    let i = a.diffs_at(p[0], p[1]) ?? return
+    let files: Vec<DFile> = []
+    let block: Vec<str> = []
+    let stage: i32 = 0
+    let root = ""
+    a.diffs[i].error = ""
+    a.diffs[i].ahead = 0
+    a.diffs[i].upstream = false
+    a.diffs[i].remote = false
+    for l in std.text.split(t, "\n") {
+        if l.starts_with("=== ") || l.starts_with("diff --") {
+            read_file_patch(block, stage == 1, stage == 3, root, mut files)
+            block = []
+        }
+        if l.starts_with("=== ") {
+            let v = if l.len() > 6 { l[6..l.len()].clone() } else { "" }
+            let k = if l.len() > 4 { l.byte(4) } else { 0u8 }
+            if k == 'E' { a.diffs[i].error = v }
+            else if k == 'R' { root = v }
+            else if k == 'B' { a.diffs[i].branch = v }
+            else if k == 'A' {
+                a.diffs[i].ahead = digits_of(v).to_i32()
+                a.diffs[i].upstream = true
+            }
+            else if k == 'M' { a.diffs[i].remote = true }
+            else if k == 'S' { stage = 1 }
+            else if k == 'U' { stage = 2 }
+            else if k == 'N' { stage = 3 }
+            continue
+        }
+        if stage > 0 && (block.len() > 0 || l.starts_with("diff --")) && l != "" { block.push(l.clone()) }
+    }
+    read_file_patch(block, stage == 1, stage == 3, root, mut files)
+    // What was folded or opened stays so.
+    for f in 0..files.len() { for o in a.diffs[i].files { if o.path == files[f].path && o.staged == files[f].staged { files[f].open = o.open } } }
+    a.diffs[i].files = move files
+    if root != "" { a.diffs[i].cwd = root }
+    a.diffs[i].known = true
+    a.all = true
+}
+/// A folder's counts changed: what shows of it is read again.
+pub fn App.diffs_stale(mut a: App, dir: str) {
+    for i in 0..a.diffs.len() {
+        if a.diffs[i].key != "git" || !(a.diffs[i].cwd == dir || dir.starts_with("${a.diffs[i].cwd}/")) { continue }
+        if a.diffs_shown(a.diffs[i].host) is .Some(_) { a.chores.push(("${a.diffs[i].host}\ngit", "diffs-load")) }
+    }
+}
+/// `arg`: host, key, what, file, hunk.
+pub fn App.diffs_do(mut a: App, arg: str) needs { std.sys.Process, std.sys.Fs } {
+    let p = std.text.split(arg, "\n")
+    if p.len() < 5 { return }
+    let i = a.diffs_at(p[0], p[1]) ?? return
+    let what = p[2].clone()
+    let f = digits_of(p[3])
+    let h = digits_of(p[4])
+    let third = ""
+    if f < a.diffs[i].files.len() && what != "commit" && what != "commit-all" {
+        if h != DF_WHOLE && h < a.diffs[i].files[f].hunks.len() {
+            third = "${a.home}/hunk-${a.now}.patch"
+            std.sys.Fs.write(third, std.bytes.of_str("${a.diffs[i].files[f].head}${a.diffs[i].files[f].hunks[h]}").view_of().to_vec()) catch { _ => return a.say("Could not write the patch") }
+        } else { third = a.diffs[i].files[f].path.clone() }
+    }
+    if what == "commit" || what == "commit-all" { third = a.diffs[i].msg.text.trim().clone() }
+    a.diffs[i].busy = true
+    a.errand("diffs-do", "${p[0]}\n${p[1]}\n${what}", DIFF_DO, [a.diffs[i].cwd.clone(), what.clone(), third])
+}
+pub fn App.diffs_done(mut a: App, about: str, t: str) {
+    let p = std.text.split(about, "\n")
+    if p.len() < 3 { return }
+    let i = a.diffs_at(p[0], p[1]) ?? return
+    a.diffs[i].busy = false
+    if !t.trim().ends_with("=== OK") { a.toast(.Bad, "Git couldn't do it", first_letters(t.trim(), 300), "") } else if p[2] == "commit" || p[2] == "commit-all" {
+        a.diffs[i].msg = Field.new("", false)
+        a.diffs[i].typing = false
+        a.say("Committed")
+    } else if p[2] == "push" || p[2] == "publish" { a.say("Pushed") }
+    a.chores.push(("${p[0]}\n${p[1]}", "diffs-load"))
+}
+fn App.diff_git(mut a: App, i: u64, what: str, f: u64, h: u64) {
+    a.chores.push(("${a.diffs[i].host}\n${a.diffs[i].key}\n${what}\n${f}\n${h}", "diffs-do"))
+}
+
+fn diff_name(d: Diffs) -> str {
+    if d.key == "git" { return "Uncommitted changes" }
+    if d.key == "all" { return "This chat" }
+    "One turn"
+}
+fn App.diff_commit(mut a: App, i: u64) {
+    if a.diffs[i].busy { return }
+    if a.diffs[i].msg.text.trim() == "" {
+        a.diffs[i].typing = true
+        a.caret()
+        return
+    }
+    let staged = false
+    for f in a.diffs[i].files { if f.staged { staged = true } }
+    a.diff_git(i, if staged { "commit" } else { "commit-all" }, 0, DF_WHOLE)
+}
+/// A press on something the page drew.
+pub fn App.diff_press(mut a: App, host: str, n: u64) {
+    let i = a.diffs_shown(host) ?? return
+    if n >= a.diffs[i].els.len() { return }
+    let e = a.diffs[i].els[n]
+    if e.0 != DF_MSG { a.diffs[i].typing = false }
+    let f = e.1
+    let h = e.2
+    a.all = true
+    match e.0 {
+        1 => {
+            let key = a.diffs[i].key.clone()
+            a.open_items([
+                Item { icon: icon("file-diff"), label: "Uncommitted changes", on: key == "git", act: .Panel(host.clone(), "scope|git") },
+                Item { icon: icon("chat-circle-dots"), label: "This chat", on: key == "all", act: .Panel(host.clone(), "scope|all") },
+            ])
+        }
+        2 => a.chores.push(("${host}\ngit", "diffs-load")),
+        3 => {
+            let l: Vec<Item> = []
+            let how = [("split", "Side by side"), ("nowrap", "Don't break long lines"), ("space", "Hide whitespace changes"), ("notests", "Hide test files")]
+            for j in 0..how.len() { l.push(Item { label: how[j].1.clone(), check: if a.diff_how(how[j].0) { 2 } else { 1 }, act: .Panel(host.clone(), "how|${j}") }) }
+            a.open_items(move l)
+        }
+        4 => {
+            let any = false
+            for x in a.diffs[i].files { if x.open { any = true } }
+            for j in 0..a.diffs[i].files.len() { a.diffs[i].files[j].open = !any }
+            a.diffs[i].top = 0
+        }
+        5 => a.diff_flip(if f == 0 { "split" } else if f == 1 { "nowrap" } else if f == 2 { "space" } else { "notests" }),
+        6 => if f < a.diffs[i].files.len() { a.diffs[i].files[f].open = !a.diffs[i].files[f].open },
+        7 => if f < a.diffs[i].files.len() {
+            let staged = a.diffs[i].files[f].staged
+            a.diff_git(i, if h == DF_WHOLE { if staged { "unstage" } else { "stage" } } else if staged { "unstage-hunk" } else { "stage-hunk" }, f, h)
+        },
+        8 => if f < a.diffs[i].files.len() {
+            if h != DF_WHOLE { a.diff_git(i, "revert-hunk", f, h) } else {
+                let new = a.diffs[i].files[f].untracked
+                let name = end_of_path(a.diffs[i].files[f].rel)
+                a.ask(Dialog { title: if new { "Delete this new file?" } else { "Take back all changes in this file?" }, label: if new { "${strong(name)} goes to the trash." } else { "What isn't staged in ${strong(name)} goes." }, ok: if new { "Delete" } else { "Take back" }, danger: true, act: .Panel(host.clone(), "take|${f}") })
+            }
+        },
+        9 => if f < a.diffs[i].files.len() {
+            a.to_clip = .Some(a.diffs[i].files[f].rel.clone())
+            a.say("Copied the path")
+        },
+        10 => a.diff_git(i, if f == 1 { "unstage-all" } else { "stage-all" }, 0, DF_WHOLE),
+        11 => {
+            a.diffs[i].typing = true
+            a.diffs[i].msg.cur = a.diffs[i].msg.text.len()
+            a.caret()
+        }
+        12 => a.diff_commit(i),
+        13 => {
+            let up = a.diffs[i].upstream
+            a.diff_git(i, if up { "push" } else { "publish" }, 0, DF_WHOLE)
+        }
+        _ => {}
+    }
+}
+/// What a menu or a question about the changes said.
+pub fn App.diff_does(mut a: App, host: str, what: str, v: str) {
+    if what == "scope" { return a.open_changes(host, v) }
+    if what == "how" { return a.diff_flip(if v == "0" { "split" } else if v == "1" { "nowrap" } else if v == "2" { "space" } else { "notests" }) }
+    let i = a.diffs_shown(host) ?? return
+    if what == "take" {
+        let f = digits_of(v)
+        if f < a.diffs[i].files.len() { a.diff_git(i, if a.diffs[i].files[f].untracked { "trash" } else { "revert" }, f, DF_WHOLE) }
+    }
+}
+/// A key while the changes have the keyboard. False: not one of theirs.
+pub fn App.diff_key(mut a: App, k: Press) -> bool {
+    let host = a.chat_over(a.inner)
+    let i = a.diffs_shown(host) ?? return false
+    a.all = true
+    if a.diffs[i].typing {
+        if k.key is .Escape { a.diffs[i].typing = false }
+        else if k.key is .Enter { a.diff_commit(i) }
+        else {
+            let w = a.diffs[i].msg.press(k)
+            a.wants(w)
+            a.caret()
+        }
+        return true
+    }
+    let page = hi(a.diffs[i].room - a.z(40.0), a.z(20.0))
+    match k.key {
+        .Down => a.diff_scroll(i, a.z(40.0)),
+        .Up => a.diff_scroll(i, -a.z(40.0)),
+        .PageDown => a.diff_scroll(i, page),
+        .PageUp => a.diff_scroll(i, -page),
+        .Home => a.diffs[i].top = 0,
+        .End => a.diff_scroll(i, a.diffs[i].tall),
+        _ => return false,
+    }
+    true
+}
+pub fn App.diff_text(mut a: App, t: str) {
+    let host = a.chat_over(a.inner)
+    let i = a.diffs_shown(host) ?? return
+    if !a.diffs[i].typing { return }
+    a.diffs[i].msg.put(std.text.replace(std.text.replace(t, "\r", ""), "\n", " "))
+    a.caret()
+}
+fn App.diff_scroll(mut a: App, i: u64, by: i32) {
+    a.diffs[i].top = held(a.diffs[i].top + by, 0, hi(a.diffs[i].tall - a.diffs[i].room, 0))
+    a.all = true
+}
+pub fn App.diff_wheel(mut a: App, host: str, by: i32) {
+    let i = a.diffs_shown(host) ?? return
+    if a.shift && a.diffs[i].wide > 0 { a.diffs[i].side = held(a.diffs[i].side + by, 0, a.diffs[i].wide) } else { a.diff_scroll(i, by) }
+    a.all = true
+}
+pub fn App.diff_tip(a: App, host: str, n: u64) -> str {
+    let i = a.diffs_shown(host) ?? return ""
+    if n >= a.diffs[i].els.len() { return "" }
+    let e = a.diffs[i].els[n]
+    let f = e.1
+    let hunk = e.2 != DF_WHOLE
+    match e.0 {
+        2 => "Read again",
+        3 => "View options",
+        4 => "Fold or unfold all",
+        5 => if f == 0 { "Side by side" } else if f == 1 { "Break long lines" } else if f == 2 { "Hide whitespace changes" } else { "Hide test files" },
+        7 => if f < a.diffs[i].files.len() { if a.diffs[i].files[f].staged { if hunk { "Unstage these lines" } else { "Unstage" } } else if hunk { "Stage these lines" } else { "Stage" } } else { "" },
+        8 => if hunk { "Take these lines back" } else { "Take back" },
+        9 => "Copy path",
+        _ => "",
+    }
+}
+
+// ── Painting ──
+/// Notes that something can be pressed here, and says whether the mouse is on it.
+fn App.diff_el(mut a: App, mut hits: Vec<Spot2>, i: u64, r: Rect, clip: Rect, kind: i32, f: u64, h: u64) -> bool {
+    let n = a.diffs[i].els.len().to_i32()
+    a.diffs[i].els.push((kind, f, h))
+    let host = a.diffs[i].host.clone()
+    let c = r.cut(clip)
+    if c.w > 0 && c.h > 0 { add(mut hits, c, .Beside(host.clone(), 1000 + n)) }
+    a.hot_part(host, 1000 + n)
+}
+fn App.diff_icon(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, i: u64, b: Rect, ic: str, on: bool, kind: i32, f: u64, h: u64) {
+    let hot = a.diff_el(mut hits, i, b, cv.clip, kind, f, h)
+    if hot || on { cv.round(b, 9.0 * a.scale, if hot { a.theme.hover } else { a.theme.active }, 1.0, 4.0) }
+    cv.icon(b.cx(), b.cy(), icon(ic), 14.0 * a.scale, if hot || on { a.theme.fg } else { a.theme.muted }, false)
+}
+/// A button with words, ending at `right`; where it begins.
+fn App.diff_word(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, i: u64, right: i32, y: i32, l: str, main: bool, off: bool, kind: i32, f: u64) -> i32 {
+    let t = a.theme.clone()
+    let k = a.scale
+    let w = cv.width(l, MEDIUM, 12.0 * k) + a.z(20.0)
+    let b = rect(right - w, y, w, a.z(26.0))
+    let hot = !off && a.diff_el(mut hits, i, b, cv.clip, kind, f, DF_WHOLE)
+    let bg = if main && !off { if hot { mix(t.accent, 0xffffff, 0.12) } else { t.accent } } else { mix(t.bg, t.fg, if hot { 0.14 } else { 0.08 }) }
+    cv.round(b, 9.0 * k, bg, 1.0, 4.0)
+    let _ = cv.text(b.x + a.z(10.0), b.y + a.z(17.5), l, MEDIUM, 12.0 * k, if off { t.dim } else if main { 0x0d1017 } else { t.fg })
+    b.x
+}
+fn App.diff_bar(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, i: u64, r: Rect) {
+    let t = a.theme.clone()
+    let k = a.scale
+    let name = diff_name(a.diffs[i])
+    let w = cv.width(name, MEDIUM, 13.0 * k)
+    let b = rect(r.x + a.z(8.0), r.y + a.z(6.0), lo(w + a.z(32.0), r.w / 2), a.z(28.0))
+    if a.diff_el(mut hits, i, b, cv.clip, DF_SCOPE, 0, 0) { cv.round(b, 10.0 * k, t.hover, 1.0, 4.0) }
+    cv.fit(b.x + a.z(9.0), r.y + a.z(24.5), b.w - a.z(30.0), name, MEDIUM, 13.0 * k, t.fg)
+    cv.icon((b.right() - a.z(13.0)).to_f32(), b.cy(), icon("caret-down"), 12.0 * k, t.muted, false)
+    let right = r.right() - a.z(8.0)
+    let y = r.y + a.z(6.0)
+    let q = a.z(28.0)
+    a.diff_icon(mut cv, mut hits, i, rect(right - q, y, q, q), "dots-three", false, DF_MENU, 0, 0)
+    right -= q
+    let l: Vec<(str, i32, u64, bool)> = []
+    l.push(("flask-conical", DF_HOW, 3, a.diff_how("notests")))
+    l.push(("pilcrow", DF_HOW, 2, a.diff_how("space")))
+    l.push(("text-wrap", DF_HOW, 1, !a.diff_how("nowrap")))
+    l.push(("columns-2", DF_HOW, 0, a.diff_how("split")))
+    l.push(("chevrons-down-up", DF_FOLD, 0, false))
+    if a.diffs[i].key == "git" { l.push(("arrow-clockwise", DF_AGAIN, 0, false)) }
+    let add_: i64 = 0
+    let del: i64 = 0
+    for f in a.diffs[i].files {
+        add_ += f.add
+        del += f.del
+    }
+    let s = "+${add_}"
+    let d = "\u{2212}${del}"
+    let nums = a.z(24.0) + ((s.len() + d.len()).to_f32() * 0.6 * 11.5 * k).to_i32()
+    for x in l {
+        // The buttons go when there is no room; all of it is in the menu too.
+        if right - q < b.right() + nums { break }
+        a.diff_icon(mut cv, mut hits, i, rect(right - q, y, q, q), x.0, x.3, x.1, x.2, 0)
+        right -= q
+    }
+    if right - b.right() > nums {
+        let x = right - nums + a.z(8.0)
+        cv.mono(x, r.y + a.z(24.0), a.z(90.0), s, 11.5 * k, success(t))
+        cv.mono(x + (s.len().to_f32() * 0.6 * 11.5 * k).to_i32() + a.z(8.0), r.y + a.z(24.0), a.z(90.0), d, 11.5 * k, t.error)
+    }
+}
+/// The message of a commit and what can be done with it; how high it is.
+fn App.diff_commit_box(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, i: u64, r: Rect) -> i32 {
+    let t = a.theme.clone()
+    let k = a.scale
+    let n = a.diffs[i].files.len()
+    let ahead = a.diffs[i].ahead
+    let publish = a.diffs[i].remote && !a.diffs[i].upstream
+    if a.diffs[i].key != "git" || a.diffs[i].error != "" || n == 0 && ahead == 0 && !publish && a.diffs[i].msg.text == "" { return 0 }
+    let y = r.y + a.z(10.0)
+    if n > 0 {
+        let q = rect(r.x + a.z(12.0), y, r.w - a.z(24.0), a.z(34.0))
+        let on = a.diffs[i].typing && a.inside(a.diffs[i].host)
+        let _ = a.diff_el(mut hits, i, q, cv.clip, DF_MSG, 0, 0)
+        cv.round(q, 10.0 * k, mix(t.bg, t.fg, 0.04), 1.0, 4.0)
+        cv.frame(q, 10.0 * k, k, if on { mix(t.bg, t.accent, 0.7) } else { mix(t.bg, t.fg, 0.14) })
+        let base = q.y + a.z(22.0)
+        if a.diffs[i].msg.text == "" { let _ = cv.text(q.x + a.z(11.0), base, "What changed on ${if a.diffs[i].branch == "" { "this branch" } else { a.diffs[i].branch }}", REGULAR, 13.0 * k, t.dim) }
+        let was = cv.clip
+        cv.clip = q.inset(a.z(4.0)).cut(was)
+        if on && a.blink_on { a.diffs[i].msg.paint(mut cv, q.x + a.z(11.0), base, q.w - a.z(22.0), 13.0 * k, t, k) } else { let _ = cv.text(q.x + a.z(11.0), base, a.diffs[i].msg.text, REGULAR, 13.0 * k, t.fg) }
+        cv.clip = was
+        y += a.z(42.0)
+    }
+    let right = r.right() - a.z(12.0)
+    let busy = a.diffs[i].busy
+    if n > 0 {
+        let staged: u64 = 0
+        for f in a.diffs[i].files { if f.staged { staged += 1 } }
+        let l = if busy { "Working\u{2026}" } else if staged > 0 { "Commit ${staged} staged" } else { "Commit all" }
+        right = a.diff_word(mut cv, mut hits, i, right, y, l, true, busy, DF_COMMIT, 0) - a.z(8.0)
+    }
+    if a.diffs[i].remote && (ahead > 0 || publish) {
+        let l = if a.diffs[i].upstream { "Push ${ahead}" } else { "Publish branch" }
+        let _ = a.diff_word(mut cv, mut hits, i, right, y, l, false, busy, DF_PUSH, 0)
+    }
+    y + a.z(36.0) - r.y
+}
+/// The pairs of lines that answer each other: a run of '-' and the run of '+' after it. The other one of `j`.
+fn pair_of(l: Vec<DLine>, j: u64) -> Option<u64> {
+    let op = l[j].op
+    if op != '-' && op != '+' { return .None }
+    let from = j
+    while from > 0 && (l[from - 1].op == '-' || l[from - 1].op == '+') { from -= 1 }
+    // (A run may hold several: the one `j` is in.)
+    let s = from
+    while true {
+        let m = s
+        while m < l.len() && l[m].op == '-' { m += 1 }
+        let e = m
+        while e < l.len() && l[e].op == '+' { e += 1 }
+        if j < e {
+            if j < m { return if m + (j - s) < e { .Some(m + (j - s)) } else { .None } }
+            return if s + (j - m) < m { .Some(s + (j - m)) } else { .None }
+        }
+        if e == s { return .None }
+        s = e
+    }
+    .None
+}
+fn shown_letters(s: str) -> Vec<u32> {
+    let l: Vec<u32> = []
+    for c in std.text.chars(s) {
+        let u: u32 = c
+        if u == 9u32 { for _t in 0..4 { l.push(32u32) } } else if u != 13u32 { l.push(u) }
+    }
+    l
+}
+/// Words and single signs, as places in the letters.
+fn word_places(c: Vec<u32>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let was: u32 = 9
+    for i in 0..c.len() {
+        let u = c[i]
+        let kind: u32 = if u >= 'a' && u <= 'z' || u >= 'A' && u <= 'Z' || u >= '0' && u <= '9' || u == '_' || u > 127 { 0 } else if u == ' ' { 1 } else { 2 }
+        if kind < 2 && kind == was && out.len() > 0 { out[out.len() - 1].1 = i + 1 } else { out.push((i, i + 1)) }
+        was = kind
+    }
+    out
+}
+fn same_word(a_: Vec<u32>, x: (u64, u64), b: Vec<u32>, y: (u64, u64)) -> bool {
+    if x.1 - x.0 != y.1 - y.0 { return false }
+    for i in 0..x.1 - x.0 { if a_[x.0 + i] != b[y.0 + i] { return false } }
+    true
+}
+/// What of `a_` isn't in `b`, word by word; nothing when little of the two is the same.
+fn changed_words(a_: Vec<u32>, b: Vec<u32>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let x = word_places(a_)
+    let y = word_places(b)
+    let n = x.len()
+    let m = y.len()
+    if n == 0 || m == 0 || n * m > 40000 { return out }
+    let w = m + 1
+    let t: Vec<u32> = Vec.filled((n + 1) * w, 0u32)
+    let i = n
+    while i > 0 {
+        i -= 1
+        let j = m
+        while j > 0 {
+            j -= 1
+            t[i * w + j] = if same_word(a_, x[i], b, y[j]) { t[(i + 1) * w + j + 1] + 1 } else if t[(i + 1) * w + j] > t[i * w + j + 1] { t[(i + 1) * w + j] } else { t[i * w + j + 1] }
+        }
+    }
+    let p: u64 = 0
+    let q: u64 = 0
+    let kept: u64 = 0
+    while p < n {
+        if q < m && same_word(a_, x[p], b, y[q]) {
+            if a_[x[p].0] != ' ' { kept += x[p].1 - x[p].0 }
+            p += 1
+            q += 1
+        } else if q < m && t[(p + 1) * w + q] < t[p * w + q + 1] { q += 1 } else {
+            let word_ = x[p]
+            if out.len() > 0 && out[out.len() - 1].1 + 1 >= word_.0 { out[out.len() - 1].1 = word_.1 } else { out.push(word_) }
+            p += 1
+        }
+    }
+    let solid: u64 = 0
+    for u in a_ { if u != ' ' { solid += 1 } }
+    if kept * 5 < solid { return [] }
+    out
+}
+fn rows_for(s: str, cols: u64) -> u64 {
+    if cols == 0 { return 1 }
+    let n: u64 = 0
+    for c in std.text.chars(s) {
+        let u: u32 = c
+        n += if u == 9u32 { 4 } else { 1 }
+    }
+    if n <= cols { 1 } else { (n + cols - 1) / cols }
+}
+/// One side of a line: the ground, the number, and the letters in their colours, over as many rows as they take.
+fn App.diff_cell(mut a: App, mut cv: Canvas, i: u64, f: u64, j: u64, ext: str, q: Rect, gut: i32, cols: u64, old_side: bool) {
+    let t = a.theme.clone()
+    let k = a.scale
+    let one = hi(a.z(1.0), 1)
+    let op = a.diffs[i].files[f].lines[j].op
+    let num = if old_side { a.diffs[i].files[f].lines[j].old } else { a.diffs[i].files[f].lines[j].new }
+    let ink_ = if op == '+' { success(t) } else if op == '-' { t.error } else { t.dim }
+    let ground = if op == '+' || op == '-' { mix(t.bg, ink_, 0.1) } else { t.bg }
+    cv.fill(q, ground)
+    let bar = a.z(4.0)
+    if op == '+' { cv.fill(rect(q.x, q.y, bar, q.h), ink_) } else if op == '-' {
+        let y = q.y
+        let n = hi(a.z(2.0), 1)
+        while y < q.bottom() {
+            cv.fill(rect(q.x, y, bar, lo(n, q.bottom() - y)), ink_)
+            y += 2 * n
+        }
+    }
+    let size = 12.5 * k
+    let step = 0.6 * size
+    let high = a.z(20.0)
+    if num > 0 {
+        let s = "${num}"
+        cv.mono(q.x + gut - a.z(15.0) - round_i(s.len().to_f32() * step), q.y + a.z(14.5), a.z(80.0), s, 12.0 * k, ink_)
+    }
+    let text = a.diffs[i].files[f].lines[j].text.clone()
+    let letters = shown_letters(text)
+    let marks: Vec<(u64, u64)> = []
+    if op == '+' || op == '-' { if pair_of(a.diffs[i].files[f].lines, j) is .Some(o) { marks = changed_words(letters, shown_letters(a.diffs[i].files[f].lines[o].text)) } }
+    // A colour for each letter.
+    let colors: Vec<u32> = Vec.filled(letters.len(), if op == '\\' { t.dim } else { t.fg })
+    if ext != "" && text.len() < 2000 && op != '\\' {
+        let lex = syntax.start(ext)
+        let spans: Vec<syntax.Span> = []
+        syntax.lex_line(mut lex, text, mut spans)
+        for s in spans {
+            let (c, _) = code_ink(t, s.tone, t.fg)
+            let from: u64 = 0
+            let to: u64 = 0
+            let b: u64 = 0
+            while b < s.end && b < text.len() {
+                let x = text.byte(b)
+                if x < 128 || x >= 192 {
+                    let n: u64 = if x == 9 { 4 } else if x == 13 { 0 } else { 1 }
+                    if b < s.start { from += n }
+                    to += n
+                }
+                b += 1
+            }
+            for z in from..to { if z < colors.len() { colors[z] = c } }
+        }
+    }
+    let was = cv.clip
+    let x0 = q.x + gut
+    cv.clip = rect(x0, q.y, q.right() - x0, q.h).cut(was)
+    let x = x0 + a.z(4.0) - a.diffs[i].side
+    let w = if cols == 0 { letters.len() + 1 } else { cols }
+    let word_ground = mix(t.bg, ink_, 0.3)
+    for m in marks {
+        let z = m.0
+        while z < m.1 {
+            let e = lo_u(m.1, (z / w + 1) * w)
+            cv.fill(rect(x + round_i((z % w).to_f32() * step), q.y + (z / w).to_i32() * high + a.z(1.5), round_i((e - z).to_f32() * step) + one, high - a.z(3.0)), word_ground)
+            z = e
+        }
+    }
+    let right = q.right()
+    let inside = cv.clip
+    for z in 0..letters.len() {
+        let y = q.y + (z / w).to_i32() * high
+        if y + high <= was.y || y >= was.bottom() { continue }
+        let gx = x + round_i((z % w).to_f32() * step)
+        if gx > right { continue }
+        if gx + round_i(step) < x0 { continue }
+        cv.letter(gx, y + a.z(14.5), letters[z], false, false, size, colors[z], inside)
+    }
+    cv.clip = was
+}
+fn lo_u(a_: u64, b: u64) -> u64 { if a_ < b { a_ } else { b } }
+fn ext_of(path: str) -> str {
+    let p = std.text.split(end_of_path(path), ".")
+    if p.len() > 1 { std.text.ascii_lower_str(p[p.len() - 1]) } else { "" }
+}
+fn is_test_file(p: str) -> bool {
+    let low = std.text.ascii_lower_str(p)
+    let parts = std.text.split(low, "/")
+    for d in 0..parts.len() - 1 { if parts[d] == "test" || parts[d] == "tests" || parts[d] == "__tests__" || parts[d] == "spec" || parts[d] == "specs" || parts[d] == "e2e" || parts[d] == "testdata" || parts[d] == "__snapshots__" { return true } }
+    let name = parts[parts.len() - 1].clone()
+    name.contains(".test.") || name.contains(".spec.") || name.contains("_test.") || name.starts_with("test_")
+}
+fn App.diff_head(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, i: u64, f: u64, q: Rect, over: bool) {
+    let t = a.theme.clone()
+    let k = a.scale
+    let one = hi(a.z(1.0), 1)
+    let open = a.diffs[i].files[f].open
+    let staged = a.diffs[i].files[f].staged
+    let hot = a.diff_el(mut hits, i, q, cv.clip, DF_HEAD, f, DF_WHOLE) || over
+    cv.fill(q, mix(t.bg, t.fg, if hot { 0.05 } else { 0.018 }))
+    cv.fill(rect(q.x, q.y, q.w, one), t.line)
+    if open { cv.fill(rect(q.x, q.bottom() - one, q.w, one), mix(t.bg, t.fg, 0.06)) }
+    cv.icon(q.x.to_f32() + 17.0 * k, q.cy(), icon(if open { "caret-down" } else { "caret-right" }), 13.0 * k, if hot { t.fg } else { t.muted }, false)
+    let (ic, c) = if a.diffs[i].files[f].clash { ("warning-circle", t.error) } else if a.diffs[i].files[f].gone { ("square-minus", t.error) } else if a.diffs[i].files[f].made { ("square-plus", success(t)) } else { ("square-dot", mix(t.accent, t.fg, 0.1)) }
+    cv.icon(q.x.to_f32() + 37.0 * k, q.cy(), icon(ic), 14.0 * k, c, false)
+    let right = q.right() - a.z(14.0)
+    let add_ = a.diffs[i].files[f].add
+    let del = a.diffs[i].files[f].del
+    for x in [(del, "\u{2212}", t.error), (add_, "+", success(t))] {
+        if x.0 == 0 && add_ + del > 0 { continue }
+        let s = "${x.1}${x.0}"
+        let n = (digits_len(x.0) + 1).to_f32()
+        let w = round_i(n * 0.6 * 11.5 * k) + one
+        cv.mono(right - w, q.y + a.z(21.5), w + a.z(8.0), s, 11.5 * k, x.2)
+        right -= w + a.z(8.0)
+    }
+    if hot {
+        let b = a.z(26.0)
+        let own = a.diffs[i].key == "git" && !a.diffs[i].files[f].clash
+        if own {
+            a.diff_icon(mut cv, mut hits, i, rect(right - b, q.y + a.z(4.0), b, b), if staged { "minus" } else { "plus" }, false, DF_MOVE, f, DF_WHOLE)
+            right -= a.z(28.0)
+            if !staged {
+                a.diff_icon(mut cv, mut hits, i, rect(right - b, q.y + a.z(4.0), b, b), "arrow-u-up-left", false, DF_BACK, f, DF_WHOLE)
+                right -= a.z(28.0)
+            }
+        }
+        a.diff_icon(mut cv, mut hits, i, rect(right - b, q.y + a.z(4.0), b, b), "copy", false, DF_PATH, f, DF_WHOLE)
+        right -= a.z(28.0)
+    }
+    let rel = a.diffs[i].files[f].rel.clone()
+    let name = end_of_path(rel)
+    let dir = rel[0..rel.len() - name.len()].clone()
+    let x = q.x + a.z(52.0)
+    let room = right - a.z(6.0) - x
+    if room <= 0 { return }
+    let nw = cv.width(name, MEDIUM, 12.5 * k) + one
+    let at = x
+    if dir != "" && nw + a.z(30.0) < room {
+        let dw = lo(cv.width(dir, REGULAR, 12.5 * k), room - nw)
+        cv.fit(x, q.y + a.z(21.5), dw, dir, REGULAR, 12.5 * k, t.muted)
+        at += dw
+    }
+    cv.fit(at, q.y + a.z(21.5), lo(x + room - at, nw), name, MEDIUM, 12.5 * k, t.fg)
+}
+fn digits_len(n: i64) -> u64 {
+    let v = n
+    let l: u64 = 1
+    while v >= 10 {
+        v = v / 10
+        l += 1
+    }
+    l
+}
+/// All of the page, in the room under the panel's tabs.
+pub fn App.paint_diffs(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, host: str, whole: Rect) {
+    let i = a.diffs_shown(host) ?? return
+    a.diffs[i].els.clear()
+    let t = a.theme.clone()
+    let k = a.scale
+    let one = hi(a.z(1.0), 1)
+    let was = cv.clip
+    cv.clip = whole.cut(was)
+    cv.fill(whole, t.bg)
+    add(mut hits, whole, .Beside(host.clone(), 2))
+    a.diff_bar(mut cv, mut hits, i, rect(whole.x, whole.y, whole.w, a.z(40.0)))
+    cv.fill(rect(whole.x, whole.y + a.z(40.0) - one, whole.w, one), t.line)
+    let low = a.z(40.0)
+    let box_ = a.diff_commit_box(mut cv, mut hits, i, rect(whole.x, whole.y + low, whole.w, whole.h - low))
+    if box_ > 0 {
+        low += box_
+        cv.fill(rect(whole.x, whole.y + low - one, whole.w, one), t.line)
+    }
+    let b = rect(whole.x, whole.y + low, whole.w, hi(whole.h - low, 0))
+    a.diffs[i].room = b.h
+    if a.diffs[i].files.len() == 0 {
+        let words = if a.diffs[i].error != "" { a.diffs[i].error.clone() } else if !a.diffs[i].known { "Looking\u{2026}" } else if a.diffs[i].key == "git" { "Everything is committed" } else { "Nothing changed" }
+        let w = cv.width(words, REGULAR, 13.0 * k)
+        let _ = cv.text(b.x + (b.w - w) / 2, b.y + a.z(60.0), words, REGULAR, 13.0 * k, t.muted)
+        cv.clip = was
+        return
+    }
+    cv.clip = b.cut(was)
+    let split = a.diff_how("split")
+    let nowrap = a.diff_how("nowrap")
+    let notests = a.diff_how("notests")
+    let space = a.diff_how("space")
+    let head = a.z(34.0)
+    let high = a.z(20.0)
+    let sep = a.z(26.0)
+    let section = a.z(32.0)
+    let step = 0.6 * 12.5 * k
+    // Room for the highest number there is.
+    let most: u32 = 99
+    for f in a.diffs[i].files { for l in f.lines { if l.old > most { most = l.old }; if l.new > most { most = l.new } } }
+    let gut = round_i(digits_len(most.to_i64()).to_f32() * step + 28.0 * k)
+    let half = if split { b.w / 2 } else { b.w }
+    let cols: u64 = if nowrap { 0 } else { std.num.max((hi(half - gut - a.z(16.0), 0)).to_f32() / step, 8.0f32).to_i32_sat().to_u64() }
+    let own = a.diffs[i].key == "git"
+    let y = b.y - a.diffs[i].top
+    let total = 0
+    let widest: u64 = 0
+    let side_of: i32 = -1
+    let pinned: Option<(u64, i32, i32)> = .None
+    for f in 0..a.diffs[i].files.len() {
+        if notests && is_test_file(a.diffs[i].files[f].rel) { continue }
+        let staged = a.diffs[i].files[f].staged
+        if own && side_of != (if staged { 1 } else { 0 }) {
+            side_of = if staged { 1 } else { 0 }
+            if y + section > b.y && y < b.bottom() {
+                let n: u64 = 0
+                for x in a.diffs[i].files { if x.staged == staged { n += 1 } }
+                let title = if staged { "Staged" } else { "Not staged" }
+                let x = b.x + a.z(14.0)
+                let w = cv.width(title, MEDIUM, 12.0 * k)
+                let _ = cv.text(x, y + a.z(20.5), title, MEDIUM, 12.0 * k, t.muted)
+                let _ = cv.text(x + w + a.z(7.0), y + a.z(20.5), "${n}", REGULAR, 11.5 * k, t.dim)
+                let l = if staged { "Unstage all" } else { "Stage all" }
+                let _ = a.diff_word(mut cv, mut hits, i, b.right() - a.z(8.0), y + a.z(3.0), l, false, false, DF_ALL, if staged { 1 } else { 0 })
+            }
+            y += section
+            total += section
+        }
+        let y0 = y
+        y += head
+        total += head
+        if a.diffs[i].files[f].open {
+            let ext = ext_of(a.diffs[i].files[f].rel)
+            let n = a.diffs[i].files[f].lines.len()
+            if a.diffs[i].files[f].binary || n == 0 {
+                let words = if a.diffs[i].files[f].binary { "A file that isn't text" } else if space { "Only whitespace changed" } else { "Nothing in it changed" }
+                if y + sep > b.y && y < b.bottom() { let _ = cv.text(b.x + gut + a.z(4.0), y + a.z(17.0), words, REGULAR, 11.5 * k, t.dim) }
+                y += sep
+                total += sep
+            }
+            let j: u64 = 0
+            while j < n {
+                let op = a.diffs[i].files[f].lines[j].op
+                if op == '@' {
+                    // The head of a hunk: what isn't shown before it, and what it is in.
+                    let h = a.diffs[i].files[f].lines[j].hunk.to_u64()
+                    let end = j + 1
+                    while end < n && a.diffs[i].files[f].lines[end].op != '@' { end += 1 }
+                    if y + sep > b.y && y < b.bottom() {
+                        let q = rect(b.x, y, b.w, sep)
+                        cv.fill(q, mix(t.bg, t.fg, 0.045))
+                        let before = a.diffs[i].files[f].lines[j].new
+                        let gap = if j == 0 { if before > 1 { before - 1 } else { 0u32 } } else {
+                            let p = j - 1
+                            while p > 0 && a.diffs[i].files[f].lines[p].new == 0 { p -= 1 }
+                            let last = a.diffs[i].files[f].lines[p].new
+                            if before > last + 1 { before - last - 1 } else { 0u32 }
+                        }
+                        let words = if gap == 1 { "1 unmodified line" } else { "${gap} unmodified lines" }
+                        let w = cv.width(words, REGULAR, 11.5 * k)
+                        let _ = cv.text(b.x + gut + a.z(4.0), y + a.z(17.5), words, REGULAR, 11.5 * k, t.muted)
+                        let about = a.diffs[i].files[f].lines[j].text.clone()
+                        if about != "" { cv.mono(b.x + gut + w + a.z(18.0), y + a.z(17.0), hi(b.right() - b.x - gut - w - a.z(90.0), 0), about, 11.0 * k, t.dim) }
+                    }
+                    // Buttons for the hunk show while the mouse is anywhere in it.
+                    if own && !space && !a.diffs[i].files[f].untracked && !a.diffs[i].files[f].clash {
+                        let tall = sep
+                        for z in j + 1..end { tall += a.diff_rows(i, f, z, split, cols).to_i32() * high }
+                        if a.mx >= b.x && a.mx < b.right() && a.my >= hi(y, b.y + head) && a.my < y + tall {
+                            let by = lo(hi(y, b.y + head), y + tall - a.z(26.0))
+                            let right = b.right() - a.z(14.0)
+                            let q = a.z(26.0)
+                            let n2 = if staged { 1 } else { 2 }
+                            let box2 = rect(right - q * n2 - a.z(4.0), by + a.z(1.0), q * n2 + a.z(4.0), a.z(26.0))
+                            cv.round(box2, 9.0 * k, mix(t.bg, t.fg, 0.1), 1.0, 4.0)
+                            a.diff_icon(mut cv, mut hits, i, rect(right - q - a.z(2.0), by + a.z(2.0), q, a.z(24.0)), if staged { "minus" } else { "plus" }, false, DF_MOVE, f, h)
+                            if !staged { a.diff_icon(mut cv, mut hits, i, rect(right - q * 2 - a.z(2.0), by + a.z(2.0), q, a.z(24.0)), "arrow-u-up-left", false, DF_BACK, f, h) }
+                        }
+                    }
+                    y += sep
+                    total += sep
+                    j += 1
+                    continue
+                }
+                if !split {
+                    let r = rows_for(a.diffs[i].files[f].lines[j].text, cols)
+                    let tall = r.to_i32() * high
+                    if nowrap { widest = hi_u(widest, a.diffs[i].files[f].lines[j].text.len()) }
+                    if y + tall > b.y && y < b.bottom() { a.diff_cell(mut cv, i, f, j, ext, rect(b.x, y, b.w, tall), gut, cols, op == '-') }
+                    y += tall
+                    total += tall
+                    j += 1
+                    continue
+                }
+                // Side by side: what went at the left, what came at the right.
+                let dels = j
+                while dels < n && a.diffs[i].files[f].lines[dels].op == '-' { dels += 1 }
+                let adds = dels
+                while adds < n && a.diffs[i].files[f].lines[adds].op == '+' { adds += 1 }
+                if adds == j {
+                    let r = rows_for(a.diffs[i].files[f].lines[j].text, cols)
+                    let tall = r.to_i32() * high
+                    if nowrap { widest = hi_u(widest, a.diffs[i].files[f].lines[j].text.len()) }
+                    if y + tall > b.y && y < b.bottom() {
+                        a.diff_cell(mut cv, i, f, j, ext, rect(b.x, y, half, tall), gut, cols, true)
+                        a.diff_cell(mut cv, i, f, j, ext, rect(b.x + half, y, b.w - half, tall), gut, cols, false)
+                        cv.fill(rect(b.x + half, y, one, tall), t.line)
+                    }
+                    y += tall
+                    total += tall
+                    j += 1
+                    continue
+                }
+                let pairs = hi_u(dels - j, adds - dels)
+                for p in 0..pairs {
+                    let l = if j + p < dels { (j + p).to_i32() } else { -1 }
+                    let r = if dels + p < adds { (dels + p).to_i32() } else { -1 }
+                    let rows: u64 = 1
+                    if l >= 0 { rows = hi_u(rows, rows_for(a.diffs[i].files[f].lines[l.to_u64()].text, cols)) }
+                    if r >= 0 { rows = hi_u(rows, rows_for(a.diffs[i].files[f].lines[r.to_u64()].text, cols)) }
+                    let tall = rows.to_i32() * high
+                    if y + tall > b.y && y < b.bottom() {
+                        let left = rect(b.x, y, half, tall)
+                        let right = rect(b.x + half, y, b.w - half, tall)
+                        if l >= 0 { a.diff_cell(mut cv, i, f, l.to_u64(), ext, left, gut, cols, true) } else { cv.fill(left, mix(t.bg, t.fg, 0.03)) }
+                        if r >= 0 { a.diff_cell(mut cv, i, f, r.to_u64(), ext, right, gut, cols, false) } else { cv.fill(right, mix(t.bg, t.fg, 0.03)) }
+                        cv.fill(rect(b.x + half, y, one, tall), t.line)
+                    }
+                    y += tall
+                    total += tall
+                }
+                j = adds
+            }
+        }
+        // The head of the file at the top stays there while its lines go by.
+        if y0 < b.y && y > b.y { pinned = .Some((f, y0, y)) } else if y0 + head > b.y && y0 < b.bottom() {
+            let q = rect(b.x, y0, b.w, head)
+            a.diff_head(mut cv, mut hits, i, f, q, a.my >= q.y && a.my < q.bottom() && a.mx >= q.x && a.mx < q.right())
+        }
+    }
+    if pinned is .Some(p) {
+        let q = rect(b.x, lo(b.y, p.2 - head), b.w, head)
+        a.diff_head(mut cv, mut hits, i, p.0, q, a.my >= hi(q.y, b.y) && a.my < q.bottom() && a.mx >= q.x && a.mx < q.right())
+    }
+    a.diffs[i].tall = total + a.z(24.0)
+    a.diffs[i].wide = if nowrap { hi(round_i(widest.to_f32() * step) + a.z(16.0) - (half - gut), 0) } else { 0 }
+    a.diffs[i].side = lo(a.diffs[i].side, a.diffs[i].wide)
+    a.diffs[i].top = held(a.diffs[i].top, 0, hi(a.diffs[i].tall - b.h, 0))
+    cv.bar(b, a.diffs[i].top, a.diffs[i].tall, k, t.fg)
+    cv.clip = was
+}
+fn hi_u(a_: u64, b: u64) -> u64 { if a_ > b { a_ } else { b } }
+/// How many rows a line takes; side by side, one of a pair counts for both.
+fn App.diff_rows(a: App, i: u64, f: u64, j: u64, split: bool, cols: u64) -> u64 {
+    let r = rows_for(a.diffs[i].files[f].lines[j].text, cols)
+    if !split { return r }
+    let op = a.diffs[i].files[f].lines[j].op
+    if op == '+' { if pair_of(a.diffs[i].files[f].lines, j) is .Some(_) { return 0 } }
+    if op == '-' { if pair_of(a.diffs[i].files[f].lines, j) is .Some(o) { return hi_u(r, rows_for(a.diffs[i].files[f].lines[o].text, cols)) } }
+    r
+}

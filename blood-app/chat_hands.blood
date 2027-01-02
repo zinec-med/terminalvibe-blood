@@ -184,7 +184,7 @@ fn App.chat_does(mut a: App, i: u64, d: Deed) needs { std.sys.Random, FrameSys }
             a.add_tab("")
             a.type_in.push((a.active(), t.trim_end().clone()))
         }
-        .Diff(_) => a.later("The diff view"),
+        .Diff(key) => { let id = a.chats[i].id.clone(); a.open_changes(id, key) },
         .Fork(s, at) => a.chat_fork(i, s, at.to_i64()),
         .Reply(t) => {
             a.chats[i].files.retain({ f => !f.yes("reply") })
@@ -288,7 +288,7 @@ fn App.chat_button(mut a: App, i: u64, b: str) needs { std.sys.Random, FrameSys 
             no.tip = "Markdown only, no interactive UI"
             a.open_over(id, "genui", [move on_, move no])
         }
-        "sum" => a.later("The view of uncommitted changes"),
+        "sum" => a.open_changes(id, "git"),
         "cwd" => a.cwd_menu(i),
         "branch" => a.chores.push((id.clone(), "branches")),
         "about" => {

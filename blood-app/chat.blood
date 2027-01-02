@@ -443,7 +443,12 @@ pub fn App.sums_came(mut a: App, dir: str, t: str) {
     }
     for i in 0..a.chats.len() {
         let id = a.chats[i].id.clone()
-        if a.chat_cwd(id) == dir { a.chats[i].sums = if add + del > 0 { .Some((add, del)) } else { .None } }
+        if a.chat_cwd(id) == dir {
+            let now: Option<(i64, i64)> = if add + del > 0 { .Some((add, del)) } else { .None }
+            // What shows beside a chat follows.
+            if a.chats[i].sums != now { a.diffs_stale(dir) }
+            a.chats[i].sums = now
+        }
     }
 }
 fn sum_num(t: str) -> i64 {

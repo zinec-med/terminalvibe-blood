@@ -504,7 +504,7 @@ pub fn App.take(mut a: App, e: Happened) needs { std.sys.Random, FrameSys } {
             let v: Vec<u8> = []
             v.push_str(text)
             a.untip()
-            if a.dialog is .Some(_) { a.ask_text(text) } else if a.menu is .Some(_) { a.menu_text(text) } else if a.block_types() { a.block_text(text) } else if !(a.sheet is .None) { a.sheet_text(text) } else if a.finding() { a.find_text(text) } else if a.pilot_types() { a.pilot_text(text) } else if a.web_types() { a.web_text(text) } else if a.shelf.typing > 0 { a.shelf_text(text) } else if a.chat_here() is .Some(i) { a.chat_text(i, text) } else if !a.reading_text(text) { a.typed(v) }
+            if a.dialog is .Some(_) { a.ask_text(text) } else if a.menu is .Some(_) { a.menu_text(text) } else if a.block_types() { a.block_text(text) } else if !(a.sheet is .None) { a.sheet_text(text) } else if a.finding() { a.find_text(text) } else if a.pilot_types() { a.pilot_text(text) } else if a.web_types() { a.web_text(text) } else if a.shelf.typing > 0 { a.shelf_text(text) } else if a.active().starts_with("panel:") { a.diff_text(text) } else if a.chat_here() is .Some(i) { a.chat_text(i, text) } else if !a.reading_text(text) { a.typed(v) }
         }
         .Key(key) => {
             a.keyed = true
