@@ -852,6 +852,26 @@ pub fn show_part(p: Sheaf, mut cv: Canvas, mut s: Glance, mut logos: Logos, t: T
     }
 }
 /// What of some words is marked.
+/// Where the letters from `a` to `b` of its text stand: left, right, top and bottom.
+pub fn Sheaf.extent(s: Sheaf, f: Fonts, a: u64, b: u64) -> Option<(i32, i32, i32, i32)> {
+    let all: Option<(i32, i32, i32, i32)> = .None
+    for o in s.ops {
+        let r: (i32, i32, i32, i32) = match o {
+            .Box(i) => if i.from < i.to && a < i.to && b > i.from { (i.r.x, i.r.right(), i.r.y, i.r.bottom()) } else { continue },
+            .Text(x, base, t, w, size, _, at) => {
+                let (m, n) = part_marked(.Some((a, b)), at, t) ?? { continue }
+                (round_i(x + f.measure(t[0..m], w, size)), round_i(x + f.measure(t[0..n], w, size)), base - round_i(size), base + round_i(size * 0.3))
+            }
+            .Mono(x, base, t, size, _, _, _, at) => {
+                let (m, n) = part_marked(.Some((a, b)), at, t) ?? { continue }
+                (round_i(x + cells_of(t[0..m]).to_f32() * 0.6 * size), round_i(x + cells_of(t[0..n]).to_f32() * 0.6 * size), base - round_i(size), base + round_i(size * 0.3))
+            }
+            _ => continue,
+        }
+        all = .Some(if all is .Some(q) { (lo(q.0, r.0), hi(q.1, r.1), lo(q.2, r.2), hi(q.3, r.3)) } else { r })
+    }
+    all
+}
 fn part_marked(sel: Option<(u64, u64)>, at: u64, t: str) -> Option<(u64, u64)> {
     let m = sel ?? return .None
     if at == NO_TEXT { return .None }

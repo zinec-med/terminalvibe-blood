@@ -342,15 +342,14 @@ pub fn App.sides_go(mut a: App, host: str) {
 }
 /// What is selected, to be asked about beside the thread.
 pub fn App.aside_sel(mut a: App, i: u64) needs { std.sys.Random, std.sys.Fs } {
-    let quoted_ = a.chats[i].quotable()
+    let l = a.chats[i].quotes()
     a.chats[i].sel = .None
     a.chats[i].cite = .None
-    if quoted_ == "" { return }
+    if l.len() == 0 { return }
     let id = a.chats[i].id.clone()
-    let who = a.maker(a.pick_of(id).harness).name.clone()
     let tab = a.side_chat(id, "", [])
     let j = a.chat_at(tab) ?? return
-    a.chats[j].attach(ob([("cite", js(quoted_)), ("agent", js(who))]), a.now)
+    for t in l { a.chats[j].attach(a.cited_words(id, t), a.now) }
     a.keep_draft(j)
     a.all = true
 }
