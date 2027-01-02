@@ -1,0 +1,50 @@
+//! When the computer's memory runs low, it is said once, with what takes the most of it here.
+namespace terminalvibe
+
+/// Little is left: a tenth, but no more than 1.5 GB. Enough again: half as much more.
+fn little_left(all: u64, free: u64, said: bool) -> bool {
+    let line = std.num.min(all / 10, 1610612736u64)
+    all > 0 && free < if said { line * 3 / 2 } else { line }
+}
+/// Whether something of a chat runs that could take memory.
+fn App.chat_runs(a: App) -> bool {
+    for c in a.chats { if c.live is .Some(_) { return true } }
+    false
+}
+/// Looked at now and then, only while something runs: nothing wakes an idle window for it.
+pub fn App.room_look(mut a: App, heads: Vec<Root>) needs { std.sys.Fs, std.sys.Env } {
+    a.room_at = a.now + 20000
+    let all: u64 = 0
+    let free: u64 = 0
+    for x in std.text.split(std.sys.Fs.read_text("/proc/meminfo") catch { _ => "" }, "\n") {
+        let v = in_words(x)
+        if v.len() > 1 && v[0] == "MemTotal:" { all = count_of(v[1]) * 1024 }
+        if v.len() > 1 && v[0] == "MemAvailable:" { free = count_of(v[1]) * 1024 }
+    }
+    let low = little_left(all, free, a.room_said)
+    if low == a.room_said { return }
+    a.room_said = low
+    if !low {
+        a.toasts.retain({ t => t.show != "tasks" })
+        a.all = true
+        return
+    }
+    if a.val("warnMemory") == .Bool(false) { return }
+    let before = Before { at: 0, cpu: [], idle: 0, all: 0 }
+    let load = look_at_tasks(heads, mut before, a.now, 1)
+    let name = ""
+    let most: u64 = 0
+    for t in load.tasks { if t.mem > most {
+        most = t.mem
+        name = t.name.clone()
+    } }
+    let more = if name == "" { "" } else { " The most here: ${name}, ${memory_of(most)}." }
+    a.toast(.Bad, "Memory is running low", "${memory_of(free)} of ${memory_of(all)} are left.${more}", "tasks")
+    if a.toasts.len() > 0 { a.toasts[0].left = 20000 }
+}
+test "little is left" {
+    let mb: u64 = 1048576
+    assert !little_left(16384 * mb, 2000 * mb, false) && little_left(16384 * mb, 1500 * mb, false) && little_left(16384 * mb, 2000 * mb, true)
+    assert !little_left(16384 * mb, 2400 * mb, true) && !little_left(4096 * mb, 500 * mb, false) && little_left(4096 * mb, 400 * mb, false)
+    assert !little_left(0, 0, false)
+}

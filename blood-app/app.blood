@@ -168,6 +168,8 @@ pub struct App {
     pub ssh_names: Vec<str>,
     pub errands: Vec<Errand>,
     pub tasks: Tasks,
+    /// When the memory that is left is next looked at, and whether it was said to be low.
+    pub room_at: u64 = 0, pub room_said: bool = false,
     pub usage: Usage,
     /// A process that is to be ended.
     pub ending: str,

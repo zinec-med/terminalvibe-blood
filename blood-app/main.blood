@@ -187,7 +187,7 @@ fn App.idle_for(a: App, cv: Canvas, looked: u64) -> i32 {
     let by = looked + 500
     let chat = a.chats_due()
     if chat < by { by = chat }
-    let times: Vec<u64> = [a.sets.prov.due, a.save_at, a.numbers, a.tip_at, a.web_due(), a.blocks_due(), a.mic_due(), a.pilot_due(), a.aloud_due(), a.upgrades_due()]
+    let times: Vec<u64> = [a.sets.prov.due, a.save_at, a.numbers, a.tip_at, a.web_due(), a.blocks_due(), a.mic_due(), a.pilot_due(), a.aloud_due(), a.upgrades_due(), if a.room_at > a.now { a.room_at } else { 0 }]
     if a.blinks(typing_in(cv)) || !a.blink_on { times.push(a.blink_at) }
     if a.turning is .Some(t) { if !t.shown { times.push(t.since + SOON) } }
     if a.sheet is .Tasks { times.push(a.tasks.next) }
@@ -270,6 +270,11 @@ fn run(state: str, temp: bool) needs { pty.PtySys, FrameSys, std.sys.Net, std.os
                 a.tasks.next = a.now + 400
             } else { a.tasks_told(look_at_tasks(heads, mut before, a.now, std.os.cpu_count())) }
             a.all = true
+        }
+        if a.now >= a.room_at && (shells.len() > 0 || a.web.pages.len() > 0 || a.chat_runs()) {
+            let heads: Vec<Root> = []
+            for s in shells { heads.push(Root { id: s.id.clone(), pid: s.pid.to_u64(), app: false }) }
+            a.room_look(heads)
         }
         a.toasts_pass(a.now - last)
         if a.numbers != 0 && a.now >= a.numbers {

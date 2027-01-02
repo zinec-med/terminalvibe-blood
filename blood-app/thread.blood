@@ -623,7 +623,7 @@ pub fn patch_lines(mut l: Lay, patch: str, path: str, x: f32, w: f32, most: f32,
     l.p.ops.push(.Fill(rect(r.right() - one, r.y, one, r.h), t.line))
 }
 /// A helper the agent started: its task and how it goes.
-fn Page.helper(p: Page, mut l: Lay, f: Fonts, m: Said, done: bool, w: f32) {
+fn Page.helper(p: Page, mut l: Lay, f: Fonts, m: Said, done: bool, w: f32, place: str) {
     let k = p.k
     let t = p.t
     let h = m.helper.clone() ?? return
@@ -654,6 +654,10 @@ fn Page.helper(p: Page, mut l: Lay, f: Fonts, m: Said, done: bool, w: f32) {
     let _ = l.fit(f, tx, b, end - tx, if h.about == "" { "Subagent" } else { flat_line(h.about) }, MEDIUM, 12.5, t.fg)
     let c = l.base(y + 22.25 * k, 17.25, 11.5, false)
     if state == "running" { let _ = l.shine(f, tx, c, more, REGULAR, 11.5) } else { let _ = l.fit(f, tx, c, end - tx, more, REGULAR, 11.5, if state == "failed" { t.error } else { t.dim }) }
+    // A press opens its own thread.
+    let card = rect(0, y.to_i32(), w.to_i32(), l.z(44.0))
+    l.p.hits.push((card, .Say("sub:${place}")))
+    l.p.tips.push((card, "Open subagent"))
     l.y = y + 44.0 * k
 }
 /// What happened between a message and its reply, in order.
@@ -682,7 +686,7 @@ fn Page.steps(p: Page, mut l: Lay, f: Fonts, list: Vec<(u64, Said)>, base: str, 
             if !any { continue }
         }
         if l.y > first { l.y += 2.0 * k }
-        if m.who is .Thought { p.thought(mut l, f, m.text, "${seg}:${j}", w) } else if m.qa.len() > 0 { p.asked(mut l, f, m, "${seg}:${j}", w) } else if m.helper is .Some(_) { p.helper(mut l, f, m, done, w) } else { p.reply(mut l, f, m.text, "${seg}:${j}", false, w) }
+        if m.who is .Thought { p.thought(mut l, f, m.text, "${seg}:${j}", w) } else if m.qa.len() > 0 { p.asked(mut l, f, m, "${seg}:${j}", w) } else if m.helper is .Some(_) { p.helper(mut l, f, m, done, w, "${seg}:${j}") } else { p.reply(mut l, f, m.text, "${seg}:${j}", false, w) }
     }
     if run.len() > 0 {
         if l.y > first { l.y += 2.0 * k }

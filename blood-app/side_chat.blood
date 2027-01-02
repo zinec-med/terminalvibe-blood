@@ -107,7 +107,7 @@ pub fn App.side_hidden(a: App, tab: str) -> bool {
 }
 /// The thread a side chat is beside, when it is open: its tab and its name.
 fn App.side_named(a: App, v: Json) -> (str, str) {
-    let want = v.of("side").text("parentId")
+    let want = v.of(if v.of("subagent") is .Map(_) { "subagent" } else { "side" }).text("parentId")
     for w in a.model.ws { for t in w.tabs() {
         if t.raw.is("chat") && (t.id == want || (t.raw.get("chat").obj().str("storeId") ?? "") == want) { return (t.id.clone(), a.thread_title(t.id)) }
     } }
@@ -122,11 +122,12 @@ pub fn App.side_head(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, id: str, r: R
     let t = a.theme.clone()
     let k = a.scale
     let beside = a.chat_over(id) != ""
+    let helper = v.of("subagent") is .Map(_)
     let used = false
     for s in v.of("segments").items() { if s.yes("used") { used = true } }
     // Where the buttons of its own panel stand, when it has a tab of its own.
     let right = r.right() - a.z(if beside { 8.0 } else { 112.0 })
-    if beside {
+    if beside && !helper {
         let b = rect(right - a.z(28.0), r.y + a.z(6.0), a.z(28.0), a.z(28.0))
         let hot = on_it(a, id, .Btn("side-tab"))
         if hot { cv.round(b, 10.0 * k, t.hover, 1.0, 4.0) }
@@ -134,7 +135,7 @@ pub fn App.side_head(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, id: str, r: R
         add(mut hits, b, .Chat(id.clone(), .Btn("side-tab")))
         right = b.x - a.z(4.0)
     }
-    if used {
+    if used && !helper {
         let tight = r.w < a.z(460.0)
         let word = "Use as context"
         let w = if tight { a.z(28.0) } else { a.z(36.0) + cv.width(word, MEDIUM, 12.0 * k) }
@@ -149,16 +150,17 @@ pub fn App.side_head(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, id: str, r: R
     }
     let x = r.x + a.z(16.0)
     let base = r.y + a.z(24.6)
-    cv.icon(x.to_f32() + 7.0 * k, r.y.to_f32() + 20.0 * k, icon("chat-circle-dots"), 14.0 * k, t.dim, false)
+    cv.icon(x.to_f32() + 7.0 * k, r.y.to_f32() + 20.0 * k, icon(if helper { "robot" } else { "chat-circle-dots" }), 14.0 * k, t.dim, false)
     x += a.z(22.0)
-    if r.w >= a.z(460.0) { x += cv.text(x, base, "Side chat of", REGULAR, 12.0 * k, t.dim) + a.z(6.0) }
+    if r.w >= a.z(460.0) { x += cv.text(x, base, if helper { "Subagent of" } else { "Side chat of" }, REGULAR, 12.0 * k, t.dim) + a.z(6.0) }
     let (home_, name) = a.side_named(v)
     let n = lo(cv.width(name, REGULAR, 12.0 * k), hi(right - x, 0))
     let q = rect(x - a.z(4.0), r.y + a.z(8.0), n + a.z(8.0), a.z(24.0))
-    let hot = home_ != "" && on_it(a, id, .Btn("side-go"))
+    let go = if helper { "sub-go" } else { "side-go" }
+    let hot = home_ != "" && on_it(a, id, .Btn(go.clone()))
     if hot { cv.round(q, 8.0 * k, t.hover, 1.0, 4.0) }
     cv.fit(x, base, n + 1, name, REGULAR, 12.0 * k, if hot { t.fg } else { t.muted })
-    if home_ != "" { add(mut hits, q, .Chat(id.clone(), .Btn("side-go"))) }
+    if home_ != "" { add(mut hits, q, .Chat(id.clone(), .Btn(go.clone()))) }
 }
 /// The lines about side chats, by when: those that went with a message here, and who this one was shared with.
 pub fn App.aside_lines(a: App, v: Json) -> Vec<Aside> {

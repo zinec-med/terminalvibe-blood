@@ -648,7 +648,7 @@ fn App.deliver(mut a: App, mut c: Chat, n: Note) needs { FrameSys, std.sys.Proce
         let claude = p.harness == "claude"
         if l.len() > 0 {
             let s = l[l.len() - 1].clone()
-            if s.text("harness") == p.harness && s.text("sessionId") != "" && !s.yes("frozen") && !s.yes("moved") {
+            if s.text("harness") == p.harness && s.text("sessionId") != "" && !s.yes("frozen") && !s.yes("moved") && s.text("subagent") == "" {
                 sid = s.text("sessionId")
                 if s.text("cwd") != "" { cwd = s.text("cwd") }
                 resume = !claude || (std.sys.Fs.exists(transcript_of(c.paths, cwd, sid)) ?? false)
@@ -723,7 +723,11 @@ fn App.chat_reads(mut a: App, mut c: Chat, mut room: Vec<u8>, seen: bool) needs 
         let cwd = l[i].text("cwd")
         let h = l[i].text("harness")
         let path = if sid == "" { "" } else if h == "codex" { a.rollout_of(l[i]) } else if h != "claude" && h != "" { "${a.home}/acp/${sid}.jsonl" } else { transcript_of(c.paths, if cwd == "" { a.chat_cwd(c.id) } else { cwd }, sid) }
+        // A subagent's thread reads the file of its own.
+        let own = l[i].text("helperFile")
+        if own != "" { path = own.clone() }
         if i >= c.talks.len() { c.talks.push(Talk.new(path, c.most)) } else if c.talks[i].path != path || c.talks[i].most != c.most { c.talks[i] = Talk.new(path, c.most) }
+        c.talks[i].inner = own != ""
         // One that is over doesn't grow.
         if i + 1 < l.len() && c.talks[i].whole { continue }
         if c.talks[i].read(mut room, 16) { came = true }
@@ -1640,7 +1644,7 @@ fn App.chat_head(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, c: Chat, r: Rect,
     let id = c.id.clone()
     let cwd = a.chat_cwd(id)
     let none = cwd == "" || v.yes("scratch")
-    if !(v.of("side") is .Null) { return a.side_head(mut cv, mut hits, id, r, v) }
+    if !(v.of("side") is .Null) || v.of("subagent") is .Map(_) { return a.side_head(mut cv, mut hits, id, r, v) }
     let right = r.right() - a.z(80.0)
     if !none {
         let b = rect(right - a.z(28.0), r.y + a.z(6.0), a.z(28.0), a.z(28.0))

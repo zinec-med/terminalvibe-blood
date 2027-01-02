@@ -32,7 +32,7 @@ pub struct Talk {
     pub last: Vec<f64> = [], pub session: Vec<f64> = [],
     /// Whether all there was has been read.
     pub whole: bool,
-    at: u64, rest: std.bytes.Bytes, calls: Vec<(str, u64)>, queued: Vec<str>, ended: Vec<str>, tick: u32,
+    at: u64, rest: std.bytes.Bytes, calls: Vec<(str, u64)>, queued: Vec<str>, ended: Vec<str>, tick: u32, pub inner: bool = false,
 }
 pub fn Talk.new(path: str, most: u64) -> Talk { Talk { path: path.clone(), items: [], gone: 0, hidden: 0, most, used: 0.0, model: "", whole: false, at: 0, rest: std.bytes.Bytes.new(), calls: [], queued: [], ended: [], tick: 0 } }
 
@@ -190,6 +190,17 @@ fn Talk.touch(mut k: Talk, i: u64) {
     k.tick += 1
     k.items[i].ver = k.tick
 }
+/// The call that the item with this number (among all there ever were) is.
+pub fn Talk.call_of(k: Talk, n: u64) -> str {
+    for c in k.calls { if c.1 == n { return c.0.clone() } }
+    ""
+}
+/// What the subagent of a call was asked to do.
+pub fn Talk.helper_about(k: Talk, call: str) -> str {
+    let i = k.call_at(call) ?? return ""
+    if i < k.items.len() { if k.items[i].helper is .Some(h) { return h.about.clone() } }
+    ""
+}
 fn Talk.call_at(k: Talk, id: str) -> Option<u64> {
     let i = k.calls.len()
     while i > 0 {
@@ -317,7 +328,8 @@ fn Talk.result(mut k: Talk, b: Json, res: Json) {
 }
 fn Talk.row(mut k: Talk, r: Json) {
     let kind = r.text("type")
-    let side = r.yes("isSidechain")
+    // A subagent's own file is all its sidechain.
+    let side = r.yes("isSidechain") && !k.inner
     let at = stamp_of(r.text("timestamp"))
     if kind == "attachment" {
         let q = r.of("attachment")

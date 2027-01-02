@@ -1,0 +1,61 @@
+//! A subagent's own thread: what it did, read from the transcript of its own that its parent session keeps.
+namespace terminalvibe
+
+/// The transcript of the subagent that a call of the session in `main` started, or "".
+fn helper_file(main: str, call: str) -> str needs { std.sys.Fs } {
+    if !main.ends_with(".jsonl") || call == "" { return "" }
+    let dir = "${main[0..main.len() - 6]}/subagents"
+    for e in std.sys.Fs.list(dir) catch { _ => [] } {
+        if !e.name.ends_with(".meta.json") { continue }
+        let j = Json.parse(std.sys.Fs.read_text("${dir}/${e.name}") catch { _ => "" })
+        if j.text("toolUseId") == call { return "${dir}/${e.name[0..e.name.len() - 10]}.jsonl" }
+    }
+    ""
+}
+/// `what`: the part of the thread and, after it, the item that is the call, or `@` and the call itself.
+pub fn App.open_helper(mut a: App, id: str, what: str) needs { std.sys.Random, std.sys.Fs } {
+    let i = a.chat_at(id) ?? return
+    let n = at_of(what, ":") ?? return
+    let seg = sum_num(what[0..n].clone()).to_u64()
+    let rest = what[n + 1..what.len()].clone()
+    let v = a.chat_of(id)
+    let l = v.of("segments").items()
+    if l.len() == 0 { return }
+    if seg >= l.len() { seg = l.len() - 1 }
+    let call = ""
+    let title = ""
+    if rest.starts_with("@") { call = rest[1..rest.len()].clone() } else {
+        let item = sum_num(rest).to_u64()
+        if seg < a.chats[i].talks.len() { call = a.chats[i].talks[seg].call_of(item) }
+    }
+    if seg < a.chats[i].talks.len() { title = a.chats[i].talks[seg].helper_about(call) }
+    // The tab it has already, if it has one.
+    for e in a.every_chat() { if e.open && call != "" && e.chat.of("subagent").text("call") == call { return a.go_to(e.id) } }
+    let s = l[seg].clone()
+    let sid = s.text("sessionId")
+    let cwd = if s.text("cwd") != "" { s.text("cwd") } else { a.chat_cwd(id) }
+    let h = s.text("harness")
+    let file = if (h == "" || h == "claude") && sid != "" { helper_file(transcript_of(a.chats[i].paths, cwd, sid), call) } else { "" }
+    if file == "" { return a.say("This subagent's history can't be opened") }
+    let name = first_letters(if title == "" { "Subagent" } else { title }, 80)
+    let g = Obj.new()
+    g.set("harness", js("claude"))
+    g.set("sessionId", js(sid))
+    g.set("since", s.of("since"))
+    g.set("model", s.of("model"))
+    g.set("cwd", js(cwd))
+    g.set("used", .Bool(true))
+    g.set("subagent", js(call))
+    g.set("helperFile", js(file))
+    let o = Obj.new()
+    o.set("createdAt", .Num("${a.wall}"))
+    o.set("storeId", js(uuid()))
+    o.set("title", js(name))
+    o.set("segments", .List([.Map(g)]))
+    o.set("subagent", ob([("call", js(call)), ("parentId", js(key_of(id, v)))]))
+    if cwd != "" { o.set("cwd", js(cwd)) }
+    let group = if a.pane(id) is .Some(p) { a.panes[p].group.clone() } else { "" }
+    a.add_chat(group, o, cwd)
+    let tab = a.active()
+    a.change_tab(tab, { mut x => x.raw.set("label", js(first_letters(name, 28))) })
+}

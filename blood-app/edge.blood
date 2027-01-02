@@ -186,7 +186,14 @@ pub fn App.edge_paint(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, c: Chat, bx:
                 let _ = cv.text(right, y + a.z(20.0), s, REGULAR, 11.5 * k, t.dim)
             }
             cv.icon(r.x.to_f32() + 18.0 * k, y.to_f32() + 16.0 * k, icon(if x.text("kind") == "subagent" { "robot" } else { "terminal" }), 14.0 * k, t.muted, false)
-            cv.fit(r.x + a.z(36.0), y + a.z(20.5), hi(right - r.x - a.z(40.0), 0), x.text("description"), REGULAR, 12.5 * k, t.fg)
+            // A subagent's name opens its thread.
+            let call = x.text("toolUseId")
+            let opens = x.text("kind") == "subagent" && call != ""
+            let what = "edge-sub:${call}"
+            let hot = opens && on_it(a, id, .Btn(what.clone()))
+            let room = hi(right - r.x - a.z(40.0), 0)
+            cv.fit(r.x + a.z(36.0), y + a.z(20.5), room, x.text("description"), REGULAR, 12.5 * k, if hot { t.accent } else { t.fg })
+            if opens { add(mut hits, rect(r.x + a.z(36.0), y + a.z(6.0), lo(cv.width(x.text("description"), REGULAR, 12.5 * k), room), a.z(20.0)), .Chat(id.clone(), .Btn(what))) }
             y += a.z(34.0)
         }
         for p in c.procs {
@@ -292,6 +299,7 @@ pub fn App.edge_does(mut a: App, id: str, what: str) needs { std.sys.Random, std
             } }
             a.chats[i].procs_at = a.now + 600
         }
+        "edge-sub" => a.chores.push(("${id}\t999999:@${v}", "subagent")),
         "edge-out" => a.open_file_link(id, v),
         "edge-url" => a.open_link(id, v, false),
         _ => {}

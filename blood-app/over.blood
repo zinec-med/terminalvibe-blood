@@ -45,6 +45,10 @@ pub fn App.toast_click(mut a: App, id: u64, n: u32) {
         if n == 2 { a.chores.push((show[5..show.len()].clone(), "open-thread")) }
         return
     }
+    if show == "tasks" {
+        if n == 2 { a.chores.push(("", "tasks-open")) }
+        return
+    }
     if show == "hush" || show == "voices" {
         if n == 2 { a.chores.push(("", show)) }
         return
@@ -460,4 +464,4 @@ pub fn overlay(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logo
     a.card_paint(mut cv)
 }
 
-fn show_word(s: str) -> str { if s == "hush" { "Stop" } else if s == "voices" { "Voices" } else if s.starts_with("undo:open") { "Open" } else if s.starts_with("undo:") { "Undo" } else { "Show" } }
+fn show_word(s: str) -> str { if s == "tasks" { "Task manager" } else if s == "hush" { "Stop" } else if s == "voices" { "Voices" } else if s.starts_with("undo:open") { "Open" } else if s.starts_with("undo:") { "Undo" } else { "Show" } }
