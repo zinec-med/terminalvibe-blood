@@ -1,0 +1,194 @@
+//! Find in changes (Ctrl+F): every place in the lines of the changes where the words are, one after another.
+namespace terminalvibe
+
+/// A place found: a file, its line, and the letters from and to.
+pub struct DSpot { pub file: u64, pub line: u64, pub from: u64, pub to: u64 }
+
+const DS_FIELD: i32 = 30
+const DS_UP: i32 = 31
+const DS_DOWN: i32 = 32
+const DS_SHUT: i32 = 33
+
+fn low_letter(c: u32) -> u32 {
+    if c >= 65u32 && c <= 90u32 || c >= 192u32 && c <= 222u32 && c != 215u32 || c >= 913u32 && c <= 939u32 || c >= 1040u32 && c <= 1071u32 { c + 32u32 } else if c >= 1024u32 && c <= 1039u32 { c + 80u32 } else { c }
+}
+pub fn App.look_open(mut a: App, i: u64) {
+    a.diffs[i].looking = true
+    a.diffs[i].typing = false
+    a.diffs[i].on = -1
+    a.diffs[i].ask_look = true
+    a.diffs[i].look.all = a.diffs[i].look.text != ""
+    a.diffs[i].look.cur = a.diffs[i].look.text.len()
+    a.look_all(i)
+    a.caret()
+    a.all = true
+}
+fn App.look_shut(mut a: App, i: u64) {
+    a.diffs[i].looking = false
+    a.diffs[i].ask_look = false
+    a.diffs[i].spots = []
+    a.diffs[i].opened = -1
+    a.all = true
+}
+/// Looks for the words in every line, and stays near where it was.
+pub fn App.look_all(mut a: App, i: u64) {
+    let was_file: u64 = 0
+    let was_line: u64 = 0
+    let was_from: u64 = 0
+    let at = a.diffs[i].spot_at
+    if at < a.diffs[i].spots.len() {
+        was_file = a.diffs[i].spots[at].file
+        was_line = a.diffs[i].spots[at].line
+        was_from = a.diffs[i].spots[at].from
+    }
+    a.diffs[i].spots = []
+    a.diffs[i].spot_at = 0
+    if !a.diffs[i].looking { return }
+    let q = shown_letters(a.diffs[i].look.text)
+    if q.len() == 0 { return }
+    for z in 0..q.len() { q[z] = low_letter(q[z]) }
+    let found: Vec<DSpot> = []
+    let notests = a.diff_how("notests")
+    for f in 0..a.diffs[i].files.len() {
+        if notests && is_test_file(a.diffs[i].files[f].rel) { continue }
+        for j in 0..a.diffs[i].files[f].lines.len() {
+            let op = a.diffs[i].files[f].lines[j].op
+            if op == '@' || op == '\\' { continue }
+            let c = shown_letters(a.diffs[i].files[f].lines[j].text)
+            let p: u64 = 0
+            while p + q.len() <= c.len() {
+                let same = true
+                for z in 0..q.len() { if low_letter(c[p + z]) != q[z] {
+                    same = false
+                    break
+                } }
+                if same {
+                    found.push(DSpot { file: f, line: j, from: p, to: p + q.len() })
+                    p += q.len()
+                } else { p += 1 }
+            }
+        }
+    }
+    for n in 0..found.len() {
+        let s_file = found[n].file
+        let s_line = found[n].line
+        if s_file > was_file || s_file == was_file && (s_line > was_line || s_line == was_line && found[n].from >= was_from) {
+            a.diffs[i].spot_at = n
+            break
+        }
+    }
+    a.diffs[i].spots = move found
+}
+/// Brings the one it is at into sight, opening its file; a file that was opened for it is shut again when left.
+fn App.look_show(mut a: App, i: u64) {
+    let at = a.diffs[i].spot_at
+    let to: i32 = if at < a.diffs[i].spots.len() { a.diffs[i].spots[at].file.to_u32().to_i32() } else { -1 }
+    let opened = a.diffs[i].opened
+    if opened >= 0 && opened != to {
+        let o = opened.to_u32().to_u64()
+        if o < a.diffs[i].files.len() { a.diffs[i].files[o].open = false }
+        a.diffs[i].opened = -1
+    }
+    if to < 0 { return }
+    let f = a.diffs[i].spots[at].file
+    if !a.diffs[i].files[f].open {
+        a.diffs[i].files[f].open = true
+        a.diffs[i].opened = to
+    }
+    a.diffs[i].seek_look = true
+    a.all = true
+}
+fn App.look_step(mut a: App, i: u64, by: i32) {
+    let n = a.diffs[i].spots.len()
+    if n == 0 { return }
+    a.diffs[i].spot_at = if by > 0 { (a.diffs[i].spot_at + 1) % n } else { (a.diffs[i].spot_at + n - 1) % n }
+    a.look_show(i)
+}
+/// A key while the bar has the keyboard. False: it doesn't.
+pub fn App.look_key(mut a: App, i: u64, k: Press) -> bool {
+    if !a.diffs[i].ask_look || !a.diffs[i].looking { return false }
+    a.all = true
+    match k.key {
+        .Escape => a.look_shut(i),
+        .Enter => a.look_step(i, if k.shift { -1 } else { 1 }),
+        _ => {
+            let had = a.diffs[i].look.text.clone()
+            let w = a.diffs[i].look.press(k)
+            a.wants(w)
+            if had != a.diffs[i].look.text {
+                a.look_all(i)
+                a.look_show(i)
+            }
+            a.caret()
+        }
+    }
+    true
+}
+/// Typed or pasted into the bar.
+pub fn App.look_text(mut a: App, i: u64, t: str) {
+    a.diffs[i].look.put(std.text.replace(std.text.replace(t, "\r", ""), "\n", " "))
+    a.look_all(i)
+    a.look_show(i)
+    a.caret()
+    a.all = true
+}
+pub fn App.look_press(mut a: App, i: u64, what: i32) {
+    a.all = true
+    match what {
+        30 => {
+            a.diffs[i].ask_look = true
+            a.diffs[i].look.all = false
+            a.diffs[i].look.cur = a.diffs[i].look.text.len()
+            a.caret()
+        }
+        31 => a.look_step(i, -1),
+        32 => a.look_step(i, 1),
+        33 => a.look_shut(i),
+        _ => {}
+    }
+}
+/// The bar. Returns how tall it is.
+pub fn App.look_bar(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, i: u64, r: Rect) -> i32 {
+    if !a.diffs[i].looking { return 0 }
+    let t = a.theme.clone()
+    let k = a.scale
+    let q = rect(r.x + a.z(12.0), r.y + a.z(6.0), std.num.max(r.w - a.z(24.0) - a.z(92.0), a.z(60.0)), a.z(32.0))
+    let on = a.diffs[i].ask_look && a.inside(a.diffs[i].host)
+    let _ = a.diff_el(mut hits, i, q, cv.clip, DS_FIELD, 0, 0)
+    cv.round(q, 12.0 * k, mix(t.bg, t.fg, 0.04), 1.0, 4.0)
+    cv.frame(q, 12.0 * k, k, if on { mix(t.bg, t.accent, 0.7) } else { mix(t.bg, t.fg, 0.14) })
+    let count = if a.diffs[i].look.text == "" { "" } else if a.diffs[i].spots.len() == 0 { "No results" } else { "${a.diffs[i].spot_at + 1}/${a.diffs[i].spots.len()}" }
+    let cw = cv.width(count, REGULAR, 12.0 * k)
+    let base = q.y + a.z(21.0)
+    let wide = std.num.max(q.w - cw - a.z(30.0), 0)
+    if a.diffs[i].look.text == "" { let _ = cv.text(q.x + a.z(11.0), base, "Find in changes", REGULAR, 13.0 * k, t.dim) }
+    let was = cv.clip
+    cv.clip = rect(q.x + a.z(4.0), q.y, wide + a.z(9.0), q.h).cut(was)
+    if on && a.blink_on { a.diffs[i].look.paint(mut cv, q.x + a.z(11.0), base, wide, 13.0 * k, t, k) } else { let _ = cv.text(q.x + a.z(11.0), base, a.diffs[i].look.text, REGULAR, 13.0 * k, t.fg) }
+    cv.clip = was
+    let _ = cv.text(q.right() - cw - a.z(11.0), base, count, REGULAR, 12.0 * k, t.dim)
+    let x = q.right() + a.z(8.0)
+    a.diff_icon(mut cv, mut hits, i, rect(x, r.y + a.z(8.0), a.z(28.0), a.z(28.0)), "arrow-up", false, DS_UP, 0, 0)
+    a.diff_icon(mut cv, mut hits, i, rect(x + a.z(28.0), r.y + a.z(8.0), a.z(28.0), a.z(28.0)), "arrow-down", false, DS_DOWN, 0, 0)
+    a.diff_icon(mut cv, mut hits, i, rect(x + a.z(56.0), r.y + a.z(8.0), a.z(28.0), a.z(28.0)), "x", false, DS_SHUT, 0, 0)
+    a.z(44.0)
+}
+/// Where the words are, behind a line that shows. `x`, `step`, `w`: how its letters are laid out.
+pub fn App.look_marks(mut a: App, mut cv: Canvas, i: u64, f: u64, j: u64, x: i32, y: i32, w: u64, step: f32) {
+    if !a.diffs[i].looking { return }
+    let t = a.theme.clone()
+    let warn = warning(t)
+    let high = a.z(20.0)
+    let one = hi(a.z(1.0), 1)
+    for n in 0..a.diffs[i].spots.len() {
+        if a.diffs[i].spots[n].file != f || a.diffs[i].spots[n].line != j { continue }
+        let z = a.diffs[i].spots[n].from
+        let to = a.diffs[i].spots[n].to
+        let ground = mix(t.bg, warn, if n == a.diffs[i].spot_at { 0.6 } else { 0.3 })
+        while z < to {
+            let e = std.num.min(to, (z / w + 1) * w)
+            cv.fill(rect(x + round_i((z % w).to_f32() * step), y + (z / w).to_u32().to_i32() * high + a.z(1.5), round_i((e - z).to_f32() * step) + one, high - a.z(3.0)), ground)
+            z = e
+        }
+    }
+}

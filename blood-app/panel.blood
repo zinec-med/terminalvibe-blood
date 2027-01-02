@@ -436,6 +436,12 @@ pub fn App.beside_key(mut a: App, k: Press) -> bool needs { std.sys.Random } {
     if !a.is_chat(host) { return false }
     let inner = if a.inside(host) { a.inner.clone() } else { "" }
     if k.ctrl && !k.meta && k.key is .Char { ch } {
+        if !k.alt && !k.shift && (ch == 'f' || ch == 'F') && inner.starts_with("panel:") {
+            if a.diffs_shown(host) is .Some(d) {
+                a.look_open(d)
+                return true
+            }
+        }
         if !k.alt && !k.shift && (ch == 'j' || ch == 'J') {
             a.toggle_low(host)
             return true
