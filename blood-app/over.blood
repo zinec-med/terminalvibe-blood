@@ -41,6 +41,10 @@ pub fn App.toast_click(mut a: App, id: u64, n: u32) {
         if n == 2 { a.chores.push((show[5..show.len()].clone(), "thread")) }
         return
     }
+    if show.starts_with("open:") {
+        if n == 2 { a.chores.push((show[5..show.len()].clone(), "open-thread")) }
+        return
+    }
     if show == "hush" || show == "voices" {
         if n == 2 { a.chores.push(("", show)) }
         return

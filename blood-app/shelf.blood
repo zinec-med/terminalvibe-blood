@@ -256,10 +256,17 @@ pub fn App.keep_closed(mut a: App, id: str) {
 }
 /// The chat with this key: where it is open, or in a tab of its own again.
 pub fn App.open_thread(mut a: App, key: str) needs { std.sys.Random } {
-    for e in a.every_chat() { if e.open && (e.id == key || key_of(e.id, e.chat) == key) {
+    // By the thread's own key first, then by a tab's number.
+    for e in a.every_chat() { if e.open && key_of(e.id, e.chat) == key {
         a.cli.retain({ t => t != e.id })
         return a.go_to(e.id)
     } }
+    let kept = false
+    for t in a.closed { if key_of(t.text("id"), t.of("chat")) == key { kept = true } }
+    if !kept { for e in a.every_chat() { if e.open && e.id == key {
+        a.cli.retain({ t => t != e.id })
+        return a.go_to(e.id)
+    } } }
     for i in 0..a.closed.len() {
         let t = a.closed[i].clone()
         if t.text("id") != key && key_of(t.text("id"), t.of("chat")) != key { continue }

@@ -267,10 +267,7 @@ fn App.chat_word(mut a: App, i: u64, what: str, v: str) {
     a.all = true
     a.chats[i].stale = true
     match what {
-        "again" => {
-            a.chats[i].edit.set(v)
-            a.keep_draft(i)
-        }
+        "again" => a.chores.push(("${id}\t${v}", "rewind")),
         "askfold" => a.chats[i].folded = !a.chats[i].folded,
         "ask" => a.chat_answer(id, sum_num(v).to_u64(), ""),
         "queue-pause" => {

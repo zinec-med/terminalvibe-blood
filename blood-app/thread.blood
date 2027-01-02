@@ -273,7 +273,7 @@ fn Page.actions(p: Page, mut l: Lay, f: Fonts, zone: Rect, left: bool, at: i64, 
     let tw = f.measure(t, REGULAR, 11.0 * k)
     let n = l.z(24.0)
     let x = if left { 0 } else { (p.w - tw - 5.5 * k).to_i32() - n }
-    if !left { l.tool(zone, rect(x - n, y, n, n), "pencil-simple", 13.0, "Edit from here", .Say("again:${copy}")) }
+    if !left { l.tool(zone, rect(x - n, y, n, n), "pencil-simple", 13.0, "Edit from here", .Say("again:${seg}:${at}:${copy}")) }
     l.tool(zone, rect(x, y, n, n), "copy", 13.0, "Copy message", .Copy(copy.clone()))
     x += n
     if left {
@@ -315,7 +315,7 @@ fn Page.actions(p: Page, mut l: Lay, f: Fonts, zone: Rect, left: bool, at: i64, 
     l.p.ops.push(.Over(zone, [.Text(x.to_f32() + 5.5 * k, base, t, REGULAR, 11.0 * k, p.t.dim, NO_TEXT)], []))
     l.y += 24.0 * k
 }
-fn Page.prompt(p: Page, mut l: Lay, f: Fonts, text: str, pics: u32, kind: str, at: i64) {
+fn Page.prompt(p: Page, mut l: Lay, f: Fonts, text: str, pics: u32, kind: str, at: i64, seg: u64) {
     let k = p.k
     let t = p.t
     let y0 = l.y
@@ -372,7 +372,7 @@ fn Page.prompt(p: Page, mut l: Lay, f: Fonts, text: str, pics: u32, kind: str, a
     }
     let zone = rect(0, y0.to_i32(), p.w.to_i32(), (l.y - y0 + 28.0 * k).to_i32())
     l.p.asked = l.p.text.len()
-    p.actions(mut l, f, zone, false, at, text, 0)
+    p.actions(mut l, f, zone, false, at, text, seg)
 }
 fn Page.reply(p: Page, mut l: Lay, f: Fonts, text0: str, key: str, bad: bool, w: f32) {
     let k = p.k
@@ -935,7 +935,7 @@ pub fn lay_thread(v: Scene, heads: Vec<str>, mut old: Vec<Slab>, f: Fonts, t: Th
                 l.y += 8.0 * k
             }
             if l.y > 0.0 { l.y += 20.0 * k }
-            p.prompt(mut l, f, m.text, 0, if m.steer { "Steering" } else { "" }, m.at)
+            p.prompt(mut l, f, m.text, 0, if m.steer { "Steering" } else { "" }, m.at, 0)
             l.done()
         }
         if m.head != "" { p.last = m.head.clone() }
@@ -1032,7 +1032,7 @@ fn Page.turn(p: Page, mut l: Lay, f: Fonts, v: Scene, i: u64, u: u64, e: u64, ba
     }
     if first.who is .Event { p.event(mut l, f, first) } else {
         if l.y > 0.0 { l.y += 20.0 * k }
-        p.prompt(mut l, f, first.text, first.pics, if first.steered { "Steered" } else { "" }, first.at)
+        p.prompt(mut l, f, first.text, first.pics, if first.steered { "Steered" } else { "" }, first.at, i)
     }
     let fin: i64 = -1
     if !live { for n in 0..rest.len() { if rest[n].1.who is .Agent { fin = n.to_i64() } } }

@@ -827,9 +827,16 @@ pub fn App.chat_jump(mut a: App, i: u64, t: str, above: bool) {
 /// A thread of its own, with what was said up to there.
 fn App.chat_fork(mut a: App, i: u64, seg: u64, at: i64) needs { std.sys.Random } {
     let id = a.chats[i].id.clone()
+    let o = a.forked(id, seg, at) ?? return a.say("Could not fork this thread")
+    let v = a.chat_of(id)
+    o.set("title", js(first_letters("Fork: ${if v.text("title") == "" { "Chat" } else { v.text("title") }}", 80)))
+    a.add_chat("", o, a.chat_cwd(id))
+}
+/// A copy of a thread that goes up to what was said at `at` in its part `seg`.
+fn App.forked(a: App, id: str, seg: u64, at: i64) -> Option<Obj> needs { std.sys.Random } {
     let v = a.chat_of(id)
     let l = v.of("segments").items()
-    if seg >= l.len() { return a.say("Could not fork this thread") }
+    if seg >= l.len() { return .None }
     l.truncate(seg + 1)
     for n in 0..l.len() {
         l[n].set("frozen", .Bool(true))
@@ -841,13 +848,63 @@ fn App.chat_fork(mut a: App, i: u64, seg: u64, at: i64) needs { std.sys.Random }
     o.set("createdAt", .Num("${a.wall}"))
     o.set("updatedAt", .Num("${a.wall}"))
     o.set("storeId", js(uuid()))
-    o.set("title", js(first_letters("Fork: ${if v.text("title") == "" { "Chat" } else { v.text("title") }}", 80)))
     o.set("segments", .List(l))
     o.set("forkOf", js(if v.text("storeId") == "" { id } else { v.text("storeId") }))
     o.set("opts", a.pick_of(id).json())
     let cwd = a.chat_cwd(id)
     if v.yes("scratch") || cwd == "" { o.set("scratch", .Bool(true)) } else { o.set("cwd", js(cwd)) }
-    a.add_chat("", o, cwd)
+    .Some(move o)
+}
+/// Back to before a message, which comes into the composer to be changed. The thread as it was stays among the
+/// others. `what`: its part of the thread, when it was said, and its words.
+pub fn App.rewind(mut a: App, id: str, what: str) needs { std.sys.Random, FrameSys } {
+    let i = a.chat_at(id) ?? return
+    let one = at_of(what, ":") ?? return
+    let rest = what[one + 1..what.len()].clone()
+    let two = at_of(rest, ":") ?? return
+    let seg = sum_num(what[0..one].clone()).to_u64()
+    let at = (std.num.parse_i64(rest[0..two].clone()) ?? 0)
+    let text = rest[two + 1..rest.len()].clone()
+    if a.chats[i].work() is .Some(_) { return a.say("Stop the agent first") }
+    // What was said last before it.
+    let to: Option<(u64, i64)> = .None
+    for s in 0..a.chats[i].talks.len() {
+        if s > seg { break }
+        for m in a.chats[i].talks[s].items { if s < seg || m.at < at { to = .Some((s, m.at)) } }
+    }
+    let v = a.chat_of(id)
+    let was = key_of(id, v)
+    let title = if v.text("title") != "" { v.text("title") } else { a.thread_title(id) }
+    let o = if to is .Some(t) { a.forked(id, t.0, t.1) ?? return a.say("Could not go back in this thread") } else {
+        let n = Obj.new()
+        n.set("createdAt", .Num("${a.wall}"))
+        n.set("storeId", js(uuid()))
+        n.set("opts", a.pick_of(id).json())
+        let cwd = a.chat_cwd(id)
+        if v.yes("scratch") || cwd == "" { n.set("scratch", .Bool(true)) } else { n.set("cwd", js(cwd)) }
+        n
+    }
+    o.set("title", js(title))
+    a.chat_end(id)
+    if v.of("queuedMessages").items().len() > 0 { a.chat_set(id, { mut o => o.set("queuePaused", .Bool(true)) }) }
+    a.keep_closed(id)
+    // It is kept under a number of its own: the tab's is the new one's.
+    for n in 0..a.closed.len() { if a.closed[n].text("id") == id {
+        let kept = a.closed[n].obj()
+        kept.set("id", js(uuid()))
+        a.closed[n] = .Map(kept)
+    } }
+    a.change_tab(id, { mut x => x.raw.set("chat", .Map(o.clone())) })
+    let c = a.chat_at(id) ?? return
+    a.chats.remove(c) catch { _ => Chat.new(id.clone(), "") }
+    a.chats.push(Chat.new(id.clone(), ""))
+    let n = a.chat_at(id) ?? return
+    a.chats[n].edit.set(text)
+    a.chats[n].stick = true
+    a.keep_draft(n)
+    a.changed()
+    a.all = true
+    a.toast(.Info, "Back to before that message", "The thread as it was is kept. Files stay as they are", "open:${was}")
 }
 
 // ── Laying it out ──
