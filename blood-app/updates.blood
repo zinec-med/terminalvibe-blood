@@ -1,0 +1,469 @@
+//! Newer versions of the agents: looked for five seconds after the start and once an hour, shown at the foot of the
+//! Threads sidebar, and fetched by each agent's own updater.
+namespace terminalvibe
+
+/// `status`: available, current, unavailable or missing. `manager`: what installed it, when a package manager did.
+pub struct Upgrade { pub id: str, pub name: str, pub status: str, pub path: str = "", pub installed: str = "", pub latest: str = "", pub manager: str = "", pub command: str = "" }
+/// `at`: the one being updated; `queue`: those after it.
+pub struct Upgrades {
+    pub rows: Vec<Upgrade> = [], pub checking: bool = false, pub at: str = "", pub queue: Vec<str> = [], pub notice: str = "",
+    pub stage: str = "", pub percent: str = "", pub bytes: i64 = 0, pub speed: i64 = 0, pub since: i64 = 0,
+    pub wrong: Vec<str> = [], pub done: Vec<str> = [], pub next: u64 = 0, pub look: u64 = 0,
+}
+
+const UPG: [(str, str, str, str); 4] = [("claude", "Claude Code", "claude", "update"), ("codex", "Codex", "codex", "update"), ("antigravity", "Antigravity", "agy", "update"), ("opencode", "OpenCode", "opencode", "upgrade")]
+const UPG_SHUT: u32 = 1
+const UPG_EVERY: u32 = 2
+const UPG_ONE: u32 = 100
+
+/// `$1`: the app's folder; then for each agent: its id, the command set for it ("" : none), its usual name.
+/// For each it says: id, found or missing, path, version, package manager, package, what the newest is said to be.
+const UPG_LOOK: str = "h=$$1; shift\n[ -s \"$$h/shell-path\" ] && PATH=$$(cat \"$$h/shell-path\"):$$PATH\nP2=$$HOME/.local/bin:$$HOME/.bun/bin:$$HOME/.npm-global/bin:/usr/local/bin:$$HOME/.opencode/bin:$$HOME/.claude/local\ncase $$(uname -m) in x86_64) a=amd64;; aarch64) a=arm64;; *) a=;; esac\none() {\n  id=$$1; b=$$2; [ -n \"$$b\" ] || b=$$3\n  case $$b in '~/'*) b=$$HOME/$${b#??};; esac\n  case $$b in */*) p=; [ -f \"$$b\" ] && p=$$b;; *) p=$$(command -v -- \"$$b\" || PATH=$$P2 command -v -- \"$$b\");; esac\n  case $$p in /*) ;; *) printf '%s\\tmissing\\n' \"$$id\"; return;; esac\n  v=$$(PATH=$$PATH:$${p%/*} timeout -s KILL 8 \"$$p\" --version 2>/dev/null </dev/null | grep -oE '[0-9]+\\.[0-9]+[A-Za-z0-9_.+-]*' | head -1)\n  m=; k=\n  case $$p in /bin/*|/sbin/*|/usr/bin/*|/usr/sbin/*)\n    r=$$(readlink -f \"$$p\")\n    for f in \"$$p\" \"$$r\"; do\n      [ -n \"$$m\" ] && break\n      if k=$$(LC_ALL=C pacman -Qoq \"$$f\" 2>/dev/null) && [ -n \"$$k\" ]; then\n        m=pacman; if LC_ALL=C pacman -Qmq \"$$k\" >/dev/null 2>&1; then m=AUR; for x in paru yay; do command -v $$x >/dev/null && { m=$$x; break; }; done; fi\n      elif k=$$(LC_ALL=C dpkg -S \"$$f\" 2>/dev/null | sed -n 's/^\\([^:, ]*\\)\\(:[A-Za-z0-9_-]*\\)\\{0,1\\}: .*/\\1/p' | head -1) && [ -n \"$$k\" ]; then m=apt\n      elif k=$$(LC_ALL=C rpm -qf --qf '%{NAME}' \"$$f\" 2>/dev/null) && [ -n \"$$k\" ]; then m=rpm; command -v zypper >/dev/null && m=zypper; command -v dnf >/dev/null && m=dnf\n      elif k=$$(LC_ALL=C apk info -q --who-owns \"$$f\" 2>/dev/null) && [ -n \"$$k\" ]; then m=apk\n      else k=; fi\n    done\n    if [ -z \"$$m\" ]; then k=$$(printf %s \"$$r\" | sed -n 's#.*/node_modules/\\(@[^/]*/[^/]*\\)/.*#\\1#p'); [ -n \"$$k\" ] || k=$$(printf %s \"$$r\" | sed -n 's#.*/node_modules/\\([^/@]*\\)/.*#\\1#p'); if [ -n \"$$k\" ]; then m=npm; else m=system; fi; fi;;\n  esac\n  case $$id in\n    claude) u=https://registry.npmjs.org/%40anthropic-ai%2Fclaude-code/latest;;\n    codex) u=https://registry.npmjs.org/%40openai%2Fcodex/latest;;\n    antigravity) u=; [ -n \"$$a\" ] && [ \"$$(uname -s)\" = Linux ] && u=https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_$$a.json;;\n    *) case $$v in 1.*) u=https://registry.npmjs.org/opencode-ai/latest;; *) u=https://registry.npmjs.org/%40opencode%2Fcli/latest;; esac;;\n  esac\n  l=; [ -n \"$$v\" ] && [ -n \"$$u\" ] && l=$$(curl -fsSL --proto '=https' --max-time 8 --max-filesize 1048576 \"$$u\" 2>/dev/null | tr -d '\\t\\r\\n')\n  printf '%s\\tfound\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \"$$id\" \"$$p\" \"$$v\" \"$$m\" \"$$k\" \"$$l\"\n}\nd=$$(mktemp -d) || exit\nn=0\nwhile [ $$# -gt 2 ]; do n=$$((n+1)); one \"$$1\" \"$$2\" \"$$3\" >\"$$d/$$n\" & shift 3; done\nwait\ncat \"$$d\"/?\nfind \"$$d\" -delete"
+
+/// `$1`: the program; `$2`: its word for updating; `$3`: where what it is doing is put; `$4`: a folder of its own for
+/// what it downloads, or ""; `$5`: which agent. It says how the updater ended.
+const UPG_RUN: str = "bin=$$1; how=$$2; prog=$$3; tmp=$$4; id=$$5\nif [ -n \"$$tmp\" ]; then mkdir -p \"$$tmp\" && export TMPDIR=\"$$tmp\" TMP=\"$$tmp\" TEMP=\"$$tmp\"; fi\nlog=$$prog.log; : >\"$$log\"\n\"$$bin\" \"$$how\" >\"$$log\" 2>&1 </dev/null & p=$$!\ns=0\nwhile kill -0 $$p 2>/dev/null; do\n  d=$$tmp\n  [ \"$$id\" = claude ] && d=$$(find \"$${XDG_CACHE_HOME:-$$HOME/.cache}/claude/staging\" -maxdepth 1 -name \"*.$$p.*\" 2>/dev/null | head -1)\n  n=0; [ -n \"$$d\" ] && n=$$(find \"$$d\" -type f -printf '%s\\n' 2>/dev/null | sort -n | tail -1)\n  { printf 'size %s\\n' \"$${n:-0}\"; tail -c 2000 \"$$log\" | tr '\\r' '\\n'; } >\"$$prog.part\" && mv \"$$prog.part\" \"$$prog\"\n  sleep 1; s=$$((s+1))\n  [ $$s -ge 1800 ] && { kill $$p 2>/dev/null; echo late; exit; }\ndone\nwait $$p; r=$$?\n[ -n \"$$tmp\" ] && [ -d \"$$tmp\" ] && find \"$$tmp\" -delete 2>/dev/null\necho \"$$r\""
+
+fn Upgrades.fresh_ones(u: Upgrades) -> u64 {
+    let n: u64 = 0
+    for r in u.rows { if r.status == "available" { n += 1 } }
+    n
+}
+pub fn Upgrades.any(u: Upgrades) -> bool { u.at != "" || u.fresh_ones() > 0 }
+pub fn Upgrades.busy(u: Upgrades) -> bool { u.checking || u.at != "" }
+pub fn Upgrades.label(u: Upgrades) -> str {
+    let n = u.fresh_ones()
+    if u.checking { "Checking for agent updates…" } else if n > 0 { "Agent updates (${n} available)" } else { "Agent updates" }
+}
+/// MB with one place under ten.
+fn megabytes(v: i64) -> str {
+    let t = v * 10 / 1048576
+    if v < 10485760 { "${t / 10}.${t % 10} MB" } else { "${(v + 524288) / 1048576} MB" }
+}
+fn Upgrades.state(u: Upgrades, now: i64) -> str {
+    if u.checking { return "Verifying…" }
+    let out = if u.stage == "downloading" { "Downloading" } else if u.stage == "verifying" { "Verifying" } else if u.stage == "extracting" { "Extracting" } else if u.stage == "installing" { "Installing" } else { "Updating" }
+    if u.percent != "" { out.push(" · ${u.percent}%") }
+    if u.bytes > 0 { out.push(" · ${megabytes(u.bytes)} · ${megabytes(u.speed)}/s") }
+    let s = std.num.max(now - u.since, 0i64) / 1000
+    out.push(" · ${s / 60}:${if s % 60 < 10 { "0" } else { "" }}${s % 60}")
+    out
+}
+
+// ── Versions ──
+/// Three numbers, and whether it is one from before a release. None: it can't be compared.
+fn version_parts(v: str) -> Option<(i64, i64, i64, bool)> {
+    let n: Vec<i64> = [0, 0, 0]
+    let at: u64 = 0
+    for part in 0..3u64 {
+        let from = at
+        while at < v.len() && v.byte(at) >= '0' && v.byte(at) <= '9' && at - from < 12 {
+            n[part] = n[part] * 10 + (v.byte(at) - '0').to_u32().to_i64()
+            at += 1
+        }
+        if at == from { return .None }
+        if part < 2 {
+            if at >= v.len() || v.byte(at) != '.' { return .None }
+            at += 1
+        }
+    }
+    if at < v.len() && v.byte(at) != '-' && v.byte(at) != '+' { return .None }
+    .Some((n[0], n[1], n[2], at < v.len() && v.byte(at) == '-'))
+}
+/// 1: there is a newer one; 0: there isn't; -1: they can't be compared.
+fn newer_than(installed: str, latest: str) -> i32 {
+    let (a0, a1, a2, pre) = version_parts(installed) ?? return -1
+    let (b0, b1, b2, early) = version_parts(latest) ?? return -1
+    if early { return -1 }
+    let more = b0 > a0 || b0 == a0 && (b1 > a1 || b1 == a1 && b2 > a2)
+    let same = b0 == a0 && b1 == a1 && b2 == a2
+    if more || same && pre { 1 } else { 0 }
+}
+/// A package's name that can be typed into a shell as it is.
+fn plain_package(p: str) -> bool {
+    if p == "" || p.starts_with("-") || p.starts_with(".") { return false }
+    for i in 0..p.len() {
+        let b = p.byte(i)
+        if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '.' || b == '_' || b == '+' || b == '-' || b == '/' || b == '@') { return false }
+    }
+    true
+}
+/// The command that updates one package, typed into a terminal to be read over and run.
+fn manager_command(m: str, p: str) -> str {
+    if !plain_package(p) { return "" }
+    match m {
+        "pacman" => "sudo pacman -Sy --needed ${p}",
+        "paru" => "paru -S --needed ${p}",
+        "yay" => "yay -S --needed ${p}",
+        "apt" => "sudo apt-get update && sudo apt-get install --only-upgrade ${p}",
+        "dnf" => "sudo dnf upgrade --refresh ${p}",
+        "zypper" => "sudo zypper update ${p}",
+        "apk" => "sudo apk add --update --upgrade ${p}",
+        "npm" => "sudo npm install -g ${p}@latest",
+        _ => "",
+    }
+}
+
+// ── Looking and fetching ──
+pub fn App.upgrades_check(mut a: App) needs { std.sys.Process, std.sys.Fs } {
+    if a.upg.checking { return }
+    a.upg.checking = true
+    a.upg.notice = ""
+    a.all = true
+    let config = maker_config(a.home)
+    let args: Vec<str> = [a.home.clone()]
+    for u in UPG {
+        args.push(u.0.clone())
+        args.push(config.of(u.0).text("bin"))
+        args.push(u.2.clone())
+    }
+    a.errand("upg-check", "", UPG_LOOK, args)
+}
+/// What the look said.
+pub fn App.upgrades_looked(mut a: App, t: str) needs { std.sys.Process, std.sys.Fs } {
+    a.upg.checking = false
+    a.all = true
+    let rows: Vec<Upgrade> = []
+    for line in std.text.split(t, "\n") {
+        let f = std.text.split(line, "\t")
+        if f.len() < 2 { continue }
+        let name = ""
+        for u in UPG { if u.0 == f[0] { name = u.1.clone() } }
+        if name == "" { continue }
+        let row = Upgrade { id: f[0].clone(), name, status: "missing" }
+        if f[1] == "found" && f.len() >= 7 {
+            row.status = "unavailable"
+            row.path = f[2].clone()
+            row.installed = f[3].clone()
+            row.manager = f[4].clone()
+            row.command = manager_command(f[4], f[5])
+            let latest = Json.parse(f[6]).text("version")
+            let more = newer_than(row.installed, latest)
+            if more >= 0 {
+                row.latest = latest
+                row.status = if more == 1 { "available" } else { "current" }
+            }
+        }
+        rows.push(move row)
+    }
+    if rows.len() == 0 { a.upg.notice = "Could not check for agent updates." } else { a.upg.rows = rows }
+    if a.upg.at == "" { return }
+    // This was the look after updates: were they done?
+    a.upg.at = ""
+    if a.upg.notice != "" { a.upg.wrong.push(a.upg.notice.clone()) } else {
+        for id in a.upg.done {
+            let there = false
+            for r in a.upg.rows { if r.id == id && r.status == "current" { there = true } }
+            if !there { a.upg.wrong.push("Could not confirm that ${upgrade_name(id)} is up to date.") }
+        }
+    }
+    a.upg.notice = if a.upg.wrong.len() > 0 { spaced(a.upg.wrong) } else if a.upg.done.len() == 1 { "${upgrade_name(a.upg.done[0])} is up to date." } else { "${a.upg.done.len()} agents updated." }
+}
+fn upgrade_name(id: str) -> str {
+    for u in UPG { if u.0 == id { return u.1.clone() } }
+    id.clone()
+}
+fn spaced(l: Vec<str>) -> str {
+    let out = ""
+    for s in l {
+        if out != "" { out.push(" ") }
+        out.push(s)
+    }
+    out
+}
+pub fn App.upgrade_these(mut a: App, l: Vec<str>) needs { std.sys.Process, std.sys.Fs } {
+    if a.upg.busy() || l.len() == 0 { return }
+    a.upg.queue = []
+    for x in l { a.upg.queue.push(x.clone()) }
+    a.upg.wrong = []
+    a.upg.done = []
+    a.upg.notice = ""
+    a.upgrade_next()
+}
+fn App.upgrade_next(mut a: App) needs { std.sys.Process, std.sys.Fs } {
+    a.all = true
+    if a.upg.queue.len() == 0 {
+        if a.upg.done.len() == 0 {
+            a.upg.notice = spaced(a.upg.wrong)
+            a.upg.at = ""
+        } else {
+            a.upg.stage = ""
+            a.upgrades_check()
+        }
+        return
+    }
+    let id = a.upg.queue.remove(0) catch { _ => return }
+    a.upg.at = id.clone()
+    a.upg.stage = ""
+    a.upg.percent = ""
+    a.upg.bytes = 0
+    a.upg.speed = 0
+    a.upg.since = a.wall
+    a.upg.look = a.now + 500
+    let bin = ""
+    let how = ""
+    for r in a.upg.rows { if r.id == id && r.manager == "" { bin = r.path.clone() } }
+    for u in UPG { if u.0 == id { how = u.3.clone() } }
+    if bin == "" {
+        a.upg.wrong.push("${upgrade_name(id)}. The installed executable could not be found.")
+        return a.upgrade_next()
+    }
+    // (Codex's installer downloads into a folder of its own making; with this it can be watched.)
+    a.errand("upg-run", id, UPG_RUN, [bin, how, "${a.home}/upgrade", if id == "codex" { "${a.home}/upgrade-tmp" } else { "" }, id.clone()])
+}
+/// The updater ended.
+pub fn App.upgraded(mut a: App, id: str, t: str) needs { std.sys.Process, std.sys.Fs } {
+    if a.upg.at != id { return }
+    let r = t.trim()
+    if r == "0" { a.upg.done.push(id.clone()) } else if r == "late" { a.upg.wrong.push("${upgrade_name(id)}. The update timed out. Run the updater in a terminal.") } else { a.upg.wrong.push("${upgrade_name(id)}. The updater failed. Check the installation method for this agent.") }
+    a.upgrade_next()
+}
+/// A line of an updater's output without its colours.
+fn without_escapes(s: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 27 && i + 1 < s.len() && s.byte(i + 1) == '[' {
+            i += 2
+            while i < s.len() && !(s.byte(i) >= '@' && s.byte(i) <= '~') { i += 1 }
+            i += 1
+            continue
+        }
+        out.push(b)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+/// The number before a % sign, as written; "" if there is none.
+fn percent_in(s: str) -> str {
+    for i in 0..s.len() {
+        if s.byte(i) != '%' { continue }
+        let e = i
+        while e > 0 && s.byte(e - 1) == ' ' { e -= 1 }
+        let from = e
+        while from > 0 && (s.byte(from - 1) >= '0' && s.byte(from - 1) <= '9' || s.byte(from - 1) == '.') { from -= 1 }
+        if from == e || e - from > 6 || from > 0 && s.byte(from - 1) != ' ' { continue }
+        let n = s[from..e].clone()
+        let whole = sum_num(std.text.split(n, ".")[0].clone())
+        if whole >= 0 && whole <= 100 { return n }
+    }
+    ""
+}
+/// downloading, verifying, extracting or installing, when a line starts with it.
+fn stage_of(s: str) -> str {
+    let t = std.text.ascii_lower_str(s)
+    let i: u64 = 0
+    while i < t.len() && !(t.byte(i) >= 'a' && t.byte(i) <= 'z') { i += 1 }
+    let rest = t[i..t.len()].clone()
+    for w in ["downloading", "verifying", "extracting", "installing"] { if rest.starts_with(w) { return w.clone() } }
+    ""
+}
+pub fn App.upgrades_due(a: App) -> u64 {
+    let by = if a.upg.next == 0 { a.now + 5000 } else { a.upg.next }
+    if a.upg.at != "" && !a.upg.checking && a.upg.look < by { by = a.upg.look }
+    if a.sheet is .Updates && a.upg.busy() && a.now + 100 < by { by = a.now + 100 }
+    by
+}
+pub fn App.upgrades_tick(mut a: App) needs { std.sys.Process, std.sys.Fs } {
+    if a.sheet is .Updates && a.upg.busy() { a.all = true }
+    if a.upg.next == 0 { a.upg.next = a.now + 5000 }
+    if a.now >= a.upg.next {
+        a.upg.next = a.now + 3600000
+        if a.upg.at == "" { a.upgrades_check() }
+    }
+    if a.upg.at == "" || a.upg.checking || a.now < a.upg.look { return }
+    a.upg.look = a.now + 1000
+    let t = std.sys.Fs.read_text("${a.home}/upgrade") catch { _ => "" }
+    if t == "" { return }
+    let size: i64 = 0
+    for raw in std.text.split(t, "\n") {
+        if raw.starts_with("size ") {
+            size = std.num.max(sum_num(raw[5..raw.len()].clone()), 0i64)
+            continue
+        }
+        let line = without_escapes(raw)
+        let st = stage_of(line)
+        let pc = percent_in(line)
+        if st == "" && pc == "" { continue }
+        if st != "" { a.upg.stage = st } else if a.upg.stage != "downloading" { continue }
+        a.upg.percent = pc
+    }
+    if a.upg.stage == "" || a.upg.stage == "downloading" {
+        if size == 0 && a.upg.bytes > 0 {
+            a.upg.stage = "installing"
+            a.upg.percent = ""
+            a.upg.bytes = 0
+        } else if size > 0 {
+            a.upg.speed = std.num.max(size - a.upg.bytes, 0i64)
+            a.upg.stage = "downloading"
+            a.upg.bytes = size
+        }
+    } else { a.upg.bytes = 0 }
+    a.all = true
+}
+
+// ── The window ──
+pub fn App.upgrades_open(mut a: App) {
+    if a.upg.at == "" { a.chores.push(("", "upg-check")) }
+    a.sheet = .Updates
+    a.all = true
+}
+pub fn App.upgrades_click(mut a: App, part: u32) {
+    a.all = true
+    if part == UPG_SHUT { a.sheet = .None } else if part == UPG_EVERY { a.chores.push(("", "upg-all")) } else if part >= UPG_ONE {
+        let n = (part - UPG_ONE).to_u64()
+        let i: u64 = 0
+        for r in a.upg.rows {
+            if r.status != "available" { continue }
+            if i == n {
+                if r.command != "" {
+                    // Typed, not run: it is read over first.
+                    a.chores.push(("Update ${r.name}\x01${r.command}", "run-tab"))
+                    a.sheet = .None
+                } else if r.manager == "" { a.chores.push((r.id.clone(), "upg-one")) }
+                return
+            }
+            i += 1
+        }
+    }
+}
+pub fn App.upgrades_all(mut a: App) needs { std.sys.Process, std.sys.Fs } {
+    let l: Vec<str> = []
+    for r in a.upg.rows { if r.status == "available" && r.manager == "" { l.push(r.id.clone()) } }
+    a.upgrade_these(l)
+}
+pub fn App.upgrades_tip(a: App, part: u32) -> str {
+    if part < UPG_ONE { return "" }
+    let i: u64 = 0
+    for r in a.upg.rows {
+        if r.status != "available" { continue }
+        if i == (part - UPG_ONE).to_u64() { return if r.command != "" { "Type ${r.command} in a terminal" } else { "Update" } }
+        i += 1
+    }
+    ""
+}
+pub fn paint_upgrades(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos) {
+    let t = a.theme.clone()
+    let k = a.scale
+    let one = hi(a.z(1.0), 1)
+    let rows: Vec<Upgrade> = []
+    let bad: Vec<str> = []
+    let free: u64 = 0
+    for r in a.upg.rows {
+        if r.status == "unavailable" { bad.push(r.name.clone()) }
+        if r.status != "available" { continue }
+        if r.manager == "" { free += 1 }
+        rows.push(Upgrade { id: r.id.clone(), name: r.name.clone(), status: r.status.clone(), path: r.path.clone(), installed: r.installed.clone(), latest: r.latest.clone(), manager: r.manager.clone(), command: r.command.clone() })
+    }
+    let every = free > 1
+    let glyph = ""
+    let ink = t.muted
+    let said = ""
+    if a.upg.at != "" {} else if a.upg.checking {
+        glyph = "circle-notch"
+        said = "Checking for updates…"
+    } else if a.upg.notice != "" {
+        glyph = "info"
+        said = a.upg.notice.clone()
+    } else if bad.len() > 0 {
+        glyph = "warning-circle"
+        ink = t.error
+        said = "Could not check ${bad[0]}"
+        for i in 1..bad.len() { said.push(", ${bad[i]}") }
+        said.push(".")
+    } else if rows.len() == 0 {
+        glyph = "check-circle"
+        ink = t.palette[2u64]
+        said = "No updates available."
+    }
+    let pad = a.z(16.0)
+    let cw = hi(lo(a.z(420.0), a.w - 2 * pad), 1)
+    let lines: Vec<str> = if said == "" { [] } else { voice_lines(mut cv, said, cw - a.z(66.0), 13.0 * k) }
+    let n = rows.len().to_i32()
+    let list = if n == 0 { 0 } else { one + n * a.z(64.0) - if every { 0 } else { a.z(12.0) } }
+    let words = if lines.len() == 0 { 0 } else { a.z(16.0) + lines.len().to_i32() * a.z(18.2) }
+    let h = a.z(82.0) + words + list + if every { a.z(25.0) } else { 0 }
+    cv.frost(0.5)
+    let ch = hi(lo(h, a.h - 2 * pad), 1)
+    let r = rect((a.w - cw) / 2, (a.h - ch) / 2, cw, ch)
+    add(mut hits, rect(0, 0, a.w, a.h), .Outside)
+    add(mut hits, r, .Sheet(0))
+    cv.round(r, 19.0 * k, t.bg, 1.0, 4.0)
+    let x = r.x + a.z(21.0)
+    let w = r.w - a.z(42.0)
+    let _ = cv.text(x, r.y + a.z(40.2), "Agent updates", SEMIBOLD, 15.0 * k, t.fg)
+    upgrade_button(a, mut cv, mut hits, rect(x + w - a.z(28.0), r.y + a.z(21.0), a.z(28.0), a.z(28.0)), "x", UPG_SHUT)
+    let was = cv.clip
+    cv.clip = r.cut(was)
+    let y = r.y + a.z(61.0)
+    if lines.len() > 0 {
+        y += a.z(4.0)
+        if glyph == "circle-notch" { spinner(mut cv, rect(x + one, y + one, a.z(14.0), a.z(14.0)), (a.now % 900).to_u32().to_f32() / 900.0, ink) } else { cv.icon(x.to_f32() + 8.0 * k, y.to_f32() + 8.0 * k, icon(glyph), 14.0 * k, ink, false) }
+        for s in lines {
+            let _ = cv.text(x + a.z(24.0), y + a.z(13.4), s, REGULAR, 13.0 * k, t.muted)
+            y += a.z(18.2)
+        }
+        y += a.z(12.0)
+    }
+    let ink_of = Ink { t: t.clone(), k, l: Look { t: t.clone(), k }, on: 0 }
+    for i in 0..rows.len() {
+        let v = rows[i].clone()
+        cv.fill(rect(x, y, w, one), t.line)
+        let me = a.upg.at == v.id
+        maker_mark(mut logos, mut cv, ink_of, v.id, x, y + a.z(14.0), 16.0, use_ink(t, v.id))
+        let tx = x + a.z(28.0)
+        let _ = cv.text(tx, y + a.z(26.6), v.name, MEDIUM, 13.0 * k, t.fg)
+        let base = y + a.z(47.0)
+        let stop = x + w - a.z(40.0)
+        if me {
+            upgrade_words(mut cv, tx, base, stop, a.upg.state(a.wall), k, t.fg)
+        } else {
+            let e = upgrade_words(mut cv, tx, base, stop, v.installed, k, t.muted)
+            cv.icon(e.to_f32() + 5.5 * k, base.to_f32() - 4.0 * k, icon("arrow-right"), 11.0 * k, t.muted, false)
+            let e2 = upgrade_words(mut cv, e + a.z(15.0), base, stop, v.latest, k, t.fg)
+            if v.manager != "" {
+                let how = if v.command != "" { v.manager.clone() } else if v.manager == "AUR" { "AUR · rebuild to update" } else { "update the way you installed it" }
+                let _ = upgrade_words(mut cv, e2, base, stop, "· ${how}", k, t.muted)
+            }
+        }
+        let b = rect(x + w - a.z(28.0), y + a.z(18.0), a.z(28.0), a.z(28.0))
+        let part = UPG_ONE + i.to_u32()
+        if v.manager == "" {
+            if me { spinner(mut cv, b.inset(a.z(7.0)), (a.now % 900).to_u32().to_f32() / 900.0, t.muted) } else if a.upg.busy() {
+                let queued = a.upg.queue.contains(v.id)
+                cv.icon(b.x.to_f32() + 14.0 * k, b.y.to_f32() + 14.0 * k, icon(if queued { "clock" } else { "download-simple" }), 16.0 * k, mix(t.bg, t.muted, 0.55), false)
+            } else { upgrade_button(a, mut cv, mut hits, b, "download-simple", part) }
+        } else if v.command != "" { upgrade_button(a, mut cv, mut hits, b, "terminal-window", part) }
+        y += a.z(64.0)
+    }
+    cv.clip = was
+    if every {
+        let f = rect(r.x, r.bottom() - a.z(45.0), r.w, a.z(45.0))
+        cv.clip = f.cut(was)
+        cv.round(r, 19.0 * k, mix(t.bg, t.fg, 0.04), 1.0, 4.0)
+        cv.fill(rect(f.x, f.y, f.w, one), t.line)
+        let _ = cv.text(f.x + a.z(17.0), f.y + a.z(27.4), "${n} updates", REGULAR, 12.0 * k, t.dim)
+        let l = "Update all"
+        let bw = cv.width(l, MEDIUM, 13.0 * k) + a.z(22.0)
+        let b = rect(f.right() - a.z(17.0) - bw, f.y + a.z(11.0), bw, a.z(24.0))
+        let on = !a.upg.busy()
+        let c = if on && a.hover is .Sheet(h2) && h2 == UPG_EVERY { mix(t.accent, 0xffffff, 0.15) } else { t.accent }
+        cv.round(b, 10.0 * k, if on { c } else { mix(t.bg, c, 0.55) }, 1.0, 4.0)
+        let _ = cv.text(b.x + a.z(11.0), b.y + a.z(16.6), l, MEDIUM, 13.0 * k, 0x0d1017)
+        if on { add(mut hits, b, .Sheet(UPG_EVERY)) }
+        cv.clip = was
+    }
+    cv.frame(r, 19.0 * k, k, mix(t.bg, t.fg, 0.14))
+}
+/// Words in the letters of a terminal; where what follows begins.
+fn upgrade_words(mut cv: Canvas, x: i32, base: i32, stop: i32, s: str, k: f32, c: u32) -> i32 {
+    cv.mono(x, base, stop - x, s, 11.0 * k, c)
+    x + (cells_of(s).to_f32() * 6.6 * k).to_i32_sat() + round_i(4.0 * k)
+}
+fn upgrade_button(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, b: Rect, glyph: str, part: u32) {
+    let hot = a.hover is .Sheet(n) && n == part
+    if hot { cv.round(b, 10.0 * a.scale, a.theme.hover, 1.0, 4.0) }
+    cv.icon(b.cx(), b.cy(), icon(glyph), 15.0 * a.scale, if hot { a.theme.fg } else { a.theme.muted }, false)
+    add(mut hits, b.cut(cv.clip), .Sheet(part))
+}

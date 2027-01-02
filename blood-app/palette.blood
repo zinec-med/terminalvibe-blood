@@ -1,7 +1,7 @@
 //! One place to find things: open tabs, commands, snippets, pages visited, and what was copied before.
 namespace terminalvibe
 
-@derive(Eq, Copy) pub enum Sheet { None, Palette, Profiles, Settings, Tasks, Usage, Models, Hub, SignIn, View, Weigh, Html, Speech, Pick, Element, Voices, Sources, Mark, Timer }
+@derive(Eq, Copy) pub enum Sheet { None, Palette, Profiles, Settings, Tasks, Usage, Models, Hub, SignIn, View, Weigh, Html, Speech, Pick, Element, Voices, Sources, Mark, Timer, Updates }
 @derive(Eq, Copy) pub enum Mode { Tabs, Threads, Commands, Snippets, History, Clips, Projects }
 const MODES: [(Mode, str, str); 5] = [(.Tabs, "Tabs", "Search tabs…"), (.Threads, "Threads", "Search inside all threads…"), (.Commands, "Commands", "Type a command…"), (.Snippets, "Snippets", "Search snippets… (Ctrl+Enter runs)"), (.History, "History", "Search browser history…")]
 const MODE: u32 = 10
@@ -299,6 +299,7 @@ pub fn App.sheet_click(mut a: App, p: u32) needs { std.sys.Random, FrameSys } {
     a.all = true
     if a.sheet is .Mark { return a.mark_click(p) }
     if a.sheet is .Timer { return a.timer_click(p) }
+    if a.sheet is .Updates { return a.upgrades_click(p) }
     if a.sheet is .Settings {
         a.set_click(p)
         return
@@ -370,6 +371,7 @@ pub fn App.sheet_tip(a: App, p: u32) -> str {
     if a.sheet is .Pick | .Element { return a.el_tip(p) }
     if a.sheet is .View { return view_tip(p) }
     if a.sheet is .Mark { return mark_tip(p) }
+    if a.sheet is .Updates { return a.upgrades_tip(p) }
     if a.sheet is .Html { return if p == 1 { "Close" } else { "" } }
     if a.sheet is .Weigh && a.weigh_ring { return "" }
     if a.sheet is .Weigh { return if p == 1 { "Summarize the earlier messages to free up context" } else { "" } }
@@ -392,6 +394,10 @@ pub fn App.sheet_key(mut a: App, k: Press) needs { std.sys.Random, FrameSys } {
     if a.sheet is .View { return a.view_key(k) }
     if a.sheet is .Mark { return a.mark_key(k) }
     if a.sheet is .Timer { return a.timer_key(k) }
+    if a.sheet is .Updates {
+        if k.key is .Escape { a.sheet = .None }
+        return
+    }
     if a.sheet is .Html { return a.big_key(k) }
     if a.sheet is .Models { return a.picker_key(k) }
     if a.sheet is .Usage { return a.usage_key(k) }

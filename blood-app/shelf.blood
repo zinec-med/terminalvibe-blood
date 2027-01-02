@@ -6,7 +6,7 @@ const SECTIONS: [(str, str, str); 6] = [("drafts", "Drafts", "note-pencil"), ("p
 const DAY: i64 = 86400000
 const MONTH: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
-@derive(Eq) pub enum Rack { Body, Find, Filter, New, Edge, Usage, Pulls, Issues, More, Sec(str), Settle(str), Unpin(str), Kids(str), Parent(str), Card(str), Kid(str) }
+@derive(Eq) pub enum Rack { Body, Find, Filter, New, Edge, Usage, Pulls, Issues, Updates, More, Sec(str), Settle(str), Unpin(str), Kids(str), Parent(str), Card(str), Kid(str) }
 /// A side chat, under the one it belongs to.
 struct Bairn { id: str, title: str, work: Option<(i64, bool)>, at: i64, made: i64 }
 struct Thread {
@@ -292,6 +292,7 @@ pub fn App.shelf_press(mut a: App, on: Rack, button: Button) needs { std.sys.Ran
         .New => a.palette(.Projects),
         .Edge => a.drag = .Rack,
         .Usage => a.open_usage(),
+        .Updates => a.upgrades_open(),
         .Pulls => a.chores.push(("pulls", "hub")),
         .Issues => a.chores.push(("issues", "hub")),
         .More => a.shelf.shown += 25,
@@ -592,6 +593,7 @@ pub fn App.shelf_tip(a: App, on: Rack) -> str {
         .Pulls => a.with_key("Pull requests", "pullRequests"),
         .Issues => a.with_key("Issues", "issues"),
         .Usage => a.with_key("Usage limits", "usageLimits"),
+        .Updates => a.upg.label(),
         .Unpin(_) => "Unpin thread",
         .Kids(_) => "Side chats",
         .Card(id) => {
@@ -706,6 +708,7 @@ pub fn paint_shelf(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: 
     rack_button(a, mut cv, mut hits, rect(fr - a.z(40.0), foot.bottom() - a.z(40.0), a.z(34.0), a.z(34.0)), "chart-bar", .Usage, .None)
     rack_button(a, mut cv, mut hits, rect(fr - a.z(78.0), foot.bottom() - a.z(40.0), a.z(34.0), a.z(34.0)), "circle-dot", .Issues, .None)
     rack_button(a, mut cv, mut hits, rect(fr - a.z(116.0), foot.bottom() - a.z(40.0), a.z(34.0), a.z(34.0)), "git-pull-request", .Pulls, .None)
+    if a.upg.any() { rack_button(a, mut cv, mut hits, rect(fr - a.z(154.0), foot.bottom() - a.z(40.0), a.z(34.0), a.z(34.0)), "arrow-circle-up", .Updates, .None) }
     // The list.
     let top = i.y + a.z(48.0)
     let room = rect(i.x, top, i.w, if low { i.bottom() } else { foot.y } - top)

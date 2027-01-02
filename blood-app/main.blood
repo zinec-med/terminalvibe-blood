@@ -137,7 +137,7 @@ fn App.idle_for(a: App, cv: Canvas, looked: u64) -> i32 {
     let by = looked + 500
     let chat = a.chats_due()
     if chat < by { by = chat }
-    let times: Vec<u64> = [a.sets.prov.due, a.save_at, a.numbers, a.tip_at, a.web_due(), a.blocks_due(), a.mic_due(), a.pilot_due(), a.aloud_due()]
+    let times: Vec<u64> = [a.sets.prov.due, a.save_at, a.numbers, a.tip_at, a.web_due(), a.blocks_due(), a.mic_due(), a.pilot_due(), a.aloud_due(), a.upgrades_due()]
     if a.blinks(typing_in(cv)) || !a.blink_on { times.push(a.blink_at) }
     if a.turning is .Some(t) { if !t.shown { times.push(t.since + SOON) } }
     if a.sheet is .Tasks { times.push(a.tasks.next) }
@@ -225,6 +225,7 @@ fn run() needs { pty.PtySys, FrameSys, std.os.Libc, std.sys.Env, std.sys.Fs, std
         a.opens_tick()
         a.aloud_tick()
         a.sites_tick()
+        a.upgrades_tick()
         a.limits_read()
         a.mic_tick()
         a.shelf_tick()

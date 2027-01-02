@@ -44,6 +44,8 @@ fn App.errand_done(mut a: App, what: str, about: str, t: str) needs { std.sys.Fs
         "speech" => a.speech_told(about, t),
         "sums" => a.sums_came(about, t),
         "diffs" => a.diffs_came(about, t),
+        "upg-check" => a.upgrades_looked(t),
+        "upg-run" => a.upgraded(about, t),
         "diffs-do" => a.diffs_done(about, t),
         "review" => a.review_came(about, t),
         "files-git" => a.files_git(about, t),
