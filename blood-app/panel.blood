@@ -675,11 +675,14 @@ fn App.page_tab_menu(mut a: App, host: str, p: u64) {
     if p >= n { return }
     let web_ = a.besides[i].pages[p].kind == PG_WEB || a.besides[i].pages[p].kind == PG_SIDE
     let l: Vec<Item> = []
+    let side_ = a.besides[i].pages[p].kind == PG_SIDE
+    if side_ && (p != a.besides[i].at || !a.besides[i].open) { l.push(item(icon("chat-circle-dots"), "Show side chat", .Panel(host.clone(), "show|${p}"))) }
     if web_ { l.push(item(icon("arrow-square-out"), "Open in tab", .Panel(host.clone(), "out|${p}"))) }
     l.push(Item { icon: icon("x"), label: "Close tab", keys: "Ctrl+W", sep: web_, act: .Panel(host.clone(), "shut|${p}") })
     l.push(Item { icon: icon("x-circle"), label: "Close other tabs", off: n < 2, act: .Panel(host.clone(), "others|${p}") })
     l.push(Item { icon: icon("arrow-line-right"), label: "Close tabs to the right", off: p + 1 == n, act: .Panel(host.clone(), "rights|${p}") })
     l.push(Item { icon: icon("x-square"), label: "Close all tabs", keys: "Esc", act: .Panel(host.clone(), "all|0") })
+    if side_ { l.push(Item { icon: icon("trash"), label: "Delete side chat", sep: true, danger: true, act: .Panel(host.clone(), "delside|${p}") }) }
     a.open_items(move l)
 }
 fn App.low_menu(mut a: App, host: str, id: str) {
@@ -725,6 +728,11 @@ pub fn App.panel_does(mut a: App, host: str, what: str) needs { std.sys.Random }
             }
         }
         "out" => a.page_out(host, p),
+        "show" => a.show_page(host, p),
+        "delside" => if p < a.besides[i].pages.len() {
+            let tab = a.besides[i].pages[p].tab.clone()
+            a.ask(Dialog { title: "Delete side chat?", label: "${strong(a.thread_title(tab))} will be gone from TerminalVibe. ${a.maker(a.agent_of(tab)).name} keeps its own record of it.", ok: "Delete", danger: true, act: .Setup("thread-delete", tab) })
+        },
         "term" => a.new_low(host, v, ""),
         "endothers" | "endrights" => {
             let busy: Vec<str> = []

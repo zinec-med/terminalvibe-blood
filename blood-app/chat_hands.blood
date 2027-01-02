@@ -310,6 +310,11 @@ fn App.chat_button(mut a: App, i: u64, b: str) needs { std.sys.Random, FrameSys 
         "send" => a.chat_submit(id),
         "cite" => a.chat_cite(i),
         "aside" => a.chores.push((a.chats[i].id.clone(), "aside")),
+        "side-back" => a.chores.push((a.chats[i].id.clone(), "side-back")),
+        "side-use" => a.chores.push((a.chats[i].id.clone(), "side-use")),
+        "side-tab" => a.chores.push((a.chats[i].id.clone(), "side-tab")),
+        "side-go" => a.chores.push((a.chats[i].id.clone(), "side-go")),
+        "unbring" => a.chores.push((a.chats[i].id.clone(), "unbring")),
         "end" => a.chats[i].stick = true,
         "unedit" => {
             a.chats[i].editing = ""
@@ -501,6 +506,11 @@ pub fn App.chat_act(mut a: App, id: str, what: str) needs { std.sys.Random } {
         }
         "cite" => a.chat_cite(i),
         "aside" => a.chores.push((a.chats[i].id.clone(), "aside")),
+        "side-back" => a.chores.push((a.chats[i].id.clone(), "side-back")),
+        "side-use" => a.chores.push((a.chats[i].id.clone(), "side-use")),
+        "side-tab" => a.chores.push((a.chats[i].id.clone(), "side-tab")),
+        "side-go" => a.chores.push((a.chats[i].id.clone(), "side-go")),
+        "unbring" => a.chores.push((a.chats[i].id.clone(), "unbring")),
         "compact" => a.chats[i].todo.push(Note { id: uuid(), text: "/compact", at: a.wall, steer: false }),
         _ => {}
     }

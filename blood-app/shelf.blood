@@ -571,7 +571,10 @@ pub fn App.thread_sure(mut a: App, what: str, id: str, said: str) {
         }
         if heir != "" { a.thread_set(heir, { mut o => o.set("worktree", w.clone()) }) } else { a.chores.push(("${root}\t${w.text("project")}\t${w.text("branch")}", "tree-remove")) }
     }
-    if a.model.of_tab(id) is .Some(_) { a.chores.push((id.clone(), "drop-thread")) }
+    if a.side_hidden(id) {
+        let _ = a.shut_inside(id)
+        a.extra_gone(id)
+    } else if a.model.of_tab(id) is .Some(_) { a.chores.push((id.clone(), "drop-thread")) }
     a.closed.retain({ x => key_of(x.text("id"), x.of("chat")) != key })
     a.shelf.key = (0, 0)
     a.touch()

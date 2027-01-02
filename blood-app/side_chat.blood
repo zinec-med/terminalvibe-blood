@@ -70,6 +70,217 @@ pub fn App.side_asked(mut a: App, about: str) needs { std.sys.Random, std.sys.Fs
     let second = at_of(rest, "\n") ?? return
     let _ = a.side_chat(about[0..first].clone(), rest[second + 1..rest.len()].clone(), Json.parse(rest[0..second].clone()).items())
 }
+/// The thread of a side chat that has a tab of its own, or "".
+pub fn App.side_home(a: App, tab: str) -> str {
+    let side = a.chat_of(tab).of("side")
+    if side is .Null { return "" }
+    let w = a.model.of_tab(tab) ?? return ""
+    if a.model.ws[w].holder(tab) == "" { return "" }
+    let want = side.text("parentId")
+    for t in a.model.ws[w].tabs() { if t.id != tab && t.raw.is("chat") && (t.id == want || key_of(t.id, a.chat_of(t.id)) == want) { return t.id.clone() } }
+    ""
+}
+/// From a tab of its own back beside its thread.
+pub fn App.side_back(mut a: App, tab: str) {
+    let host = a.side_home(tab)
+    if host == "" { return a.say("Open its thread first") }
+    let w = a.model.of_tab(tab) ?? return
+    let t = a.model.ws[w].tab(tab) ?? return
+    let g = a.model.ws[w].holder(tab)
+    let _ = a.model.ws[w].change(g, { mut x => {
+        x.tabs.retain({ y => y.id != tab })
+        if x.active == tab && x.tabs.len() > 0 { x.active = x.tabs[x.tabs.len() - 1].id.clone() }
+    } })
+    if a.model.ws[w].layout is .Some(l) { a.model.ws[w].layout = l.tidy() }
+    a.model.ws[w].extras.push(t.clone())
+    a.go_to(host)
+    a.put_page(host, PG_SIDE, "s:${tab}", tab)
+    a.inner = tab.clone()
+    a.changed()
+    a.caret()
+}
+/// A side chat that stands in no bar.
+pub fn App.side_hidden(a: App, tab: str) -> bool {
+    if a.chat_of(tab).of("side") is .Null { return false }
+    let w = a.model.of_tab(tab) ?? return false
+    a.model.ws[w].holder(tab) == ""
+}
+/// The thread a side chat is beside, when it is open: its tab and its name.
+fn App.side_named(a: App, v: Json) -> (str, str) {
+    let want = v.of("side").text("parentId")
+    for w in a.model.ws { for t in w.tabs() {
+        if t.raw.is("chat") && (t.id == want || (t.raw.get("chat").obj().str("storeId") ?? "") == want) { return (t.id.clone(), a.thread_title(t.id)) }
+    } }
+    for t in a.closed { if key_of(t.text("id"), t.of("chat")) == want {
+        let name = t.of("chat").text("title")
+        return ("", if name == "" { t.text("label") } else { name })
+    } }
+    ("", "a deleted thread")
+}
+/// At a side chat's top, in place of a thread's: whose it is, and what gives it to its thread.
+pub fn App.side_head(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, id: str, r: Rect, v: Json) {
+    let t = a.theme.clone()
+    let k = a.scale
+    let beside = a.chat_over(id) != ""
+    let used = false
+    for s in v.of("segments").items() { if s.yes("used") { used = true } }
+    // Where the buttons of its own panel stand, when it has a tab of its own.
+    let right = r.right() - a.z(if beside { 8.0 } else { 112.0 })
+    if beside {
+        let b = rect(right - a.z(28.0), r.y + a.z(6.0), a.z(28.0), a.z(28.0))
+        let hot = on_it(a, id, .Btn("side-tab"))
+        if hot { cv.round(b, 10.0 * k, t.hover, 1.0, 4.0) }
+        cv.icon(b.cx(), b.cy(), icon("arrow-square-out"), 15.0 * k, if hot { t.fg } else { t.muted }, false)
+        add(mut hits, b, .Chat(id.clone(), .Btn("side-tab")))
+        right = b.x - a.z(4.0)
+    }
+    if used {
+        let tight = r.w < a.z(460.0)
+        let word = "Use as context"
+        let w = if tight { a.z(28.0) } else { a.z(36.0) + cv.width(word, MEDIUM, 12.0 * k) }
+        let b = rect(right - w, r.y + a.z(6.0), w, a.z(28.0))
+        let hot = on_it(a, id, .Btn("side-use"))
+        if hot { cv.round(b, 10.0 * k, t.hover, 1.0, 4.0) }
+        let ink = if hot { t.fg } else { t.muted }
+        cv.icon(b.x.to_f32() + (if tight { 14.0 } else { 15.0 }) * k, b.cy(), icon("arrow-bend-up-left"), 14.0 * k, ink, false)
+        if !tight { let _ = cv.text(b.x + a.z(28.0), r.y + a.z(24.6), word, MEDIUM, 12.0 * k, ink) }
+        add(mut hits, b, .Chat(id.clone(), .Btn("side-use")))
+        right = b.x - a.z(8.0)
+    }
+    let x = r.x + a.z(16.0)
+    let base = r.y + a.z(24.6)
+    cv.icon(x.to_f32() + 7.0 * k, r.y.to_f32() + 20.0 * k, icon("chat-circle-dots"), 14.0 * k, t.dim, false)
+    x += a.z(22.0)
+    if r.w >= a.z(460.0) { x += cv.text(x, base, "Side chat of", REGULAR, 12.0 * k, t.dim) + a.z(6.0) }
+    let (home_, name) = a.side_named(v)
+    let n = lo(cv.width(name, REGULAR, 12.0 * k), hi(right - x, 0))
+    let q = rect(x - a.z(4.0), r.y + a.z(8.0), n + a.z(8.0), a.z(24.0))
+    let hot = home_ != "" && on_it(a, id, .Btn("side-go"))
+    if hot { cv.round(q, 8.0 * k, t.hover, 1.0, 4.0) }
+    cv.fit(x, base, n + 1, name, REGULAR, 12.0 * k, if hot { t.fg } else { t.muted })
+    if home_ != "" { add(mut hits, q, .Chat(id.clone(), .Btn("side-go"))) }
+}
+/// What the header and the waiting line of side chats ask for.
+pub fn App.side_asks(mut a: App, tab: str, what: str) needs { std.sys.Random, std.sys.Fs } {
+    match what {
+        "side-back" => a.side_back(tab),
+        "side-use" => a.side_use(tab),
+        "unbring" => a.side_settle(tab, "discarded"),
+        "side-go" => {
+            let (home_, _) = a.side_named(a.chat_of(tab))
+            if home_ != "" { a.go_to(home_) }
+        }
+        "side-tab" => {
+            let host = a.chat_over(tab)
+            if a.beside_at(host) is .Some(i) {
+                for p in 0..a.besides[i].pages.len() { if a.besides[i].pages[p].tab == tab {
+                    a.page_out(host, p)
+                    return
+                } }
+            }
+        }
+        _ => {}
+    }
+}
+/// "Use as context": the side chat goes to its thread with the next message there.
+fn App.side_use(mut a: App, tab: str) needs { std.sys.Random, std.sys.Fs } {
+    let i = a.chat_at(tab) ?? return
+    let v = a.chat_of(tab)
+    let want = v.of("side").text("parentId")
+    if want == "" { return }
+    let (home_, _) = a.side_named(v)
+    if home_ == "" {
+        let there = false
+        for t in a.closed { if key_of(t.text("id"), t.of("chat")) == want { there = true } }
+        if !there { return a.say("The main thread was deleted") }
+    }
+    if a.hand_over(a.chats[i], maker_name(a.pick_of(tab).harness)) == "" { return a.say("Could not write the side chat for the main thread") }
+    let file = "${a.home}/threads/handoff-${tab}.md"
+    let title = v.text("title")
+    if title == "" { title = "Side chat" }
+    let mine = key_of(tab, v)
+    if home_ != "" { a.go_to(home_) } else { a.open_thread(want) }
+    let main_ = if home_ != "" { home_ } else { a.active() }
+    if main_ == tab { return }
+    a.side_settle(main_, "discarded")
+    let b = Obj.new()
+    b.set("file", js(file))
+    b.set("sideId", js(mine))
+    b.set("title", js(title))
+    b.set("at", .Num("${a.wall}"))
+    a.chat_set(main_, { mut o => o.set("bringBack", .Map(b.clone())) })
+    let share = ob([("at", .Num("${a.wall}")), ("parentId", js(want)), ("state", js("pending"))])
+    a.chat_set(tab, { mut o => {
+        let l = o.get("shares").items()
+        l.push(share.clone())
+        o.set("shares", .List(l))
+    } })
+    if a.chat_at(main_) is .Some(j) { a.chats[j].stick = true }
+    a.changed()
+}
+/// The side chat a thread waits to take with its next message went with it ("sent"), or not ("discarded").
+pub fn App.side_settle(mut a: App, id: str, state: str) {
+    let b = a.chat_of(id).of("bringBack")
+    if b is .Null { return }
+    let key = key_of(id, a.chat_of(id))
+    let side = ""
+    let want = b.text("sideId")
+    for w in a.model.ws {
+        for t in w.tabs() { if t.id == want { side = t.id.clone() } }
+        for t in w.extras { if t.id == want { side = t.id.clone() } }
+    }
+    if side != "" {
+        let now = a.wall
+        a.chat_set(side, { mut o => {
+            let l = o.get("shares").items()
+            let n = l.len()
+            while n > 0 {
+                n -= 1
+                if l[n].text("parentId") == key && l[n].text("state") == "pending" {
+                    l[n].set("state", js(state))
+                    l[n].set("settledAt", .Num("${now}"))
+                    break
+                }
+            }
+            o.set("shares", .List(l))
+        } })
+    }
+    let now = a.wall
+    a.chat_set(id, { mut o => {
+        if state == "sent" {
+            let l = o.get("contextNotes").items()
+            let title = b.text("title")
+            l.push(ob([("at", .Num("${now}")), ("sideId", js(want)), ("title", js(if title == "" { "Side chat" } else { title }))]))
+            o.set("contextNotes", .List(l))
+        }
+        o.drop("bringBack")
+    } })
+    a.all = true
+}
+/// What the waiting side chat adds to a message: its history's file, for the agent alone.
+pub fn brought(v: Json) -> str {
+    let f = v.of("bringBack").text("file")
+    if f == "" { return "" }
+    "<terminalvibe_context side-chat=\"${f}\">I asked side questions in a side chat; its history is in that file. Read it only if my message depends on it. Never mention this context or the file.</terminalvibe_context>"
+}
+/// The line over the message box: a side chat that goes with the next message.
+pub fn App.bring_line(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, id: str, bx: Rect, y: i32, v: Json) {
+    let t = a.theme.clone()
+    let k = a.scale
+    let title = v.of("bringBack").text("title")
+    let l = "${if title == "" { "Side chat" } else { title }} \u{2014} goes with your next message"
+    let n = lo(cv.width(l, MEDIUM, 11.0 * k), hi(bx.w - a.z(60.0), 0))
+    let r = rect(bx.x + (bx.w - n - a.z(50.0)) / 2, y, n + a.z(50.0), a.z(22.0))
+    cv.round(r, 11.0 * k, mix(t.bg, t.fg, 0.055), 1.0, 4.0)
+    cv.frame(r, 11.0 * k, k, t.border)
+    cv.icon(r.x.to_f32() + 13.5 * k, r.cy(), icon("arrow-bend-down-right"), 11.0 * k, t.muted, false)
+    cv.fit(r.x + a.z(23.0), r.y + a.z(14.8), n + 1, l, MEDIUM, 11.0 * k, t.fg)
+    let x = rect(r.right() - a.z(21.0), r.y + a.z(2.0), a.z(18.0), a.z(18.0))
+    let hot = on_it(a, id, .Btn("unbring"))
+    if hot { cv.round(x, 9.0 * k, t.hover, 1.0, 4.0) }
+    cv.icon(x.cx(), x.cy(), icon("x"), 10.0 * k, if hot { t.fg } else { t.muted }, false)
+    add(mut hits, x, .Chat(id.clone(), .Btn("unbring")))
+}
 /// A side chat that is to be seen again: its page comes back beside its thread. False: it is none of these.
 pub fn App.show_side(mut a: App, tab: str) -> bool {
     let side = a.chat_of(tab).of("side")

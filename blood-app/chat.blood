@@ -670,6 +670,11 @@ fn App.deliver(mut a: App, mut c: Chat, n: Note) needs { FrameSys, std.sys.Proce
             k.ui_off = off
             k.briefed = k.briefed || !off
             if ui != "" { note = if note == "" { ui } else { "${note} ${ui}" } }
+            let b = brought(a.chat_of(id))
+            if b != "" {
+                note = if note == "" { b } else { "${note} ${b}" }
+                a.side_settle(id, "sent")
+            }
         }
         k.tell(if note == "" { n.text.clone() } else { "${n.text}\n\n${note}" }, n.id, now, n.steer, shots)
         c.live = .Some(k)
@@ -1231,14 +1236,27 @@ fn App.page(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, 
         if m > 0 { let _ = cv.text(r.x + a.z(27.0) + n, r.y + a.z(14.8), many, MEDIUM, 11.0 * k, t.muted) }
         add(mut hits, r, .Chat(id.clone(), .Btn("end")))
     }
+    if !(v.of("bringBack") is .Null) && c.tray is .None { a.bring_line(mut cv, mut hits, id, bx, bx.y - a.z(if !c.stick && !fresh { 54.0 } else { 28.0 }), v) }
     a.composer(mut cv, mut hits, mut c, bx, ih, edits, lh, focus)
     a.buttons(mut cv, mut hits, mut logos, c, bx, mode, mode_icon, pick)
     paint_hints(mut a, mut cv, mut hits, id, bx, area.y, area.h)
     a.chat_head(mut cv, mut hits, c, rect(whole.x, whole.y, whole.w, top_h), v, fresh)
     // The terminal under it, and the panel at its side.
     let side_x = whole.right() - a.z(74.0)
-    cv.round(rect(side_x, whole.y + a.z(4.0), a.z(62.0), a.z(32.0)), 13.0 * a.scale, a.theme.bg, 1.0, 4.0)
-    for n in 0i32..2 {
+    // A side chat with a tab of its own can go back beside its thread.
+    let back = a.side_home(id) != ""
+    let more = if back { a.z(30.0) } else { 0 }
+    // A side chat in the panel has no panel of its own.
+    let nested = a.chat_over(id) != ""
+    if !nested { cv.round(rect(side_x - more, whole.y + a.z(4.0), a.z(62.0) + more, a.z(32.0)), 13.0 * a.scale, a.theme.bg, 1.0, 4.0) }
+    if back {
+        let b = rect(side_x + a.z(2.0) - more, whole.y + a.z(6.0), a.z(28.0), a.z(28.0))
+        let hot = a.mx >= b.x && a.mx < b.right() && a.my >= b.y && a.my < b.bottom()
+        if hot { cv.round(b, 10.0 * a.scale, a.theme.hover, 1.0, 4.0) }
+        cv.icon(b.cx(), b.cy(), icon("arrow-square-in"), 15.0 * a.scale, if hot { a.theme.fg } else { a.theme.muted }, false)
+        add(mut hits, b, .Chat(id.clone(), .Btn("side-back")))
+    }
+    for n in 0i32..(if nested { 0i32 } else { 2i32 }) {
         let b = rect(side_x + a.z(2.0) + n * a.z(30.0), whole.y + a.z(6.0), a.z(28.0), a.z(28.0))
         let hot = a.hover == Hit.Beside(c.id.clone(), n)
         if hot { cv.round(b, 10.0 * a.scale, a.theme.hover, 1.0, 4.0) }
@@ -1523,6 +1541,7 @@ fn App.chat_head(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, c: Chat, r: Rect,
     let id = c.id.clone()
     let cwd = a.chat_cwd(id)
     let none = cwd == "" || v.yes("scratch")
+    if !(v.of("side") is .Null) { return a.side_head(mut cv, mut hits, id, r, v) }
     let right = r.right() - a.z(80.0)
     if !none {
         let b = rect(right - a.z(28.0), r.y + a.z(6.0), a.z(28.0), a.z(28.0))

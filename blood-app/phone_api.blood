@@ -570,9 +570,22 @@ fn App.phone_history(mut a: App, key: str, late: bool) -> PhoneSays needs { std.
     let last: Vec<Json> = []
     for i in (if errors.len() > 3 { errors.len() - 3 } else { 0 })..errors.len() { last.push(errors[i].clone()) }
     o.set("errors", .List(last))
-    o.set("side", .Null)
-    o.set("sides", .List([]))
-    o.set("bringBack", .Null)
+    let side = v.of("side")
+    if side is .Null { o.set("side", .Null) } else {
+        let (_, name) = a.side_named(v)
+        o.set("side", ob([("parentId", js(side.text("parentId"))), ("parentTitle", js(name))]))
+    }
+    let sides: Vec<Json> = []
+    let mine = key_of(id, v)
+    for e in a.every_chat() {
+        if e.chat.of("side").text("parentId") != mine || e.chat.of("segments").items().len() == 0 && a.chat_works(e.id) is .None { continue }
+        let state = if a.chat_works(e.id) is .Some(w) { if w.1 { "waiting" } else { "working" } } else { "idle" }
+        let title = e.chat.text("title")
+        sides.push(ob([("id", js(key_of(e.id, e.chat))), ("title", js(if title == "" { "Side chat" } else { title })), ("state", js(state))]))
+    }
+    o.set("sides", .List(sides))
+    let brings = v.of("bringBack")
+    o.set("bringBack", if brings is .Null { .Null } else { ob([("title", js(brings.text("title")))]) })
     o.set("subagent", .Null)
     o.set("tasks", .List([]))
     o.set("procs", .List([]))
@@ -601,6 +614,19 @@ fn App.phone_thread_does(mut a: App, key: str, action: str, b: Json) -> PhoneSay
     let yes = phone_json(.Bool(true))
     match action {
         "send" => return a.phone_send(key, b),
+        "side" => {
+            let id = a.phone_chat(key)
+            if id == "" { return phone_fail(404, PHONE_GONE) }
+            let tab = a.side_chat(id, b.text("text").trim().clone(), [])
+            if tab == "" { return phone_fail(500, "Could not open a side chat") }
+            return phone_json(js(key_of(tab, a.chat_of(tab))))
+        }
+        "bring-back" => {
+            let id = a.phone_chat(key)
+            if id == "" || a.chat_of(id).of("side") is .Null { return phone_fail(500, "Not a side chat") }
+            a.side_asks(id, "side-use")
+            return yes
+        }
         "stop" => {
             let id = a.phone_chat(key)
             a.chat_stop(id)
@@ -758,7 +784,6 @@ fn App.phone_send(mut a: App, key: str, b: Json) -> PhoneSays needs { std.sys.Fs
     let id = a.phone_chat(key)
     if id == "" { return phone_fail(404, PHONE_GONE) }
     let low = std.text.ascii_lower_str(typed)
-    if low == "/side" || low == "/btw" || low.starts_with("/side ") || low.starts_with("/btw ") { return phone_fail(501, "Side chats aren't in this app yet") }
     // Pictures sent along become files of the thread.
     let files: Vec<Json> = []
     for x in images {
@@ -771,6 +796,12 @@ fn App.phone_send(mut a: App, key: str, b: Json) -> PhoneSays needs { std.sys.Fs
         let path = a.keep_bytes(id, name, bytes)
         if path == "" { return phone_fail(500, "The picture could not be kept") }
         files.push(ob([("name", js(name)), ("path", js(path)), ("size", .Num("${bytes.len()}")), ("image", .Bool(true))]))
+    }
+    if low == "/side" || low == "/btw" || low.starts_with("/side ") || low.starts_with("/btw ") {
+        let cut = at_of(typed, " ") ?? typed.len()
+        let tab = a.side_chat(id, typed[cut..typed.len()].trim().clone(), files)
+        if tab == "" { return phone_fail(500, "Could not open a side chat") }
+        return phone_json(ob([("side", js(key_of(tab, a.chat_of(tab))))]))
     }
     let text = message_of(typed, files)
     let i = a.chat_at(id) ?? return phone_fail(404, PHONE_GONE)
