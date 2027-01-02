@@ -94,6 +94,27 @@ fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
     out.sort()
     out
 }
+/// The bundled skill's files, written where they are not as they should be.
+fn skill_write(dir: str) -> bool needs { std.sys.Fs } {
+    let files: Vec<(str, str)> = [("SKILL.md", unpack_text(ASSET_SKILL_MD, ASSET_SKILL_MD_LEN)), ("scripts/tv.js", unpack_text(ASSET_SKILL_JS, ASSET_SKILL_JS_LEN)), ("agents/openai.yaml", unpack_text(ASSET_SKILL_YAML, ASSET_SKILL_YAML_LEN))]
+    std.sys.Fs.make_dir_all("${dir}/scripts") catch { _ => return false }
+    std.sys.Fs.make_dir_all("${dir}/agents") catch { _ => return false }
+    for x in files {
+        let p = "${dir}/${x.0}"
+        if (std.sys.Fs.read_text(p) catch { _ => "" }) == x.1 { continue }
+        std.sys.Fs.write_atomic(p, std.bytes.of_str(x.1).view_of()) catch { _ => return false }
+    }
+    true
+}
+/// Installed copies are brought up to date; links and the user's own extra files are left alone.
+pub fn skills_sync() needs { std.sys.Fs, std.sys.Env } {
+    let l = dens()
+    for i in 0..2 {
+        let d = "${l[i].dir}/${ORCHESTRA}"
+        let s = std.sys.Fs.lstat(d) catch { _ => continue }
+        if s.kind is .Dir { let _ = skill_write(d) }
+    }
+}
 pub fn App.skills_look(mut a: App) needs { std.sys.Fs, std.sys.Env } {
     let l = dens()
     let own = Skill { id: "all", name: ORCHESTRA, says: ORCHESTRA_SAYS, from: "Claude · Shared", path: "${l[0].dir}/${ORCHESTRA}", file: "", on: true, torn: false, bundled: true }
@@ -148,15 +169,28 @@ fn App.skill_flip(mut a: App, id: str) -> str needs { std.sys.Fs, std.sys.Env } 
     let name = if id == "all" { ORCHESTRA } else if id.starts_with("skill:") && skill_name(id[6..id.len()]) { id[6..id.len()].clone() } else { return "Unknown skill" }
     let l: Vec<(str, str)> = []
     let n: u64 = 0
+    let done = false
     for r in dens() {
         n += 1
         let (x, y) = ("${r.dir}/${name}", "${r.off}/${name}")
         let (hx, hy) = (is_there(x), is_there(y))
-        if id == "all" && n > 2 || !hx && !hy { continue }
+        if id == "all" && n > 2 { continue }
+        // The bundled one is put there when it is switched on and isn't anywhere.
+        if !hx && !hy {
+            if name == ORCHESTRA && on && (n <= 2 || r.id == id) {
+                // Written elsewhere first, so that no agent finds half an installation.
+                let tmp = "${r.dir}.terminalvibe-install"
+                std.sys.Fs.make_dir_all(r.dir) catch { _ => return "${r.dir} can't be made" }
+                if !skill_write(tmp) { return "${r.dir} can't be written" }
+                std.sys.Fs.rename(tmp, x) catch { _ => return "${x} can't be made" }
+                done = true
+            }
+            continue
+        }
         if hx && hy { return "Both active and inactive copies exist. Resolve these copies before toggling." }
         l.push(if on { (y, x) } else { (x, y) })
     }
-    if l.len() == 0 { return if id == "all" { "This skill drives TerminalVibe through its control server, which isn't in the Blood version yet" } else { "Unknown skill" } }
+    if l.len() == 0 && !done { return "Unknown skill" }
     for m in l {
         if is_there(m.1) { continue }
         let dir = m.1[0..m.1.len() - name.len() - 1].clone()

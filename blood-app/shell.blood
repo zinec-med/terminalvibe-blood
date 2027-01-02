@@ -28,7 +28,7 @@ pub fn hooks() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
     dir
 }
 /// Starts a tab's shell in a folder. None when that fails.
-pub fn start(id: str, cwd: str, shell: str, hooks_: str, wayland: str, pages: str, cols: i32, rows: i32, argv: Vec<str>, back: bool) -> Option<Shell> needs { pty.PtySys, std.sys.Env, std.sys.Fs } {
+pub fn start(id: str, cwd: str, shell: str, hooks_: str, wayland: str, pages: str, cols: i32, rows: i32, argv: Vec<str>, back: bool, control: str) -> Option<Shell> needs { pty.PtySys, std.sys.Env, std.sys.Fs } {
     let usual = std.sys.Env.var_non_empty("SHELL") ?? "/bin/bash"
     // A saved shell that is gone: the usual one.
     let sh = if shell.starts_with("/") && (std.sys.Fs.exists(shell) ?? false) { shell.clone() } else { usual }
@@ -37,6 +37,7 @@ pub fn start(id: str, cwd: str, shell: str, hooks_: str, wayland: str, pages: st
     let set: Vec<(str, str)> = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "TerminalVibe"), ("TERM_PROGRAM_VERSION", "0.1.0"), ("CLAUDE_CODE_FORCE_SYNC_OUTPUT", "1")]
     if std.sys.Env.var("CLAUDE_CODE_NO_FLICKER") is .None { set.push(("CLAUDE_CODE_NO_FLICKER", "1")) }
     set.push(("TERMINALVIBE_PANE_ID", id.clone()))
+    if control != "" { set.push(("TERMINALVIBE_CONTROL_FILE", control.clone())) }
     if wayland != "" { set.push(("WAYLAND_DISPLAY", wayland.clone())) }
     // What programs open pages with is ours, and the usual one is remembered.
     if pages != "" {

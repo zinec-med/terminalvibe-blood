@@ -8,7 +8,7 @@ const PHONE_MOST: u64 = 104857600 // of a file, to the phone
 
 struct PhoneLink { fd: std.os.Fd, rx: std.bytes.Bytes, tx: std.bytes.Bytes, sent: u64, since: u64, answered: bool, ready: u64, until: u64, ask: PhoneAsk }
 /// A request. `until` of its link: it waits for something that isn't there yet.
-pub struct PhoneAsk { pub method: str = "", pub path: str = "", pub query: str = "", pub token: str = "", pub tag: str = "", pub body: str = "" }
+pub struct PhoneAsk { pub method: str = "", pub path: str = "", pub query: str = "", pub token: str = "", pub tag: str = "", pub body: str = "", pub origin: str = "" }
 pub struct Phone { on: bool, port: u16, token: str, listener: Vec<std.os.Fd>, links: Vec<PhoneLink>, addresses: Vec<str> }
 /// What answers a request. `wait`: not yet; ask again shortly.
 pub struct PhoneSays { pub status: u32 = 200, pub kind: str = "application/json; charset=utf-8", pub body: Vec<u8> = [], pub cache: str = "no-cache", pub wait: bool = false, pub tagged: bool = false }

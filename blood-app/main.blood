@@ -38,7 +38,14 @@ fn App.shell_up(mut a: App, mut shells: Vec<Shell>, id: str, cols: i32, rows: i3
     let argv: Vec<str> = []
     for x in t.raw.get("argv").items() { argv.push(x.words()) }
     let back = !(t.raw.get("returnToShell") is .Bool(false))
-    if start(id, t.raw.str("cwd") ?? "", t.raw.str("shell") ?? a.set.str("defaultShell") ?? "", hooks_, wayland, pages, cols, rows, argv, back) is .Some(s) { shells.push(move s) }
+    // One an agent opened with secrets: they are read from a file of their own, which goes.
+    for e in a.tab_env { if e.0 == id && argv.len() > 0 {
+        let l: Vec<str> = ["/bin/sh", "-c", ". \"$$0\"; rm -f \"$$0\"; exec \"$$@\"", e.1.clone()]
+        for x in argv { l.push(x.clone()) }
+        argv = l
+    } }
+    a.tab_env.retain({ e => e.0 != id })
+    if start(id, t.raw.str("cwd") ?? "", t.raw.str("shell") ?? a.set.str("defaultShell") ?? "", hooks_, wayland, pages, cols, rows, argv, back, a.control_file) is .Some(s) { shells.push(move s) }
     a.screens.len() - 1
 }
 /// The shells of the terminals in sight: started, told their size, read and written. True when something changed.
@@ -108,6 +115,19 @@ fn serve(mut a: App, mut shells: Vec<Shell>, hooks_: str, wayland: str) needs { 
             a.screens[n].out.clear()
         }
         if lives { a.fds.push(shells[i].fd) } else { gone.push(id) }
+    }
+    // One that an agent wants to stay, with what it said, after its program.
+    for id in gone.clone() {
+        let w = a.model.of_tab(id) ?? continue
+        let t = a.model.ws[w].tab(id) ?? continue
+        if !t.raw.is("keepOnExit") { continue }
+        if a.screen(id) is .Some(n) { a.screens[n].ended = true }
+        for i in 0..shells.len() { if shells[i].id == id {
+            let s = shells.swap_remove(i) catch { _ => break }
+            s.end()
+            break
+        } }
+        gone.retain({ x => x != id })
     }
     for id in gone { if a.cli.contains(id) { a.cli.retain({ t => t != id }); a.screens.retain({ s => s.id != id }) } else { a.drop_tab(id) } }
 }
@@ -217,6 +237,8 @@ fn run(state: str, temp: bool) needs { pty.PtySys, FrameSys, std.sys.Net, std.os
     a.wall = (std.sys.Clock.wall().ns / 1_000_000)
     a.zone = ahead(a.wall)
     let phone = Phone.start(mut a)
+    let control = Control.start(mut a)
+    skills_sync()
     let room: Vec<u8> = []
     let before = Before { at: 0, cpu: [], idle: 0, all: 0 }
     loop {
@@ -226,6 +248,8 @@ fn run(state: str, temp: bool) needs { pty.PtySys, FrameSys, std.sys.Net, std.os
         if !rested && !a.all && a.now + ms.to_u64() > painted + 1000 { ms = if painted + 1000 > a.now { (painted + 1000 - a.now).to_i32() } else { 0 } }
         let soon = phone.due()
         if soon >= 0 && (ms < 0 || soon < ms) { ms = soon }
+        let busy = control.due()
+        if busy >= 0 && (ms < 0 || busy < ms) { ms = busy }
         FrameSys.wait(a.fds, ms)
         a.now = std.sys.Clock.now() / 1_000_000
         a.wall = (std.sys.Clock.wall().ns / 1_000_000)
@@ -260,6 +284,8 @@ fn run(state: str, temp: bool) needs { pty.PtySys, FrameSys, std.sys.Net, std.os
         serve(mut a, mut shells, hooks_, wayland)
         phone.tick(mut a)
         phone.watch(mut a.fds)
+        control.tick(mut a)
+        control.watch(mut a.fds)
         a.chats_tick(mut room)
         a.blocks_tick()
         a.web_tick()
@@ -354,6 +380,7 @@ fn run(state: str, temp: bool) needs { pty.PtySys, FrameSys, std.sys.Net, std.os
     }
     a.web_end()
     phone.end()
+    control.end()
     save(mut a)
     // What the command line made for this run only goes with it.
     if a.cli_state != "" { std.sys.Fs.remove(a.cli_state) catch { _ => {} } }

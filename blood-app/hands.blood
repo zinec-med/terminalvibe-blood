@@ -517,6 +517,7 @@ pub fn App.hands_got(mut a: App, method: str, p: Json) needs { FrameSys, std.sys
     if method == "Inspector.targetCrashed" { return a.hands_lost("The agent's page crashed.") }
     if method != "Runtime.bindingCalled" || p.text("name") != "__tvHands" { return }
     let v = Json.parse(p.text("payload"))
+    if v.of("answer") is .Map(_) { return a.control_answered(v.of("answer")) }
     let pilot = v.text("pilot")
     if pilot == "open" { return a.pilot_start(v.text("id"), v.of("who").text("harness"), v.of("who").text("model"), v.of("who").text("effort"), v.text("system"), false, "") }
     if pilot == "once" { return a.pilot_start(v.text("id"), v.of("who").text("harness"), v.of("who").text("model"), v.of("who").text("effort"), "", true, v.text("prompt")) }
@@ -534,6 +535,18 @@ pub fn App.hands_got(mut a: App, method: str, p: Json) needs { FrameSys, std.sys
     if say == "" { return }
     let key = v.text("key")
     let d = v.of("v")
+    // A new page beside a chat, for an agent: it has its names already.
+    if say == "new" {
+        if a.web_numbers.len() < 100000 {
+            let n = std.num.max(0, sum_num(std.text.replace(d.text("tab"), "wt", ""))).to_u64()
+            while a.web_numbers.len() + 1 < n { a.web_numbers.push("") }
+            if a.web_numbers.len() + 1 == n { a.web_numbers.push(key.clone()) }
+        }
+        let host = d.text("pane")
+        a.panel_web(host, d.text("url"), key, a.active() != host)
+        a.agent_lend(host, false, "")
+        return
+    }
     let i = a.web_at(key) ?? return
     match say {
         "go" => {
@@ -807,17 +820,24 @@ fn App.hands_page(a: App, tab: str) -> str {
     let i = a.web_at(tab) ?? return ""
     let p = a.web.pages[i]
     let mine = false
+    let number = ""
+    for n in 0..a.web_numbers.len() { if a.web_numbers[n] == tab { number = "wt${n + 1}" } }
     for l in a.pilots.locks { if l.page == tab { mine = l.mine } }
-    ob([("key", js(tab)), ("target", js(p.frame)), ("url", js(p.url)), ("title", js(p.title)), ("back", .Bool(p.back >= 0)), ("forward", .Bool(p.fwd >= 0)),
-        ("w", .Num("${round_i(p.at.w.to_f32() / a.scale)}")), ("h", .Num("${round_i(p.at.h.to_f32() / a.scale)}")), ("up", .Bool(p.line != "" && !p.loading)),
+    ob([("key", js(tab)), ("tab", js(number)), ("target", js(p.frame)), ("url", js(p.url)), ("title", js(p.title)), ("back", .Bool(p.back >= 0)), ("forward", .Bool(p.fwd >= 0)),
+        ("w", .Num("${if p.at.w > 1 { round_i(p.at.w.to_f32() / a.scale) } else { 1280 }}")), ("h", .Num("${if p.at.h > 1 { round_i(p.at.h.to_f32() / a.scale) } else { 800 }}")), ("up", .Bool(p.line != "" && !p.loading)),
         ("hidden", .Bool(false)), ("takeover", .Bool(mine)), ("left", .Bool(false)), ("level", .Num("${p.zoom}"))]).write()
+}
+/// The colours of the cursor and the notes over a page.
+fn App.hands_theme(a: App) -> str {
+    let t = a.theme.clone()
+    ob([("--accent", js(hex_of(t.accent))), ("--bg", js(hex_of(t.bg))), ("--fg", js(hex_of(t.fg))), ("--border", js(hex_of(t.border))), ("--ui-surface", js(hex_of(t.surface))), ("--muted-text", js(hex_of(t.muted))), ("--ui-font", js("Inter, system-ui, sans-serif"))]).write()
 }
 fn App.hands_sync(mut a: App, tab: str) {
     let i = a.pilot_at(tab) ?? return
+    let _ = a.web_number(tab)
     let page = a.hands_page(tab)
     if page == "" { return }
-    let t = a.theme.clone()
-    let theme = ob([("--accent", js(hex_of(t.accent))), ("--bg", js(hex_of(t.bg))), ("--fg", js(hex_of(t.fg))), ("--border", js(hex_of(t.border))), ("--ui-surface", js(hex_of(t.surface))), ("--muted-text", js(hex_of(t.muted))), ("--ui-font", js("Inter, system-ui, sans-serif"))]).write()
+    let theme = a.hands_theme()
     let w = if a.model.of_tab(tab) is .Some(n) { a.model.ws[n].id.clone() } else { "" }
     let pane = ob([("id", js(tab)), ("type", js("browser")), ("wsId", js(w)), ("seen", .Bool(true))]).write()
     a.pilots.bars[i].told = page.clone()

@@ -1,0 +1,709 @@
+//! What agents may do with the window: list, open, arrange, read and type into its panes. What they do inside a web
+//! page is done by the scripts of the hidden page (hands.blood); here is only where the page is, and that it is there.
+namespace terminalvibe
+
+const AGENT_METHODS: str = " list launch read send focus arrange resize place navigate act actAbort evaluate run screenshot closeTab browserTarget secret-request secret-list secret-exec "
+const PAGE_METHODS: str = " act actAbort read evaluate run screenshot navigate "
+
+/// Something for an agent to do in a page: it waits until the pages are there, and goes on being told how they are.
+pub struct PageAsk { pub id: str, pub method: str, pub params: Json, pub pane: str, pub since: u64, pub sent: bool, pub told: str }
+
+fn agent_caps() -> Json {
+    let o = Obj.new()
+    for k in ["launchAsTab", "launchIntoWorkspace", "launchBesidePane", "paneSizing", "panePlacement", "compactPanes", "browserRead", "browserLaunch", "browserNavigate", "browserAct", "browserBatch", "browserNativeInput", "browserScreenshot", "browserEvaluate", "browserRun", "browserCloseTab", "browserUpload", "secretRequest"] { o.set(k, .Bool(true)) }
+    // (That one needs a port of the browser's own, which this window doesn't open.)
+    o.set("browserHarness", .Bool(false))
+    .Map(o)
+}
+
+/// What is asked. None: it is answered later.
+pub fn App.control_asked(mut a: App, id: str, method: str, p: Json) -> Option<CtlSays> needs { FrameSys, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Process } {
+    if method == "" || method.contains(" ") || !std.text.contains(AGENT_METHODS, " ${method} ") { return ctl_no("Unknown method") }
+    if method == "secret-list" { return a.secret_list(p) }
+    if method == "secret-exec" { return a.secret_exec(id, p) }
+    if method == "secret-request" { return a.secret_ask(id, p) }
+    if method == "list" {
+        if p.yes("capsOnly") {
+            let o = Obj.new()
+            o.set("capabilities", agent_caps())
+            return ctl_ok(.Map(o))
+        }
+        return ctl_ok(a.agent_list())
+    }
+    if method == "launch" { return a.agent_launch(p) }
+    if method == "arrange" { return a.agent_arrange(p) }
+    let pane = p.text("paneId")
+    if pane == "" {
+        let mine = a.active()
+        if !a.is_chat(mine) { return ctl_no("Unknown paneId") }
+        pane = mine
+    }
+    let w = a.model.of_tab(pane) ?? return ctl_no("Unknown paneId")
+    let ws = a.model.ws[w].id.clone()
+    let t = a.model.ws[w].tab(pane) ?? return ctl_no("Unknown paneId")
+    let web = t.web()
+    let chat = a.is_chat(pane)
+    match method {
+        "resize" | "place" => a.agent_place(method == "resize", ws, pane, p),
+        "focus" => {
+            a.go(ws)
+            a.focus(pane)
+            a.all = true
+            let o = Obj.new()
+            o.set("paneId", js(pane))
+            ctl_ok(.Map(o))
+        }
+        "browserTarget" => ctl_no("This window has no port for browser-harness. Use the browser tools of the app instead."),
+        "closeTab" => a.agent_close_tab(pane, web || !chat, p),
+        _ => {
+            // A chat's words are not a terminal's: reading one means the page beside it.
+            if std.text.contains(PAGE_METHODS, " ${method} ") && (web || chat) {
+                let q = p.obj()
+                q.set("paneId", js(pane))
+                if chat && method == "read" && a.agent_pages(pane).len() > 0 { q.set("browser", .Bool(true)) }
+                a.agent_lend(pane, web, p.text("tabId"))
+                a.control_held.push(PageAsk { id: id.clone(), method: method.clone(), params: .Map(q), pane: pane.clone(), since: a.now, sent: false, told: "" })
+                return .None
+            }
+            if method == "read" { return a.agent_read(pane, p) }
+            if method == "send" {
+                let ended = if a.screen(pane) is .Some(s) { a.screens[s].ended } else { false }
+                if t.raw.is("locked") || ended { return ctl_no("Pane is locked or exited") }
+                if web { return ctl_no("Expected a terminal pane") }
+                let enter = p.of("enter")
+                if !(p.of("text") is .Str(_)) || !(enter.is_null() || enter is .Bool(_)) { return ctl_no("text must be a string; enter must be boolean") }
+                let x = p.text("text")
+                if p.yes("enter") { x.push("\r") }
+                if a.screen(pane) is .Some(_) { a.send(pane, std.bytes.of_str(x).view_of()) } else {
+                    a.type_in.push((pane.clone(), x))
+                    a.phone_wants.push(pane.clone())
+                }
+                let o = Obj.new()
+                o.set("paneId", js(pane))
+                o.set("sent", .Bool(true))
+                return ctl_ok(.Map(o))
+            }
+            ctl_no("No browser page is open here. Use navigate with a url on a chat pane, or a browser pane.")
+        }
+    }
+}
+/// A terminal's last lines.
+fn App.agent_read(mut a: App, pane: str, p: Json) -> Option<CtlSays> {
+    let n = if p.of("lines").is_null() { 100.0 } else { p.num("lines", 0.0) }
+    if n < 1.0 || n > 2000.0 { return ctl_no("lines must be 1–2000") }
+    let text = ""
+    let ended = false
+    if a.screen(pane) is .Some(s) {
+        ended = a.screens[s].ended
+        let all = a.screens[s].vt.scrollback_len() + a.screens[s].rows()
+        let most = n.to_i32_sat().to_u32().to_u64()
+        if all > 0 { text = a.screens[s].text_of(all - std.num.min(all, most), all - 1) }
+    }
+    let o = Obj.new()
+    o.set("paneId", js(pane))
+    o.set("dead", .Bool(ended))
+    o.set("text", js(a.redact(text)))
+    ctl_ok(.Map(o))
+}
+
+// ── What there is ──
+/// The pages beside a chat, and whether each is the one in sight.
+fn App.agent_pages(a: App, host: str) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    let i = a.beside_at(host) ?? return out
+    for p in 0..a.besides[i].pages.len() {
+        if a.besides[i].pages[p].kind == PG_WEB { out.push((a.besides[i].pages[p].tab.clone(), p == a.besides[i].at)) }
+    }
+    out
+}
+/// A page's number, as agents name it: "wt3".
+pub fn App.web_number(mut a: App, tab: str) -> u64 {
+    for i in 0..a.web_numbers.len() { if a.web_numbers[i] == tab { return i + 1 } }
+    a.web_numbers.push(tab.clone())
+    a.web_numbers.len()
+}
+fn App.agent_url(a: App, tab: str) -> (str, str) {
+    let url = if a.web_at(tab) is .Some(i) { a.web.pages[i].url.clone() } else { "" }
+    let title = ""
+    if a.model.of_tab(tab) is .Some(w) { if a.model.ws[w].tab(tab) is .Some(t) {
+        if url == "" { url = t.raw.str("url") ?? "" }
+        title = t.label()
+    } }
+    (url, title)
+}
+fn App.agent_web_tabs(mut a: App, host: str) -> Vec<Json> {
+    let out: Vec<Json> = []
+    for x in a.agent_pages(host) {
+        let (url, title) = a.agent_url(x.0)
+        let o = Obj.new()
+        o.set("tabId", js("wt${a.web_number(x.0)}"))
+        o.set("title", js(if title == "" { url.clone() } else { title }))
+        o.set("url", js(url))
+        o.set("active", .Bool(x.1))
+        o.set("webContentsId", jn((a.web_number(x.0) + 1).to_f64()))
+        out.push(.Map(o))
+    }
+    out
+}
+fn App.agent_describe(mut a: App, w: u64) -> Json {
+    let panes: Vec<Json> = []
+    let k = a.scale.to_f64()
+    for g in a.model.ws[w].groups() {
+        for t in g.tabs.clone() {
+            let kind = if t.web() { "browser" } else { t.raw.str("type") ?? "terminal" }
+            let o = Obj.new()
+            o.set("id", js(t.id))
+            o.set("name", js(t.label()))
+            o.set("cwd", js(t.raw.str("cwd") ?? ""))
+            o.set("dead", .Bool(if a.screen(t.id) is .Some(s) { a.screens[s].ended } else { false }))
+            o.set("type", js(kind))
+            if t.web() { o.set("url", js(a.agent_url(t.id).0)) }
+            let tabs = a.agent_web_tabs(t.id)
+            if tabs.len() > 0 {
+                let at: u64 = 0
+                for i in 0..tabs.len() { if tabs[i].yes("active") { at = i } }
+                let b = Obj.new()
+                b.set("url", js(tabs[at].text("url")))
+                b.set("tabId", js(tabs[at].text("tabId")))
+                b.set("tabs", .List(tabs))
+                o.set("panelBrowser", .Map(b))
+            }
+            o.set("agentManaged", .Bool(t.raw.is("agentManaged")))
+            o.set("groupId", js(g.id))
+            if g.raw.has("size") { o.set("size", g.raw.get("size")) }
+            let bounds = Json.Null
+            for p in a.panes { if p.group == g.id && !(bounds is .Map(_)) {
+                let r = Obj.new()
+                r.set("x", jn(p.rect.x.to_f64() / k))
+                r.set("y", jn(p.rect.y.to_f64() / k))
+                r.set("width", jn(p.rect.w.to_f64() / k))
+                r.set("height", jn(p.rect.h.to_f64() / k))
+                bounds = .Map(r)
+            } }
+            o.set("bounds", bounds)
+            panes.push(.Map(o))
+        }
+    }
+    let o = Obj.new()
+    o.set("id", js(a.model.ws[w].id))
+    o.set("name", js(a.model.ws[w].label()))
+    o.set("layout", if a.model.ws[w].layout is .Some(l) { l.write() } else { Json.Null })
+    o.set("panes", .List(panes))
+    .Map(o)
+}
+fn App.agent_list(mut a: App) -> Json {
+    let o = Obj.new()
+    o.set("capabilities", agent_caps())
+    let least = Obj.new()
+    least.set("width", jn(200.0))
+    least.set("height", jn(200.0))
+    o.set("minimumPaneSize", .Map(least))
+    o.set("activeWorkspaceId", js(a.model.active))
+    o.set("activePaneId", js(a.active()))
+    let l: Vec<Json> = []
+    for w in 0..a.model.ws.len() { l.push(a.agent_describe(w)) }
+    o.set("workspaces", .List(l))
+    .Map(o)
+}
+
+// ── Panes ──
+fn halves(v: Json) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for x in v.items() { if x.number() is .Some(n) { out.push(n) } }
+    if out.len() == 2 { out } else { [50.0, 50.0] }
+}
+fn percentages(v: Json) -> bool {
+    let l = v.items()
+    if l.len() != 2 { return false }
+    let sum: f64 = 0.0
+    for x in l {
+        let n = x.number() ?? return false
+        if n <= 0.0 { return false }
+        sum += n
+    }
+    sum >= 99.99 && sum <= 100.01
+}
+/// A size agents ask for: pixels, "min", or "auto" for none. Null: no size. `.None`: it is no size.
+fn asked_size(v: Json, was: Json) -> Option<Json> {
+    if !(v is .Map(_)) { return .None }
+    let r = was.obj()
+    let o = v.obj()
+    for i in 0..o.keys.len() {
+        let k = o.keys[i].clone()
+        let n = o.values[i].clone()
+        let word = if n is .Str(s) { s.clone() } else { "" }
+        let good = word == "min" || word == "auto" || if n.number() is .Some(x) { x > 0.0 } else { false }
+        if k != "width" && k != "height" || !good { return .None }
+        if word == "auto" { r.drop(k) } else { r.set(k, n) }
+    }
+    .Some(if r.keys.len() == 0 { Json.Null } else { .Map(r) })
+}
+fn asked_split(row: bool, sizes: Vec<f64>, move kids: Vec<Node>) -> Node needs { std.sys.Random } {
+    Node { id: "split-${uuid()}", split: true, raw: Obj.new(), active: "", tabs: [], row, sizes: sizes.clone(), kids: move kids }
+}
+/// Check the whole plan before anything of it is created; "": it is good.
+fn launch_no(p: Json) -> str needs { std.sys.Fs } {
+    if !(p is .Map(_)) { return "A launch plan is required" }
+    let o = p.obj()
+    let existing = o.has("workspaceId") || o.has("anchorPaneId")
+    if !existing && p.text("name").trim() == "" { return "name is required for a new workspace" }
+    if o.has("workspaceId") && p.text("workspaceId").trim() == "" { return "workspaceId must be an ID or current" }
+    if o.has("anchorPaneId") && p.text("anchorPaneId").trim() == "" { return "anchorPaneId must be a pane ID" }
+    if existing && o.has("name") { return "Use name for a new workspace, or workspaceId/anchorPaneId for an existing workspace" }
+    if o.has("placement") {
+        let q = p.of("placement")
+        if !existing || !(q is .Map(_)) { return "placement requires an existing workspace" }
+        let has = q.obj()
+        if has.has("mode") && q.text("mode") != "tab" && q.text("mode") != "split" { return "placement.mode must be tab or split" }
+        if q.text("mode") == "tab" {
+            let sized = false
+            for k in ["split", "sizes", "before", "compact"] { if has.has(k) { sized = true } }
+            if sized || !p.of("layout").of("split").is_null() { return "Tab placement requires one layout leaf and no split sizing options" }
+        }
+        if has.has("split") && q.text("split") != "row" && q.text("split") != "column" { return "placement.split must be row or column" }
+        if has.has("before") && !(q.of("before") is .Bool(_)) { return "placement.before must be boolean" }
+        if has.has("compact") && !(q.of("compact") is .Bool(_)) { return "placement.compact must be boolean" }
+        if has.has("sizes") && !percentages(q.of("sizes")) { return "placement.sizes must be two positive percentages totaling 100" }
+    }
+    let names: Vec<str> = []
+    leaf_no(p.of("layout"), 0, mut names)
+}
+fn leaf_no(n: Json, depth: u32, mut names: Vec<str>) -> str needs { std.sys.Fs } {
+    if !(n is .Map(_)) || depth > 8 { return "Invalid layout or layout too deep" }
+    let o = n.obj()
+    let split = n.text("split")
+    if split != "" {
+        let kids = n.of("children").items()
+        if kids.len() != 2 || split != "row" && split != "column" { return "Splits require row (left/right) or column (top/bottom), and two children" }
+        if !n.of("sizes").is_null() && !percentages(n.of("sizes")) { return "sizes must be two positive percentages totaling 100" }
+        for c in kids {
+            let no = leaf_no(c, depth + 1, mut names)
+            if no != "" { return no }
+        }
+        return ""
+    }
+    let name = n.text("name")
+    if name.trim() == "" || names.contains(name) || names.len() >= 16 { return "Use 1–16 uniquely named panes" }
+    names.push(name)
+    let kind = n.text("type")
+    if o.has("type") && kind != "terminal" && kind != "browser" { return "Pane type must be terminal or browser" }
+    if kind == "browser" || o.has("url") {
+        if kind == "terminal" || o.has("argv") || o.has("cwd") || o.has("secrets") { return "Browser panes use url, not argv, cwd, or secrets" }
+        let u = n.text("url")
+        return if u.starts_with("http://") && u.len() > 7 || u.starts_with("https://") && u.len() > 8 { "" } else { "Browser url must be an absolute http(s) URL" }
+    }
+    if o.has("returnToShell") && !(n.of("returnToShell") is .Bool(_)) { return "returnToShell must be boolean" }
+    if o.has("secrets") {
+        let (_, no) = secret_names_of(n.of("secrets"))
+        if no != "" { return no }
+    }
+    let argv = n.of("argv").items()
+    if argv.len() == 0 { return "Each pane needs a nonempty argv array" }
+    for x in argv { if !(x is .Str(_)) { return "Each pane needs a nonempty argv array" } }
+    if argv[0].words() == "" { return "Each pane needs a nonempty argv array" }
+    let cwd = n.text("cwd")
+    if cwd.starts_with("/") && phone_folder(cwd) { "" } else { "Each pane needs an existing absolute cwd" }
+}
+/// The panes of a plan, made: their places, and each new tab with what the plan says of it.
+fn planned(n: Json, mut tabs: Vec<str>, mut plans: Vec<Json>) -> Node needs { std.sys.Random } {
+    let split = n.text("split")
+    if split != "" {
+        let kids: Vec<Node> = []
+        for c in n.of("children").items() { kids.push(planned(c, mut tabs, mut plans)) }
+        return asked_split(split == "row", halves(n.of("sizes")), move kids)
+    }
+    let t = Tab.new(n.text("cwd"), n.text("name"))
+    t.raw.set("label", js(n.text("name")))
+    let url = n.text("url")
+    if n.text("type") == "browser" || url != "" {
+        t.raw.set("type", js("browser"))
+        t.raw.set("url", js(url))
+    } else {
+        t.raw.set("argv", n.of("argv"))
+        if n.of("returnToShell") is .Bool(false) {
+            t.raw.set("returnToShell", .Bool(false))
+            t.raw.set("keepOnExit", .Bool(true))
+        }
+    }
+    t.raw.set("pinLabel", .Bool(true))
+    t.raw.set("agentManaged", .Bool(true))
+    tabs.push(t.id.clone())
+    plans.push(n.clone())
+    Node.group(move t)
+}
+fn App.agent_launch(mut a: App, p: Json) -> Option<CtlSays> needs { FrameSys, std.sys.Fs, std.sys.Random } {
+    let no = launch_no(p)
+    if no != "" { return ctl_no(no) }
+    let wid = p.text("workspaceId")
+    if wid == "current" { wid = a.model.active.clone() }
+    let by = p.text("anchorPaneId")
+    let home = ""
+    if by != "" {
+        let w = a.model.of_tab(by) ?? return ctl_no("Unknown anchorPaneId")
+        home = a.model.ws[w].id.clone()
+    }
+    let old = wid != "" || by != ""
+    let to = if wid != "" { wid.clone() } else { home.clone() }
+    if old && a.model.find(to) is .None { return ctl_no("Unknown workspaceId; list workspaces before retrying") }
+    if home != "" && home != to { return ctl_no("anchorPaneId does not belong to the target workspace") }
+    let q = p.of("placement")
+    let as_tab = q.text("mode") == "tab"
+    // Every secret is there before anything is made.
+    let pane = secret_pane_of(p)
+    let wanted: Vec<str> = []
+    secrets_of_plan(p.of("layout"), mut wanted)
+    if wanted.len() > 0 {
+        let missing = a.secrets_missing(pane, wanted)
+        if missing != "" { return ctl_no(missing) }
+    }
+    let gid = ""
+    if old {
+        let w = a.model.find(to) ?? return ctl_no("Unknown workspaceId; list workspaces before retrying")
+        if by != "" { gid = a.model.ws[w].holder(by) } else if as_tab { if a.model.ws[w].focused() is .Some(g) { gid = g.id.clone() } }
+    }
+    if as_tab && gid == "" { return ctl_no("No target tab group; specify anchorPaneId") }
+    // A page that a program in a terminal opened: like one that the user opens.
+    if as_tab && q.yes("own") {
+        a.go(to)
+        let _ = a.add_web(gid, p.of("layout").text("url"))
+        a.all = true
+        let o = Obj.new()
+        o.set("ok", .Bool(true))
+        return ctl_ok(.Map(o))
+    }
+    let tabs: Vec<str> = []
+    let plans: Vec<Json> = []
+    let add = planned(p.of("layout"), mut tabs, mut plans)
+    for i in 0..tabs.len() { if plans[i].of("secrets") is .List(_) {
+        let (names, _) = secret_names_of(plans[i].of("secrets"))
+        let file = a.secrets_file(pane, names)
+        if file != "" { a.tab_env.push((tabs[i].clone(), file)) }
+    } }
+    let row = q.text("split") != "column"
+    if old && !as_tab {
+        let compact = if q.of("compact") is .Bool(c) { c } else { q.of("sizes").is_null() }
+        if compact {
+            let s = Obj.new()
+            s.set(if row { "width" } else { "height" }, js("min"))
+            add.raw.set("size", .Map(s))
+        }
+    }
+    let first = tabs[0].clone()
+    let sizes = halves(q.of("sizes"))
+    let before = q.yes("before")
+    let now = ""
+    if old {
+        let w = a.model.find(to) ?? return ctl_no("Unknown workspaceId; list workspaces before retrying")
+        if as_tab {
+            let group = add.clone()
+            let _ = a.model.ws[w].change(gid, { mut g => for t in group.tabs.clone() { g.tabs.push(t.clone()) } })
+        } else if a.model.ws[w].layout is .Some(l) {
+            let n = l.clone()
+            let side = add.clone()
+            let name = "split-${uuid()}"
+            let _ = n.change(if gid == "" { n.id.clone() } else { gid.clone() }, { mut g =>
+                let was = g.clone()
+                g = Node { id: name.clone(), split: true, raw: Obj.new(), active: "", tabs: [], row, sizes: sizes.clone(), kids: if before { [side.clone(), was] } else { [was, side.clone()] } }
+            })
+            a.model.ws[w].layout = .Some(n)
+        } else { a.model.ws[w].layout = .Some(add.clone()) }
+        if a.model.ws[w].active == "" { a.model.ws[w].active = first.clone() }
+        a.model.ws[w].max = ""
+        now = to.clone()
+    } else {
+        let n = Ws.new(p.text("name"), "")
+        n.active = first.clone()
+        n.layout = .Some(add.clone())
+        now = n.id.clone()
+        a.model.order.push(Top { folder: false, id: now.clone() })
+        a.model.ws.push(move n)
+    }
+    a.model.active = now.clone()
+    a.changed()
+    let launches: Vec<Json> = []
+    for i in 0..tabs.len() {
+        let o = Obj.new()
+        o.set("id", js(tabs[i]))
+        o.set("name", js(plans[i].text("name")))
+        if plans[i].text("url") != "" {
+            o.set("type", js("browser"))
+            o.set("url", js(plans[i].text("url")))
+            a.agent_lend(tabs[i], true, "")
+        } else {
+            // Its shell starts at once, in sight or not.
+            a.phone_wants.push(tabs[i].clone())
+        }
+        o.set("started", .Bool(true))
+        launches.push(.Map(o))
+    }
+    let w = a.model.find(now) ?? return ctl_no("Unknown workspaceId")
+    let o = Obj.new()
+    o.set("workspace", a.agent_describe(w))
+    o.set("launches", .List(launches))
+    ctl_ok(.Map(o))
+}
+fn secret_pane_of(p: Json) -> str {
+    let s = p.text("paneId").trim().clone()
+    if s == "" { "__unscoped__" } else { first_letters(s, 128) }
+}
+fn secrets_of_plan(n: Json, mut out: Vec<str>) {
+    for c in n.of("children").items() { secrets_of_plan(c, mut out) }
+    for x in n.of("secrets").items() { if !out.contains(x.words()) { out.push(x.words()) } }
+}
+fn arranged(n: Json, depth: u32, mut all: Vec<Tab>, mut no: str) -> Node needs { std.sys.Random } {
+    let none = Node { id: "", split: false, raw: Obj.new(), active: "", tabs: [], row: false, sizes: [], kids: [] }
+    if !(n is .Map(_)) || depth > 8 {
+        no = "Invalid layout"
+        return none
+    }
+    let split = n.text("split")
+    let r = none.clone()
+    if split != "" {
+        let c = n.of("children").items()
+        if c.len() != 2 || split != "row" && split != "column" {
+            no = "Invalid split"
+            return none
+        }
+        if !n.of("sizes").is_null() && !percentages(n.of("sizes")) {
+            no = "Invalid sizes"
+            return none
+        }
+        let kids: Vec<Node> = []
+        for x in c { kids.push(arranged(x, depth + 1, mut all, mut no)) }
+        r = asked_split(split == "row", halves(n.of("sizes")), move kids)
+    } else {
+        let want = n.text("paneId")
+        let at: u64 = 0
+        while at < all.len() && all[at].id != want { at += 1 }
+        if at >= all.len() {
+            no = "Unknown or repeated paneId"
+            return none
+        }
+        let t = all.remove(at) catch { _ => return none }
+        r = Node.group(move t)
+    }
+    if !n.of("size").is_null() {
+        match asked_size(n.of("size"), Json.Null) {
+            .Some(s) => if s is .Map(_) { r.raw.set("size", s) },
+            .None => no = "Use positive pixel sizes, min, or auto",
+        }
+    }
+    r
+}
+fn App.agent_arrange(mut a: App, p: Json) -> Option<CtlSays> needs { std.sys.Random } {
+    let w = a.model.find(p.text("workspaceId")) ?? return ctl_no("Unknown workspaceId")
+    let all = a.model.ws[w].tabs()
+    let no = ""
+    let l = arranged(p.of("layout"), 0, mut all, mut no)
+    if no != "" { return ctl_no(no) }
+    if all.len() > 0 { return ctl_no("Include every workspace pane exactly once") }
+    a.model.ws[w].layout = .Some(l)
+    a.model.ws[w].max = ""
+    a.model.active = a.model.ws[w].id.clone()
+    a.changed()
+    ctl_ok(a.agent_describe(w))
+}
+fn App.agent_place(mut a: App, resize: bool, ws: str, id: str, p: Json) -> Option<CtlSays> needs { std.sys.Random } {
+    let want = Obj.new()
+    for k in ["width", "height"] { if !p.of(k).is_null() { want.set(k, p.of(k)) } }
+    let w = a.model.find(ws) ?? return ctl_no("Unknown paneId")
+    let holder = a.model.ws[w].holder(id)
+    if resize {
+        if want.keys.len() == 0 { return ctl_no("resize needs width and/or height") }
+        let was = Json.Null
+        for g in a.model.ws[w].groups() { if g.id == holder { was = g.raw.get("size") } }
+        let s = asked_size(.Map(want), was) ?? return ctl_no("Use positive pixel sizes, min, or auto")
+        let _ = a.model.ws[w].change(holder, { mut g => if s is .Map(_) { g.raw.set("size", s.clone()) } else { g.raw.drop("size") } })
+    } else {
+        let side = p.text("side")
+        if side != "left" && side != "right" && side != "top" && side != "bottom" { return ctl_no("side must be left, right, top, or bottom") }
+        if !p.of("compact").is_null() && !(p.of("compact") is .Bool(_)) { return ctl_no("compact must be boolean") }
+        let by = p.text("anchorPaneId")
+        let near = if by == id || by == "" { false } else if a.model.of_tab(by) is .Some(x) { a.model.ws[x].id == ws } else { false }
+        if !near { return ctl_no("Use a different anchorPaneId in the same workspace") }
+        let row = side == "left" || side == "right"
+        let min = Obj.new()
+        min.set(if row { "width" } else { "height" }, js("min"))
+        let compact = !(p.of("compact") is .Bool(false))
+        let size = asked_size(.Map(want), if compact { Json.Map(min) } else { Json.Null }) ?? return ctl_no("Use positive pixel sizes, min, or auto")
+        let t = a.model.ws[w].tab(id) ?? return ctl_no("Unknown paneId")
+        let _ = a.model.ws[w].change(holder, { mut g =>
+            g.tabs.retain({ x => x.id != id })
+            if g.active == id { g.active = if g.tabs.len() > 0 { g.tabs[0].id.clone() } else { "" } }
+        })
+        if a.model.ws[w].layout is .Some(l) { a.model.ws[w].layout = l.tidy() }
+        let gid = a.model.ws[w].holder(by)
+        let add = Node.group(move t)
+        if size is .Map(_) { add.raw.set("size", size) }
+        let first = side == "left" || side == "top"
+        if a.model.ws[w].layout is .Some(l) {
+            let n = l.clone()
+            let name = "split-${uuid()}"
+            let _ = n.change(gid, { mut g =>
+                let was = g.clone()
+                g = Node { id: name.clone(), split: true, raw: Obj.new(), active: "", tabs: [], row, sizes: [50.0, 50.0], kids: if first { [add.clone(), was] } else { [was, add.clone()] } }
+            })
+            a.model.ws[w].layout = .Some(n)
+        }
+    }
+    a.model.ws[w].max = ""
+    a.model.active = ws.clone()
+    a.changed()
+    ctl_ok(a.agent_describe(w))
+}
+
+// ── Pages lent to agents ──
+/// The page an agent means is there and drawn, on the screen or not.
+fn App.agent_lend(mut a: App, id: str, web: bool, tab: str) needs { FrameSys, std.sys.Fs } {
+    let key = id.clone()
+    if !web {
+        let l = a.agent_pages(id)
+        let found = ""
+        for x in l { if tab != "" && "wt${a.web_number(x.0)}" == tab { found = x.0.clone() } }
+        if tab == "" {
+            for x in l { if x.1 || found == "" { found = x.0.clone() } }
+        }
+        if found == "" { return }
+        key = found
+    }
+    let (url, title) = a.agent_url(key)
+    if is_blank(url) { return }
+    if a.web_at(key) is .None { a.web.pages.push(WebPage { id: key.clone(), url: url.clone(), title: title.clone(), bar: Field.new(url, false), loading: true }) }
+    let i = a.web_at(key) ?? return
+    if !a.web.pages[i].goes && a.web.pages[i].fault == 0 { a.web_make(key) }
+}
+/// The keys of a pane's pages: itself when it is one.
+fn App.agent_keys(mut a: App, pane: str) -> Vec<str> {
+    let w = a.model.of_tab(pane) ?? return []
+    let t = a.model.ws[w].tab(pane) ?? return []
+    if t.web() { return [pane.clone()] }
+    let out: Vec<str> = []
+    for x in a.agent_pages(pane) { out.push(x.0.clone()) }
+    out
+}
+/// How a pane's pages are now, for the scripts: the pages, and whether they are all ready.
+fn App.agent_pane(mut a: App, pane: str) -> (str, bool) {
+    let list = ""
+    let ready = true
+    for key in a.agent_keys(pane) {
+        let _ = a.web_number(key)
+        let one = a.hands_page(key)
+        if one == "" {
+            let (url, _) = a.agent_url(key)
+            if !is_blank(url) { ready = false }
+            continue
+        }
+        if a.web_at(key) is .Some(i) { if a.web.pages[i].line == "" && !is_blank(a.web.pages[i].url) { ready = false } }
+        if list != "" { list.push(",") }
+        list.push(one)
+    }
+    (list, ready)
+}
+/// Asks that wait are sent once their pages are there, and the scripts are told what changes meanwhile.
+pub fn App.control_pages(mut a: App) needs { FrameSys, std.sys.Fs } {
+    a.secret_watch()
+    let i: u64 = 0
+    while i < a.control_held.len() {
+        let pane = a.control_held[i].pane.clone()
+        let w = a.model.of_tab(pane)
+        if w is .None {
+            a.control_done.push(CtlDone { id: a.control_held[i].id.clone(), ok: false, v: js("Browser page was closed") })
+            let _ = a.control_held.remove(i) catch { _ => return }
+            continue
+        }
+        a.hands_start()
+        let (list, ready) = a.agent_pane(pane)
+        let sent = a.control_held[i].sent
+        if !sent && !ready && a.now < a.control_held[i].since + 20000 {
+            i += 1
+            continue
+        }
+        if !sent || list != a.control_held[i].told {
+            let kind = "chat"
+            let ws = ""
+            if a.model.of_tab(pane) is .Some(n) {
+                ws = a.model.ws[n].id.clone()
+                if a.model.ws[n].tab(pane) is .Some(t) { if t.web() { kind = "browser" } }
+            }
+            let o = ob([("id", js(pane)), ("type", js(kind)), ("wsId", js(ws)), ("seen", .Bool(a.active() == pane))]).write()
+            a.hands_run("tvSync(${a.hands_theme()},${o},[${list}]);0")
+            if sent { for key in a.agent_keys(pane) { if a.web_at(key) is .Some(p) { if !a.web.pages[p].loading {
+                let u = ob([("url", js(a.web.pages[p].url)), ("isMainFrame", .Bool(true))]).write()
+                a.hands_run("tvEvent(${js(key).write()},'did-navigate',${u});tvEvent(${js(key).write()},'did-stop-loading',{});0")
+            } } } }
+            a.control_held[i].told = list
+        }
+        if !sent {
+            let req = ob([("id", js(a.control_held[i].id)), ("method", js(a.control_held[i].method)), ("params", a.control_held[i].params.clone())]).write()
+            a.hands_run("__ask(${js(req).write()});0")
+            a.control_held[i].sent = true
+        }
+        i += 1
+    }
+}
+/// The scripts' answer.
+pub fn App.control_answered(mut a: App, v: Json) {
+    let id = v.text("id")
+    let method = ""
+    for x in a.control_held { if x.id == id { method = x.method.clone() } }
+    if method == "" { return }
+    a.control_held.retain({ x => x.id != id })
+    let e = v.text("error")
+    if e != "" {
+        a.control_done.push(CtlDone { id, ok: false, v: js(e) })
+        return
+    }
+    let r = v.of("result")
+    if method == "read" && r.of("text") is .Str(t) {
+        let o = r.obj()
+        o.set("text", js(a.redact(t)))
+        r = .Map(o)
+    }
+    a.control_done.push(CtlDone { id, ok: true, v: r })
+}
+/// Nobody waits for it any more.
+pub fn App.control_gave_up(mut a: App, id: str) {
+    a.control_held.retain({ x => x.id != id })
+    for x in a.secret_asks { if x.id == id {
+        if a.dialog is .Some(d) { if d.act is .Setup(w, v) { if w == "secret" && v == id { a.unask() } } }
+    } }
+    a.secret_asks.retain({ x => x.id != id })
+}
+fn App.agent_close_tab(mut a: App, id: str, other: bool, p: Json) -> Option<CtlSays> {
+    if other { return ctl_no("closeTab needs a chat pane (its right-panel tabs close there)") }
+    let want = p.text("tabId")
+    if !p.of("tabId").is_null() && (!(p.of("tabId") is .Str(_)) || want.trim() == "" || want.len() > 64) { return ctl_no("closeTab tabId must be a tab id string from list panelBrowser.tabs (e.g. \"wt1\")") }
+    if !p.of("all").is_null() && !(p.of("all") is .Bool(_)) { return ctl_no("closeTab all must be boolean (true removes every tab in the right panel)") }
+    let all = p.yes("all")
+    let l = a.agent_pages(id)
+    let one = ""
+    for x in l {
+        if want != "" { if "wt${a.web_number(x.0)}" == want { one = x.0.clone() } } else if x.1 || one == "" { one = x.0.clone() }
+    }
+    let held = false
+    for x in l { for k in a.pilots.locks { if k.page == x.0 && k.mine && (all || x.0 == one) { held = true } } }
+    if held { return ctl_no("User has taken control of this browser. Nothing was done. Ask them to press \"Hand back\" in the browser area before retrying.") }
+    let closed: Vec<Json> = []
+    if all {
+        loop {
+            let i = a.beside_at(id) ?? break
+            if a.besides[i].pages.len() == 0 { break }
+            let tab = a.besides[i].pages[0].tab.clone()
+            closed.push(js(if tab != "" { "wt${a.web_number(tab)}" } else { a.besides[i].pages[0].key.clone() }))
+            a.shut_page(id, 0)
+        }
+    } else if one != "" {
+        closed.push(js("wt${a.web_number(one)}"))
+        let _ = a.shut_inside(one)
+    } else {
+        return ctl_no(if want != "" { "No right-panel tab \"${want}\" on this chat pane (see list panelBrowser.tabs)" } else { "Chat pane has no open right-panel browser tab to close (see list panelBrowser.tabs)" })
+    }
+    a.all = true
+    let o = Obj.new()
+    o.set("paneId", js(id))
+    o.set("type", js("chat"))
+    o.set("via", js("chat-panel"))
+    o.set("closed", .List(closed))
+    o.set("remainingTabs", .List(a.agent_web_tabs(id)))
+    ctl_ok(.Map(o))
+}

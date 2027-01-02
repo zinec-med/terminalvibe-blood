@@ -131,6 +131,7 @@ pub fn App.end_tab(mut a: App, id: str) {
     a.keep_closed(id)
     a.cli.retain({ t => t != id })
     a.ends.push(id.clone())
+    a.secrets.retain({ s => s.pane != id })
     a.screens.retain({ s => s.id != id })
     a.running.retain({ r => r.tab != id })
     a.alerts.retain({ t => t != id })

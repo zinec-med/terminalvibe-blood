@@ -7,8 +7,8 @@ const requestAnimationFrame = f => setTimeout(f, 16);
 const actOnBrowserPage = Object.assign(() => {}, { _tvSrc: window.__act }), snapshotBrowserPage = Object.assign(() => {}, { _tvSrc: window.__snapshot });
 const tvOwn = new Map(), tvKnown = new Map(), tvHosts = window.tvHosts = new Map();
 let tvCount = 2, tvTabs = 0, tvAsked = 0;
-const knownAs = key => { let k = tvKnown.get(key); if (!k) tvKnown.set(key, k = { wc: tvCount++, tab: 'wt' + ++tvTabs }); return k; };
-const __new = (pane, url) => { const key = crypto.randomUUID(), k = knownAs(key); __say(key, 'new', JSON.stringify({ pane, url })); return JSON.stringify({ key, tabId: k.tab, wc: k.wc }); };
+const knownAs = (key, tab) => { let k = tvKnown.get(key); if (!k) { if (tab) tvTabs = Math.max(tvTabs, +tab.slice(2) || 0); tvKnown.set(key, k = { wc: tvCount++, tab: tab || 'wt' + ++tvTabs }); } return k; };
+const __new = (pane, url) => { const key = crypto.randomUUID(), k = knownAs(key); __say(key, 'new', JSON.stringify({ pane, url, tab: k.tab })); return JSON.stringify({ key, tabId: k.tab, wc: k.wc }); };
 const __answer = t => { const v = JSON.parse(t), own = tvOwn.get(v.id); if (own) { tvOwn.delete(v.id); own(v); } else __tvHands(JSON.stringify({ answer: v })); };
 const native = async (op, ...a) => {
   if (op === 'page') return tvPages.call(a[0], a[1]);
@@ -19,7 +19,7 @@ const native = async (op, ...a) => {
 // What the app says of the pane with pages an agent is about to use, or that has changed.
 window.tvSync = (theme, pane, pages) => {
   window.tvTheme = theme;
-  const l = pages.map(p => { const k = knownAs(p.key); tvPages.know(k.wc, p.key, p.target, p.url, p.level || 0); return { ...p, tabId: k.tab, wc: k.wc }; });
+  const l = pages.map(p => { const k = knownAs(p.key, p.tab); tvPages.know(k.wc, p.key, p.target, p.url, p.level || 0); return { ...p, tabId: k.tab, wc: k.wc }; });
   __sync(JSON.stringify({ ...pane, pages: l }));
 };
 window.tvAsk = (id, method, params) => __ask(JSON.stringify({ id, method, params }));

@@ -20,7 +20,7 @@ pub fn App.errands_look(mut a: App) needs { std.sys.Fs, std.sys.Process, std.sys
             i += 1
             continue
         }
-        let t = std.sys.Fs.read_text(p) catch { _ => "" }
+        let t = std.text.from_utf8_lossy(std.sys.Fs.read(p) catch { _ => Vec.filled(0, 0u8) })
         std.sys.Fs.remove(p) catch { _ => {} }
         let e = a.errands.remove(i) catch { _ => return }
         a.errand_done(e.what, e.about, t)
@@ -55,6 +55,7 @@ fn App.errand_done(mut a: App, what: str, about: str, t: str) needs { std.sys.Fs
         "files-all" => a.files_all_came(about, t),
         "files-did" => a.files_did(about, t),
         "usage" => a.usage_came(about, t),
+        "secret" => a.secret_ran(about, t),
         "mcp-test" | "mcp-web" => a.mcp_tried(what, about, t),
         "ssh-test" => a.ssh_tried(about, t),
         "folder" | "attach" | "theme-file" | "importFont" | "picture" => {

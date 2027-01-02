@@ -1,0 +1,192 @@
+//! The control API agents use (scripts/tv.js): an authenticated server on this computer only, one per running app. No
+//! browser origin is accepted. What is asked of the window is in remote.blood, of secrets in secrets.blood.
+namespace terminalvibe
+
+const CONTROL_BODY: u64 = 1048576
+
+struct ControlLink { fd: std.os.Fd, rx: std.bytes.Bytes, tx: std.bytes.Bytes, sent: u64, since: u64, answered: bool, wait: str, until: u64 }
+pub struct Control { token: str, file: str, listener: Vec<std.os.Fd>, links: Vec<ControlLink> }
+/// What a request is answered with. Not `ok`: `v` says what is wrong.
+pub struct CtlSays { pub ok: bool, pub v: Json }
+/// The answer of a request that had to wait.
+pub struct CtlDone { pub id: str, pub ok: bool, pub v: Json }
+
+pub fn ctl_ok(move v: Json) -> Option<CtlSays> { .Some(CtlSays { ok: true, v: move v }) }
+pub fn ctl_no(t: str) -> Option<CtlSays> { .Some(CtlSays { ok: false, v: js(t) }) }
+
+pub fn Control.none() -> Control { Control { token: "", file: "", listener: [], links: [] } }
+/// Starts the API and writes the file that tells tv.js where it is.
+pub fn Control.start(mut a: App) -> Control needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Process } {
+    let c = Control.none()
+    let dir = "${a.home}/control"
+    std.sys.Fs.make_dir_all(dir) catch { _ => return c }
+    control_sweep(dir)
+    let b = std.sys.Random.bytes(32) catch { _ => return c }
+    let digits = "0123456789abcdef"
+    for x in b {
+        c.token.push(digits[(x >> 4).to_u64()..(x >> 4).to_u64() + 1])
+        c.token.push(digits[(x & 15).to_u64()..(x & 15).to_u64() + 1])
+    }
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { _ => return c }
+    std.sys.Net.set_nonblocking(fd, true) catch { _ => {} }
+    let port = std.sys.Net.local_port(fd) catch { _ => 0u16 }
+    c.listener.push(move fd)
+    let pid = std.sys.Process.pid()
+    let o = Obj.new()
+    o.set("version", jn(1.0))
+    o.set("pid", .Num("${pid}"))
+    o.set("url", js("http://127.0.0.1:${port}/rpc"))
+    o.set("token", js(c.token))
+    let file = "${dir}/instance-${pid}.json"
+    if private_text(file, Json.Map(o).write()) { c.file = file }
+    a.control_file = c.file.clone()
+    c
+}
+/// Left by instances that crashed.
+fn control_sweep(dir: str) needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(dir) catch { _ => [] } {
+        let n = e.name.clone()
+        if !n.starts_with("instance-") || !n.ends_with(".json") { continue }
+        let pid = sum_num(n[9..n.len() - 5].clone())
+        if pid > 0 && !(std.sys.Fs.exists("/proc/${pid}") ?? true) { std.sys.Fs.remove("${dir}/${n}") catch { _ => {} } }
+    }
+}
+pub fn Control.end(move c: Control) needs { std.sys.Net, std.sys.Fs } {
+    let Control { file, listener, links, .. } = move c
+    if file != "" { std.sys.Fs.remove(file) catch { _ => {} } }
+    for l in move links {
+        let ControlLink { fd, .. } = move l
+        std.sys.Net.close_quiet(move fd)
+    }
+    for fd in move listener { std.sys.Net.close_quiet(move fd) }
+}
+/// The sockets the loop wakes up for.
+pub fn Control.watch(c: Control, mut fds: Vec<i32>) {
+    for f in c.listener { fds.push(f.borrow().raw_fd()) }
+    for l in c.links { if !l.answered && l.wait == "" { fds.push(l.fd.borrow().raw_fd()) } }
+}
+/// How long the loop may sleep with this unfinished; -1: as long as it likes.
+pub fn Control.due(c: Control) -> i32 {
+    let ms = -1
+    for l in c.links {
+        if l.answered { return 10 }
+        if l.wait != "" { ms = 50 }
+    }
+    ms
+}
+fn control_response(status: u32, body: str) -> std.bytes.Bytes {
+    let word = match status { 200 => "OK", 400 => "Bad Request", 403 => "Forbidden", _ => "Not Found" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 ${status} ${word}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ${body.len()}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n")
+    out.push_str(body)
+    out
+}
+fn control_said(s: CtlSays) -> std.bytes.Bytes {
+    let o = Obj.new()
+    o.set(if s.ok { "result" } else { "error" }, s.v.clone())
+    control_response(if s.ok { 200u32 } else { 400u32 }, Json.Map(o).write())
+}
+fn control_fail(status: u32, why: str) -> std.bytes.Bytes {
+    let o = Obj.new()
+    o.set("error", js(why))
+    control_response(status, Json.Map(o).write())
+}
+pub fn Control.tick(mut c: Control, mut a: App) needs { FrameSys, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Process } {
+    if c.listener.len() == 0 { return }
+    a.control_pages()
+    while c.links.len() < 24 {
+        let fd = std.sys.Net.accept_nonblocking(c.listener[0]) catch { _ => break }
+        c.links.push(ControlLink { fd: move fd, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), sent: 0, since: a.now, answered: false, wait: "", until: 0 })
+    }
+    let i: u64 = 0
+    while i < c.links.len() {
+        let dead = false
+        if !c.links[i].answered && c.links[i].wait == "" {
+            let got = std.bytes.Bytes.new()
+            let closed = false
+            loop {
+                let n = std.sys.Net.recv_upto(c.links[i].fd, mut got, 65536) catch {
+                    std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => break,
+                    _ => {
+                        closed = true
+                        break
+                    }
+                }
+                if n == 0 {
+                    closed = true
+                    break
+                }
+                if got.len() > CONTROL_BODY { break }
+            }
+            if got.len() > 0 { c.links[i].rx.push_bytes(got.view_of()) }
+            match phone_request(c.links[i].rx.view_of()) {
+                .Some(q) => {
+                    c.links[i].rx = std.bytes.Bytes.new()
+                    c.links[i].since = a.now
+                    if q.origin != "" || !phone_same(q.token, c.token) {
+                        c.links[i].tx = control_fail(403, "Unauthorized")
+                        c.links[i].answered = true
+                    } else if q.method != "POST" || q.path != "/rpc" {
+                        c.links[i].tx = control_fail(404, "Use POST /rpc")
+                        c.links[i].answered = true
+                    } else {
+                        let v = Json.parse(q.body)
+                        let id = uuid()
+                        let method = v.text("method")
+                        let params = v.of("params")
+                        match a.control_asked(id, method, params) {
+                            .Some(s) => {
+                                c.links[i].tx = control_said(s)
+                                c.links[i].answered = true
+                            }
+                            .None => {
+                                c.links[i].wait = id
+                                c.links[i].until = a.now + control_patience(method, params)
+                            }
+                        }
+                    }
+                }
+                .None => dead = closed || c.links[i].rx.len() > CONTROL_BODY || a.now > c.links[i].since + 30000,
+            }
+        } else if !c.links[i].answered {
+            let n: u64 = 0
+            while n < a.control_done.len() && a.control_done[n].id != c.links[i].wait { n += 1 }
+            if n < a.control_done.len() {
+                c.links[i].tx = control_said(CtlSays { ok: a.control_done[n].ok, v: a.control_done[n].v.clone() })
+                c.links[i].answered = true
+            } else if a.now >= c.links[i].until {
+                a.control_gave_up(c.links[i].wait)
+                c.links[i].tx = control_fail(400, "Control request timed out; inspect list before retrying a mutation")
+                c.links[i].answered = true
+            }
+        }
+        if c.links[i].answered {
+            while c.links[i].sent < c.links[i].tx.len() {
+                let n = std.sys.Net.send_from(c.links[i].fd, c.links[i].tx, c.links[i].sent) catch {
+                    std.sys.IoError { kind: std.sys.IoKind.WouldBlock, .. } => break,
+                    _ => {
+                        dead = true
+                        break
+                    }
+                }
+                if n == 0 { break }
+                c.links[i].sent += n
+                c.links[i].since = a.now
+            }
+            if c.links[i].sent >= c.links[i].tx.len() || a.now > c.links[i].since + 30000 { dead = true }
+        }
+        if dead {
+            let l = c.links.swap_remove(i) catch { _ => break }
+            let ControlLink { fd, .. } = move l
+            std.sys.Net.close_quiet(move fd)
+        } else { i += 1 }
+    }
+    a.control_done.clear()
+}
+/// How long a request may take.
+fn control_patience(method: str, p: Json) -> u64 {
+    if method == "secret-request" { return 300000 }
+    if method == "secret-exec" { return p.num("timeoutMs", 60000.0).to_i32_sat().to_u32().to_u64() + 10000 }
+    let long = method == "evaluate" || method == "run" || method == "screenshot" || method == "act" || method == "navigate"
+    if long { 90000 } else { 15000 }
+}
