@@ -291,7 +291,7 @@ pub fn App.name_tab(mut a: App, tab: str, title_: str, cwd: str) {
     let n = short(if shell && cwd != "" { cwd } else { title_.trim() })
     if n == "" { return }
     let fresh = false
-    let _ = a.model.ws[w].change(a.model.ws[w].holder(tab), { mut g => for k in 0..g.tabs.len() { if g.tabs[k].id == tab && !g.tabs[k].raw.yes("pinLabel") && g.tabs[k].label() != n {
+    let _ = a.model.ws[w].change(a.model.ws[w].holder(tab), { mut g => for k in 0..g.tabs.len() { if g.tabs[k].id == tab && !g.tabs[k].raw.yes("pinLabel") && !g.tabs[k].raw.has("argv") && g.tabs[k].label() != n {
         g.tabs[k].raw.set("label", js(n))
         fresh = true
     } } })

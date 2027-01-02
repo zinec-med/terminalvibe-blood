@@ -175,7 +175,7 @@ pub struct App {
     pub poke: Option<Poke>,
     /// A colour of the app that is only tried so far.
     pub tried: (str, str),
-    pub chats: Vec<Chat> = [], pub picker: Picker, pub viewer: Viewer = Viewer.new(), pub marking: Vec<Marking> = [], pub timed: Vec<SendLater> = [], pub timed_seen: u64 = 0, pub upg: Upgrades = Upgrades {}, pub weigh: str = "", pub faces: Fonts,
+    pub chats: Vec<Chat> = [], pub picker: Picker, pub viewer: Viewer = Viewer.new(), pub marking: Vec<Marking> = [], pub timed: Vec<SendLater> = [], pub timed_seen: u64 = 0, pub cli_state: str = "", pub upg: Upgrades = Upgrades {}, pub weigh: str = "", pub faces: Fonts,
     /// Chats that show their agent's own program in a terminal.
     pub cli: Vec<str> = [],
     /// The threads sidebar, and the chats that are in no tab.

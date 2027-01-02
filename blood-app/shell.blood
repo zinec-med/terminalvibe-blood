@@ -28,7 +28,7 @@ pub fn hooks() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
     dir
 }
 /// Starts a tab's shell in a folder. None when that fails.
-pub fn start(id: str, cwd: str, shell: str, hooks_: str, wayland: str, pages: str, cols: i32, rows: i32) -> Option<Shell> needs { pty.PtySys, std.sys.Env, std.sys.Fs } {
+pub fn start(id: str, cwd: str, shell: str, hooks_: str, wayland: str, pages: str, cols: i32, rows: i32, argv: Vec<str>, back: bool) -> Option<Shell> needs { pty.PtySys, std.sys.Env, std.sys.Fs } {
     let usual = std.sys.Env.var_non_empty("SHELL") ?? "/bin/bash"
     // A saved shell that is gone: the usual one.
     let sh = if shell.starts_with("/") && (std.sys.Fs.exists(shell) ?? false) { shell.clone() } else { usual }
@@ -56,7 +56,14 @@ pub fn start(id: str, cwd: str, shell: str, hooks_: str, wayland: str, pages: st
     let home = std.sys.Env.var("HOME") ?? "/"
     let dir = if cwd != "" && (std.sys.Fs.exists(cwd) ?? false) { cwd.clone() } else { home }
     if far != "" { args = ssh_args(far, id) }
-    let tty = pty.Pty.spawn(if far != "" { "/bin/sh" } else { sh }, args, pty.SpawnOptions { cwd: dir, env: .Overlay { set, unset }, size: pty.WinSize.new(rows.to_u16(), cols.to_u16()) }) catch { _ => return .None }
+    // A command of the tab's own (the command line's): it runs, then the shell.
+    let own = far == "" && argv.len() > 0
+    if own {
+        let l: Vec<str> = ["-c", if back { "sh_=$$1; rc=$$2; shift 2; \"$$@\"; if [ -n \"$$rc\" ]; then exec \"$$sh_\" --rcfile \"$$rc\"; fi; exec \"$$sh_\"" } else { "shift 2; \"$$@\"" }, "sh", sh.clone(), if hooks_ != "" && base == "bash" { "${hooks_}/bashrc" } else { "" }]
+        for x in argv { l.push(x.clone()) }
+        args = l
+    }
+    let tty = pty.Pty.spawn(if far != "" || own { "/bin/sh" } else { sh }, args, pty.SpawnOptions { cwd: dir, env: .Overlay { set, unset }, size: pty.WinSize.new(rows.to_u16(), cols.to_u16()) }) catch { _ => return .None }
     let pid = tty.process_id().raw()
     let fd = tty.wait_handle().as_raw_fd() ?? -1
     .Some(Shell { id: id.clone(), tty: move tty, pid, fd, cols, rows })

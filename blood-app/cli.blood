@@ -1,0 +1,538 @@
+//! `terminalvibe new|create|list|close|attach`: tab specs and YAML files become the saved state the window opens with.
+namespace terminalvibe
+
+/// `kind` 0: a tab; 1: a split with it; 2: back one split level.
+pub struct CliOp { pub kind: u32, pub row: bool = false, pub spec: str = "" }
+pub struct CliWs { pub name: str, pub ops: Vec<CliOp> }
+pub struct CliOpts { pub cmd: str = "", pub profile: str = "", pub cwd: str = "", pub file: str = "", pub name: str = "", pub named: bool = false, pub workspaces: Vec<CliWs> = [], pub filters: Vec<str> = [] }
+
+/// `args` without the program's own name.
+pub fn cli_parse(args: Vec<str>) -> CliOpts {
+    let o = CliOpts {}
+    for a in args { if a == "--help" || a == "-h" {
+        o.cmd = "help"
+        return o
+    } }
+    let at: i32 = -1
+    for i in 0..args.len() { if !args[i].starts_with("-") {
+        at = i.to_u32().to_i32()
+        break
+    } }
+    if at < 0 { return o }
+    let cmd = args[at.to_u32().to_u64()].clone()
+    o.cmd = cmd.clone()
+    let rest: Vec<str> = []
+    for i in 0..args.len() { if i != at.to_u32().to_u64() { rest.push(args[i].clone()) } }
+    let i: u64 = 0
+    while i < rest.len() {
+        let f = rest[i].clone()
+        i += 1
+        let next = if i < rest.len() { rest[i].clone() } else { "" }
+        if f == "--profile" {
+            o.profile = next
+            i += 1
+        } else if f == "--cwd" {
+            o.cwd = next
+            i += 1
+        } else if cmd == "new" && f == "--workspace" {
+            o.workspaces.push(CliWs { name: next, ops: [] })
+            i += 1
+        } else if cmd == "new" && (f == "-t" || f == "--tab" || f == "-s" || f == "--split" || f == "--split-back") {
+            if o.workspaces.len() == 0 {
+                if f == "--split-back" { continue }
+                o.workspaces.push(CliWs { name: "", ops: [] })
+            }
+            let w = o.workspaces.len() - 1
+            if f == "--split-back" { o.workspaces[w].ops.push(CliOp { kind: 2 }) } else if f == "-t" || f == "--tab" {
+                if i < rest.len() { o.workspaces[w].ops.push(CliOp { kind: 0, spec: next }) }
+                i += 1
+            } else {
+                let row = next.starts_with("h")
+                i += 1
+                if i < rest.len() { o.workspaces[w].ops.push(CliOp { kind: 1, row, spec: rest[i].clone() }) }
+                i += 1
+            }
+        } else if cmd == "new" && !f.starts_with("-") && o.workspaces.len() == 0 { o.workspaces.push(CliWs { name: f, ops: [] }) } else if cmd == "create" && (f == "-f" || f == "--file") {
+            o.file = next
+            i += 1
+        } else if cmd == "create" && (f == "-w" || f == "--workspace") {
+            if next != "" { o.filters.push(next) }
+            i += 1
+        } else if (cmd == "close" || cmd == "attach") && !f.starts_with("-") && !o.named {
+            o.name = f
+            o.named = true
+        }
+    }
+    o
+}
+
+/// A tab's command split as a shell would, quotes and all.
+fn cli_split(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    let quote: u8 = 0
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if quote != 0 {
+            if b != quote { continue }
+            cur.push(s[from..i])
+            from = i + 1
+            quote = 0
+        } else if b == '"' || b == '\'' {
+            cur.push(s[from..i])
+            from = i + 1
+            quote = b
+        } else if b == ' ' || b == '\t' {
+            cur.push(s[from..i])
+            from = i + 1
+            if cur != "" { out.push(std.mem.replace(mut cur, "")) }
+        }
+    }
+    cur.push(s[from..s.len()])
+    if cur != "" { out.push(cur) }
+    out
+}
+
+fn cli_browser(label: str, url: str) -> Json needs { std.sys.Random } {
+    let o = Obj.new()
+    o.set("id", js("br-${uuid()}"))
+    o.set("label", js(label))
+    o.set("type", js("browser"))
+    o.set("url", js(if url == "" { "about:blank" } else { url }))
+    .Map(o)
+}
+fn cli_terminal(label: str, cmd: str, cwd: str) -> Json needs { std.sys.Random } {
+    let o = Obj.new()
+    o.set("id", js("tm-${uuid()}"))
+    o.set("label", js(label))
+    o.set("type", js("terminal"))
+    o.set("pending", .Bool(true))
+    if cmd.trim() != "" {
+        let l: Vec<Json> = []
+        for x in cli_split(cmd) { l.push(js(x)) }
+        o.set("argv", .List(l))
+    }
+    if cwd != "" { o.set("cwd", js(cwd)) }
+    .Map(o)
+}
+/// "name" | "name:type" | "name:type:cmd_or_url"
+fn cli_spec(s: str, cwd: str) -> Json needs { std.sys.Random } {
+    let p = std.text.split(s, ":")
+    if p.len() > 1 && p[0] != "" {
+        let label = p[0].clone()
+        let kind = p[1].clone()
+        let from = label.len() + 1 + kind.len()
+        let arg = if p.len() > 2 { s[from + 1..s.len()].clone() } else { "" }
+        if kind == "browser" { return cli_browser(label, arg) }
+        if kind == "terminal" { return cli_terminal(label, arg, cwd) }
+    }
+    cli_terminal(s, "", cwd)
+}
+fn cli_group(entry: Json) -> Json needs { std.sys.Random } {
+    let o = Obj.new()
+    o.set("type", js("group"))
+    o.set("id", js("group-${uuid()}"))
+    o.set("activeTermId", js(entry.text("id")))
+    o.set("history", .List([]))
+    o.set("terminals", .List([entry.clone()]))
+    .Map(o)
+}
+fn cli_splitting(row: bool, children: Vec<Json>) -> Json needs { std.sys.Random } {
+    let n = children.len()
+    let sizes: Vec<Json> = []
+    for _ in 0..n { sizes.push(jn(100.0 / std.num.max(n, 1u64).to_u32().to_f64())) }
+    let o = Obj.new()
+    o.set("type", js("split"))
+    o.set("id", js("split-${uuid()}"))
+    o.set("direction", js(if row { "row" } else { "column" }))
+    o.set("sizes", .List(sizes))
+    o.set("children", .List(children.clone()))
+    .Map(o)
+}
+/// The layout with a tab put in the first group at or under the place `depth` second children down.
+fn cli_add_at(n: Json, depth: u64, entry: Json) -> Json {
+    let o = n.obj()
+    if (o.str("type") ?? "") == "split" {
+        let l = o.get("children").items()
+        let i: u64 = if depth > 0 { 1 } else { 0 }
+        if i < l.len() { l[i] = cli_add_at(l[i], if depth > 0 { depth - 1 } else { 0 }, entry) }
+        o.set("children", .List(l))
+    } else {
+        let l = o.get("terminals").items()
+        l.push(entry.clone())
+        o.set("terminals", .List(l))
+    }
+    .Map(o)
+}
+/// The layout with the place `depth` second children down split, `other` beside what was there.
+fn cli_split_at(n: Json, depth: u64, row: bool, other: Json) -> Json needs { std.sys.Random } {
+    if depth == 0 { return cli_splitting(row, [n.clone(), other.clone()]) }
+    let o = n.obj()
+    let l = o.get("children").items()
+    if l.len() > 1 { l[1] = cli_split_at(l[1], depth - 1, row, other) }
+    o.set("children", .List(l))
+    .Map(o)
+}
+fn cli_layout(ops: Vec<CliOp>, cwd: str) -> Json needs { std.sys.Random } {
+    let root = Json.Null
+    let depth: u64 = 0
+    for op in ops {
+        if op.kind == 2 {
+            if depth > 0 { depth -= 1 }
+        } else if root is .Null { root = cli_group(cli_spec(op.spec, cwd)) } else if op.kind == 0 { root = cli_add_at(root, depth, cli_spec(op.spec, cwd)) } else {
+            root = cli_split_at(root, depth, op.row, cli_group(cli_spec(op.spec, cwd)))
+            depth += 1
+        }
+    }
+    root
+}
+fn cli_first_tab(n: Json) -> str {
+    if n.text("type") == "group" {
+        let l = n.of("terminals").items()
+        return if l.len() > 0 { l[0].text("id") } else { "" }
+    }
+    let l = n.of("children").items()
+    if l.len() > 0 { cli_first_tab(l[0]) } else { "" }
+}
+/// The state of a window with these workspaces (name, layout).
+fn cli_state(names: Vec<str>, layouts: Vec<Json>) -> Json needs { std.sys.Random } {
+    let workspaces: Vec<Json> = []
+    let order: Vec<Json> = []
+    let first = ""
+    for i in 0..layouts.len() {
+        let id = "ws-${uuid()}"
+        if first == "" { first = id.clone() }
+        let w = Obj.new()
+        w.set("id", js(id))
+        w.set("label", js(if names[i] != "" { names[i].clone() } else { "Workspace ${i + 1}" }))
+        w.set("activeTermId", js(cli_first_tab(layouts[i])))
+        w.set("layout", layouts[i].clone())
+        workspaces.push(.Map(w))
+        let t = Obj.new()
+        t.set("t", js("ws"))
+        t.set("id", js(id))
+        order.push(.Map(t))
+    }
+    let v = Obj.new()
+    v.set("theme", js("catppuccin-mocha"))
+    v.set("workspaces", .List(workspaces))
+    v.set("folders", .List([]))
+    v.set("sideOrder", .List(order))
+    v.set("activeWsId", if first == "" { .Null } else { js(first) })
+    .Map(v)
+}
+
+// ── YAML: the block form, with quotes, short lists and maps, and text blocks ──
+struct YLine { at: u64, text: str, raw: str }
+/// A line without what is said after a #.
+fn y_plain(s: str) -> str {
+    let quote: u8 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if quote != 0 { if b == quote { quote = 0 } } else if (b == '"' || b == '\'') && (i == 0 || s.byte(i - 1) == ' ' || s.byte(i - 1) == '[' || s.byte(i - 1) == '{' || s.byte(i - 1) == ',') { quote = b } else if b == '#' && (i == 0 || s.byte(i - 1) == ' ' || s.byte(i - 1) == '\t') { return s[0..i].trim_end().clone() }
+    }
+    s.trim_end().clone()
+}
+/// Where the colon of "key: value" is; none: it isn't such a line.
+fn y_colon(s: str) -> Option<u64> {
+    let quote: u8 = 0
+    let deep: i32 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if quote != 0 { if b == quote { quote = 0 } } else if (b == '"' || b == '\'') && i == 0 { quote = b } else if b == '[' || b == '{' { deep += 1 } else if b == ']' || b == '}' { deep -= 1 } else if b == ':' && deep == 0 && (i + 1 == s.len() || s.byte(i + 1) == ' ') { return .Some(i) }
+    }
+    .None
+}
+fn y_unquote(s: str) -> str {
+    if s.len() >= 2 && s.starts_with("'") && s.ends_with("'") { return std.text.replace(s[1..s.len() - 1].clone(), "''", "'") }
+    if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") {
+        if Json.parse(s) is .Str(t) { return t.clone() }
+        return s[1..s.len() - 1].clone()
+    }
+    s.clone()
+}
+/// The parts of a short list or map, at its commas.
+fn y_parts(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let quote: u8 = 0
+    let deep: i32 = 0
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if quote != 0 { if b == quote { quote = 0 } } else if b == '"' || b == '\'' { quote = b } else if b == '[' || b == '{' { deep += 1 } else if b == ']' || b == '}' { deep -= 1 } else if b == ',' && deep == 0 {
+            out.push(s[from..i].trim().clone())
+            from = i + 1
+        }
+    }
+    let last = s[from..s.len()].trim().clone()
+    if last != "" { out.push(last) }
+    out
+}
+fn y_scalar(s: str) -> Json {
+    if s == "" || s == "~" || s == "null" { return .Null }
+    if s.starts_with("[") && s.ends_with("]") {
+        let l: Vec<Json> = []
+        for x in y_parts(s[1..s.len() - 1].clone()) { l.push(y_scalar(x)) }
+        return .List(l)
+    }
+    if s.starts_with("{") && s.ends_with("}") {
+        let o = Obj.new()
+        for x in y_parts(s[1..s.len() - 1].clone()) { if y_colon(x) is .Some(c) { o.set(y_unquote(x[0..c].trim().clone()), y_scalar(x[c + 1..x.len()].trim().clone())) } }
+        return .Map(o)
+    }
+    if s.starts_with("\"") || s.starts_with("'") { return js(y_unquote(s)) }
+    if s == "true" { return .Bool(true) }
+    if s == "false" { return .Bool(false) }
+    js(s)
+}
+fn y_item(s: str) -> bool { s == "-" || s.starts_with("- ") }
+/// The value that starts at line `p` and is indented by `at`.
+fn y_block(mut l: Vec<YLine>, mut p: u64, at: u64, deep: u32) -> Json {
+    if p >= l.len() || deep > 40 { return .Null }
+    if y_item(l[p].text) {
+        let out: Vec<Json> = []
+        while p < l.len() && l[p].at == at && y_item(l[p].text) {
+            let line = l[p].text.clone()
+            let rest = line[1..line.len()].trim().clone()
+            if rest == "" {
+                p += 1
+                if p < l.len() && l[p].at > at {
+                    let inner = l[p].at
+                    out.push(y_block(mut l, mut p, inner, deep + 1))
+                } else { out.push(.Null) }
+            } else if y_colon(rest) is .Some(_) || y_item(rest) {
+                let inner = at + line.len() - rest.len()
+                l[p].at = inner
+                l[p].text = rest
+                out.push(y_block(mut l, mut p, inner, deep + 1))
+            } else {
+                out.push(y_scalar(rest))
+                p += 1
+            }
+        }
+        return .List(out)
+    }
+    if y_colon(l[p].text) is .Some(_) {
+        let o = Obj.new()
+        while p < l.len() && l[p].at == at && !y_item(l[p].text) {
+            let line = l[p].text.clone()
+            let c = y_colon(line) ?? break
+            let key = y_unquote(line[0..c].trim().clone())
+            let val = line[c + 1..line.len()].trim().clone()
+            p += 1
+            if val == "" {
+                if p < l.len() && (l[p].at > at || l[p].at == at && y_item(l[p].text)) {
+                    let inner = l[p].at
+                    o.set(key, y_block(mut l, mut p, inner, deep + 1))
+                } else { o.set(key, .Null) }
+            } else if val.starts_with("|") || val.starts_with(">") {
+                let text = ""
+                let first: u64 = 0
+                while p < l.len() && l[p].at > at {
+                    if first == 0 { first = l[p].at }
+                    if text != "" { text.push(if val.starts_with(">") { " " } else { "\n" }) }
+                    let raw = l[p].raw.clone()
+                    text.push(if raw.len() >= first { raw[first..raw.len()].clone() } else { raw.trim_start().clone() })
+                    p += 1
+                }
+                if !val.contains("-") { text.push("\n") }
+                o.set(key, js(text))
+            } else { o.set(key, y_scalar(val)) }
+        }
+        return .Map(o)
+    }
+    let v = y_scalar(l[p].text)
+    p += 1
+    v
+}
+pub fn yaml_read(text: str) -> Json {
+    let t = text.trim()
+    if t.starts_with("{") || t.starts_with("[") {
+        let v = Json.parse(t)
+        if !(v is .Null) { return v }
+    }
+    let l: Vec<YLine> = []
+    for raw0 in std.text.split(text, "\n") {
+        let raw = if raw0.ends_with("\r") { raw0[0..raw0.len() - 1].clone() } else { raw0.clone() }
+        let s = y_plain(raw)
+        let body = s.trim_start().clone()
+        if body == "" || body == "---" || body == "..." { continue }
+        l.push(YLine { at: s.len() - body.len(), text: body, raw })
+    }
+    if l.len() == 0 { return .Null }
+    let p: u64 = 0
+    let at = l[0].at
+    y_block(mut l, mut p, at, 0)
+}
+fn y_text(v: Json) -> str { match v { .Str(s) => s.clone(), .Bool(b) => if b { "true" } else { "false" }, .Num(n) => n.clone(), _ => "" } }
+fn cli_yaml_tab(tab: Json, cwd: str, with_split: bool) -> Json needs { std.sys.Random } {
+    let s = tab.of("split")
+    if with_split && s is .Map(_) {
+        let children: Vec<Json> = [cli_yaml_tab(tab, cwd, false)]
+        for p in s.of("panes").items() { children.push(cli_yaml_tab(p, cwd, true)) }
+        return cli_splitting(s.text("direction") == "horizontal", children)
+    }
+    let name = y_text(tab.of("name"))
+    if tab.text("type") == "browser" { return cli_group(cli_browser(if name == "" { "browser" } else { name }, y_text(tab.of("url")))) }
+    let cmd = y_text(tab.of("command"))
+    if cmd == "" { cmd = y_text(tab.of("cmd")) }
+    cli_group(cli_terminal(if name == "" { "term" } else { name }, cmd, cwd))
+}
+fn cli_from_yaml(text: str, filters: Vec<str>, cwd: str) -> Json needs { std.sys.Random } {
+    let data = yaml_read(text)
+    let list = data.of("workspaces").items()
+    if list.len() == 0 { list = data.items() }
+    let names: Vec<str> = []
+    let layouts: Vec<Json> = []
+    for w in list {
+        let name = w.text("name")
+        if filters.len() > 0 && (name == "" || !filters.contains(name)) { continue }
+        let layout = Json.Null
+        for t in w.of("tabs").items() {
+            let node = cli_yaml_tab(t, cwd, true)
+            if layout is .Null { layout = node } else if layout.text("type") == "group" && node.text("type") == "group" {
+                for e in node.of("terminals").items() { layout = cli_add_at(layout, 0, e) }
+            } else { layout = cli_splitting(false, [layout.clone(), node.clone()]) }
+        }
+        if !(layout is .Null) {
+            names.push(name)
+            layouts.push(layout)
+        }
+    }
+    cli_state(names, layouts)
+}
+
+// ── The commands ──
+fn cli_meta(home: str) -> Json needs { std.sys.Fs } { Json.parse(std.sys.Fs.read_text("${home}/profiles.json") catch { _ => "" }) }
+fn cli_has(meta: Json, id: str) -> bool {
+    for p in meta.of("profiles").items() { if p.text("id") == id { return true } }
+    false
+}
+/// Where the state of the profile asked for is: the one named, else the one in use.
+fn cli_path(home: str, profile: str) -> str needs { std.sys.Fs } {
+    let meta = cli_meta(home)
+    let id = if profile != "" { if cli_has(meta, profile) { profile.clone() } else { "" } } else { meta.text("active") }
+    if id == "" { "${home}/state.json" } else { "${home}/profiles/${id}.json" }
+}
+fn cli_saved(path: str) -> Json needs { std.sys.Fs } {
+    let v = Json.parse(std.sys.Fs.read_text(path) catch { _ => "" })
+    if v.of("workspaces") is .List(_) { v } else { .Null }
+}
+fn cli_names(n: Json, mut out: Vec<str>) {
+    if n.text("type") == "group" {
+        for t in n.of("terminals").items() { out.push("${t.text("label")}${if t.text("type") == "browser" { " (browser)" } else { "" }}") }
+    } else { for c in n.of("children").items() { cli_names(c, mut out) } }
+}
+pub fn cli_list(home: str, o: CliOpts) -> str needs { std.sys.Fs } {
+    let st = cli_saved(cli_path(home, o.profile))
+    if st is .Null { return "No workspaces.\n" }
+    let out = ""
+    for w in st.of("workspaces").items() {
+        let names: Vec<str> = []
+        cli_names(w.of("layout"), mut names)
+        out.push(w.text("label"))
+        for i in 0..names.len() {
+            out.push(if i == 0 { " — " } else { ", " })
+            out.push(names[i])
+        }
+        out.push("\n")
+    }
+    if out == "" { "No workspaces.\n" } else { out }
+}
+pub fn cli_close(home: str, o: CliOpts) -> str needs { std.sys.Fs } {
+    let path = cli_path(home, o.profile)
+    let st = cli_saved(path)
+    if st is .Null { return "No state.\n" }
+    let v = st.obj()
+    let list = v.get("workspaces").items()
+    let at: u64 = list.len()
+    for i in 0..list.len() { if at == list.len() && list[i].text("label") == o.name { at = i } }
+    if at == list.len() { return "Workspace \"${o.name}\" not found.\n" }
+    let gone = list[at].text("id")
+    let _ = list.remove(at) catch { _ => Json.Null }
+    let first = if list.len() > 0 { js(list[0].text("id")) } else { Json.Null }
+    v.set("workspaces", .List(list))
+    if st.text("activeWsId") == gone { v.set("activeWsId", first) }
+    if v.has("sideOrder") {
+        let order = v.get("sideOrder").items()
+        order.retain({ x => x.text("id") != gone })
+        v.set("sideOrder", .List(order))
+    }
+    if !write_text(path, Json.Map(v).write()) { return "The state could not be saved.\n" }
+    "Closed \"${o.name}\".\n"
+}
+/// What the window needs done before it opens: the state file it is to use instead of the usual one, and whether
+/// that is one for this run only. Err: why it can't.
+pub fn cli_prepare(home: str, o: CliOpts) -> Result<(str, bool), str> needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    if o.cmd == "attach" {
+        let path = cli_path(home, o.profile)
+        let st = cli_saved(path)
+        if st is .Null { return .Err("No state.") }
+        let id = ""
+        for w in st.of("workspaces").items() { if id == "" && w.text("label") == o.name { id = w.text("id") } }
+        if id == "" { return .Err("Workspace \"${o.name}\" not found.") }
+        let v = st.obj()
+        v.set("activeWsId", js(id))
+        if !write_text(path, Json.Map(v).write()) { return .Err("The state could not be saved.") }
+        return .Ok((path, false))
+    }
+    if o.cmd != "new" && o.cmd != "create" { return .Ok(("", false)) }
+    let state = Json.Null
+    if o.cmd == "create" {
+        if o.file == "" { return .Err("create needs -f FILE (or -f - for stdin)") }
+        let from = if o.file == "-" { "/dev/stdin" } else { o.file.clone() }
+        let text = std.sys.Fs.read_text(from) catch { _ => return .Err("${o.file}: can't be read") }
+        state = cli_from_yaml(text, o.filters, o.cwd)
+    } else {
+        let names: Vec<str> = []
+        let layouts: Vec<Json> = []
+        for w in o.workspaces {
+            let l = cli_layout(w.ops, o.cwd)
+            if !(l is .Null) {
+                names.push(w.name.clone())
+                layouts.push(l)
+            }
+        }
+        state = cli_state(names, layouts)
+    }
+    std.sys.Fs.make_dir_all("${home}/profiles") catch { _ => return .Err("The state could not be saved.") }
+    let meta = cli_meta(home)
+    let temp = true
+    let path = ""
+    if o.profile != "" && cli_has(meta, o.profile) {
+        let m = meta.obj()
+        m.set("active", js(o.profile))
+        if !write_text("${home}/profiles.json", Json.Map(m).write()) { return .Err("The state could not be saved.") }
+        path = "${home}/profiles/${o.profile}.json"
+        temp = false
+    } else {
+        if o.profile != "" { std.sys.Stdio.eprintln("[cli] profile not found: ${o.profile}") }
+        path = "${home}/profiles/_cli_${uuid()}.json"
+    }
+    if !write_text(path, state.write()) { return .Err("The state could not be saved.") }
+    .Ok((path, temp))
+}
+
+test "command line words" {
+    let o = cli_parse(["new", "Full", "-t", "a:terminal:nvim .", "-s", "v", "b:browser:http://x:1/y", "--split-back", "--cwd", "/tmp"])
+    assert o.cmd == "new"
+    assert o.cwd == "/tmp"
+    assert o.workspaces.len() == 1
+    assert o.workspaces[0].ops.len() == 3
+    assert o.workspaces[0].ops[1].kind == 1
+    assert !o.workspaces[0].ops[1].row
+    let l = cli_split("nvim 'a b'  \"c\"d")
+    assert l.len() == 3
+    assert l[1] == "a b"
+    assert l[2] == "cd"
+}
+test "command line yaml" {
+    let v = yaml_read("workspaces:\n  - name: Dev  # one\n    tabs:\n    - name: edit\n      command: \"nvim .\"\n      split:\n        direction: horizontal\n        panes:\n          - { name: web, type: browser, url: 'https://a.b' }\n")
+    let w = v.of("workspaces").items()
+    assert w.len() == 1
+    assert w[0].text("name") == "Dev"
+    let t = w[0].of("tabs").items()
+    assert t[0].text("command") == "nvim ."
+    assert t[0].of("split").of("panes").items()[0].text("url") == "https://a.b"
+}

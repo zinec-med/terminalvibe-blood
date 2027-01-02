@@ -119,7 +119,7 @@ fn Node.read(v: Json) -> Option<Node> {
         if id == "" { continue }
         let tab = Tab { id, raw: t.obj() }
         // A tab is named after its folder, unless the user has named it.
-        if tab.plain() && !tab.raw.is("pinLabel") { if tab.raw.str("cwd") is .Some(c) { tab.raw.set("label", js(short(c))) } }
+        if tab.plain() && !tab.raw.is("pinLabel") && !tab.raw.has("argv") { if tab.raw.str("cwd") is .Some(c) { tab.raw.set("label", js(short(c))) } }
         tabs.push(tab)
     }
     if tabs.len() == 0 { return .None }

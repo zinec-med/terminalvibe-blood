@@ -5,8 +5,10 @@ fn state_path(dir: str) -> str needs { std.sys.Fs } {
     let id = Json.parse(t).text("active")
     if id == "" { "${dir}/state.json" } else { "${dir}/profiles/${id}.json" }
 }
-pub fn open_app(home: str) -> App needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
-    let text = std.sys.Fs.read_text(state_path(home)) catch { _ => "{}" }
+pub fn open_app(home: str) -> App needs { std.sys.Fs, std.sys.Env, std.sys.Random } { open_app_at(home, state_path(home)) }
+/// With another state file than the profile's own: what the command line made.
+fn open_app_at(home: str, from: str) -> App needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let text = std.sys.Fs.read_text(from) catch { _ => "{}" }
     let v = Json.parse(text)
     let set = v.obj()
     let store_ = Json.parse(std.sys.Fs.read_text("${home}/ui-storage.json") catch { _ => "" }).obj()
@@ -45,7 +47,10 @@ fn serve(mut a: App, mut shells: Vec<Shell>, hooks_: str, wayland: str) needs { 
             a.screens.push(Screen.new(id, cols, rows, a.theme, std.num.max(0.0f64, std.num.min(a.set.num("scrollback", 10000.0), 100000.0f64)).to_u64(), a.set.str("cursorStyle") ?? "block", blink))
             if first.len() > 0 { a.screens[a.screens.len() - 1].vt.feed(first) }
             let pages = if a.set.yes("programPages") { opens_dir(a.home) } else { "" }
-            if start(id, t.raw.str("cwd") ?? "", t.raw.str("shell") ?? a.set.str("defaultShell") ?? "", hooks_, wayland, pages, cols, rows) is .Some(s) { shells.push(move s) }
+            let argv: Vec<str> = []
+            for x in t.raw.get("argv").items() { argv.push(x.words()) }
+            let back = !(t.raw.get("returnToShell") is .Bool(false))
+            if start(id, t.raw.str("cwd") ?? "", t.raw.str("shell") ?? a.set.str("defaultShell") ?? "", hooks_, wayland, pages, cols, rows, argv, back) is .Some(s) { shells.push(move s) }
             a.screens.len() - 1
         }
         if a.motion.slip is .None && (a.screens[at].cols() != cols.to_u64() || a.screens[at].rows() != rows.to_u64()) {
@@ -130,7 +135,7 @@ pub fn save(mut a: App) needs { std.sys.Fs, std.sys.Stdio } {
     std.sys.Fs.make_dir_all(a.home) catch { _ => return }
     let v: Vec<u8> = []
     v.push_str(a.written())
-    std.sys.Fs.write_atomic(state_path(a.home), v) catch { _ => std.sys.Stdio.eprintln("the state could not be saved") }
+    std.sys.Fs.write_atomic(if a.cli_state != "" { a.cli_state.clone() } else { state_path(a.home) }, v) catch { _ => std.sys.Stdio.eprintln("the state could not be saved") }
 }
 /// How long nothing has to be looked at, in milliseconds.
 fn App.idle_for(a: App, cv: Canvas, looked: u64) -> i32 {
@@ -155,11 +160,18 @@ fn ahead(ms: i64) -> i64 needs { FrameSys } {
     let d = (h[3] * 3600 + h[4] * 60 + h[5]).to_i64() - ms / 1000 % 86400
     if d > 50400 { d - 86400 } else if d < -43200 { d + 86400 } else { d }
 }
+fn app_home() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("TERMINALVIBE_DIR") ?? "${std.sys.Env.var("HOME") ?? "/"}/.terminalvibe" }
 fn typing_in(cv: Canvas) -> bool { if cv.spot is .Some(s) { !s.off } else { false } }
-fn run() needs { pty.PtySys, FrameSys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+fn run(state: str, temp: bool) needs { pty.PtySys, FrameSys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
     let wayland = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
     // Another folder for what is kept, to try the app beside one that is used.
-    let a = open_app(std.sys.Env.var_non_empty("TERMINALVIBE_DIR") ?? "${std.sys.Env.var("HOME") ?? "/"}/.terminalvibe")
+    let home = app_home()
+    let a = if state == "" { open_app(home) } else {
+        let a = open_app_at(home, state)
+        // (A state for this run only is kept in its own file; a named profile saves as it always does.)
+        if temp { a.cli_state = state.clone() }
+        a
+    }
     if FrameSys.make(1200, 684, 600, 400, mut a.w, mut a.h, mut a.scale) == 0 {
         std.sys.Stdio.eprintln("there is no X server to show the window on (on Wayland it needs XWayland)")
         return
@@ -312,6 +324,8 @@ fn run() needs { pty.PtySys, FrameSys, std.os.Libc, std.sys.Env, std.sys.Fs, std
     }
     a.web_end()
     save(mut a)
+    // What the command line made for this run only goes with it.
+    if a.cli_state != "" { std.sys.Fs.remove(a.cli_state) catch { _ => {} } }
     for s in move shells { s.end() }
     if hooks_ != "" { std.sys.Fs.remove_tree(hooks_) catch { _ => {} } }
 }
@@ -360,7 +374,24 @@ pub fn main() -> u8 {
             return 0
         }
         for i in 0..args.len() { if args[i] == "--proof" { prove(if i + 1 < args.len() && args[i + 1] == "2" { 2.0 } else { 1.0 }); return 0 } }
-        run()
+        let o = cli_parse(args)
+        let state = ""
+        let temp = false
+        if o.cmd == "help" || o.cmd == "list" || o.cmd == "close" {
+            std.sys.Stdio.write_out(if o.cmd == "help" { CLI_USAGE.clone() } else if o.cmd == "list" { cli_list(app_home(), o) } else { cli_close(app_home(), o) }) catch { _ => {} }
+            return 0
+        }
+        match cli_prepare(app_home(), o) {
+            .Ok(r) => {
+                state = r.0.clone()
+                temp = r.1
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("[cli] ${e}")
+                return 1
+            }
+        }
+        run(state, temp)
     }
     0
 }
