@@ -1,0 +1,158 @@
+//! The lines of a file that a patch leaves out: "N unmodified lines" shows them, all or twenty at a time, read from
+//! the file as it is on disk (or in the index, for what is staged).
+namespace terminalvibe
+
+const DM_MORE: i32 = 36
+/// For the place of a gap: after the last hunk.
+const DM_END: u64 = 0xffffff
+/// Total, then the lines from $$4 to $$5.
+const DIFF_LINES: str = "cd \"$$1\" 2>/dev/null || exit 0\nget() { if [ \"$$2\" = 1 ]; then git show \":$$1\"; elif [ \"$$(stat -c %s -- \"$$1\" 2>/dev/null || echo 99999999)\" -lt 20971520 ]; then cat -- \"$$1\"; else return 1; fi 2>/dev/null; }\nget \"$$2\" \"$$3\" >/dev/null || { echo E; exit 0; }\nget \"$$2\" \"$$3\" | awk 'END{print NR}'\nget \"$$2\" \"$$3\" | sed -n \"$$4,$$5p\""
+
+/// What isn't shown before entry `j` (or after the last, for `DM_END`): the first of the lines, old and new, and how
+/// many; `many` 0 with `known` false: there may be more, nobody has counted.
+pub struct DGap { pub old: u32, pub new: u32, pub many: u32, pub known: bool }
+
+pub fn App.gap_at(a: App, i: u64, f: u64, j: u64) -> Option<DGap> {
+    let end = a.diffs[i].files[f].lines.len()
+    let to = if j == DM_END { end } else { j }
+    let old: u32 = 0
+    let new: u32 = 0
+    let k = to
+    while k > 0 && (old == 0 || new == 0) {
+        k -= 1
+        if a.diffs[i].files[f].lines[k].op == '@' { continue }
+        if old == 0 { old = a.diffs[i].files[f].lines[k].old }
+        if new == 0 { new = a.diffs[i].files[f].lines[k].new }
+    }
+    old += 1
+    new += 1
+    if j != DM_END {
+        if j >= end || a.diffs[i].files[f].lines[j].op != '@' { return .None }
+        let next = a.diffs[i].files[f].lines[j].new
+        return if next > new { .Some(DGap { old, new, many: next - new, known: true }) } else { .None }
+    }
+    if a.diffs[i].key != "git" || a.diffs[i].files[f].made || a.diffs[i].files[f].gone || a.diffs[i].files[f].clash || a.diffs[i].files[f].untracked || a.diffs[i].files[f].binary || a.diffs[i].files[f].add + a.diffs[i].files[f].del == 0 { return .None }
+    let total = a.diffs[i].files[f].total
+    if a.diffs[i].files[f].counted { return if total >= new { .Some(DGap { old, new, many: total + 1 - new, known: true }) } else { .None } }
+    // Git shows three lines after a change when there are that many.
+    if end < 3 { return .None }
+    for z in end - 3..end { if a.diffs[i].files[f].lines[z].op != ' ' { return .None } }
+    .Some(DGap { old, new, many: 0, known: false })
+}
+/// The row of a gap: what can be pressed in the gutter, and the words.
+pub fn App.paint_gap(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, i: u64, f: u64, j: u64, q: Rect, gut: i32) {
+    let g = a.gap_at(i, f, j) ?? return
+    let t = a.theme.clone()
+    let k = a.scale
+    cv.fill(q, mix(t.bg, t.fg, 0.045))
+    let words = if !g.known { "More unmodified lines" } else if g.many == 1u32 { "1 unmodified line" } else { "${g.many} unmodified lines" }
+    let live = a.diffs[i].key == "git"
+    let hot = false
+    if live {
+        let at = if j == DM_END { DM_END } else { j }
+        hot = a.diff_el(mut hits, i, q, cv.clip, DM_MORE, f, at * 4 + if g.known { 0 } else { 1 })
+        let ways: Vec<(str, u64)> = []
+        if g.known && g.many <= 20u32 { ways.push(("chevrons-up-down", 0)) } else if j == DM_END { ways.push(("chevron-down", 1)) } else {
+            if g.new > 1u32 { ways.push(("chevron-down", 1)) }
+            ways.push(("chevron-up", 2))
+        }
+        let w = a.z(22.0)
+        let x = q.x + (gut - w * ways.len().to_u32().to_i32()) / 2
+        for way in ways {
+            let b = rect(x, q.y + a.z(1.0), w, q.h - a.z(2.0))
+            let on = a.diff_el(mut hits, i, b, cv.clip, DM_MORE, f, at * 4 + way.1)
+            if on {
+                cv.round(b, 7.0 * k, t.hover, 1.0, 4.0)
+                hot = true
+            }
+            cv.icon(b.cx(), b.cy(), icon(way.0), 13.0 * k, if on { t.fg } else { t.muted }, false)
+            x += w
+        }
+    }
+    let w = cv.width(words, REGULAR, 11.5 * k)
+    let _ = cv.text(q.x + gut + a.z(4.0), q.y + a.z(17.5), words, REGULAR, 11.5 * k, if hot { t.fg } else { t.muted })
+    if j != DM_END {
+        let about = a.diffs[i].files[f].lines[j].text.clone()
+        if about != "" { cv.mono(q.x + gut + w + a.z(18.0), q.y + a.z(17.0), hi(q.w - gut - w - a.z(90.0), 0), about, 11.0 * k, t.dim) }
+    }
+}
+/// A gap was pressed: ask for the lines.
+pub fn App.more_press(mut a: App, i: u64, f: u64, h: u64) {
+    if f >= a.diffs[i].files.len() { return }
+    let j = h / 4
+    let way = h % 4
+    let g = a.gap_at(i, f, j) ?? return
+    let from = g.new
+    let to = g.new + if g.known { g.many - 1u32 } else { 19u32 }
+    if way == 2 && g.known && g.many > 20u32 { from = to - 19u32 } else if way == 1 && to > from + 19u32 { to = from + 19u32 }
+    let rel = a.diffs[i].files[f].rel.clone()
+    let staged = if a.diffs[i].files[f].staged { "1" } else { "0" }
+    a.chores.push(("${a.diffs[i].host}\n${a.diffs[i].key}\n${rel}\n${staged}\n${j}\n${way}\n${from}\n${to}", "diffs-lines"))
+}
+pub fn App.more_load(mut a: App, about: str) needs { std.sys.Process } {
+    let p = std.text.split(about, "\n")
+    if p.len() < 8 { return }
+    let i = a.diffs_at(p[0], p[1]) ?? return
+    if a.diffs[i].cwd == "" { return }
+    a.errand("lines", about, DIFF_LINES, [a.diffs[i].cwd.clone(), p[2].clone(), p[3].clone(), p[6].clone(), p[7].clone()])
+}
+/// Those lines came.
+pub fn App.more_came(mut a: App, about: str, t: str) {
+    let p = std.text.split(about, "\n")
+    if p.len() < 8 { return }
+    let i = a.diffs_at(p[0], p[1]) ?? return
+    let lines = std.text.split(t, "\n")
+    if lines.len() == 0 || lines[0].trim() == "E" { return a.say("The file could not be read") }
+    let total = digits_of(lines[0].trim()).to_u32()
+    let found: Option<u64> = .None
+    for f in 0..a.diffs[i].files.len() { if a.diffs[i].files[f].rel == p[2] && a.diffs[i].files[f].staged == (p[3] == "1") { found = .Some(f) } }
+    let f = found ?? return
+    let j = digits_of(p[4])
+    let way = digits_of(p[5])
+    let from = digits_of(p[6]).to_u32()
+    let g = a.gap_at(i, f, j) ?? return
+    // The changes may have been read again while this was on its way.
+    if from < g.new || g.known && from >= g.new + g.many { return }
+    a.diffs[i].files[f].total = total
+    a.diffs[i].files[f].counted = true
+    a.all = true
+    let up = way == 2 && j != DM_END
+    let at = if j == DM_END { a.diffs[i].files[f].lines.len() } else if up { j + 1 } else { j }
+    let want = digits_of(p[7]).to_u32()
+    let last = if want < total { want } else { total }
+    if last < from { return }
+    let many = (last + 1u32 - from).to_u64()
+    if lines.len() < many + 1 { return }
+    let old: Vec<DLine> = []
+    for x in a.diffs[i].files[f].lines { old.push(DLine { op: x.op, old: x.old, new: x.new, text: x.text.clone(), hunk: x.hunk }) }
+    let hunk: u32 = if j == DM_END || j >= old.len() { if old.len() > 0 { old[old.len() - 1].hunk } else { 0u32 } } else { old[j].hunk }
+    let all: Vec<DLine> = []
+    for z in 0..old.len() + 1 {
+        if z == at {
+            for n in 0..many {
+                let text = lines[n + 1].clone()
+                if text.ends_with("\r") { text = text[0..text.len() - 1].clone() }
+                let number = from + n.to_u32()
+                all.push(DLine { op: ' ', old: g.old + (number - g.new), new: number, text, hunk })
+            }
+        }
+        if z < old.len() { all.push(DLine { op: old[z].op, old: old[z].old, new: old[z].new, text: old[z].text.clone(), hunk: old[z].hunk }) }
+    }
+    if up {
+        // The hunk now begins with the first of them.
+        all[j].old = g.old + (from - g.new)
+        all[j].new = from
+    }
+    a.diffs[i].files[f].lines = move all
+    let rel = a.diffs[i].files[f].rel.clone()
+    let staged = a.diffs[i].files[f].staged
+    for n in 0..a.diffs[i].notes.len() {
+        if a.diffs[i].notes[n].rel != rel || a.diffs[i].notes[n].staged != staged { continue }
+        if a.diffs[i].notes[n].from >= at { a.diffs[i].notes[n].from += many }
+        if a.diffs[i].notes[n].to >= at { a.diffs[i].notes[n].to += many }
+    }
+    a.diffs[i].pick_file = -1
+    a.look_all(i)
+    // What was under the button stays where it was, when the new lines came above it.
+    if up { a.diffs[i].top += many.to_u32().to_i32() * a.z(20.0) }
+}

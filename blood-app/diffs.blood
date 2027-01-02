@@ -9,6 +9,8 @@ pub struct DFile {
     pub staged: bool = false, pub made: bool = false, pub gone: bool = false, pub clash: bool = false, pub binary: bool = false, pub untracked: bool = false, pub open: bool = true,
     /// What a patch of one hunk begins with, and the hunks as they came.
     pub head: str = "", pub hunks: Vec<str> = [],
+    /// How many lines the file has, once it was read for the lines a patch leaves out.
+    pub total: u32 = 0, pub counted: bool = false,
 }
 pub struct Diffs {
     pub host: str, pub key: str, pub cwd: str = "",
@@ -296,7 +298,17 @@ pub fn App.diffs_came(mut a: App, about: str, t: str) {
     }
     read_file_patch(block, stage == 1, stage == 3, root, mut files)
     // What was folded or opened stays so.
-    for f in 0..files.len() { for o in a.diffs[i].files { if o.path == files[f].path && o.staged == files[f].staged { files[f].open = o.open } } }
+    for f in 0..files.len() { for o in a.diffs[i].files { if o.path == files[f].path && o.staged == files[f].staged {
+        files[f].open = o.open
+        // The same patch as before: what was shown of the lines it leaves out stays.
+        let same = o.hunks.len() == files[f].hunks.len()
+        if same { for h in 0..o.hunks.len() { if o.hunks[h] != files[f].hunks[h] { same = false } } }
+        if same && o.lines.len() > files[f].lines.len() {
+            let kept: Vec<DLine> = []
+            for x in o.lines { kept.push(DLine { op: x.op, old: x.old, new: x.new, text: x.text.clone(), hunk: x.hunk }) }
+            files[f].lines = move kept
+        }
+    } } }
     a.diffs[i].files = move files
     a.notes_follow(i)
     a.diffs[i].opened = -1
@@ -426,6 +438,7 @@ pub fn App.diff_press(mut a: App, host: str, n: u64) {
         20 | 21 | 22 | 23 | 24 => a.note_press(i, e.0, f, h),
         30 | 31 | 32 | 33 => a.look_press(i, e.0),
         34 | 35 => a.tree_press(i, e.0, f),
+        36 => a.more_press(i, f, h),
         _ => {}
     }
 }
@@ -515,6 +528,7 @@ pub fn App.diff_tip(a: App, host: str, n: u64) -> str {
         3 => "View options",
         4 => "Fold or unfold all",
         5 => if f == 0 { "Side by side" } else if f == 1 { "Break long lines" } else if f == 2 { "Hide whitespace changes" } else if f == 3 { "Hide test files" } else { "List of files" },
+        36 => if e.2 % 4 == 0 { "Show them" } else if e.2 % 4 == 1 { "Show 20 more below" } else { "Show 20 more above" },
         35 => if f < a.diffs[i].files.len() { a.diffs[i].files[f].rel.clone() } else { "" },
         7 => if f < a.diffs[i].files.len() { if a.diffs[i].files[f].staged { if hunk { "Unstage these lines" } else { "Unstage" } } else if hunk { "Stage these lines" } else { "Stage" } } else { "" },
         8 => if hunk { "Take these lines back" } else { "Take back" },
@@ -995,25 +1009,11 @@ pub fn App.paint_diffs(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, host: s
                     let h = a.diffs[i].files[f].lines[j].hunk.to_u64()
                     let end = j + 1
                     while end < n && a.diffs[i].files[f].lines[end].op != '@' { end += 1 }
-                    if y + sep > b.y && y < b.bottom() {
-                        let q = rect(b.x, y, b.w, sep)
-                        cv.fill(q, mix(t.bg, t.fg, 0.045))
-                        let before = a.diffs[i].files[f].lines[j].new
-                        let gap = if j == 0 { if before > 1 { before - 1 } else { 0u32 } } else {
-                            let p = j - 1
-                            while p > 0 && a.diffs[i].files[f].lines[p].new == 0 { p -= 1 }
-                            let last = a.diffs[i].files[f].lines[p].new
-                            if before > last + 1 { before - last - 1 } else { 0u32 }
-                        }
-                        let words = if gap == 1 { "1 unmodified line" } else { "${gap} unmodified lines" }
-                        let w = cv.width(words, REGULAR, 11.5 * k)
-                        let _ = cv.text(b.x + gut + a.z(4.0), y + a.z(17.5), words, REGULAR, 11.5 * k, t.muted)
-                        let about = a.diffs[i].files[f].lines[j].text.clone()
-                        if about != "" { cv.mono(b.x + gut + w + a.z(18.0), y + a.z(17.0), hi(b.right() - b.x - gut - w - a.z(90.0), 0), about, 11.0 * k, t.dim) }
-                    }
+                    let tall_head = if a.gap_at(i, f, j) is .Some(_) { sep } else { 0 }
+                    if tall_head > 0 && y + tall_head > b.y && y < b.bottom() { a.paint_gap(mut cv, mut hits, i, f, j, rect(b.x, y, b.w, tall_head), gut) }
                     // Buttons for the hunk show while the mouse is anywhere in it.
                     if own && !space && !a.diffs[i].files[f].untracked && !a.diffs[i].files[f].clash {
-                        let tall = sep
+                        let tall = tall_head
                         for z in j + 1..end { tall += a.diff_rows(i, f, z, split, cols).to_i32() * high }
                         if a.mx >= b.x && a.mx < b.right() && a.my >= hi(y, b.y + head) && a.my < y + tall {
                             let by = lo(hi(y, b.y + head), y + tall - a.z(26.0))
@@ -1026,8 +1026,8 @@ pub fn App.paint_diffs(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, host: s
                             if !staged { a.diff_icon(mut cv, mut hits, i, rect(right - q * 2 - a.z(2.0), by + a.z(2.0), q, a.z(24.0)), "arrow-u-up-left", false, DF_BACK, f, h) }
                         }
                     }
-                    y += sep
-                    total += sep
+                    y += tall_head
+                    total += tall_head
                     j += 1
                     continue
                 }
@@ -1122,7 +1122,13 @@ pub fn App.paint_diffs(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, host: s
                 }
                 j = adds
             }
+            if a.gap_at(i, f, DM_END) is .Some(_) {
+                if y + sep > b.y && y < b.bottom() { a.paint_gap(mut cv, mut hits, i, f, DM_END, rect(b.x, y, b.w, sep), gut) }
+                y += sep
+                total += sep
+            }
         }
+
         // The head of the file at the top stays there while its lines go by.
         if y0 < b.y && y > b.y { pinned = .Some((f, y0, y)) } else if y0 + head > b.y && y0 < b.bottom() {
             let q = rect(b.x, y0, b.w, head)
