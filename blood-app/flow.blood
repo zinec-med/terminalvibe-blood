@@ -19,7 +19,7 @@ pub enum Op {
 }
 /// A thing with its own scrolling. `end`: it starts at its end, and stays there.
 pub struct Inner { pub key: str, pub r: Rect, pub wide: i32, pub part: Sheaf, pub fade: bool, pub end: bool, pub from: u64, pub to: u64 }
-pub struct Sheaf { pub h: i32 = 0, pub ops: Vec<Op> = [], pub hits: Vec<(Rect, Deed)> = [], pub tips: Vec<(Rect, str)> = [], pub text: str = "", pub asked: u64 = 0, pub moves: bool = false }
+pub struct Sheaf { pub h: i32 = 0, pub ops: Vec<Op> = [], pub hits: Vec<(Rect, Deed)> = [], pub tips: Vec<(Rect, str)> = [], pub text: str = "", pub asked: u64 = 0, pub moves: bool = false, pub title: str = "", pub reply: str = "" }
 @derive(Copy)
 pub struct Style { pub size: f32, pub lh: f32, pub weight: u32, pub c: u32, pub sent: bool = false }
 struct Parked { part: Sheaf, y: f32 }

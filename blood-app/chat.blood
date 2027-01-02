@@ -1375,6 +1375,46 @@ fn App.page(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, 
 }
 fn Chat.measure(c: Chat, fly: i32) -> i32 { if c.slabs.len() == 0 { c.col.1 + fly } else { c.slabs[c.slabs.len() - 1].y + c.slabs[c.slabs.len() - 1].part.h + c.col.1 + fly } }
 /// A mark for every message, at the left: where it is, and which show.
+fn App.tick_card(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, id: str, n: u64, title: str, reply: str, y: i32, area: Rect) {
+    let t = a.theme
+    let k = a.scale
+    let one = hi(a.z(1.0), 1)
+    let w = lo(a.z(320.0), area.w - a.z(48.0))
+    let tw = w - 2 * (one + a.z(12.0))
+    if tw < a.z(40.0) { return }
+    // Up to three lines of the answer.
+    let lines: Vec<str> = []
+    let line = ""
+    let more = false
+    for word in std.text.split(reply, " ") {
+        if word == "" { continue }
+        let next = if line == "" { word.clone() } else { "${line} ${word}" }
+        if line != "" && cv.width(next, REGULAR, 14.0 * k) > tw {
+            lines.push(line.clone())
+            line = word.clone()
+            if lines.len() == 3 {
+                more = true
+                break
+            }
+        } else { line = next }
+    }
+    if !more && line != "" { lines.push(line.clone()) }
+    let h = 2 * (one + a.z(12.0)) + a.z(20.0) + if lines.len() == 0 { 0 } else { a.z(4.0) + lines.len().to_i32() * a.z(20.0) }
+    let r = rect(area.x + a.z(36.0), held(y - h / 2, area.y + a.z(4.0), hi(area.bottom() - h - a.z(4.0), area.y + a.z(4.0))), w, h)
+    cv.shadow(r, 13.0 * k, 24.0 * k, a.z(8.0), 0.27)
+    cv.round(r, 13.0 * k, mix(t.bg, t.fg, 0.1), 1.0, 4.0)
+    cv.frame(r, 13.0 * k, k, t.line)
+    let x = r.x + one + a.z(12.0)
+    let at = r.y + one + a.z(12.0)
+    cv.fit(x, at + a.z(14.9), tw, if title == "" { "User message" } else { title }, MEDIUM, 14.0 * k, t.fg)
+    at += a.z(24.0)
+    for i in 0..lines.len() {
+        let s = if more && i == 2 { "${lines[i]} …" } else { lines[i].clone() }
+        cv.fit(x, at + a.z(14.9), tw + a.z(2.0), s, REGULAR, 14.0 * k, t.muted)
+        at += a.z(20.0)
+    }
+    add(mut hits, r, .Chat(id.clone(), .Tick(n)))
+}
 fn App.ticks(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, c: Chat, area: Rect, marks: u64) {
     if marks < 2 { return }
     let t = a.theme
@@ -1387,7 +1427,9 @@ fn App.ticks(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, c: Chat, area: Rect, 
     let wide = held(((area.w.to_f32() / a.scale - 788.0) / 2.0 - 4.0).to_i32(), 12, 40)
     cv.fill(rect(area.x + a.z(16.0), y0, one, rail), mix(t.bg, t.border, 0.15))
     let i: i32 = 0
+    let card: Option<(u64, str, str, i32)> = .None
     for s in c.slabs { if s.asks {
+        if i == on { card = .Some((i.to_u64(), s.part.title.clone(), s.part.reply.clone(), y0 + round_i(rail.to_f32() * i.to_f32() / (n - 1).to_f32()))) }
         let far = if i > on { i - on } else { on - i }
         let y = area.y + c.col.1 + s.y - c.top
         let seen = y + s.part.h > area.y && y < area.bottom()
@@ -1398,6 +1440,7 @@ fn App.ticks(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, c: Chat, area: Rect, 
         add(mut hits, rect(area.x, at - half, a.z(4.0 + wide.to_f32()), 2 * half), .Chat(c.id.clone(), .Tick(i.to_u64())))
         i += 1
     } }
+    if card is .Some(x) { a.tick_card(mut cv, mut hits, c.id, x.0, x.1, x.2, x.3, area) }
 }
 /// How high what the message answers to is, above the text.
 fn App.reply_high(a: App, f: Fonts, c: Chat, w: i32) -> i32 {

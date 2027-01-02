@@ -14,7 +14,7 @@ pub struct Toast { pub id: u64, pub kind: Tone2, pub title: str, pub more: str, 
 pub fn App.say(mut a: App, t: str) { a.toast(.Plain, t, "", "") }
 pub fn App.toast(mut a: App, move kind: Tone2, title_: str, more: str, show: str) {
     a.toast_next += 1
-    a.toasts.insert(0, Toast { id: a.toast_next, kind: move kind, title: title_.clone(), more: more.clone(), show: show.clone(), left: 4000 }) catch { _ => {} }
+    a.toasts.insert(0, Toast { id: a.toast_next, kind: move kind, title: std.text.replace(title_, "\n", " "), more: std.text.replace(more, "\n", " "), show: show.clone(), left: 4000 }) catch { _ => {} }
     a.toasts.truncate(30)
     a.all = true
 }

@@ -1034,6 +1034,16 @@ fn Page.turn(p: Page, mut l: Lay, f: Fonts, v: Scene, i: u64, u: u64, e: u64, ba
         p.steps(mut l, f, rest, base, i, true, p.w)
         return
     }
+    // What the mark of this turn at the left shows: the message and how its answer begins.
+    l.p.title = first_letters(flat_line(first.text), 160)
+    let n = rest.len()
+    while n > 0 {
+        n -= 1
+        if rest[n].1.who is .Agent && rest[n].1.text != "" {
+            l.p.reply = first_letters(flat_line(rest[n].1.text), 400)
+            break
+        }
+    }
     if first.who is .Event { p.event(mut l, f, first) } else {
         if l.y > 0.0 { l.y += 20.0 * k }
         p.prompt(mut l, f, first.text, first.pics, if first.steered { "Steered" } else { "" }, first.at, i)
