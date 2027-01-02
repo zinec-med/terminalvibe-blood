@@ -281,6 +281,7 @@ pub fn App.do_chores(mut a: App) needs { FrameSys, std.sys.Fs, std.sys.Clock, st
             "editor" => if at_of(tab, ":") is .Some(n) { a.errand("quiet", "", "command -v \"$$1\" >/dev/null && (\"$$1\" \"$$2\" >/dev/null 2>&1 &)", [tab[0..n].clone(), tab[n + 1..tab.len()].clone()]) },
             "subagent" => if at_of(tab, "\t") is .Some(p) { a.open_helper(tab[0..p].clone(), tab[p + 1..tab.len()].clone()) },
             "tasks-open" => a.open_tasks(),
+            "ws-attach" => a.attach_ws(tab),
             "edge" => if at_of(tab, "\t") is .Some(p) { a.edge_does(tab[0..p].clone(), tab[p + 1..tab.len()].clone()) },
             "checks-logs" => if at_of(tab, "\n") is .Some(p) { a.checks_logs_came(tab[0..p].clone(), tab[p + 1..tab.len()].clone()) },
             "checks" => {

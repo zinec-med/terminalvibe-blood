@@ -716,7 +716,9 @@ pub fn App.let_go(mut a: App) needs { std.sys.Random } {
             if a.model.ws[w].tab_count() == 1 { a.ask(Dialog { ready: true, label: "Move the last tab and close \"${a.model.ws[w].label()}\"?", act: .Away(t.clone(), s.id.clone()) }) } else { a.act(.Away(t.clone(), s.id.clone()), true) }
         } else { a.drop_here(t) },
         .Lane(b, l, on) => if on { a.drop_lane(b, l) } else { a.lane(b, l, .Fold, false) },
-        .Side(folder, id, on) => if on {
+        .Side(folder, id, on) => if on && !folder && a.drop_term() is .Some(p) {
+            a.chores.push(("${id}\t${a.panes[p].tab}", "ws-attach"))
+        } else if on {
             if spot is .Some(s) { if a.model.put(folder, id, s.folder, s.id, s.at) { a.touch() } }
         } else if folder { if a.model.folder(id) is .Some(f) {
             a.model.folders[f].set("collapsed", .Bool(!a.model.folders[f].yes("collapsed")))

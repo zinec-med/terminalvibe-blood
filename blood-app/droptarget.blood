@@ -26,15 +26,17 @@ pub fn App.drop_lights(a: App, id: str) -> bool {
     false
 }
 pub fn App.drop_paint(a: App, mut cv: Canvas) {
-    if !a.drag_files { return }
-    let side = a.drop_side()
+    // A workspace taken from the sidebar, over a terminal that can take it.
+    let ws = a.drag is .Side(false, _, true)
+    if !a.drag_files && !(ws && a.drop_term() is .Some(_)) { return }
+    let side = if ws { 0 } else { a.drop_side() }
     let t = a.theme.clone()
     let k = a.scale
     let area = if side == 1 { a.shelf_rect().inset(a.z(6.0)) }
         else if side == 2 { rect(0, a.z(TITLE), a.z(a.side_w), a.h - a.z(TITLE)).inset(a.z(6.0)) }
         else if a.drop_term() is .Some(p) { a.panes[p].area }
         else { return }
-    let words = if side == 1 { "Folder: new chat" } else if side == 2 { "Folder: new workspace" } else { "Drop files to attach" }
+    let words = if side == 1 { "Folder: new chat" } else if side == 2 { "Folder: new workspace" } else if ws { "Drop workspace to attach" } else { "Drop files to attach" }
     let rad = if side != 0 { 14.0 } else { 26.0f32 } * k
     cv.round(area, rad, t.bg, 0.18, 4.0)
     cv.dashed(area, rad, k, t.accent)

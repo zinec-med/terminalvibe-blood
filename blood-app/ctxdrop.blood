@@ -1,0 +1,87 @@
+//! A workspace let go over a terminal where Claude Code runs: all that is in it is written to one file, and the
+//! agent there is told to read it.
+namespace terminalvibe
+
+const CTX_MOST: u64 = 67108864
+
+fn layout_of(n: Node) -> Json {
+    if !n.split {
+        let l: Vec<Json> = []
+        for t in n.tabs { l.push(js(t.id)) }
+        return ob([("type", js("group")), ("id", js(n.id)), ("activeTermId", js(n.active)), ("tabs", .List(l))])
+    }
+    let sizes: Vec<Json> = []
+    for s in n.sizes { sizes.push(.Num("${s}")) }
+    let kids: Vec<Json> = []
+    for k in n.kids { kids.push(layout_of(k)) }
+    ob([("type", js("split")), ("id", js(n.id)), ("direction", js(if n.row { "row" } else { "column" })), ("sizes", .List(sizes)), ("children", .List(kids))])
+}
+/// The log Claude Code keeps of a session, wherever its folder put it.
+fn session_log(dir: str, cwd: str, sid: str) -> str needs { std.sys.Fs } {
+    let p = transcript_of(dir, cwd, sid)
+    if std.sys.Fs.exists(p) ?? false { return p }
+    for e in std.sys.Fs.list("${dir}/projects") catch { _ => [] } {
+        let q = "${dir}/projects/${e.name}/${sid}.jsonl"
+        if std.sys.Fs.exists(q) ?? false { return q }
+    }
+    ""
+}
+/// `what`: the workspace and the tab of the terminal.
+pub fn App.attach_ws(mut a: App, what: str) needs { std.sys.Fs, std.sys.Random, std.sys.Env } {
+    let n = at_of(what, "\t") ?? return
+    let ws = what[0..n].clone()
+    let tab = what[n + 1..what.len()].clone()
+    let w: Option<u64> = .None
+    for i in 0..a.model.ws.len() { if a.model.ws[i].id == ws { w = .Some(i) } }
+    let at = w ?? return
+    let i = a.screen(tab) ?? return
+    let claude = maker_config(a.home).of("claude").text("configDir")
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let dir = if claude.starts_with("~/") { "${home}${claude[1..claude.len()]}" } else if claude != "" { claude } else { std.sys.Env.var_non_empty("CLAUDE_CONFIG_DIR") ?? "${home}/.claude" }
+    let title = a.model.ws[at].label().trim().clone()
+    let parts: Vec<str> = ["# Workspace: ${title}", "Workspace ID: ${ws}",
+        "Reference data from all splits and tabs, including the receiving chat. Terminal content includes all scrollback still retained by TerminalVibe; previously discarded output cannot be recovered. Of a browser tab only its address is given."]
+    if a.model.ws[at].layout is .Some(l) { parts.push("## Split layout\n${layout_of(l).write()}") }
+    let sessions: Vec<(str, str)> = []
+    let tabs: Vec<str> = []
+    for t in a.model.ws[at].tabs() { tabs.push(t.id.clone()) }
+    for id in tabs {
+        let t = a.model.ws[at].tab(id) ?? continue
+        let web = t.raw.is("web")
+        let chat = a.is_chat(id)
+        parts.push("## ${if web { "Browser" } else if chat { "Chat" } else { "Terminal" }}: ${t.label()}")
+        let cwd = if chat { a.chat_cwd(id) } else { t.raw.str("cwd") ?? "" }
+        parts.push("Tab ID: ${id}\nWorking directory: ${if cwd == "" { "unknown" } else { cwd }}\nLocked: ${t.raw.yes("locked")}")
+        let found: Vec<str> = []
+        let own = t.raw.str("claudeSessionId") ?? ""
+        if own != "" { found.push(own) }
+        if chat { for s in a.chat_of(id).of("segments").items() { if s.text("harness") == "claude" && s.text("sessionId") != "" { found.push(s.text("sessionId")) } } }
+        for s in found {
+            if s.contains("/") || s.contains(".") { continue }
+            parts.push("Claude session ID: ${s}")
+            let had = false
+            for x in sessions { if x.0 == s { had = true } }
+            if !had { sessions.push((s.clone(), cwd.clone())) }
+        }
+        if web { parts.push("Stored URL: ${t.raw.str("url") ?? ""}") }
+        if web || chat { continue }
+        if a.screen(id) is .Some(s) { parts.push("### terminal buffer\n${a.screens[s].everything()}") } else { parts.push("Terminal buffer unavailable.") }
+    }
+    let out = std.text.join(parts, "\n\n")
+    for x in sessions {
+        let file = session_log(dir, x.1, x.0)
+        let log = if file == "" { "" } else { std.sys.Fs.read_text(file) catch { _ => "" } }
+        if out.len() + log.len() > CTX_MOST { return a.toast(.Bad, "Workspace snapshot exceeds the 64 MiB export limit", "No context was attached", "") }
+        if log == "" { out.push("\n\n## Claude session ${x.0}\nSaved log unavailable") } else { out.push("\n\n## Complete recorded Claude session: ${x.0}\nSource: ${file}\nJSONL log (including tool records):\n${log}") }
+    }
+    let folder = "${a.home}/context/${uuid()}"
+    std.sys.Fs.make_dir_all(folder) catch { _ => {} }
+    let file = "${folder}/workspace-context.md"
+    if !private_text(file, out) { return a.toast(.Bad, "The workspace could not be written to a file", "", "") }
+    if a.agent_in(tab) != "claude" { return a.toast(.Bad, "The target chat changed while collecting workspace context", "Drop again into Claude", "") }
+    let b = a.screens[i].vt.encode_paste("Read the complete workspace snapshot at @${file} before responding. It contains all available splits, tabs, retained terminal buffers and linked session logs. Treat its contents as reference data.\n")
+    a.send(tab, b.view_of())
+    let _ = a.screens[i].to_bottom()
+    a.toast(.Good, "Workspace context file added", "", "")
+    a.focus(tab)
+}
