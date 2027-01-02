@@ -237,6 +237,10 @@ pub fn App.do_chores(mut a: App) needs { FrameSys, std.sys.Fs, std.sys.Clock, st
             }
             "view" => a.view_load(),
             "long-paste" => a.long_paste(tab),
+            "ask-paste" => a.pilot_paste(tab),
+            "ask-run" => a.pilot_run(tab, false),
+            "ask-queue" => a.pilot_run(tab, true),
+            "ask-attach" => a.choose_file("attach", "ask:${tab}"),
             "agents" => a.agents_look(false),
             "hub" => if tab == "" { a.hub_load() } else { a.hub_open(tab == "issues") },
             "sign-stop" => a.sign_stop(),

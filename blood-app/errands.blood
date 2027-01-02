@@ -62,6 +62,7 @@ fn App.errand_done(mut a: App, what: str, about: str, t: str) needs { std.sys.Fs
                 a.beneath = was
                 return
             }
+            if what == "attach" && about.starts_with("ask:") { return a.pilot_attach(about[4..about.len()].clone(), l) }
             a.took(what, about, l)
         }
         _ => {}

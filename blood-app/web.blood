@@ -230,6 +230,7 @@ fn App.web_over(mut a: App, code: i32) needs { FrameSys, std.sys.Fs } {
         a.web.pages[i].fault = 0
         a.blocks_lost()
     } }
+    a.hands_lost("The browser closed.")
     a.web.pages.retain({ p => p.of == "" })
     a.web.docks = []
     a.web.typing = ""
@@ -273,6 +274,7 @@ fn App.web_joined(mut a: App, id: str, line: str) {
     a.web.pages[i].next = a.now
     a.web.lines.push((line.clone(), id.clone(), true))
     if id == BLOCKS { return a.blocks_joined(line) }
+    if id == HANDS { return a.hands_joined(line) }
     if a.web.pages[i].of == "" { a.web.settle(line) } else {
         for m in ["Page.enable", "Runtime.enable"] { a.web.go(line, m, nothing()) }
         a.web.go(line, "Runtime.addBinding", ob([("name", js("__tvSend"))]))
@@ -341,7 +343,7 @@ fn App.web_window(mut a: App, id: str, r: Json) needs { FrameSys } {
 /// The window fills its place now: it goes into the tab.
 fn App.web_in(mut a: App, id: str) needs { FrameSys } {
     let i = a.web_at(id) ?? return
-    let hid = id == BLOCKS
+    let hid = id == BLOCKS || id == HANDS
     if a.web.pages[i].win == 0 { return }
     if a.web.pages[i].slot == 0 { a.web.pages[i].slot = FrameSys.slot() }
     let r = a.web.pages[i].at
@@ -475,6 +477,7 @@ fn App.web_got(mut a: App, v: Json) needs { FrameSys, std.sys.Random, std.sys.Fs
         main = l.2
     } }
     if id == BLOCKS { return a.blocks_got(v.text("method"), p) }
+    if id == HANDS { return a.hands_got(v.text("method"), p) }
     match v.text("method") {
         "Runtime.bindingCalled" => a.web_told(id, line, p, main),
         "Target.attachedToTarget" => {
@@ -637,6 +640,7 @@ fn App.web_answer(mut a: App, w: WebWait, v: Json) needs { FrameSys, std.sys.Ran
     let r = v.of("result")
     let id = w.page.clone()
     match w.what {
+        "hands" => a.hands_exposed(v),
         "made" => {
             let t = r.text("targetId")
             if a.web_at(id) is .None { if t != "" { a.web.go("", "Target.closeTarget", ob([("targetId", js(t))])) } } else { a.web_join(id, t) }
@@ -919,7 +923,7 @@ pub fn App.web_places(mut a: App, over: Vec<i32>, seen: Vec<(str, Rect, u64)>) n
             n += 5
         }
         // With Ctrl held the mouse is ours: a browser would zoom by itself with the wheel.
-        let deaf = a.ctrl && a.hover is .Page(_, _) || !(a.drag is .None)
+        let deaf = a.ctrl && a.hover is .Page(_, _) || !(a.drag is .None) || a.pilot_blocks(p.id)
         let same = cut.len() == p.cut.len() && deaf == p.deaf
         if same { for j in 0..cut.len() { if cut[j] != p.cut[j] { same = false } } }
         if !same || !p.shown || at.w != p.at.w || at.h != p.at.h {
@@ -940,7 +944,7 @@ pub fn App.web_tick(mut a: App) needs { FrameSys, std.sys.Random, std.sys.Fs } {
     // Pages whose tab is gone, and tabs that are looked at for the first time.
     for p in a.web.pages.clone() {
         let tab = if p.of != "" { p.of.clone() } else { p.id.clone() }
-        let here_ = if p.id == BLOCKS { a.blocks.open } else { a.model.of_tab(tab) is .Some(_) && (p.of == "" || a.web_docked(p.of) is .Some(_)) }
+        let here_ = if p.id == BLOCKS { a.blocks.open } else if p.id == HANDS { a.pilots.open } else { a.model.of_tab(tab) is .Some(_) && (p.of == "" || a.web_docked(p.of) is .Some(_)) }
         if here_ { continue }
         if p.slot != 0 { FrameSys.unslot(p.slot, p.win) }
         if p.frame != "" { a.web.go("", "Target.closeTarget", ob([("targetId", js(p.frame))])) }
@@ -963,6 +967,7 @@ pub fn App.web_tick(mut a: App) needs { FrameSys, std.sys.Random, std.sys.Fs } {
         if !a.web.pages[i].goes && a.web.pages[i].fault == 0 && !is_blank(a.web.pages[i].url) { a.web_make(q.tab) }
     } }
     if a.web_at(BLOCKS) is .Some(i) { if !a.web.pages[i].goes && a.web.pages[i].fault == 0 { a.web_make(BLOCKS) } }
+    if a.web_at(HANDS) is .Some(i) { if !a.web.pages[i].goes && a.web.pages[i].fault == 0 { a.web_make(HANDS) } else if a.web.pages[i].fault != 0 { a.hands_lost("The browser agent could not start.") } }
     a.web_get_tick()
     if a.web.filled != "" && a.pane(a.web.filled) is .None { a.web_fill(a.web.filled.clone(), false) }
     if a.web.pid == 0 { return }
@@ -1036,7 +1041,7 @@ pub fn App.web_due(a: App) -> u64 {
 fn App.web_keys_go(mut a: App) needs { FrameSys } {
     let id = a.active()
     let want = ""
-    if a.focused && a.web.editing == "" && a.menu is .None && !a.web_covered() && !a.finding() && a.web.past is .None && a.shelf.typing == 0 {
+    if a.focused && !a.pilot_types() && a.web.editing == "" && a.menu is .None && !a.web_covered() && !a.finding() && a.web.past is .None && a.shelf.typing == 0 {
         if a.web.typing == "${id}#tools" { if a.web_at(a.web.typing) is .Some(_) { id = a.web.typing.clone() } }
         if a.web_at(id) is .Some(i) { if a.web.pages[i].shown && a.web.pages[i].win != 0 { want = id } }
     }
@@ -1069,6 +1074,7 @@ pub fn App.web_pressed(mut a: App, slot: i32, button: i32) {
         } }
         if a.active() != tab { a.focus(tab) }
         a.web.typing = id
+        a.pilots.typing = ""
         a.all = true
         return
     } }

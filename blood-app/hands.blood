@@ -1,0 +1,1243 @@
+//! Ask the browser: an agent that works on the page of a browser tab. Its hands (assets/hands) and the turns it takes run
+//! in a page of the browser that nobody sees, which is allowed to speak to the browser itself. Here are that page, the
+//! agent's program, and the bar the questions are typed into.
+namespace terminalvibe
+
+pub const HANDS: str = "#hands"
+const ASKED_KEY: str = "tv-page-history"
+const ASK_WHO_KEY: str = "tv-page-agent"
+const ASKED_KEPT: u64 = 200
+const ASK_LINE: f32 = 21.7
+/// Which agents can be asked here, the first that is installed being the usual one.
+const ASK_AGENTS: [str; 9] = ["claude", "codex", "opencode", "antigravity", "cursor-agent", "copilot", "qwen", "amp", "aider"]
+
+pub struct PilotFile { pub path: str, pub name: str, pub image: bool }
+pub struct PilotNote { pub text: str, pub files: Vec<PilotFile> }
+/// `kind`: 0 an answer, 1 what it is at, 2 it went wrong, 3 nothing was to be said.
+pub struct PilotBar {
+    pub tab: str, pub edit: Quill, pub open: bool = false, talk: bool = false, says: str = "", whole: str = "", kind: i32 = 0, busy: bool = false,
+    hid: bool = false, past: bool = false, off: i32 = 0, up: i32 = 0, tall: i32 = 0, high: i32 = 0, sent: i64 = 0, files: Vec<PilotFile> = [], queue: Vec<PilotNote> = [],
+    recall: i64 = -1, draft: str = "", room: Rect = rect(0, 0, 0, 0), told: str = "",
+}
+pub struct PilotPast { pub at: i64, pub text: str, pub agent: str, pub reply: str = "", pub bad: bool = false, pub steered: bool = false, pub shut: bool = false, pub files: Vec<str> = [] }
+struct PilotProc { id: str, pid: i32, to: i32, from: i32, once: bool, born: u64, rest: std.bytes.Bytes, out: std.bytes.Bytes, gone: u64, heard: Vec<str>, err: str, name: str }
+struct PilotLock { page: str, busy: bool, open: bool, mine: bool }
+pub struct Pilots {
+    pub open: bool = false, ready: bool = false, queued: Vec<str> = [], pub bars: Vec<PilotBar> = [], pub typing: str = "", procs: Vec<PilotProc> = [],
+    locks: Vec<PilotLock> = [], pub sent: Vec<PilotPast> = [], loaded: bool = false, idle: u64 = 0, zones: Vec<(Rect, Deed)> = [], pub userdir: str = "", pub claude_dir: str = "",
+}
+
+// ── Which bar ──
+pub fn App.pilot_at(a: App, tab: str) -> Option<u64> {
+    for i in 0..a.pilots.bars.len() { if a.pilots.bars[i].tab == tab { return .Some(i) } }
+    .None
+}
+pub fn App.pilot_shows(a: App, tab: str) -> bool { if a.pilot_at(tab) is .Some(i) { a.pilots.bars[i].open } else { false } }
+/// The keys are the bar's.
+pub fn App.pilot_types(a: App) -> bool {
+    let t = a.pilots.typing.clone()
+    t != "" && t == a.active() && a.menu is .None && a.dialog is .None && a.sheet is .None && !a.finding() && a.web.editing == "" && a.shelf.typing == 0 && a.pilot_shows(t)
+}
+/// Opens the bar over a page, or puts it away.
+pub fn App.pilot_open(mut a: App, tab: str) {
+    if a.pilot_types() && a.pilots.typing == tab { return a.pilot_shut(tab) }
+    a.focus(tab)
+    a.pilot_load()
+    let i = a.pilot_at(tab) ?? {
+        a.pilots.bars.push(PilotBar { tab: tab.clone(), edit: Quill.new() })
+        a.pilots.bars.len() - 1
+    }
+    a.pilots.bars[i].open = true
+    a.pilots.bars[i].past = false
+    if !a.pilots.bars[i].talk { a.pilots.bars[i].hid = false }
+    a.pilots.typing = tab.clone()
+    a.web.past = .None
+    a.caret()
+    // The agent is started now, so the first question isn't kept waiting.
+    let who = a.pilot_who()
+    if who.harness == "claude" {
+        a.hands_start()
+        a.hands_run("tvPilot.warm(${js(tab).write()},${pilot_who_json(who)});0")
+    }
+}
+pub fn App.pilot_shut(mut a: App, tab: str) {
+    if a.pilot_at(tab) is .Some(i) {
+        a.pilots.bars[i].open = false
+        a.pilots.bars[i].past = false
+    }
+    a.pilots.typing = ""
+    a.pilots.zones = []
+    a.all = true
+}
+fn App.pilot_load(mut a: App) {
+    if a.pilots.loaded { return }
+    a.pilots.loaded = true
+    for s in Json.parse(a.store.str(ASKED_KEY) ?? "").items() {
+        let files: Vec<str> = []
+        for f in s.of("files").items() { files.push(f.words()) }
+        a.pilots.sent.push(PilotPast { at: s.num("at", 0.0).to_i64(), text: s.text("text"), agent: s.text("agent"), reply: s.text("reply"), bad: s.yes("bad"), steered: s.yes("steered"), shut: s.yes("shut"), files })
+    }
+}
+fn App.pilot_keep(mut a: App) {
+    while a.pilots.sent.len() > ASKED_KEPT { let _ = a.pilots.sent.remove(0) catch { _ => break } }
+    let l: Vec<Json> = []
+    for s in a.pilots.sent {
+        let files: Vec<Json> = []
+        for f in s.files { files.push(js(f)) }
+        l.push(ob([("at", .Num("${s.at}")), ("text", js(s.text)), ("agent", js(s.agent)), ("reply", js(s.reply)), ("bad", .Bool(s.bad)), ("steered", .Bool(s.steered)), ("shut", .Bool(s.shut)), ("files", .List(files))]))
+    }
+    a.store.set(ASKED_KEY, js(Json.List(l).write()))
+    a.chores.push(("", "store"))
+}
+pub fn App.pilot_forget(mut a: App) {
+    a.pilots.sent = []
+    a.pilot_keep()
+    a.all = true
+}
+
+// ── Who is asked ──
+fn App.pilot_offered(a: App) -> Vec<str> {
+    let l: Vec<str> = []
+    let offered = a.offered()
+    for h in ASK_AGENTS { for m in offered { if m.id == h { l.push(h.clone()) } } }
+    l
+}
+pub fn App.pilot_who(a: App) -> Pick {
+    let have = a.pilot_offered()
+    let p = std.text.split(a.store.str(ASK_WHO_KEY) ?? "", "|")
+    let harness = ""
+    let model = ""
+    let effort = ""
+    if p.len() == 3 && (have.len() == 0 || have.contains(p[0].clone())) {
+        harness = p[0].clone()
+        model = p[1].clone()
+        effort = p[2].clone()
+    }
+    if harness == "" { harness = if have.len() > 0 { have[0].clone() } else { "claude" } }
+    if harness == "claude" {
+        if model == "" || model == "default" { model = "sonnet" }
+        if effort == "" || effort == "default" { effort = "low" }
+    }
+    if model == "" { model = "default" }
+    if effort == "" { effort = "default" }
+    Pick { harness, model, effort, access: "default", fast: false, ultra: false }
+}
+fn pilot_who_json(p: Pick) -> str {
+    ob([("harness", js(p.harness)), ("model", js(if p.model == "default" { "" } else { p.model })), ("effort", js(if p.effort == "default" { "" } else { p.effort }))]).write()
+}
+fn App.pilot_who_menu(mut a: App, tab: str) {
+    let l: Vec<Item> = []
+    let have = a.pilot_offered()
+    let now = a.pilot_who()
+    for h in have {
+        let m = a.maker(h)
+        let it = item(0, m.name, .Web(tab.clone(), "ask:who:${h}||"))
+        it.logo = m.bin.clone()
+        it.tint = .Some(m.color ?? a.theme.fg)
+        if h == "claude" {
+            let sub: Vec<Item> = []
+            for x in [("sonnet", "Sonnet"), ("opus", "Opus"), ("haiku", "Haiku")] {
+                let s = item(0, x.1, .Web(tab.clone(), "ask:who:claude|${x.0}|low"))
+                s.on = now.harness == "claude" && now.model == x.0
+                sub.push(move s)
+            }
+            it.sub = move sub
+        } else { it.on = now.harness == h }
+        l.push(move it)
+    }
+    if l.len() == 0 {
+        let it = item(icon("info"), "No agent CLI found on PATH", .Nothing)
+        it.off = true
+        l.push(move it)
+    }
+    a.open_items(move l)
+}
+
+// ── What is pressed ──
+pub fn App.pilot_do(mut a: App, tab: str, what: str) needs { std.sys.Random } {
+    a.all = true
+    if what == "ask" { return a.pilot_open(tab) }
+    if what == "ask:take" { return a.pilot_take(tab) }
+    if what == "ask:back" { return a.pilot_hand_back(tab) }
+    if what == "ask:lock" {
+        for i in 0..a.pilots.locks.len() { if a.pilots.locks[i].page == tab { a.pilots.locks[i].open = !a.pilots.locks[i].open } }
+        return
+    }
+    if what == "ask:wiped" { return a.pilot_forget() }
+    let i = a.pilot_at(tab) ?? return
+    if what.starts_with("ask:who:") {
+        a.store.set(ASK_WHO_KEY, js(what[8..what.len()].clone()))
+        a.chores.push(("", "store"))
+        return
+    }
+    a.pilots.typing = tab.clone()
+    a.caret()
+    if what.starts_with("ask:gone:") {
+        let n = sum_num(what[9..what.len()].clone()).to_u64()
+        let files = a.pilots.bars[i].files.len()
+        if n < files { let _ = a.pilots.bars[i].files.remove(n) catch { _ => return } } else if n - files < a.pilots.bars[i].queue.len() { let _ = a.pilots.bars[i].queue.remove(n - files) catch { _ => return } }
+        return
+    }
+    if what.starts_with("ask:chip:") {
+        let n = sum_num(what[9..what.len()].clone()).to_u64()
+        let files = a.pilots.bars[i].files.len()
+        if n < files {
+            let p = a.pilots.bars[i].files[n].path.clone()
+            if a.pilots.bars[i].files[n].image { a.view_pics([p.clone()], p.clone()) }
+        } else if n - files < a.pilots.bars[i].queue.len() && a.pilots.bars[i].edit.text == "" && files == 0 {
+            // A question that waits comes back to be changed.
+            let q = a.pilots.bars[i].queue.remove(n - files) catch { _ => return }
+            a.pilots.bars[i].edit.set(q.text)
+            a.pilots.bars[i].files = q.files
+        }
+        return
+    }
+    match what {
+        "ask:send" => a.chores.push((tab.clone(), "ask-run")),
+        "ask:text" => {
+            let q = a.pilots.bars[i].room
+            let at = a.pilots.bars[i].edit.place(a.faces, (a.mx - q.x).to_f32(), (a.my - q.y + a.pilots.bars[i].edit.top).to_f32(), ASK_LINE * a.scale)
+            a.pilots.bars[i].edit.take(at, a.clicks, a.shift)
+        }
+        "ask:attach" => a.chores.push((tab.clone(), "ask-attach")),
+        "ask:past" => {
+            let b = a.pilots.bars[i].past
+            let hid = a.pilots.bars[i].hid
+            a.pilots.bars[i].past = !b || hid
+            a.pilots.bars[i].hid = false
+            a.pilots.bars[i].up = 0
+        }
+        "ask:hide" => a.pilots.bars[i].hid = !a.pilots.bars[i].hid,
+        "ask:who" => a.pilot_who_menu(tab),
+        "ask:wipe" => a.ask(Dialog { title: "Clear this history?", label: "What was asked of pages, and what came of it, is forgotten. This can't be undone.", ok: "Clear", danger: true, act: .Web(tab.clone(), "ask:wiped") }),
+        "ask:talk" => a.pilot_talk_press(tab),
+        _ => {}
+    }
+}
+/// Something was pressed in what was said.
+fn App.pilot_talk_press(mut a: App, tab: str) needs { std.sys.Random } {
+    let i = a.pilot_at(tab) ?? return
+    let found: Deed = Deed.None
+    for z in a.pilots.zones { if z.0.has(a.mx, a.my) { found = z.1.clone() } }
+    match found {
+        .Copy(t) => {
+            a.to_clip = .Some(t)
+            a.say("Copied")
+        }
+        .Link(u) => { let _ = a.add_web("", u) }
+        .Say(t) => {
+            a.pilots.bars[i].edit.set(t)
+            a.pilots.bars[i].past = false
+            a.pilots.bars[i].recall = -1
+        }
+        .Fold(key) => if key.starts_with("turn:") {
+            let at = sum_num(key[5..key.len()].clone())
+            for j in 0..a.pilots.sent.len() { if a.pilots.sent[j].at == at { a.pilots.sent[j].shut = !a.pilots.sent[j].shut } }
+            a.pilot_keep()
+        }
+        _ => {}
+    }
+}
+pub fn App.pilot_wheel(mut a: App, tab: str, dy: i32) {
+    let i = a.pilot_at(tab) ?? return
+    let most = hi(a.pilots.bars[i].tall - a.pilots.bars[i].high, 0)
+    if a.pilots.bars[i].past { a.pilots.bars[i].up = held(a.pilots.bars[i].up - dy, 0, most) } else { a.pilots.bars[i].off = held(a.pilots.bars[i].off + dy, 0, most) }
+    a.all = true
+}
+
+// ── Typing ──
+pub fn App.pilot_text(mut a: App, t: str) {
+    let i = a.pilot_at(a.pilots.typing) ?? return
+    let clean = std.text.replace(std.text.replace(t, "\r\n", "\n"), "\r", "\n")
+    // A long paste goes along as a file.
+    if letters_in(clean) > 2000 || std.text.split(clean, "\n").len() > 40 { return a.chores.push(("${a.pilots.typing}\n${clean}", "ask-paste")) }
+    a.pilots.bars[i].edit.put(clean, a.now)
+    a.pilots.bars[i].recall = -1
+    a.caret()
+}
+pub fn App.pilot_paste(mut a: App, v: str) needs { std.sys.Fs } {
+    let n = std.text.find(v, "\n") catch { _ => return }
+    let tab = v[0..n].clone()
+    let t = v[n + 1..v.len()].clone()
+    let i = a.pilot_at(tab) ?? return
+    let lines = std.text.split(t, "\n").len()
+    let name = "pasted-${lines}-lines.txt"
+    let path = a.keep_bytes("browser-ask", name, std.bytes.of_str(t))
+    if path == "" {
+        a.pilots.bars[i].edit.put(t, a.now)
+    } else {
+        a.pilots.bars[i].files.push(PilotFile { path, name, image: false })
+        a.say("Pasted ${lines} lines attached")
+    }
+    a.all = true
+}
+/// Files that were chosen.
+pub fn App.pilot_attach(mut a: App, tab: str, paths: Vec<str>) {
+    let i = a.pilot_at(tab) ?? return
+    for p in paths {
+        if a.pilots.bars[i].files.len() >= 40 { break }
+        a.pilots.bars[i].files.push(PilotFile { path: p.clone(), name: end_of_path(p), image: picture_file(p) })
+    }
+    a.pilots.typing = tab.clone()
+    a.all = true
+}
+pub fn App.pilot_key(mut a: App, k: Press) -> bool {
+    let tab = a.pilots.typing.clone()
+    let i = a.pilot_at(tab) ?? return false
+    // The app's own shortcuts still work while a question is typed.
+    let short = a.shortcut_of(k)
+    if short != "" && short != "copy" && short != "paste" { return false }
+    let plain = !k.ctrl && !k.alt && !k.meta
+    match k.key {
+        .Escape => {
+            a.pilot_shut(tab)
+            return true
+        }
+        .Enter => {
+            if k.shift { a.pilots.bars[i].edit.put("\n", a.now) } else { a.chores.push((tab.clone(), if k.ctrl { "ask-queue" } else { "ask-run" })) }
+            a.caret()
+            return true
+        }
+        .Backspace => if a.pilots.bars[i].edit.text == "" && a.pilots.bars[i].files.len() > 0 {
+            let _ = a.pilots.bars[i].files.pop() catch { _ => return true }
+            a.all = true
+            return true
+        }
+        .Up | .Down => if plain && !k.shift && a.pilot_recall(i, k.key is .Up) { return true }
+        _ => {}
+    }
+    match a.pilots.bars[i].edit.press(a.faces, k, a.now) {
+        .Copy(t) => a.to_clip = .Some(t),
+        .Paste => a.from_clip = true,
+        .Changed => a.pilots.bars[i].recall = -1,
+        .Not => return false,
+        _ => {}
+    }
+    a.caret()
+    true
+}
+/// Up from the first line, what was asked before; down, back to what was being written.
+fn App.pilot_recall(mut a: App, i: u64, up: bool) -> bool {
+    let n = a.pilots.sent.len().to_i64()
+    let cur = a.pilots.bars[i].edit.cur
+    let text = a.pilots.bars[i].edit.text.clone()
+    let at = a.pilots.bars[i].recall
+    let (row, _) = a.pilots.bars[i].edit.spot(a.faces, cur)
+    let last = a.pilots.bars[i].edit.rows.len()
+    if up {
+        if row != 0 || cur != 0 && at < 0 { return false }
+        let from = if at < 0 { n } else { at }
+        if from <= 0 { return false }
+        if at < 0 { a.pilots.bars[i].draft = text }
+        a.pilots.bars[i].recall = from - 1
+        a.pilots.bars[i].edit.set(a.pilots.sent[(from - 1).to_u64()].text)
+        a.pilots.bars[i].edit.cur = 0
+        a.pilots.bars[i].edit.from = 0
+    } else {
+        if row + 1 < last || at < 0 { return false }
+        if at + 1 < n {
+            a.pilots.bars[i].recall = at + 1
+            a.pilots.bars[i].edit.set(a.pilots.sent[(at + 1).to_u64()].text)
+        } else {
+            a.pilots.bars[i].recall = -1
+            let d = a.pilots.bars[i].draft.clone()
+            a.pilots.bars[i].edit.set(d)
+        }
+    }
+    a.caret()
+    true
+}
+
+// ── Asking ──
+fn PilotBar.tell_(mut b: PilotBar, t: str, kind: i32) {
+    b.says = std.text.replace(std.text.replace(t, "**", ""), "`", "").trim().clone()
+    b.whole = t.trim().clone()
+    b.kind = kind
+    b.talk = true
+    b.off = 0
+}
+pub fn App.pilot_run(mut a: App, tab: str, wait: bool) needs { std.sys.Fs } {
+    let i = a.pilot_at(tab) ?? return
+    let t = a.pilots.bars[i].edit.text.trim().clone()
+    a.all = true
+    if t == "" && a.pilots.bars[i].files.len() == 0 {
+        if a.pilots.bars[i].busy {
+            a.hands_run("tvPilot.stop(${js(tab).write()});0")
+        } else if a.pilots.bars[i].queue.len() > 0 {
+            let q = a.pilots.bars[i].queue.remove(0) catch { _ => return }
+            a.pilot_send(tab, q.text, move q.files)
+        }
+        return
+    }
+    let files = std.mem.replace(mut a.pilots.bars[i].files, [])
+    a.pilots.bars[i].edit.set("")
+    a.pilots.bars[i].recall = -1
+    if t == "" { t = "Use what is attached." }
+    if wait && a.pilots.bars[i].busy {
+        a.pilots.bars[i].queue.push(PilotNote { text: t, files: move files })
+        return
+    }
+    a.pilot_send(tab, t, move files)
+}
+fn App.pilot_send(mut a: App, tab: str, t: str, move files: Vec<PilotFile>) needs { std.sys.Fs } {
+    let i = a.pilot_at(tab) ?? return
+    let who = a.pilot_who()
+    if a.agents is .Some(_) && a.pilot_offered().len() == 0 {
+        a.pilots.bars[i].tell_("This needs an agent. Install one, or turn one on in Settings > Providers.", 2)
+        return
+    }
+    let was = a.pilots.bars[i].busy
+    let old = a.pilots.bars[i].sent
+    let at = a.wall
+    a.pilots.bars[i].sent = at
+    a.pilots.bars[i].past = false
+    a.pilots.bars[i].hid = false
+    a.pilots.bars[i].recall = -1
+    a.pilots.bars[i].tell_(if was { "Changing course" } else { "Looking at the page" }, 1)
+    a.pilots.bars[i].busy = true
+    if was { for j in 0..a.pilots.sent.len() { if a.pilots.sent[j].at == old { a.pilots.sent[j].steered = true } } }
+    let names: Vec<str> = []
+    for f in files { names.push(f.name.clone()) }
+    a.pilots.sent.push(PilotPast { at, text: t.clone(), agent: who.harness.clone(), files: names })
+    a.pilot_keep()
+    a.pilot_hand_back(tab)
+    a.hands_start()
+    a.hands_sync(tab)
+    let (more, pictures) = pilot_attached(files)
+    let page = js(tab).write()
+    a.hands_run("tvPilot.say(${page},${pilot_who_json(who)},${js(t).write()},${js(more).write()},${Json.List(pictures).write()}).catch(e=>__tvHands(JSON.stringify({pilot:'event',page:${page},e:{type:'done',ok:false,report:String(e&&e.message||e)}})));0")
+}
+/// What is attached, as words for the agent, and the pictures apart.
+fn pilot_attached(files: Vec<PilotFile>) -> (str, Vec<Json>) needs { std.sys.Fs } {
+    let out = ""
+    let pictures: Vec<Json> = []
+    let used: u64 = 0
+    for f in files {
+        if folder_here(f.path) {
+            let l: Vec<str> = []
+            for e in std.sys.Fs.list(f.path) ?? no_names() { l.push(if folder_here("${f.path}/${e.name}") { "${e.name}/" } else { e.name.clone() }) }
+            l.sort()
+            out.push("\n\nAttached folder ${f.name}, with:\n${pilot_cut(std.text.join(l, "\n"), mut used)}")
+            continue
+        }
+        let none: Vec<u8> = []
+        let b = std.sys.Fs.read(f.path) ?? none
+        if f.image {
+            let kind = if b.len() > 5242880 { "" } else { kind_of_pic(b) }
+            if kind != "" && kind != "image/bmp" {
+                pictures.push(ob([("type", js("image")), ("source", ob([("type", js("base64")), ("media_type", js(kind)), ("data", js(base64(b)))]))]))
+                out.push("\n\nAttached picture ${pictures.len()}: ${f.name}")
+            } else { out.push("\n\nAttached picture ${f.name}: it is too large to show you, or can't be read.") }
+            continue
+        }
+        let text = b.len() > 0 && b.len() < 4194304
+        if text { for c in b { if c == 0 {
+            text = false
+            break
+        } } }
+        if text { out.push("\n\nAttached file ${f.name}:\n<file>\n${pilot_cut(std.text.from_utf8_lossy(b.view_of()), mut used)}\n</file>") } else { out.push("\n\nAttached file ${f.name}. It isn't text: you only know its name.") }
+    }
+    (out, pictures)
+}
+/// No more of one than 30000 letters, nor of all than 90000.
+fn pilot_cut(t: str, mut used: u64) -> str {
+    let n = letters_in(t)
+    let most: u64 = if 90000 - used < 30000 { 90000 - used } else { 30000 }
+    used += if n < most { n } else { most }
+    if n <= most { return t.clone() }
+    "${first_letters(t, most)}\n… (${n - most} more characters are left out)"
+}
+
+// ── The page the hands are in ──
+fn App.hands_start(mut a: App) {
+    a.pilots.idle = 0
+    if a.pilots.open { return }
+    a.pilots.open = true
+    a.pilots.ready = false
+    a.web.pages.push(WebPage { id: HANDS.clone(), url: "", bar: Field.new("", false) })
+}
+/// Runs in the page; kept until it is ready.
+fn App.hands_run(mut a: App, code: str) {
+    if !a.pilots.open { return }
+    if !a.pilots.ready {
+        a.pilots.queued.push(code.clone())
+        return
+    }
+    let i = a.web_at(HANDS) ?? return
+    let l = a.web.pages[i].line.clone()
+    a.web.go(l, "Runtime.evaluate", ob([("expression", js(code)), ("silent", .Bool(true))]))
+}
+pub fn App.hands_joined(mut a: App, line: str) {
+    let i = a.web_at(HANDS) ?? return
+    let frame = a.web.pages[i].frame.clone()
+    a.web.go(line, "Runtime.enable", nothing())
+    a.web.go(line, "Inspector.enable", nothing())
+    a.web.go(line, "Runtime.addBinding", ob([("name", js("__tvHands"))]))
+    a.web.go(line, "Emulation.setFocusEmulationEnabled", ob([("enabled", .Bool(true))]))
+    // Only once the browser has let the page speak to it does what speaks go in.
+    a.web.ask("", "Target.exposeDevToolsProtocol", ob([("targetId", js(frame))]), "hands", HANDS, "")
+}
+pub fn App.hands_exposed(mut a: App, v: Json) needs { FrameSys } {
+    let i = a.web_at(HANDS) ?? return
+    if v.of("error") is .Map(_) {
+        a.hands_lost("This browser can't be worked by an agent.")
+        return
+    }
+    let l = a.web.pages[i].line.clone()
+    a.web.go(l, "Runtime.evaluate", ob([("expression", js(unpack_text(ASSET_HANDS, ASSET_HANDS_LEN))), ("silent", .Bool(true))]))
+    a.pilots.ready = true
+    for q in std.mem.replace(mut a.pilots.queued, []) { a.hands_run(q) }
+}
+/// The page or the browser is gone: what it was doing ends.
+pub fn App.hands_lost(mut a: App, why: str) needs { FrameSys } {
+    if !a.pilots.open { return }
+    a.pilots.open = false
+    a.pilots.ready = false
+    a.pilots.queued = []
+    a.pilots.locks = []
+    a.hands_kill()
+    for i in 0..a.pilots.bars.len() { if a.pilots.bars[i].busy {
+        a.pilots.bars[i].busy = false
+        a.pilots.bars[i].tell_(why, 2)
+    } }
+    a.web.pages.retain({ p => p.id != HANDS })
+    a.web.lines.retain({ x => x.1 != HANDS })
+    a.all = true
+}
+fn App.hands_kill(mut a: App) needs { FrameSys } {
+    for i in 0..a.pilots.procs.len() {
+        FrameSys.kid_end(a.pilots.procs[i].pid, a.pilots.procs[i].to, 2)
+        FrameSys.kid_end(0, a.pilots.procs[i].from, 0)
+        a.dying.push(a.pilots.procs[i].pid)
+    }
+    a.pilots.procs = []
+}
+/// What the browser says of the page the hands are in.
+pub fn App.hands_got(mut a: App, method: str, p: Json) needs { FrameSys, std.sys.Random, std.sys.Fs } {
+    if method == "Inspector.targetCrashed" { return a.hands_lost("The agent's page crashed.") }
+    if method != "Runtime.bindingCalled" || p.text("name") != "__tvHands" { return }
+    let v = Json.parse(p.text("payload"))
+    let pilot = v.text("pilot")
+    if pilot == "open" { return a.pilot_start(v.text("id"), v.of("who").text("harness"), v.of("who").text("model"), v.of("who").text("effort"), v.text("system"), false, "") }
+    if pilot == "once" { return a.pilot_start(v.text("id"), v.of("who").text("harness"), v.of("who").text("model"), v.of("who").text("effort"), "", true, v.text("prompt")) }
+    if pilot == "write" {
+        let id = v.text("id")
+        for i in 0..a.pilots.procs.len() { if a.pilots.procs[i].id == id {
+            a.pilots.procs[i].out.push_bytes(std.bytes.of_str(v.text("line")))
+            a.pilots.procs[i].out.push_bytes(std.bytes.of_str("\n"))
+        } }
+        return
+    }
+    if pilot == "close" { return a.pilot_stop_proc(v.text("id")) }
+    if pilot == "event" { return a.pilot_heard(v.text("page"), v.of("e")) }
+    let say = v.text("say")
+    if say == "" { return }
+    let key = v.text("key")
+    let d = v.of("v")
+    let i = a.web_at(key) ?? return
+    match say {
+        "go" => {
+            let u = d.text("url")
+            if u != "" { a.web_open(key, u) }
+        }
+        "back" => a.web_do(key, "back"),
+        "forward" => a.web_do(key, "fwd"),
+        "reload" => a.web_go(key, "Page.reload", nothing()),
+        "stop" => a.web_go(key, "Page.stopLoading", nothing()),
+        "front" => a.focus(key),
+        "zoom" => {
+            a.web.pages[i].hand = true
+            a.web.pages[i].zoom = d.num("level", 0.0).to_f32()
+            a.web_zoomed(key)
+            a.all = true
+        }
+        "busy" => a.pilot_lock(key, d.yes("on")),
+        "over" => a.pilot_lock(key, false),
+        _ => {}
+    }
+}
+fn App.pilot_lock(mut a: App, page: str, on: bool) {
+    a.all = true
+    for i in 0..a.pilots.locks.len() { if a.pilots.locks[i].page == page {
+        a.pilots.locks[i].busy = on
+        if !on { a.pilots.locks[i].open = false }
+        return
+    } }
+    if on { a.pilots.locks.push(PilotLock { page: page.clone(), busy: true, open: false, mine: false }) }
+}
+/// The mouse and keys don't reach the page while the agent works on it.
+pub fn App.pilot_blocks(a: App, page: str) -> bool {
+    for l in a.pilots.locks { if l.page == page { return l.busy && !l.open && !l.mine } }
+    false
+}
+fn App.pilot_take(mut a: App, tab: str) {
+    for i in 0..a.pilots.locks.len() { if a.pilots.locks[i].page == tab { a.pilots.locks[i].mine = true } }
+    a.pilots.typing = ""
+    a.hands_run("tvEvent(${js(tab).write()},'takeover',{on:true});0")
+    a.all = true
+}
+fn App.pilot_hand_back(mut a: App, tab: str) {
+    for i in 0..a.pilots.locks.len() { if a.pilots.locks[i].page == tab && a.pilots.locks[i].mine {
+        a.pilots.locks[i].mine = false
+        a.hands_run("tvEvent(${js(tab).write()},'takeover',{on:false});0")
+    } }
+    a.all = true
+}
+fn App.pilot_heard(mut a: App, page: str, e: Json) needs { FrameSys, std.sys.Fs, std.sys.Random } {
+    let i = a.pilot_at(page) ?? return
+    let kind = e.text("type")
+    a.all = true
+    if kind == "busy" {
+        a.pilot_lock(page, e.yes("on"))
+        return
+    }
+    if kind == "step" || kind == "say" {
+        let t = e.text("text")
+        if t != "" && a.pilots.bars[i].busy { a.pilots.bars[i].tell_(t, 1) }
+        return
+    }
+    if kind != "done" { return }
+    a.pilots.bars[i].busy = false
+    let stopped = e.yes("stopped")
+    let taken = e.yes("takeover")
+    let ok = e.yes("ok")
+    let report = e.text("report")
+    let t = if stopped { "Stopped" } else if taken { "You have control. Ask again when I should go on." } else if report == "" { "Done" } else { report }
+    a.pilots.bars[i].tell_(t, if ok || stopped || taken { 0 } else { 2 })
+    let at = a.pilots.bars[i].sent
+    for j in 0..a.pilots.sent.len() { if a.pilots.sent[j].at == at {
+        a.pilots.sent[j].reply = if letters_in(t) > 6000 { "${first_letters(t, 6000)}…" } else { t.clone() }
+        a.pilots.sent[j].bad = !(ok || stopped || taken)
+    } }
+    a.pilot_keep()
+    if !a.pilots.bars[i].open && !stopped && !taken { a.say(if ok { "The browser agent is done" } else { "The browser agent couldn't finish" }) }
+    if !stopped && !taken && a.pilots.bars[i].queue.len() > 0 {
+        let q = a.pilots.bars[i].queue.remove(0) catch { _ => return }
+        a.pilot_send(page, q.text, move q.files)
+    }
+}
+
+// ── The agent's program ──
+fn App.pilot_stop_proc(mut a: App, id: str) needs { FrameSys } {
+    for i in 0..a.pilots.procs.len() { if a.pilots.procs[i].id == id {
+        let p = a.pilots.procs.remove(i) catch { _ => return }
+        FrameSys.kid_end(p.pid, p.to, 2)
+        FrameSys.kid_end(0, p.from, 0)
+        a.dying.push(p.pid)
+        return
+    } }
+}
+/// The variables the agent is started with. Claude Code is told to read no settings, so those that say where its model is
+/// are handed on.
+fn App.pilot_env(a: App, harness: str, effort: str) -> str needs { std.sys.Fs } {
+    let first = a.env_file(harness, "pilot")
+    if harness != "claude" { return first }
+    let t = std.sys.Fs.read_text(first) catch { _ => "" }
+    if first != "/dev/null" { std.sys.Fs.remove(first) catch { _ => {} } }
+    let dir = maker_config(a.home).of("claude").text("configDir")
+    let home = a.pilots.userdir.clone()
+    if dir == "" { dir = if a.pilots.claude_dir != "" { a.pilots.claude_dir.clone() } else { "${home}/.claude" } }
+    if dir.starts_with("~/") { dir = "${home}/${dir[2..dir.len()]}" }
+    let v = Json.parse(std.sys.Fs.read_text("${dir}/settings.json") catch { _ => "" }).of("env").obj()
+    for i in 0..v.keys.len() {
+        let k = v.keys[i].clone()
+        let wanted = false
+        for start in ["ANTHROPIC_", "CLAUDE_CODE_USE_", "AWS_", "CLOUD_ML_", "HTTP_PROXY", "HTTPS_PROXY"] { if k.starts_with(start) { wanted = true } }
+        for j in 0..k.len() {
+            let c = k.byte(j)
+            if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_') { wanted = false }
+        }
+        if wanted && v.values[i] is .Str(s) { t.push("export ${k}=${quoted(s)}\n") }
+    }
+    if effort == "" || effort == "low" { t.push("export MAX_THINKING_TOKENS=0\n") }
+    let p = "${a.home}/env-claude-pilot-${a.now}x"
+    if private_text(p, t) { p } else { "/dev/null" }
+}
+fn App.pilot_start(mut a: App, id: str, harness: str, model: str, effort: str, system: str, once: bool, prompt: str) needs { FrameSys, std.sys.Fs } {
+    a.pilot_stop_proc(id)
+    let bin = a.program_of(harness)
+    let cwd = "${a.home}/scratch/browser-task"
+    std.sys.Fs.make_dir_all(cwd) catch { _ => {} }
+    let err = "${a.home}/chat-pilot-${id}.err"
+    let name = a.maker(harness).name.clone()
+    let flat = std.text.replace(prompt, "\0", "")
+    let named = model != "" && model != "default" && !model.starts_with("-")
+    let words: Vec<str> = []
+    match harness {
+        "claude" => {
+            for w in ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--no-session-persistence", "--strict-mcp-config", "--setting-sources", "", "--tools", ""] { words.push(w.clone()) }
+            words.push("--model")
+            words.push(if named { model.clone() } else { "sonnet" })
+            words.push("--system-prompt")
+            words.push(system.clone())
+            words.push("--effort")
+            words.push(if effort == "" || effort == "default" { "low" } else { effort.clone() })
+        }
+        "codex" => {
+            for w in ["exec", "--skip-git-repo-check", "--sandbox", "read-only"] { words.push(w.clone()) }
+            if named {
+                words.push("-m")
+                words.push(model.clone())
+            }
+            words.push(flat.clone())
+        }
+        "opencode" => {
+            words.push("run")
+            if named {
+                words.push("-m")
+                words.push(model.clone())
+            }
+            words.push(flat.clone())
+        }
+        "antigravity" => {
+            words.push("-p")
+            words.push(flat.clone())
+        }
+        "cursor-agent" | "copilot" | "qwen" | "amp" | "aider" => {
+            let l: Vec<str> = match harness {
+                "cursor-agent" => ["-p", "--output-format", "text", "--mode", "ask", "--trust"],
+                "copilot" => ["--silent", "--available-tools=none", "--disable-builtin-mcps", "--no-custom-instructions"],
+                "qwen" => ["--approval-mode", "default", "--exclude-tools", "run_shell_command,read_file,read_many_files,write_file,edit,notebook_edit,glob,grep_search,list_directory,web_fetch,web_search,agent,task,skill,save_memory"],
+                "aider" => ["--chat-mode", "ask", "--no-suggest-shell-commands", "--no-detect-urls", "--no-git", "--no-auto-commits", "--no-check-update", "--no-show-model-warnings", "--no-pretty", "--no-stream", "--yes-always"],
+                _ => [],
+            }
+            for w in l { words.push(w.clone()) }
+            if harness == "amp" {
+                std.sys.Fs.write("${cwd}/.amp-no-tools.json", bytes_of("{\"amp.permissions\":[{\"tool\":\"*\",\"action\":\"reject\"}]}")) catch { _ => {} }
+                words.push("--settings-file")
+                words.push("${cwd}/.amp-no-tools.json")
+            } else if named {
+                words.push("--model")
+                words.push(model.clone())
+            }
+            if harness == "copilot" || harness == "qwen" { words.push("-p") }
+            if harness == "amp" { words.push("-x") }
+            if harness == "aider" { words.push("--message") }
+            words.push(flat.clone())
+        }
+        _ => return a.hands_run("tvPilot.ended(${js(id).write()},\"This agent can't be asked this way.\");0"),
+    }
+    let env = a.pilot_env(harness, effort)
+    let l: Vec<str> = ["/bin/sh", "-c", START.clone(), "sh", a.home.clone(), env, err.clone(), cwd.clone(), if bin == "" { harness.clone() } else { bin }]
+    for w in words { l.push(w.clone()) }
+    let bytes: Vec<u8> = []
+    for x in l {
+        bytes.push_str(x)
+        bytes.push(0)
+    }
+    let to: i32 = -1
+    let from: i32 = -1
+    let pid = FrameSys.kid(bytes, mut to, mut from)
+    if pid <= 0 { return a.hands_run("tvPilot.ended(${js(id).write()},\"The agent didn't start.\");0") }
+    a.pilots.procs.push(PilotProc { id: id.clone(), pid, to, from, once, born: a.now, rest: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), gone: 0, heard: [], err, name })
+}
+/// What the programs say goes to the page, and what it says to them.
+fn App.pilot_pump(mut a: App) needs { FrameSys, std.sys.Fs } {
+    let i: u64 = 0
+    while i < a.pilots.procs.len() {
+        let once = a.pilots.procs[i].once
+        let n = a.pilots.procs[i].out.len()
+        let gone = a.pilots.procs[i].gone
+        if n > gone {
+            let w = FrameSys.kid_write(a.pilots.procs[i].to, a.pilots.procs[i].out.view_of()[gone..n])
+            if w > 0 { a.pilots.procs[i].gone += w.to_u64() }
+            if a.pilots.procs[i].gone >= n {
+                a.pilots.procs[i].out = std.bytes.Bytes.new()
+                a.pilots.procs[i].gone = 0
+            }
+        }
+        let id = js(a.pilots.procs[i].id).write()
+        let code = ""
+        let b: Vec<u8> = Vec.filled(32768, 0)
+        let ended = once && a.now >= a.pilots.procs[i].born + 180000
+        let late = ended
+        for _k in 0..32 {
+            if ended { break }
+            let r = FrameSys.kid_read(a.pilots.procs[i].from, mut b)
+            if r == 0 { break }
+            if r < 0 {
+                ended = true
+                break
+            }
+            let from: u64 = 0
+            for j in 0..r.to_u64() { if b[j] == 10 {
+                a.pilots.procs[i].rest.push_bytes(b[from..j])
+                from = j + 1
+                let t = std.text.from_utf8_lossy(a.pilots.procs[i].rest.view_of())
+                a.pilots.procs[i].rest = std.bytes.Bytes.new()
+                if once { a.pilots.procs[i].heard.push(t) } else if t.starts_with("{\"type\":\"result\"") || t.starts_with("{\"type\":\"stream_event\"") && find_at(t, "\"text_delta\"", 0) is .Some(_) {
+                    code.push("tvPilot.line(${id},${js(t).write()});")
+                }
+            } }
+            if from < r.to_u64() { a.pilots.procs[i].rest.push_bytes(b[from..r.to_u64()]) }
+        }
+        if !ended {
+            if code != "" { a.hands_run("${code}0") }
+            a.fds.push(a.pilots.procs[i].from)
+            i += 1
+            continue
+        }
+        let p = a.pilots.procs.remove(i) catch { _ => return }
+        let over = FrameSys.kid_over(p.pid)
+        let tries: i32 = 0
+        while over < 0 && tries < 20 && !late {
+            FrameSys.wait([], 10)
+            over = FrameSys.kid_over(p.pid)
+            tries += 1
+        }
+        if over < 0 {
+            FrameSys.kid_end(p.pid, -1, 2)
+            a.dying.push(p.pid)
+        }
+        FrameSys.kid_end(0, p.to, 0)
+        FrameSys.kid_end(0, p.from, 0)
+        let said = p.heard.len() > 0 || p.rest.len() > 0
+        if p.once {
+            for t in p.heard { code.push("tvPilot.line(${id},${js(t).write()});") }
+            if p.rest.len() > 0 { code.push("tvPilot.line(${id},${js(std.text.from_utf8_lossy(p.rest.view_of())).write()});") }
+        }
+        let why = if late { "It took too long." } else if p.once && said && over == 0 { "" } else { why_ended(std.sys.Fs.read_text(p.err) catch { _ => "" }, over, p.name) }
+        std.sys.Fs.remove(p.err) catch { _ => {} }
+        code.push("tvPilot.ended(${id},${if why == "" { "null" } else { js(why).write() }});0")
+        a.hands_run(code)
+    }
+}
+/// The page as the hands know it.
+fn App.hands_page(a: App, tab: str) -> str {
+    let i = a.web_at(tab) ?? return ""
+    let p = a.web.pages[i]
+    let mine = false
+    for l in a.pilots.locks { if l.page == tab { mine = l.mine } }
+    ob([("key", js(tab)), ("target", js(p.frame)), ("url", js(p.url)), ("title", js(p.title)), ("back", .Bool(p.back >= 0)), ("forward", .Bool(p.fwd >= 0)),
+        ("w", .Num("${round_i(p.at.w.to_f32() / a.scale)}")), ("h", .Num("${round_i(p.at.h.to_f32() / a.scale)}")), ("up", .Bool(p.line != "" && !p.loading)),
+        ("hidden", .Bool(false)), ("takeover", .Bool(mine)), ("left", .Bool(false)), ("level", .Num("${p.zoom}"))]).write()
+}
+fn App.hands_sync(mut a: App, tab: str) {
+    let i = a.pilot_at(tab) ?? return
+    let page = a.hands_page(tab)
+    if page == "" { return }
+    let t = a.theme.clone()
+    let theme = ob([("--accent", js(hex_of(t.accent))), ("--bg", js(hex_of(t.bg))), ("--fg", js(hex_of(t.fg))), ("--border", js(hex_of(t.border))), ("--ui-surface", js(hex_of(t.surface))), ("--muted-text", js(hex_of(t.muted))), ("--ui-font", js("Inter, system-ui, sans-serif"))]).write()
+    let w = if a.model.of_tab(tab) is .Some(n) { a.model.ws[n].id.clone() } else { "" }
+    let pane = ob([("id", js(tab)), ("type", js("browser")), ("wsId", js(w)), ("seen", .Bool(true))]).write()
+    a.pilots.bars[i].told = page.clone()
+    a.hands_run("tvSync(${theme},${pane},[${page}]);0")
+}
+pub fn App.pilot_tick(mut a: App) needs { FrameSys, std.sys.Fs } {
+    if !a.pilots.open && a.pilots.bars.len() == 0 { return }
+    // Bars of tabs that are gone.
+    let i: u64 = 0
+    while i < a.pilots.bars.len() {
+        let tab = a.pilots.bars[i].tab.clone()
+        if a.model.of_tab(tab) is .Some(_) {
+            if a.pilots.bars[i].busy && a.pilots.ready {
+                let now = a.hands_page(tab)
+                if now != "" && now != a.pilots.bars[i].told { a.hands_sync(tab) }
+            }
+            i += 1
+            continue
+        }
+        a.hands_run("tvGone(${js(tab).write()});tvPilot.close(${js(tab).write()});0")
+        let _ = a.pilots.bars.remove(i) catch { _ => return }
+        if a.pilots.typing == tab { a.pilots.typing = "" }
+    }
+    a.pilot_pump()
+    // Nothing has been asked for five minutes, and no bar is open: the page goes, and its memory with it.
+    let used = a.pilots.procs.len() > 0 && a.pilots.bars.len() > 0
+    for b in a.pilots.bars { if b.open || b.busy { used = true } }
+    if !a.pilots.open || used {
+        a.pilots.idle = 0
+    } else if a.pilots.idle == 0 {
+        a.pilots.idle = a.now + 300000
+    } else if a.now >= a.pilots.idle {
+        a.pilots.idle = 0
+        a.pilots.open = false
+        a.pilots.ready = false
+        a.hands_kill()
+    }
+}
+pub fn App.pilot_due(a: App) -> u64 {
+    let by = a.pilots.idle
+    for p in a.pilots.procs {
+        let t = if p.out.len() > p.gone { a.now + 4 } else if p.once { p.born + 180000 } else { 0 }
+        if t != 0 && (by == 0 || t < by) { by = t }
+    }
+    for b in a.pilots.bars { if b.open && b.busy && (by == 0 || a.now + 40 < by) { by = a.now + 40 } }
+    by
+}
+
+// ── The bar ──
+fn pilot_rows(mut cv: Canvas, t: str, w: i32, size: f32) -> Vec<str> {
+    let out: Vec<str> = []
+    for para in std.text.split(t, "\n") {
+        let line = ""
+        for word in std.text.split(para, " ") {
+            let next = if line == "" { word.clone() } else { "${line} ${word}" }
+            if line != "" && cv.width(next, REGULAR, size) > w {
+                out.push(line.clone())
+                line = word.clone()
+            } else { line = next }
+            // A word longer than a line is cut.
+            while cv.width(line, REGULAR, size) > w && letters_in(line) > 1 {
+                let n = letters_in(line) - 1
+                while n > 1 && cv.width(first_letters(line, n), REGULAR, size) > w { n -= 1 }
+                let head = first_letters(line, n)
+                out.push(head.clone())
+                line = line[head.len()..line.len()].clone()
+            }
+        }
+        out.push(line)
+    }
+    out
+}
+/// One question and its answer.
+fn App.pilot_turn(a: App, mut cv: Canvas, g: Theme, w: i32, at: i64, text: str, agent: str, say: str, kind: i32, shut: bool) -> Sheaf {
+    let k = a.scale
+    let l = Lay.new(g, k, [])
+    let m = a.maker(agent)
+    let ink = m.color ?? a.theme.fg
+    if text != "" {
+        let y = l.y
+        let room = round_i(w.to_f32() * 0.85 - 28.0 * k)
+        let rows = pilot_rows(mut cv, text, room, 13.0 * k)
+        let wide: i32 = 0
+        for r in rows { wide = hi(wide, cv.width(r, REGULAR, 13.0 * k)) }
+        let high = round_i(rows.len().to_f32() * 20.8 * k)
+        let box_ = rect(w - wide - l.z(28.0), round_i(y), wide + l.z(28.0), high + l.z(20.0))
+        l.p.ops.push(.Round(box_, 20.0 * k, mix(g.bg, g.fg, 0.09)))
+        let ly = y + 10.0 * k
+        for r in rows {
+            let base = l.base(ly, 20.8, 13.0, false)
+            let _ = l.say(cv.fonts, (box_.x + l.z(14.0)).to_f32(), base, r, REGULAR, 13.0, g.fg)
+            ly += 20.8 * k
+        }
+        let zone = rect(0, round_i(y), w, box_.h + l.z(28.0))
+        l.y = box_.bottom().to_f32() + 4.0 * k
+        let n = l.z(24.0)
+        let end = a.pilot_when(mut cv, mut l, zone, w, at)
+        let b = rect(end - n, round_i(l.y), n, n)
+        l.tool(zone, b, "copy", 13.0, "Copy message", .Copy(text.clone()))
+        l.tool(zone, rect(b.x - n, b.y, n, n), "pencil-simple", 13.0, "Edit and ask again", .Say(text.clone()))
+        l.y += 24.0 * k
+    }
+    let y = l.y
+    let zone = rect(0, round_i(y), w, l.z(28.0))
+    let base = l.base(y, 28.0, 12.5, false)
+    if kind == 3 { return l.done() }
+    if kind == 1 {
+        let _ = l.fit(cv.fonts, 22.0 * k, base, w.to_f32() - 22.0 * k, say, REGULAR, 12.5, g.muted)
+        l.y = y + 28.0 * k
+        return l.done()
+    }
+    if say == "" {
+        l.icon(0.0, y + 14.0 * k, "minus-circle", 14.0, g.dim)
+        let _ = l.say(cv.fonts, 22.0 * k, base, "No answer", REGULAR, 12.5, g.dim)
+        l.y = y + 28.0 * k
+        return l.done()
+    }
+    let can = at != 0
+    if can { l.p.hits.push((zone, .Fold("turn:${at}"))) }
+    l.p.ops.push(.Logo(0, round_i(y + 6.5 * k), l.z(15.0), m.bin.clone(), ink))
+    let e = 22.0 * k + l.fit(cv.fonts, 22.0 * k, base, w.to_f32() - 130.0 * k, m.name, MEDIUM, 12.5, g.muted)
+    if can { l.icon(e + 6.0 * k, y + 14.0 * k, if shut { "caret-right" } else { "caret-down" }, 12.0, g.muted) }
+    let end = w
+    if can {
+        l.y = y + 2.0 * k
+        end = a.pilot_when(mut cv, mut l, zone, w, at)
+    }
+    let n = l.z(24.0)
+    l.tool(zone, rect(end - n, round_i(y + 2.0 * k), n, n), "copy", 13.0, "Copy answer", .Copy(say.clone()))
+    l.y = y + 28.0 * k
+    if shut { return l.done() }
+    l.y += 2.0 * k
+    let in_: f32 = 0.0
+    if kind == 2 {
+        l.icon(0.0, l.y + 10.4 * k, "warning-circle", 14.0, g.palette[1])
+        in_ = 22.0 * k
+    }
+    l.blocks(cv.fonts, reply_blocks(say), in_, w.to_f32() - in_, Style { size: 13.0, lh: 20.8, weight: REGULAR, c: if kind == 2 { g.palette[1] } else { g.fg }, sent: false }, "a${at}")
+    l.y += 4.0 * k
+    l.done()
+}
+/// The time of a turn, which shows while the mouse is on it. Says where what is before it ends.
+fn App.pilot_when(a: App, mut cv: Canvas, mut l: Lay, zone: Rect, w: i32, at: i64) -> i32 {
+    let k = a.scale
+    let t = day_clock(at, a.zone)
+    let n = cv.width(t, REGULAR, 11.0 * k)
+    let base = l.base(l.y, 24.0, 11.0, false)
+    l.p.ops.push(.Over(zone, [Op.Text((w - n).to_f32(), base, t, REGULAR, 11.0 * k, l.t.dim, NO_TEXT)], []))
+    w - n - l.z(6.0)
+}
+fn pilot_button(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, tab: str, what: str, b: Rect, glyph: str, lit: bool) {
+    let hit = Hit.Page(tab.clone(), what.clone())
+    let hot = a.hover == hit
+    if hot || lit { cv.round(b, 13.0 * a.scale, a.theme.hover, 1.0, 4.0) }
+    cv.icon(b.cx(), b.cy(), icon(glyph), 16.0 * a.scale, if hot || lit { a.theme.fg } else { a.theme.muted }, false)
+    add(mut hits, b, hit)
+}
+pub fn paint_pilot(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, tab: str, r: Rect) {
+    a.paint_lock(mut cv, mut hits, tab, r)
+    let bi = a.pilot_at(tab) ?? return
+    if !a.pilots.bars[bi].open { return }
+    let t = a.theme.clone()
+    let k = a.scale
+    let one = hi(a.z(1.0), 1)
+    let w = lo(a.z(600.0), r.w - a.z(24.0))
+    if w < a.z(120.0) { return }
+    let size = 14.0 * k
+    let lh = ASK_LINE * k
+    a.pilots.bars[bi].edit.lay(cv.fonts, (w - a.z(26.0)).to_f32(), size)
+    let rows = a.pilots.bars[bi].edit.rows.len()
+    let most = held((r.h.to_f32() / k * 0.35 / ASK_LINE).to_i32(), 1, 6).to_u64()
+    let shown = if rows < most { rows } else { most }
+    let high = round_i(shown.to_f32() * lh)
+    // What goes along: files, then questions that wait.
+    let labels: Vec<(str, str)> = []
+    for f in a.pilots.bars[bi].files { labels.push((f.name.clone(), if f.image { "image" } else { "file-text" })) }
+    for q in a.pilots.bars[bi].queue { labels.push((std.text.replace(q.text, "\n", " "), "clock")) }
+    let chips: Vec<(i32, i32, i32)> = []
+    let cx: i32 = 0
+    let cy: i32 = 0
+    for c in labels {
+        let n = lo(lo(cv.width(c.0, REGULAR, 12.0 * k), a.z(150.0)) + a.z(54.0), w - a.z(20.0))
+        if cx > 0 && cx + n > w - a.z(20.0) {
+            cx = 0
+            cy += a.z(32.0)
+        }
+        chips.push((cx, cy, n))
+        cx += n + a.z(6.0)
+    }
+    let above = if chips.len() == 0 { 0 } else { cy + a.z(36.0) }
+    let ch = 2 * one + a.z(10.0) + above + high + a.z(6.0) + a.z(28.0) + a.z(6.0)
+    let all = rect(r.x + (r.w - w) / 2, r.bottom() - a.z(14.0) - ch, w, ch)
+    let text = rect(all.x + one + a.z(12.0), all.y + one + a.z(10.0) + above, w - a.z(26.0), high)
+    a.pilots.bars[bi].room = text
+    let y = all.bottom() - one - a.z(6.0) - a.z(28.0)
+    let send = rect(all.right() - one - a.z(6.0) - a.z(28.0), y, a.z(28.0), a.z(28.0))
+    let attach = rect(all.x + a.z(7.0), y, a.z(28.0), a.z(28.0))
+    let past = rect(attach.x + a.z(30.0), y, attach.w, attach.h)
+    let has_talk = a.pilots.bars[bi].talk
+    let is_past = a.pilots.bars[bi].past
+    let hid = a.pilots.bars[bi].hid
+    let hide = if is_past || has_talk { rect(past.x + a.z(30.0), y, past.w, past.h) } else { rect(0, 0, 0, 0) }
+    a.pilots.zones = []
+    add(mut hits, all, .Page(tab.clone(), "ask:body"))
+    // What was said, above the bar.
+    if !hid && (is_past || has_talk) { a.paint_tray(mut cv, mut hits, mut logos, bi, r, all) }
+    cv.covers(all, 26.0 * k)
+    cv.shadow(all, 26.0 * k, 24.0 * k, a.z(8.0), 0.3)
+    cv.round(all, 26.0 * k, t.surface, 1.0, 4.0)
+    cv.frame(all, 26.0 * k, k, t.border)
+    for n in 0..chips.len() {
+        let c = chips[n]
+        let b = rect(all.x + a.z(10.0) + c.0, all.y + a.z(9.0) + c.1, c.2, a.z(28.0))
+        let x = rect(b.right() - a.z(23.0), b.y + a.z(4.0), a.z(20.0), a.z(20.0))
+        let waits = n >= a.pilots.bars[bi].files.len()
+        cv.round(b, 10.0 * k, mix(t.surface, t.fg, 0.05), 1.0, 4.0)
+        cv.frame(b, 10.0 * k, k, t.border)
+        cv.icon(b.x.to_f32() + 14.0 * k, b.cy(), icon(labels[n].1), 14.0 * k, if waits { t.muted } else { t.accent }, false)
+        cv.fit(b.x + a.z(29.0), b.y + a.z(18.2), b.w - a.z(54.0), labels[n].0, REGULAR, 12.0 * k, if waits { t.muted } else { t.fg })
+        let gone = Hit.Page(tab.clone(), "ask:gone:${n}")
+        let hot = a.hover == gone
+        if hot { cv.round(x, 7.0 * k, mix(t.surface, t.fg, 0.14), 1.0, 4.0) }
+        cv.icon(x.cx(), x.cy(), icon("x"), 11.0 * k, if hot { t.fg } else { t.muted }, false)
+        add(mut hits, b, .Page(tab.clone(), "ask:chip:${n}"))
+        add(mut hits, x, gone)
+    }
+    // What is written.
+    add(mut hits, rect(all.x, all.y + above, all.w, y - all.y - above), .Page(tab.clone(), "ask:text"))
+    let on = a.pilot_types() && a.pilots.typing == tab
+    if a.pilots.bars[bi].edit.text == "" {
+        let say = if a.pilots.bars[bi].busy { "Say what it should do instead" } else { "Ask the browser" }
+        cv.fit(text.x, text.y + floor_i((lh - 1.14 * size) / 2.0) + round_i(0.92 * size), text.w, say, REGULAR, size, t.dim)
+    }
+    let blink = on && a.focused && a.blink_on
+    paint_quill(mut cv, mut a.pilots.bars[bi].edit, text, lh, size, t, t.surface, blink, one)
+    if on {
+        cv.typed.push(text)
+        cv.spot = .Some(Spot { r: text, x: text.x, skip: 0, size, step: 0.0, off: false })
+    }
+    pilot_button(a, mut cv, mut hits, tab, "ask:attach", attach, "paperclip", false)
+    pilot_button(a, mut cv, mut hits, tab, "ask:past", past, "clock-counter-clockwise", is_past && !hid)
+    if hide.w > 0 { pilot_button(a, mut cv, mut hits, tab, "ask:hide", hide, if hid { "caret-up" } else { "caret-down" }, false) }
+    // Who does it.
+    let who = a.pilot_who()
+    let name = if w < a.z(300.0) { "" } else { pick_title(who, true) }
+    let effort = if w < a.z(400.0) || who.effort == "default" { "" } else { effort_shown(who) }
+    let left = hi(past.x, hide.x) + past.w
+    let wide = a.z(33.0) + if name == "" { 0 } else { a.z(7.0) + cv.width(name, MEDIUM, 13.0 * k) } + if effort == "" { 0 } else { a.z(7.0) + cv.width(effort, REGULAR, 13.0 * k) }
+    let n = lo(wide, send.x - left - a.z(8.0))
+    let box_ = rect(send.x - a.z(4.0) - n, y, n, a.z(28.0))
+    let hit = Hit.Page(tab.clone(), "ask:who")
+    if a.hover == hit { cv.round(box_, 13.0 * k, t.hover, 1.0, 4.0) }
+    let m = a.maker(who.harness)
+    if !logos.put(mut cv, m.bin, box_.x + a.z(9.0), box_.y + a.z(6.5), a.z(15.0), m.color ?? t.fg) { cv.icon((box_.x + a.z(9.0)).to_f32() + 7.5 * k, box_.cy(), icon("robot"), 15.0 * k, t.fg, false) }
+    let end = box_.right() - a.z(6.0)
+    let tx = box_.x + a.z(31.0)
+    if name != "" {
+        cv.fit(tx, box_.y + a.z(18.6), end - tx, name, MEDIUM, 13.0 * k, t.fg)
+        let ex = tx + cv.width(name, MEDIUM, 13.0 * k) + a.z(7.0)
+        if effort != "" && ex + a.z(12.0) < end { cv.fit(ex, box_.y + a.z(18.6), end - ex, effort, REGULAR, 13.0 * k, t.muted) }
+    }
+    add(mut hits, box_, hit)
+    // Send, or stop.
+    let some = a.pilots.bars[bi].edit.text.trim() != "" || a.pilots.bars[bi].files.len() > 0 || !a.pilots.bars[bi].busy && a.pilots.bars[bi].queue.len() > 0
+    let hit = Hit.Page(tab.clone(), "ask:send")
+    let lit = a.hover == hit
+    let dark = is_dark(t.bg)
+    if a.pilots.bars[bi].busy && !some {
+        let red = if dark { mix(t.palette[1], 0xe02020, 0.45) } else { t.palette[1] }
+        cv.round(send, 14.0 * k, if lit { mix(red, 0xffffff, 0.1) } else { red }, 1.0, 2.0)
+        cv.round(rect(send.x + a.z(9.0), send.y + a.z(9.0), a.z(10.0), a.z(10.0)), 2.5 * k, 0xffffff, 1.0, 4.0)
+    } else if some {
+        let paper: u32 = if dark { 0xffffff } else { 0 }
+        let ink: u32 = if dark { 0 } else { 0xffffff }
+        cv.round(send, 14.0 * k, if lit { mix(paper, ink, 0.15) } else { paper }, 1.0, 2.0)
+        cv.icon(send.cx(), send.cy(), icon("arrow-up"), 14.0 * k, ink, false)
+    } else {
+        cv.round(send, 14.0 * k, t.hover, 1.0, 2.0)
+        cv.icon(send.cx(), send.cy(), icon("arrow-up"), 14.0 * k, t.dim, false)
+    }
+    add(mut hits, send, hit)
+}
+/// The answer, or what was asked before, above the bar.
+fn App.paint_tray(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, bi: u64, r: Rect, all: Rect) {
+    let t = a.theme.clone()
+    let g = a.theme.clone()
+    g.bg = g.surface
+    let k = a.scale
+    let tab = a.pilots.bars[bi].tab.clone()
+    let tw = all.w - a.z(36.0)
+    let room = all.y - r.y - a.z(12.0)
+    let side = a.z(16.0)
+    let inner = tw - 2 * side
+    let parts: Vec<Sheaf> = []
+    let tops: Vec<i32> = []
+    let tall: i32 = 0
+    let spin: i32 = -1
+    let busy = a.pilots.bars[bi].busy
+    let sent = a.pilots.bars[bi].sent
+    let past = a.pilots.bars[bi].past
+    if past {
+        let y = a.z(2.0)
+        // The last ones only: what is far up is rarely looked at, and each is laid out anew.
+        let n = a.pilots.sent.len()
+        for j in (if n > 40 { n - 40 } else { 0 })..n {
+            let at = a.pilots.sent[j].at
+            let now = busy && at == sent
+            let kind = if now { 1 } else if a.pilots.sent[j].steered { 3 } else if a.pilots.sent[j].bad { 2 } else { 0 }
+            let asked = a.pilots.sent[j].text.clone()
+            if a.pilots.sent[j].files.len() > 0 { asked.push("\nWith ${std.text.join(a.pilots.sent[j].files, ", ")}") }
+            let say = if now { a.pilots.bars[bi].says.clone() } else { a.pilots.sent[j].reply.clone() }
+            let agent = a.pilots.sent[j].agent.clone()
+            let shut = a.pilots.sent[j].shut
+            let part = a.pilot_turn(mut cv, g, inner, at, asked, agent, say, kind, shut)
+            if now { spin = y + part.h - a.z(28.0) }
+            tops.push(y)
+            y += part.h + a.z(14.0)
+            parts.push(move part)
+        }
+        tall = if parts.len() > 0 { y - a.z(14.0) + a.z(8.0) } else { a.z(44.0) }
+    } else {
+        let agent = a.pilot_who().harness.clone()
+        let live = busy && a.pilots.bars[bi].kind == 1
+        let at: i64 = 0
+        let shut = false
+        for s in a.pilots.sent { if sent != 0 && s.at == sent {
+            agent = s.agent.clone()
+            shut = s.shut
+            at = sent
+        } }
+        let say = if live { a.pilots.bars[bi].says.clone() } else { a.pilots.bars[bi].whole.clone() }
+        let part = a.pilot_turn(mut cv, g, inner, at, "", agent, say, a.pilots.bars[bi].kind, shut)
+        tall = part.h + a.z(5.0) + if part.h > a.z(28.0) { a.z(5.0) } else { 0 }
+        if live { spin = part.h - a.z(28.0) }
+        tops.push(0)
+        parts.push(move part)
+    }
+    let head = if past { a.z(34.0) } else { a.z(5.0) }
+    let high = if past { hi(lo(lo(a.z(34.0) + tall, a.z(420.0)), room), a.z(84.0)) } else { hi(lo(lo(a.z(5.0) + tall, a.z(260.0)), room), a.z(38.0)) }
+    let box_ = rect(all.x + (all.w - tw) / 2, all.y - high, tw, high)
+    let list = rect(box_.x + side, box_.y + head, inner, box_.h - head)
+    let below = hi(tall - list.h, 0)
+    let off = if past { below - lo(a.pilots.bars[bi].up, below) } else { lo(a.pilots.bars[bi].off, below) }
+    a.pilots.bars[bi].tall = tall
+    a.pilots.bars[bi].high = list.h
+    add(mut hits, box_, .Page(tab.clone(), "ask:talk"))
+    cv.covers(box_, 26.0 * k)
+    let was = cv.clip
+    cv.clip = box_.cut(was)
+    let whole = rect(box_.x, box_.y, box_.w, box_.h + a.z(26.0))
+    cv.round(whole, 26.0 * k, t.surface, 1.0, 4.0)
+    cv.frame(whole, 26.0 * k, k, t.border)
+    if past {
+        let x = box_.x + side + cv.text(box_.x + side, box_.y + a.z(22.5), "History", MEDIUM, 12.0 * k, t.muted)
+        let n = a.pilots.sent.len()
+        if n == 0 {
+            let _ = cv.text(list.x, list.y + a.z(18.0), "What you ask here is kept in this list", REGULAR, 13.0 * k, t.dim)
+        } else {
+            let _ = cv.text(x + a.z(6.0), box_.y + a.z(22.5), "${n}", REGULAR, 12.0 * k, t.dim)
+            let cw = cv.width("Clear", REGULAR, 12.0 * k) + a.z(16.0)
+            let wipe = rect(box_.right() - a.z(9.0) - cw, box_.y + a.z(5.0), cw, a.z(24.0))
+            let hit = Hit.Page(tab.clone(), "ask:wipe")
+            let hot = a.hover == hit
+            if hot { cv.round(wipe, 10.0 * k, t.hover, 1.0, 4.0) }
+            let _ = cv.text(wipe.x + a.z(8.0), box_.y + a.z(22.5), "Clear", REGULAR, 12.0 * k, if hot { t.fg } else { t.muted })
+            add(mut hits, wipe, hit)
+        }
+    }
+    cv.clip = rect(box_.x + pilot_px(a), list.y, box_.w - 2 * pilot_px(a), list.h).cut(cv.clip)
+    let over = a.menu is .None && a.dialog is .None && list.has(a.mx, a.my)
+    let glance = Glance { sel: .None, slid: [], time: 0.0, mx: if over { a.mx } else { -9999 }, my: a.my, zones: [], tips: [], dark: is_dark(t.bg) }
+    for j in 0..parts.len() {
+        let y = list.y - off + tops[j]
+        if y + parts[j].h <= list.y || y >= list.bottom() { continue }
+        show_part(parts[j], mut cv, mut glance, mut logos, g, k, list.x, y)
+    }
+    if spin >= 0 { spinner(mut cv, rect(list.x, list.y - off + spin + a.z(7.0), a.z(14.0), a.z(14.0)), (a.now % 900).to_f32() / 900.0, t.accent) }
+    a.pilots.zones = std.mem.replace(mut glance.zones, [])
+    cv.clip = box_.cut(was)
+    cv.bar(rect(box_.x, list.y, box_.w - a.z(6.0), list.h), off, below, k, t.fg)
+    cv.clip = was
+}
+fn pilot_px(a: App) -> i32 { hi(a.z(1.0), 1) }
+/// Over a page the agent works on: how to take it back.
+fn App.paint_lock(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, tab: str, r: Rect) {
+    let busy = false
+    let open = false
+    let mine = false
+    for l in a.pilots.locks { if l.page == tab {
+        busy = l.busy
+        open = l.open
+        mine = l.mine
+    } }
+    if !busy && !mine { return }
+    let t = a.theme.clone()
+    let k = a.scale
+    let label = if mine { "You have control" } else if open { "Lock page" } else { "Unlock to interact" }
+    let act = if mine { "Hand back" } else { "Take control" }
+    let lw = cv.width(label, MEDIUM, 12.5 * k)
+    let aw = cv.width(act, MEDIUM, 12.5 * k) + a.z(20.0)
+    let iw = a.z(if mine { 0.0 } else { 20.0 })
+    let w = a.z(12.0) + iw + lw + a.z(10.0) + aw + a.z(5.0)
+    if w > r.w - a.z(12.0) { return }
+    let b = rect(r.x + (r.w - w) / 2, r.y + a.z(10.0), w, a.z(34.0))
+    cv.covers(b, 17.0 * k)
+    cv.shadow(b, 17.0 * k, 16.0 * k, a.z(4.0), 0.3)
+    cv.round(b, 17.0 * k, t.surface, 1.0, 2.0)
+    cv.frame(b, 17.0 * k, k, t.border)
+    let x = b.x + a.z(12.0)
+    let first = rect(b.x + a.z(4.0), b.y + a.z(4.0), iw + lw + a.z(12.0), a.z(26.0))
+    let hit = Hit.Page(tab.clone(), "ask:lock")
+    if !mine {
+        if a.hover == hit { cv.round(first, 13.0 * k, t.hover, 1.0, 2.0) }
+        cv.icon(x.to_f32() + 7.0 * k, b.cy(), icon(if open { "lock-simple" } else { "lock-simple-open" }), 14.0 * k, t.muted, false)
+        add(mut hits, first, hit)
+    }
+    let _ = cv.text(x + iw, b.y + a.z(21.6), label, MEDIUM, 12.5 * k, t.fg)
+    let go = rect(b.right() - a.z(5.0) - aw, b.y + a.z(4.0), aw, a.z(26.0))
+    let hit = Hit.Page(tab.clone(), if mine { "ask:back" } else { "ask:take" })
+    cv.round(go, 13.0 * k, if a.hover == hit { mix(t.surface, t.fg, 0.16) } else { mix(t.surface, t.fg, 0.09) }, 1.0, 2.0)
+    let _ = cv.text(go.x + a.z(10.0), go.y + a.z(17.6), act, MEDIUM, 12.5 * k, t.fg)
+    add(mut hits, go, hit)
+}

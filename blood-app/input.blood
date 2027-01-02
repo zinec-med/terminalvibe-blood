@@ -373,6 +373,7 @@ fn App.shortcut(mut a: App, name: str) -> bool needs { std.sys.Random } {
         "copyMode" => a.read_mode(),
         "shortcutList" => a.open_settings("shortcuts", ""),
         "dictation" => a.mic_toggle(),
+        "askBrowser" => if a.is_web(a.active()) { a.pilot_open(a.active()) },
         _ => return a.pane_key(name),
     }
     true
@@ -402,6 +403,7 @@ fn App.key_down(mut a: App, k: Press) needs { std.sys.Random, FrameSys } {
         a.sheet_key(k)
         return
     }
+    if a.pilot_types() { if a.pilot_key(k) { return } }
     if a.is_web(a.active()) && !a.finding() { if a.web_key(k, false) { return } }
     if a.number_key(k) { return }
     if a.picked.len() > 1 && k.key is .Escape {
@@ -497,7 +499,7 @@ pub fn App.take(mut a: App, e: Happened) needs { std.sys.Random, FrameSys } {
             let v: Vec<u8> = []
             v.push_str(text)
             a.untip()
-            if a.dialog is .Some(_) { a.ask_text(text) } else if a.menu is .Some(_) { a.menu_text(text) } else if a.block_types() { a.block_text(text) } else if !(a.sheet is .None) { a.sheet_text(text) } else if a.finding() { a.find_text(text) } else if a.web_types() { a.web_text(text) } else if a.shelf.typing > 0 { a.shelf_text(text) } else if a.chat_here() is .Some(i) { a.chat_text(i, text) } else if !a.reading_text(text) { a.typed(v) }
+            if a.dialog is .Some(_) { a.ask_text(text) } else if a.menu is .Some(_) { a.menu_text(text) } else if a.block_types() { a.block_text(text) } else if !(a.sheet is .None) { a.sheet_text(text) } else if a.finding() { a.find_text(text) } else if a.pilot_types() { a.pilot_text(text) } else if a.web_types() { a.web_text(text) } else if a.shelf.typing > 0 { a.shelf_text(text) } else if a.chat_here() is .Some(i) { a.chat_text(i, text) } else if !a.reading_text(text) { a.typed(v) }
         }
         .Key(key) => {
             a.keyed = true
@@ -519,6 +521,11 @@ pub fn App.take(mut a: App, e: Happened) needs { std.sys.Random, FrameSys } {
 }
 /// One that was typed in a page: what the app has no use for is the page's.
 fn App.key_in_page(mut a: App, k: Press) needs { std.sys.Random, FrameSys } {
+    // Escape in the page puts the bar over it away.
+    if k.key is .Escape && a.pilot_shows(a.active()) {
+        FrameSys.mine()
+        return a.pilot_shut(a.active())
+    }
     if a.web_key(k, true) { return FrameSys.mine() }
     let s = a.shortcut_of(k)
     if s == "copy" || s == "paste" { return }

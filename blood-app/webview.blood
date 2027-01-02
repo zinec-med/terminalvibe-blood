@@ -34,7 +34,7 @@ pub fn App.is_web(a: App, tab: str) -> bool {
     let t = a.model.ws[w].tab(tab) ?? return false
     t.web()
 }
-pub fn paint_web(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, p: Pane) {
+pub fn paint_web(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, p: Pane) {
     let t = a.theme.clone()
     let k = a.scale
     let id = p.tab.clone()
@@ -110,6 +110,7 @@ pub fn paint_web(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, p: Pane) {
         paint_page(mut a, mut cv, mut hits, "${id}#tools", m.1)
     }
     if a.web.past is .Some(d) { if d.tab == id { paint_past(mut a, mut cv, mut hits, page) } }
+    paint_pilot(mut a, mut cv, mut hits, mut logos, id, page)
     cv.clip = was
 }
 fn web_button(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, id: str, b: Rect, glyph: u32, what: str, able: bool, lit: bool) {
@@ -395,6 +396,7 @@ pub fn App.web_do(mut a: App, tab: str, what: str) needs { std.sys.Random } {
         return
     }
     if what.starts_with("dock:") { return a.web_tools(tab, what[5..what.len()].clone()) }
+    if what.starts_with("ask") { return a.pilot_do(tab, what) }
     match what {
         "url" => {
             if a.web.editing != tab {
@@ -433,7 +435,6 @@ pub fn App.web_do(mut a: App, tab: str, what: str) needs { std.sys.Random } {
         "untool" => a.web_untool(tab),
         "get" => a.chores.push(("", "web-get")),
         "halt" => a.chores.push(("", "web-halt")),
-        "ask" => a.later("Asking the browser"),
         "pick" => a.el_pick(tab),
         _ => {}
     }
@@ -446,6 +447,7 @@ fn App.web_past(mut a: App, tab: str) {
     a.find = .None
 }
 pub fn App.web_roll(mut a: App, tab: str, what: str, dy: f32) {
+    if what.starts_with("ask:") { return a.pilot_wheel(tab, round_i(dy * a.scale)) }
     if what.starts_with("p") && what != "pick" { if a.web.past.clone() is .Some(d) {
         d.top = held(d.top + round_i(dy * a.scale), 0, d.tall)
         a.web.past = .Some(d)
