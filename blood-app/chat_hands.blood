@@ -178,7 +178,7 @@ fn App.chat_does(mut a: App, i: u64, d: Deed) needs { std.sys.Random, FrameSys }
         }
         .Link(l) => if l.starts_with("cite:") { a.chat_jump(i, l[5..l.len()], false) } else if l.starts_with("reply:") { a.chat_jump(i, l[6..l.len()], true) } else if !l.starts_with("skill:") && !l.starts_with("cite:") {
             let p = if l.contains("://") || l.starts_with("/") || l.starts_with("mailto:") { l.clone() } else if l.starts_with("~/") { l.clone() } else { "${a.chat_cwd(id)}/${l}" }
-            a.open_link(id, p, a.shift)
+            if !a.shift && (l.starts_with("file://") || !l.contains("://") && !l.starts_with("mailto:")) { a.open_file_link(id, l) } else { a.open_link(id, p, a.shift) }
         },
         .Run(t) => {
             a.add_tab("")

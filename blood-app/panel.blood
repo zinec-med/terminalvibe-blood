@@ -229,7 +229,9 @@ pub fn App.shut_page(mut a: App, host: str, p: u64) {
     let i = a.beside_at(host) ?? return
     if p >= a.besides[i].pages.len() { return }
     let tab = a.besides[i].pages[p].tab.clone()
+    let kind = a.besides[i].pages[p].kind
     let _ = a.besides[i].pages.remove(p) catch { _ => return }
+    a.page_gone(host, kind)
     if a.besides[i].at > p || a.besides[i].at >= a.besides[i].pages.len() { if a.besides[i].at > 0 { a.besides[i].at -= 1 } }
     if a.besides[i].pages.len() == 0 {
         a.besides[i].open = false
@@ -285,6 +287,16 @@ pub fn App.end_beside(mut a: App, host: str) {
     if a.chat_over(a.inner) == "" { a.inner = "" }
     for t in b.terms { a.extra_gone(t) }
     for p in b.pages { if p.tab != "" { a.extra_gone(p.tab) } }
+    a.page_gone(host, PG_FILES)
+    a.page_gone(host, PG_CHANGES)
+}
+/// What a closed page had read is let go of.
+fn App.page_gone(mut a: App, host: str, kind: i32) {
+    if kind == PG_FILES { if a.files_at(host) is .Some(f) { let _ = a.explorers.remove(f) catch { _ => return } } }
+    if kind == PG_CHANGES { for i in 0..a.diffs.len() { if a.diffs[i].host == host {
+        let _ = a.diffs.remove(i) catch { _ => return }
+        return
+    } } }
 }
 
 pub fn App.toggle_panel(mut a: App, id: str) {
@@ -340,6 +352,16 @@ fn App.keep_panel(mut a: App, host: str) {
     let at: u64 = 0
     for p in 0..a.besides[i].pages.len() {
         if p == a.besides[i].at { at = l.len() }
+        if a.besides[i].pages[p].kind == PG_FILES {
+            let f = a.files_at(host) ?? continue
+            if a.explorers[f].file == "" { continue }
+            let o = Obj.new()
+            o.set("kind", js("file"))
+            o.set("path", js(a.explorers[f].file))
+            o.set("line", .Num("${a.explorers[f].line}"))
+            l.push(.Map(o))
+            continue
+        }
         if a.besides[i].pages[p].kind != PG_WEB { continue }
         let tab = a.besides[i].pages[p].tab.clone()
         let w = a.model.of_tab(tab) ?? continue
@@ -381,7 +403,17 @@ pub fn App.beside_back(mut a: App, host: str) needs { std.sys.Random } {
     for x in v.of("tabs").items() {
         if n == active { at = a.besides[i].pages.len() }
         n += 1
-        if x.text("kind") != "web" || a.besides[i].pages.len() >= SIDE_MOST { continue }
+        if a.besides[i].pages.len() >= SIDE_MOST { continue }
+        if x.text("kind") == "file" {
+            if a.files_make(host, "") { if a.files_at(host) is .Some(f) {
+                a.files_to_file(f, x.text("path"), digits_of(x.of("line").words()))
+                let had = false
+                for p in a.besides[i].pages { if p.key == "files" { had = true } }
+                if !had { a.besides[i].pages.push(BesidePage { kind: PG_FILES, key: "files", tab: "" }) }
+            } }
+            continue
+        }
+        if x.text("kind") != "web" { continue }
         let u = x.text("url")
         let t = Tab.new("", first_letters(site_of(u), 28))
         t.raw.set("type", js("browser"))
@@ -435,11 +467,16 @@ fn App.plain_tab(a: App, id: str) -> bool {
 pub fn App.panel_key(mut a: App, k: Press) needs { std.sys.Random } {
     let host = a.chat_over(a.inner)
     let i = a.beside_at(host) ?? return
-    if a.diff_key(k) { return }
+    if a.diff_key(k) || a.files_key(k) { return }
     if !k.ctrl && !k.alt && a.besides[i].pages.len() == 0 && k.key is .Char { ch } {
         for s in a.starts(host) { if s.3.byte(0) == ch || s.3.byte(0) + 32 == ch { return a.start_on(host, s.0) } }
     }
     if k.key is .Escape { a.toggle_panel(host) }
+}
+/// Typed or pasted into the panel's own page.
+pub fn App.panel_text(mut a: App, t: str) {
+    let host = a.chat_over(a.inner)
+    if a.files_shown(host) is .Some(_) { a.files_text(t) } else { a.diff_text(t) }
 }
 fn App.show_page(mut a: App, host: str, p: u64) {
     let i = a.beside_at(host) ?? return
@@ -458,12 +495,16 @@ fn App.show_page(mut a: App, host: str, p: u64) {
 /// What can be opened there: its number, icon, name and the letter for it.
 fn App.starts(a: App, host: str) -> Vec<(i32, str, str, str)> {
     let l: Vec<(i32, str, str, str)> = [(2, "globe", "Browser", "B"), (5, "terminal", "Terminal", "T")]
-    if a.chat_cwd(host) != "" { l.push((4, "file-diff", "Uncommitted changes", "D")) }
+    if a.chat_cwd(host) != "" {
+        l.push((1, "folder", "Files", "F"))
+        l.push((4, "file-diff", "Uncommitted changes", "D"))
+    }
     l
 }
 fn App.start_on(mut a: App, host: str, what: i32) needs { std.sys.Random } {
     match what {
         2 => a.panel_web(host, "", "", false),
+        1 => a.open_files(host, ""),
         4 => a.open_changes(host, "git"),
         5 => {
             let i = a.beside_make(host)
@@ -481,13 +522,14 @@ pub fn App.beside_press(mut a: App, host: str, part: i32, button: Button, clicks
     let left = button is .Left
     let middle = button is .Middle
     if part >= 1000 {
-        if left {
-            if a.beside_at(host) is .Some(j) {
-                let id = page_id(a.besides[j], a.besides[j].at)
-                let _ = a.focus_inside(id)
-            }
-            a.diff_press(host, (part - 1000).to_u64())
+        if a.beside_at(host) is .Some(j) {
+            let id = page_id(a.besides[j], a.besides[j].at)
+            let _ = a.focus_inside(id)
         }
+        let n = (part - 1000).to_u64()
+        if a.files_shown(host) is .Some(_) {
+            if left { a.files_press(host, n, clicks) } else if !middle { a.files_menu(host, n) }
+        } else if left { a.diff_press(host, n) }
         return
     }
     if part >= 500 { return if left { a.start_on(host, part - 500) } }
@@ -551,6 +593,7 @@ pub fn App.beside_press(mut a: App, host: str, part: i32, button: Button, clicks
 fn App.close_low(mut a: App, id: str) needs { std.sys.Random } { a.act(.CloseTab(id.clone()), false) }
 pub fn App.beside_drag(mut a: App, host: str, part: i32) {
     let i = a.beside_at(host) ?? return
+    if part >= 1000 { return a.files_drag(host) }
     let area = a.besides[i].area
     if part == 4 {
         let share = std.num.max(20.0f64, std.num.min(75.0f64, (area.right() - a.mx).to_f64() * 100.0 / hi(area.w, 1).to_f64()))
@@ -586,12 +629,12 @@ fn App.carry_in_row(mut a: App, host: str, part: i32, p: i32) {
 }
 pub fn App.beside_wheel(mut a: App, host: str, part: i32, by: i32) {
     let i = a.beside_at(host) ?? return
-    if part >= 1000 || part == 2 { return a.diff_wheel(host, by) }
+    if part >= 1000 || part == 2 { return if a.files_shown(host) is .Some(_) { a.files_wheel(host, by) } else { a.diff_wheel(host, by) } }
     if part >= 300 && part < 500 || part == 8 { a.besides[i].slid_low += by } else if part == 3 || part >= 100 && part < 300 { a.besides[i].slid += by }
     a.all = true
 }
 pub fn App.beside_tip(a: App, host: str, part: i32) -> str {
-    if part >= 1000 { return a.diff_tip(host, (part - 1000).to_u64()) }
+    if part >= 1000 { return if a.files_shown(host) is .Some(_) { a.files_tip(host, (part - 1000).to_u64()) } else { a.diff_tip(host, (part - 1000).to_u64()) } }
     if part == 0 { return "Toggle terminal (Ctrl+J)" }
     if part == 1 { return "Toggle side panel (Ctrl+Alt+B)" }
     if part == 6 { return "Open something new" }
@@ -640,6 +683,7 @@ pub fn App.panel_does(mut a: App, host: str, what: str) needs { std.sys.Random }
     let p = digits_of(v)
     let i = a.beside_make(host)
     if k == "scope" || k == "how" || k == "take" { return a.diff_does(host, k, v) }
+    if k == "dir" || k == "file" || k == "at" || k == "askfile" || k == "askdir" || k == "askrename" || k == "trash" || k == "bin" || k == "code" || k == "reveal" || k == "copy" || k == "copysel" || k == "allsel" || k == "find" || k == "redo" { return a.files_does(host, k, rest_of(what), "") }
     match k {
         "start" => a.start_on(host, p.to_i32()),
         "shut" => a.shut_page(host, p),
@@ -668,6 +712,13 @@ pub fn App.panel_does(mut a: App, host: str, what: str) needs { std.sys.Random }
         "hide" => a.toggle_low(host),
         _ => {}
     }
+}
+/// What stands after the first "|": a path may have more of them.
+fn rest_of(s: str) -> str { if at_of(s, "|") is .Some(i) { s[i + 1..s.len()].clone() } else { "" } }
+/// What a question about the panel was answered with.
+pub fn App.panel_said(mut a: App, host: str, what: str, said: str) {
+    let k = std.text.split(what, "|")[0].clone()
+    a.files_does(host, k, rest_of(what), said)
 }
 fn digits_of(s: str) -> u64 {
     let n: u64 = 0
@@ -731,7 +782,10 @@ fn App.side_tab(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, 
 fn App.page_name(a: App, host: str, p: u64) -> (str, str, str) {
     let i = a.beside_at(host) ?? return ("", "", "")
     let kind = a.besides[i].pages[p].kind
-    if kind == PG_FILES { return ("file", "", "Files") }
+    if kind == PG_FILES {
+        let n = if a.files_at(host) is .Some(f) { if a.explorers[f].file != "" { end_of_path(a.explorers[f].file) } else { "Files" } } else { "Files" }
+        return (if n == "Files" { "folder" } else { "file" }, "", n)
+    }
     if kind == PG_CHANGES {
         let key = a.besides[i].pages[p].key.clone()
         return ("file-diff", "", if key == "d:git" { "Changes" } else if key == "d:all" { "This chat" } else { "One turn" })
@@ -900,6 +954,7 @@ pub fn App.paint_beside(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut lo
         if n == 0 { a.side_start(mut cv, mut hits, host, r) } else {
             let tab = a.besides[i].pages[a.besides[i].at].tab.clone()
             if a.besides[i].pages[a.besides[i].at].kind == PG_CHANGES { a.paint_diffs(mut cv, mut hits, host, r) }
+            if a.besides[i].pages[a.besides[i].at].kind == PG_FILES { a.paint_files(mut cv, mut hits, host, r) }
             if tab != "" { if a.pane(tab) is .Some(j) {
                 let p = a.panes[j].clone()
                 paint_web(mut a, mut cv, mut hits, mut logos, p)

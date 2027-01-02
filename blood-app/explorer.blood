@@ -1,0 +1,1068 @@
+//! The files of a chat's folder beside it: folders to walk through, a filter over all of them, and a file shown as
+//! text, picture or table. PDFs, sound and video open as a page of the panel.
+namespace terminalvibe
+
+pub struct FileRow { pub name: str, pub path: str, pub dir: bool }
+/// A place in the text: its line and the letter in it.
+@derive(Copy)
+pub struct TextPlace { pub line: u64, pub at: u64 }
+pub struct Files {
+    pub host: str, pub root: str, pub dir: str,
+    /// The file that is open, "" while a folder shows.
+    pub file: str = "", pub line: u64 = 0,
+    pub list: Vec<FileRow> = [], pub state: i32 = 0, pub sel: i32 = -1, pub want: str = "",
+    /// What Git says of files and of folders, by path.
+    pub git: Vec<(str, u8)> = [],
+    pub filter: Field, pub filtering: bool = false, pub all: Vec<str> = [], pub all_known: bool = false,
+    pub top: i32 = 0, pub tall: i32 = 0, pub room: Rect = Rect { x: 0, y: 0, w: 0, h: 0 }, pub text_x: i32 = 0,
+    /// 0 nothing, 1 text, 2 a picture, 3 words about why not, 4 a table, 5 being read.
+    pub shown: i32 = 0, pub lines: Vec<str> = [], pub note: str = "", pub outside: bool = false,
+    pub pic: Option<Pic> = Option<Pic>.None, pub fit: Option<Pic> = Option<Pic>.None, pub grid: Vec<Vec<str>> = [],
+    pub a_: TextPlace = TextPlace { line: 0, at: 0 }, pub b: TextPlace = TextPlace { line: 0, at: 0 }, pub marked: bool = false,
+    /// The rows of the text as they were drawn last: line, and the letter each begins with.
+    pub rows: Vec<(u32, u32)> = [], pub cols: u64 = 0, pub seek: bool = false,
+    pub els: Vec<(i32, u64)> = [],
+}
+const FL_MOST: u64 = 3000000
+const FL_DIM: str = " node_modules dist release build .git .next .nuxt .cache out coverage __pycache__ target .venv venv "
+
+fn App.files_at(a: App, host: str) -> Option<u64> {
+    for i in 0..a.explorers.len() { if a.explorers[i].host == host { return .Some(i) } }
+    .None
+}
+pub fn App.files_shown(a: App, host: str) -> Option<u64> {
+    let i = a.beside_at(host) ?? return .None
+    let p = a.besides[i].at
+    if p >= a.besides[i].pages.len() || a.besides[i].pages[p].kind != PG_FILES { return .None }
+    a.files_at(host)
+}
+fn norm_path(p: str) -> str {
+    let e = p.len()
+    while e > 1 && p.byte(e - 1) == '/' { e -= 1 }
+    p[0..e].clone()
+}
+fn is_within(root: str, p: str) -> bool { p == root || root == "/" || p.starts_with("${root}/") }
+fn from_root(root: str, p: str) -> str { if p != root && is_within(root, p) { p[root.len() + (if root == "/" { 0u64 } else { 1u64 })..p.len()].clone() } else { p.clone() } }
+fn above_dir(root: str, p: str) -> str {
+    if p == root || p == "/" { return "" }
+    let e = std.text.rfind(p, "/") catch { _ => return "" }
+    let up = if e == 0 { "/" } else { p[0..e].clone() }
+    if is_within(root, p) && up.len() < root.len() { root.clone() } else { up }
+}
+/// The folders from the root down to `p`: their names and paths.
+fn crumbs_of(root: str, p: str) -> Vec<(str, str)> {
+    let l: Vec<(str, str)> = []
+    let at = ""
+    let rest = p.clone()
+    if is_within(root, p) {
+        l.push((end_of_path(root), root.clone()))
+        at = root.clone()
+        rest = from_root(root, p)
+        if p == root { return l }
+    }
+    for s in std.text.split(rest, "/") {
+        if s == "" { continue }
+        if at == "" { at = "/${s}" } else {
+            if !at.ends_with("/") { at.push("/") }
+            at.push(s)
+        }
+        l.push((s.clone(), at.clone()))
+    }
+    l
+}
+
+/// The page with the files, made when there is none. False: the chat has no folder.
+fn App.files_make(mut a: App, host: str, else_: str) -> bool {
+    if a.files_at(host) is .Some(_) { return true }
+    let d = a.chat_cwd(host)
+    if d == "" { d = else_.clone() }
+    if d == "" {
+        a.say("This chat has no folder")
+        return false
+    }
+    let r = norm_path(d)
+    a.explorers.push(Files { host: host.clone(), root: r.clone(), dir: r, filter: Field.new("", false) })
+    true
+}
+/// The files of a chat's folder beside it; `dir` "" stays where it was.
+pub fn App.open_files(mut a: App, id: str, dir: str) {
+    let h = a.chat_over(id)
+    let host = if h == "" { id.clone() } else { h }
+    if !a.files_make(host, dir) { return }
+    let i = a.files_at(host) ?? return
+    a.files_to_dir(i, if dir == "" { a.explorers[i].dir.clone() } else { dir.clone() }, "")
+    a.put_page(host, PG_FILES, "files", "")
+}
+/// A file a chat names, beside it; at a line when the name says one ("a.rs:12", "a.rs#L12").
+pub fn App.open_file_link(mut a: App, id: str, link: str) {
+    let p = if link.starts_with("file://") { link[7..link.len()].clone() } else { link.clone() }
+    let line: u64 = 0
+    if at_of(p, "#") is .Some(k) {
+        let tail = p[k + 1..p.len()].clone()
+        p = p[0..k].clone()
+        for c in std.text.chars(tail) {
+            let u: u32 = c
+            if u >= 48u32 && u <= 57u32 { line = line * 10 + (u - 48u32).to_u64() } else if u != 76u32 { break }
+        }
+    }
+    // ":12" or ":12:4" at the end.
+    let e = p.len()
+    while e > 0 && (p.byte(e - 1) == ':' || p.byte(e - 1) >= '0' && p.byte(e - 1) <= '9') { e -= 1 }
+    if e < p.len() && p.byte(e) == ':' {
+        let n: u64 = 0
+        let j = e + 1
+        while j < p.len() && p.byte(j) >= '0' && p.byte(j) <= '9' {
+            n = n * 10 + (p.byte(j) - '0').to_u32().to_u64()
+            j += 1
+        }
+        line = n
+        p = p[0..e].clone()
+    }
+    if p == "" { return }
+    let full = if p.starts_with("~/") { a.own_path(p) } else if p.starts_with("/") { p.clone() } else { "${a.chat_cwd(id)}/${p}" }
+    a.open_beside(id, full, line)
+}
+/// A file beside a chat, at a line.
+pub fn App.open_beside(mut a: App, id: str, path: str, line: u64) {
+    let h = a.chat_over(id)
+    let host = if h == "" { id.clone() } else { h }
+    if !a.files_make(host, above_dir("/", path)) { return }
+    let i = a.files_at(host) ?? return
+    a.files_to_file(i, path, line)
+    a.put_page(host, PG_FILES, "files", "")
+}
+fn App.files_leave(mut a: App, i: u64) {
+    a.explorers[i].lines = []
+    a.explorers[i].pic = .None
+    a.explorers[i].fit = .None
+    a.explorers[i].grid = []
+    a.explorers[i].rows = []
+    a.explorers[i].marked = false
+    a.explorers[i].shown = 0
+}
+fn App.files_to_dir(mut a: App, i: u64, dir: str, sel: str) {
+    a.files_leave(i)
+    let d = norm_path(dir)
+    let new = d != a.explorers[i].dir || a.explorers[i].state == 0
+    a.explorers[i].file = ""
+    a.explorers[i].line = 0
+    if new {
+        a.explorers[i].list = []
+        a.explorers[i].state = 0
+        a.explorers[i].top = 0
+    }
+    a.explorers[i].dir = d
+    a.explorers[i].sel = -1
+    a.explorers[i].want = sel.clone()
+    a.explorers[i].filtering = false
+    a.explorers[i].filter = Field.new("", false)
+    a.chores.push((a.explorers[i].host.clone(), "files-list"))
+}
+fn App.files_to_file(mut a: App, i: u64, path: str, line: u64) {
+    a.files_leave(i)
+    a.explorers[i].file = path.clone()
+    a.explorers[i].line = line
+    a.explorers[i].seek = line > 0
+    a.explorers[i].top = 0
+    a.explorers[i].shown = 5
+    a.chores.push((a.explorers[i].host.clone(), "files-read"))
+}
+fn App.files_up(mut a: App, i: u64) {
+    if a.explorers[i].file != "" {
+        let f = a.explorers[i].file.clone()
+        let d = above_dir(a.explorers[i].root, f)
+        a.files_to_dir(i, if d == "" { a.explorers[i].root.clone() } else { d }, f)
+    } else {
+        let d = above_dir(a.explorers[i].root, a.explorers[i].dir)
+        if d != "" { a.files_to_dir(i, d, a.explorers[i].dir.clone()) }
+    }
+}
+
+/// Reads the folder that is to show, and asks Git about it.
+pub fn App.files_list(mut a: App, host: str) needs { std.sys.Fs, std.sys.Process } {
+    let i = a.files_at(host) ?? return
+    a.keep_panel(host)
+    let d = a.explorers[i].dir.clone()
+    let l: Vec<FileRow> = []
+    let bad = false
+    let got = std.sys.Fs.list(d) catch { _ => {
+        bad = true
+        []
+    } }
+    let dirs: Vec<FileRow> = []
+    for e in got {
+        if e.name == "." || e.name == ".." { continue }
+        let p = if d == "/" { "/${e.name}" } else { "${d}/${e.name}" }
+        let folder = e.kind is std.sys.FileKind.Dir || e.kind is std.sys.FileKind.Symlink && folder_here(p)
+        if folder { dirs.push(FileRow { name: e.name.clone(), path: p, dir: true }) } else { l.push(FileRow { name: e.name.clone(), path: p, dir: false }) }
+    }
+    sort_entries(mut dirs)
+    sort_entries(mut l)
+    for e in l { dirs.push(e.clone()) }
+    let want = a.explorers[i].want.clone()
+    a.explorers[i].sel = -1
+    for j in 0..dirs.len() { if dirs[j].path == want { a.explorers[i].sel = j.to_i32() } }
+    a.explorers[i].state = if bad { 2 } else { 1 }
+    a.explorers[i].list = move dirs
+    a.errand("files-git", host, "cd \"$$1\" && p=$$(git rev-parse --show-prefix 2>/dev/null) && printf '%s\\n' \"$$p\" && git -c core.quotepath=off status --porcelain --untracked-files=normal -- . 2>/dev/null | head -n 2000", [a.explorers[i].root.clone()])
+    a.all = true
+}
+fn sort_entries(mut l: Vec<FileRow>) {
+    // By name, whatever its case.
+    l.sort_by(|x: FileRow, y: FileRow| -> Ordering { std.text.ascii_lower_str(x.name).cmp(std.text.ascii_lower_str(y.name)) })
+}
+pub fn App.files_git(mut a: App, host: str, t: str) {
+    let i = a.files_at(host) ?? return
+    let l = std.text.split(t, "\n")
+    let git: Vec<(str, u8)> = []
+    if l.len() > 0 {
+        let prefix = l[0].clone()
+        let root = a.explorers[i].root.clone()
+        for j in 1..l.len() {
+            let s = l[j].clone()
+            if s.len() < 4 { continue }
+            let x = s.byte(0)
+            let y = s.byte(1)
+            let c: u8 = if x == '?' { 'U' } else if x == 'D' || y == 'D' { 'D' } else if x == 'A' { 'A' } else { 'M' }
+            let path = s[3..s.len()].clone()
+            if at_of(path, " -> ") is .Some(k) { path = path[k + 4..path.len()].clone() }
+            if !path.starts_with(prefix) { continue }
+            let full = norm_path("${root}/${path[prefix.len()..path.len()]}")
+            // The folders it is in are marked too.
+            let up = above_dir(root, full)
+            while up != "" && up != root {
+                let had = false
+                for g in git { if g.0 == up { had = true } }
+                if had { break }
+                git.push((up.clone(), 'M'))
+                up = above_dir(root, up)
+            }
+            git.push((full, c))
+        }
+    }
+    a.explorers[i].git = move git
+    a.all = true
+}
+fn App.files_all(mut a: App, host: str) {
+    let i = a.files_at(host) ?? return
+    if a.explorers[i].all_known { return }
+    a.chores.push((host.clone(), "files-all"))
+}
+pub fn App.files_ask_all(mut a: App, host: str) needs { std.sys.Process } {
+    let i = a.files_at(host) ?? return
+    a.errand("files-all", host, "cd \"$$1\" && { git -c core.quotepath=off ls-files -co --exclude-standard 2>/dev/null || find . -type f -not -path '*/.git/*' -not -path '*/node_modules/*' | sed 's|^\\./||'; } | head -n 20000", [a.explorers[i].root.clone()])
+}
+pub fn App.files_all_came(mut a: App, host: str, t: str) {
+    let i = a.files_at(host) ?? return
+    let l: Vec<str> = []
+    for s in std.text.split(t, "\n") { if s != "" { l.push(s.clone()) } }
+    a.explorers[i].all = move l
+    a.explorers[i].all_known = true
+    a.all = true
+}
+/// What the filter finds, the first of it.
+fn App.files_found(a: App, i: u64) -> Vec<FileRow> {
+    let q = std.text.ascii_lower_str(a.explorers[i].filter.text.trim())
+    let out: Vec<FileRow> = []
+    if q == "" { return out }
+    for f in a.explorers[i].all {
+        if std.text.ascii_lower_str(f).contains(q) {
+            out.push(FileRow { name: f.clone(), path: "${a.explorers[i].root}/${f}", dir: false })
+            if out.len() >= 80 { break }
+        }
+    }
+    out
+}
+fn App.files_rows(a: App, i: u64) -> Vec<FileRow> {
+    if a.explorers[i].filtering && a.explorers[i].filter.text.trim() != "" { return a.files_found(i) }
+    a.explorers[i].list.clone()
+}
+
+/// Reads the file that is to show.
+pub fn App.files_read(mut a: App, host: str) needs { std.sys.Fs, std.sys.Random, FrameSys } {
+    let i = a.files_at(host) ?? return
+    let p = a.explorers[i].file.clone()
+    if p == "" { return }
+    a.all = true
+    a.keep_panel(host)
+    let ext = ext_of(p)
+    if folder_here(p) { return a.files_to_dir(i, p, "") }
+    let size = weight_of_file(p)
+    if size < 0.0 { return a.files_note(i, "This file doesn\u{2019}t exist", false) }
+    if ext == "pdf" || ext == "mp4" || ext == "webm" || ext == "mov" || ext == "mkv" || ext == "mp3" || ext == "wav" || ext == "ogg" || ext == "m4a" || ext == "flac" {
+        // The browser knows how to show these.
+        a.files_note(i, "Opened as a page beside the chat", true)
+        a.panel_web(host, "file://${p}", "", false)
+        return
+    }
+    if ext == "xlsx" || ext == "xlsm" || ext == "xlsb" || ext == "xls" || ext == "ods" || ext == "numbers" || ext == "doc" || ext == "docx" || ext == "docm" || ext == "odt" || ext == "rtf" || ext == "pages" || ext == "ppt" || ext == "pptx" || ext == "pptm" || ext == "odp" || ext == "key" { return a.files_note(i, ".${ext} files can\u{2019}t be previewed here", true) }
+    if size > 20000000.0 { return a.files_note(i, "File is too large to preview (20 MB limit)", true) }
+    let b = std.sys.Fs.read(p) catch { _ => return a.files_note(i, "Couldn\u{2019}t read this file", false) }
+    if ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "gif" || ext == "bmp" || ext == "ico" || ext == "webp" {
+        if decode_pic(b.clone()) is .Some(pic) {
+            a.explorers[i].pic = .Some(pic)
+            a.explorers[i].shown = 2
+            return
+        }
+    }
+    let zero = false
+    for j in 0..(if b.len() < 4000 { b.len() } else { 4000u64 }) { if b[j] == 0 { zero = true } }
+    if zero { return a.files_note(i, "This file isn\u{2019}t text", true) }
+    if b.len() > FL_MOST { return a.files_note(i, "File is too large to preview", true) }
+    let text = std.text.from_utf8_lossy(b.view_of())
+    let lines: Vec<str> = []
+    for l in std.text.split(text, "\n") { lines.push(if l.ends_with("\r") { l[0..l.len() - 1].clone() } else { l.clone() }) }
+    if lines.len() > 1 && lines[lines.len() - 1] == "" { lines.truncate(lines.len() - 1) }
+    if ext == "csv" || ext == "tsv" {
+        a.explorers[i].grid = table_of(text, if ext == "tsv" { '\t' } else { ',' })
+        a.explorers[i].shown = 4
+        return
+    }
+    if a.explorers[i].line > lines.len() { a.explorers[i].line = 0 }
+    a.explorers[i].lines = move lines
+    a.explorers[i].shown = 1
+}
+fn App.files_note(mut a: App, i: u64, words: str, outside: bool) {
+    a.explorers[i].shown = 3
+    a.explorers[i].note = words.clone()
+    a.explorers[i].outside = outside
+    a.all = true
+}
+/// Rows and cells of a table that is written with `by` between its cells.
+fn table_of(t: str, by: u8) -> Vec<Vec<str>> {
+    let rows: Vec<Vec<str>> = []
+    let row: Vec<str> = []
+    let cell = ""
+    let quoted = false
+    let n = t.len()
+    let i: u64 = 0
+    while i < n && rows.len() < 2000 {
+        let c = t.byte(i)
+        if quoted {
+            if c == '"' {
+                if i + 1 < n && t.byte(i + 1) == '"' {
+                    cell.push_byte('"')
+                    i += 1
+                } else { quoted = false }
+            } else { cell.push_byte(c) }
+        } else if c == '"' && cell == "" { quoted = true } else if c == by {
+            if row.len() < 100 { row.push(cell) }
+            cell = ""
+        } else if c == '\n' {
+            if row.len() < 100 { row.push(cell) }
+            cell = ""
+            let any = false
+            for x in row { if x != "" { any = true } }
+            if any { rows.push(row.clone()) }
+            row = []
+        } else if c != '\r' { cell.push_byte(c) }
+        i += 1
+    }
+    if cell != "" || row.len() > 0 {
+        row.push(cell)
+        rows.push(row)
+    }
+    rows
+}
+
+// ── What is done with files ──
+fn App.files_mention(mut a: App, host: str, p: str) {
+    let i = a.files_at(host) ?? return
+    let r = from_root(a.explorers[i].root, p)
+    if r == "" { return }
+    let c = a.chat_at(host) ?? return
+    let q = if r.contains(" ") { "\"${r}\"" } else { r }
+    a.chats[c].edit.put("@${q} ", a.now)
+    a.keep_draft(c)
+    a.focus(host)
+}
+fn App.files_ask(mut a: App, i: u64, what: str, dir: str) {
+    let folder = what == "mkdir"
+    let d = Dialog.line(if folder { "New folder" } else { "New file" }, "", .Panel(a.explorers[i].host.clone(), "${what}|${dir}"))
+    d.hold = if folder { "folder-name" } else { "file.js" }
+    d.need = true
+    a.ask(move d)
+}
+/// `arg`: host, what, path, name.
+pub fn App.files_do(mut a: App, arg: str) needs { std.sys.Fs, std.sys.Process } {
+    let p = std.text.split(arg, "\n")
+    if p.len() < 4 { return }
+    let i = a.files_at(p[0]) ?? return
+    let what = p[1].clone()
+    let path = p[2].clone()
+    let name = p[3].trim().clone()
+    if what == "trash" {
+        a.errand("files-did", p[0], "gio trash -- \"$$1\" 2>&1 || { mkdir -p \"$$HOME/.local/share/Trash/files\" && mv --backup=numbered -- \"$$1\" \"$$HOME/.local/share/Trash/files/\"; } 2>&1", [path])
+        return
+    }
+    if what == "code" {
+        a.errand("files-did", p[0], "command -v code >/dev/null || { echo 'VS Code was not found'; exit; }; code -- \"$$1\" 2>&1", [path])
+        return
+    }
+    if name == "" || name == "." || name == ".." || name.contains("/") { return a.say("That is not a name for a file") }
+    let to = if what == "rename" { "${above_dir("/", path)}/${name}" } else { "${path}/${name}" }
+    if std.sys.Fs.exists(to) ?? false { return a.say("There is a file of that name already") }
+    if what == "mkdir" { std.sys.Fs.make_dir_all(to) catch { _ => return a.say("Could not make the folder") } }
+    if what == "mkfile" { std.sys.Fs.write(to, Vec.new()) catch { _ => return a.say("Could not make the file") } }
+    if what == "rename" { std.sys.Fs.rename(path, to) catch { _ => return a.say("Could not rename it") } }
+    a.explorers[i].all_known = false
+    if what == "mkfile" { a.files_to_file(i, to, 0) } else if what == "mkdir" { a.files_to_dir(i, to, "") } else if a.explorers[i].file == path { a.files_to_file(i, to, 0) } else { a.files_to_dir(i, a.explorers[i].dir.clone(), to) }
+}
+pub fn App.files_did(mut a: App, host: str, t: str) {
+    let i = a.files_at(host) ?? return
+    if t.trim() != "" { a.say(first_letters(t.trim(), 120)) }
+    a.explorers[i].all_known = false
+    if a.explorers[i].file != "" { a.chores.push((host.clone(), "files-read")) } else { a.files_to_dir(i, a.explorers[i].dir.clone(), "") }
+}
+/// What a menu or a question about the files said.
+pub fn App.files_does(mut a: App, host: str, what: str, v: str, said: str) {
+    let i = a.files_at(host) ?? return
+    match what {
+        "dir" => a.files_to_dir(i, v, ""),
+        "file" => a.files_to_file(i, v, 0),
+        "at" => a.files_mention(host, v),
+        "askfile" => a.files_ask(i, "mkfile", v),
+        "askdir" => a.files_ask(i, "mkdir", v),
+        "mkfile" | "mkdir" => a.chores.push(("${host}\n${what}\n${v}\n${said}", "files-do")),
+        "askrename" => a.ask(Dialog.line("Rename", end_of_path(v), .Panel(host.clone(), "rename|${v}"))),
+        "rename" => a.chores.push(("${host}\nrename\n${v}\n${said}", "files-do")),
+        "trash" => a.ask(Dialog { title: "Move to trash?", label: "${strong(end_of_path(v))} goes to the trash.", ok: "Move to trash", danger: true, act: .Panel(host.clone(), "bin|${v}") }),
+        "bin" => a.chores.push(("${host}\ntrash\n${v}\n", "files-do")),
+        "code" => a.chores.push(("${host}\ncode\n${v}\n", "files-do")),
+        "reveal" => a.chores.push((v.clone(), "reveal")),
+        "copy" => a.to_clip = .Some(v.clone()),
+        "copysel" => a.files_copy(i),
+        "allsel" => a.files_select_all(i),
+        "find" => a.files_filter(i, true),
+        "redo" => a.files_again(i),
+        _ => {}
+    }
+}
+fn App.files_again(mut a: App, i: u64) {
+    a.explorers[i].all_known = false
+    if a.explorers[i].filtering { a.files_all(a.explorers[i].host.clone()) }
+    a.explorers[i].state = 0
+    a.chores.push((a.explorers[i].host.clone(), "files-list"))
+}
+fn App.files_filter(mut a: App, i: u64, on: bool) {
+    if a.explorers[i].file != "" { return }
+    a.explorers[i].top = 0
+    a.explorers[i].sel = -1
+    a.explorers[i].filtering = on
+    if !on { a.explorers[i].filter = Field.new("", false) } else { a.files_all(a.explorers[i].host.clone()) }
+    a.caret()
+}
+fn App.files_open_row(mut a: App, i: u64, n: u64) {
+    let l = a.files_rows(i)
+    if n >= l.len() { return }
+    a.explorers[i].sel = n.to_i32()
+    if l[n].dir { a.files_to_dir(i, l[n].path.clone(), "") } else { a.files_to_file(i, l[n].path.clone(), 0) }
+}
+fn App.files_marked(a: App, i: u64) -> str {
+    if !a.explorers[i].marked { return "" }
+    let x = a.explorers[i].a_
+    let y = a.explorers[i].b
+    if y.line < x.line || y.line == x.line && y.at < x.at {
+        let s = x
+        x = y
+        y = s
+    }
+    if x.line >= a.explorers[i].lines.len() || y.line >= a.explorers[i].lines.len() { return "" }
+    let out = ""
+    for l in x.line..y.line + 1 {
+        let s = a.explorers[i].lines[l].clone()
+        let n: u64 = 0
+        for c in std.text.chars(s) {
+            let u: u32 = c
+            if !(l == x.line && n < x.at) && !(l == y.line && n >= y.at) { out.push_scalar(c) }
+            n += 1
+        }
+        if l < y.line { out.push("\n") }
+    }
+    out
+}
+fn App.files_copy(mut a: App, i: u64) {
+    let t = a.files_marked(i)
+    if t != "" { a.to_clip = .Some(t) }
+}
+fn App.files_select_all(mut a: App, i: u64) {
+    if a.explorers[i].lines.len() == 0 { return }
+    let last = a.explorers[i].lines.len() - 1
+    a.explorers[i].a_ = TextPlace { line: 0, at: 0 }
+    a.explorers[i].b = TextPlace { line: last, at: a.explorers[i].lines[last].len() }
+    a.explorers[i].marked = true
+    a.all = true
+}
+/// The letter under the mouse.
+fn App.files_letter(a: App, i: u64) -> TextPlace {
+    let n = a.explorers[i].rows.len()
+    if n == 0 { return TextPlace { line: 0, at: 0 } }
+    let h = a.z(20.0)
+    let y = a.my - a.explorers[i].room.y + a.explorers[i].top - a.z(8.0)
+    let r = if y < 0 { 0u64 } else { (y / hi(h, 1)).to_u64() }
+    if r >= n { return TextPlace { line: a.explorers[i].rows[n - 1].0.to_u64(), at: 1000000 } }
+    let row = a.explorers[i].rows[r]
+    let step = 7.5 * a.scale
+    let c = hi(round_i((a.mx - a.explorers[i].text_x).to_f32() / step), 0).to_u64()
+    TextPlace { line: row.0.to_u64(), at: row.1.to_u64() + c }
+}
+/// A press on something the page drew.
+pub fn App.files_press(mut a: App, host: str, n: u64, clicks: i32) {
+    let i = a.files_shown(host) ?? return
+    if n >= a.explorers[i].els.len() { return }
+    let e = a.explorers[i].els[n]
+    a.all = true
+    match e.0 {
+        1 => {
+            let at = if a.explorers[i].file != "" { a.explorers[i].file.clone() } else { a.explorers[i].dir.clone() }
+            let l = crumbs_of(a.explorers[i].root, norm_path(at))
+            if e.1 < l.len() { a.files_to_dir(i, l[e.1].1.clone(), "") }
+        }
+        2 => a.files_filter(i, !a.explorers[i].filtering),
+        3 => a.files_ask(i, "mkfile", a.explorers[i].dir.clone()),
+        4 => a.files_ask(i, "mkdir", a.explorers[i].dir.clone()),
+        5 => a.files_again(i),
+        6 => {
+            a.to_clip = .Some(if a.explorers[i].file != "" { a.explorers[i].file.clone() } else { a.explorers[i].dir.clone() })
+            a.say("Copied the path")
+        }
+        8 => a.files_does(host, "code", a.explorers[i].file.clone(), ""),
+        9 => a.chores.push((a.explorers[i].file.clone(), "reveal")),
+        10 => a.files_open_row(i, e.1),
+        11 => {
+            let l = a.files_rows(i)
+            if e.1 < l.len() { a.files_mention(host, l[e.1].path.clone()) }
+        }
+        13 => a.files_filter(i, true),
+        14 => a.chores.push((a.explorers[i].file.clone(), "open")),
+        15 => {
+            let at = a.files_letter(i)
+            if clicks >= 3 {
+                a.explorers[i].a_ = TextPlace { line: at.line, at: 0 }
+                a.explorers[i].b = TextPlace { line: at.line, at: 1000000 }
+                a.explorers[i].marked = true
+            } else if clicks == 2 && at.line < a.explorers[i].lines.len() {
+                let (x, y) = word(a.explorers[i].lines[at.line], lo_u(at.at, a.explorers[i].lines[at.line].len()))
+                a.explorers[i].a_ = TextPlace { line: at.line, at: x }
+                a.explorers[i].b = TextPlace { line: at.line, at: y }
+                a.explorers[i].marked = true
+            } else {
+                if !a.shift || !a.explorers[i].marked { a.explorers[i].a_ = at }
+                a.explorers[i].b = at
+                a.explorers[i].marked = a.shift
+                a.drag = .Beside(host.clone(), 1000 + n.to_i32())
+            }
+        }
+        _ => {}
+    }
+}
+pub fn App.files_drag(mut a: App, host: str) {
+    let i = a.files_shown(host) ?? return
+    if a.explorers[i].shown != 1 { return }
+    let at = a.files_letter(i)
+    a.explorers[i].b = at
+    a.explorers[i].marked = at.line != a.explorers[i].a_.line || at.at != a.explorers[i].a_.at
+    if a.my < a.explorers[i].room.y { a.files_scroll(i, -a.z(20.0)) } else if a.my >= a.explorers[i].room.bottom() { a.files_scroll(i, a.z(20.0)) }
+    a.all = true
+}
+fn App.files_scroll(mut a: App, i: u64, by: i32) {
+    a.explorers[i].top = held(a.explorers[i].top + by, 0, hi(a.explorers[i].tall - a.explorers[i].room.h, 0))
+    a.all = true
+}
+pub fn App.files_wheel(mut a: App, host: str, by: i32) {
+    let i = a.files_shown(host) ?? return
+    a.files_scroll(i, by)
+}
+/// The menu of what was pressed with the other button.
+pub fn App.files_menu(mut a: App, host: str, n: u64) {
+    let i = a.files_shown(host) ?? return
+    if n >= a.explorers[i].els.len() { return }
+    let e = a.explorers[i].els[n]
+    let l: Vec<Item> = []
+    if e.0 == 10 || e.0 == 11 {
+        let rows = a.files_rows(i)
+        if e.1 >= rows.len() { return }
+        a.explorers[i].sel = e.1.to_i32()
+        let p = rows[e.1].path.clone()
+        let dir = rows[e.1].dir
+        let d = if dir { p.clone() } else { above_dir(a.explorers[i].root, p) }
+        l.push(if dir { item(icon("folder-open"), "Open", .Panel(host.clone(), "dir|${p}")) } else { item(icon("file-text"), "Open", .Panel(host.clone(), "file|${p}")) })
+        if !dir { l.push(item(icon("at"), "Mention in chat", .Panel(host.clone(), "at|${p}"))) }
+        if dir {
+            l.push(Item { icon: icon("plus"), label: "New file", sep: true, act: .Panel(host.clone(), "askfile|${d}") })
+            l.push(item(icon("folder-simple-plus"), "New folder", .Panel(host.clone(), "askdir|${d}")))
+        }
+        l.push(item(icon("code"), "Open in VS Code", .Panel(host.clone(), "code|${p}")))
+        l.push(item(icon("folder-open"), "Show in folder", .Panel(host.clone(), "reveal|${p}")))
+        l.push(Item { icon: icon("copy"), label: "Copy path", sep: true, act: .Panel(host.clone(), "copy|${p}") })
+        l.push(item(icon("copy"), "Copy relative path", .Panel(host.clone(), "copy|${from_root(a.explorers[i].root, p)}")))
+        l.push(Item { icon: icon("pencil-simple"), label: "Rename", sep: true, act: .Panel(host.clone(), "askrename|${p}") })
+        l.push(Item { icon: icon("trash"), label: "Move to trash", danger: true, act: .Panel(host.clone(), "trash|${p}") })
+    } else if e.0 == 15 {
+        l.push(Item { icon: icon("copy"), label: "Copy", keys: "Ctrl+C", off: !a.explorers[i].marked, act: .Panel(host.clone(), "copysel|") })
+        l.push(Item { icon: icon("selection-all"), label: "Select all", keys: "Ctrl+A", act: .Panel(host.clone(), "allsel|") })
+    } else if e.0 == 16 {
+        let d = a.explorers[i].dir.clone()
+        l.push(item(icon("plus"), "New file", .Panel(host.clone(), "askfile|${d}")))
+        l.push(item(icon("folder-simple-plus"), "New folder", .Panel(host.clone(), "askdir|${d}")))
+        l.push(Item { icon: icon("magnifying-glass"), label: "Search files", sep: true, act: .Panel(host.clone(), "find|") })
+        l.push(item(icon("arrow-clockwise"), "Refresh", .Panel(host.clone(), "redo|")))
+        l.push(Item { icon: icon("code"), label: "Open in VS Code", sep: true, act: .Panel(host.clone(), "code|${d}") })
+        l.push(item(icon("folder-open"), "Show in folder", .Panel(host.clone(), "reveal|${d}")))
+        l.push(item(icon("copy"), "Copy path", .Panel(host.clone(), "copy|${d}")))
+    } else { return }
+    a.open_items(move l)
+}
+/// A key while the files have the keyboard. False: not one of theirs.
+pub fn App.files_key(mut a: App, k: Press) -> bool {
+    let host = a.chat_over(a.inner)
+    let i = a.files_shown(host) ?? return false
+    a.all = true
+    if k.ctrl && !k.alt && k.key is .Char { ch } {
+        if ch == 'f' || ch == 'F' {
+            a.files_filter(i, true)
+            return true
+        }
+        if a.explorers[i].shown == 1 && (ch == 'c' || ch == 'C') {
+            a.files_copy(i)
+            return true
+        }
+        if a.explorers[i].shown == 1 && (ch == 'a' || ch == 'A') {
+            a.files_select_all(i)
+            return true
+        }
+        if ch != 'v' && ch != 'V' { return false }
+    }
+    if a.explorers[i].file != "" {
+        if k.key is .Escape || k.key is .Backspace || k.alt && k.key is .Left { a.files_up(i) }
+        else if k.key is .Down { a.files_scroll(i, a.z(60.0)) }
+        else if k.key is .Up { a.files_scroll(i, -a.z(60.0)) }
+        else if k.key is .PageDown { a.files_scroll(i, hi(a.explorers[i].room.h - a.z(40.0), a.z(20.0))) }
+        else if k.key is .PageUp { a.files_scroll(i, -hi(a.explorers[i].room.h - a.z(40.0), a.z(20.0))) }
+        else if k.key is .Home { a.explorers[i].top = 0 }
+        else if k.key is .End { a.files_scroll(i, a.explorers[i].tall) }
+        else { return false }
+        return true
+    }
+    let n = a.files_rows(i).len().to_i32()
+    if k.key is .Down || k.key is .Up {
+        if n > 0 {
+            a.explorers[i].sel = if a.explorers[i].sel < 0 { 0 } else { (a.explorers[i].sel + (if k.key is .Down { 1 } else { n - 1 })) % n }
+            let y = a.explorers[i].sel * a.z(28.0)
+            a.explorers[i].top = hi(hi(lo(a.explorers[i].top, y), y + a.z(42.0) - a.explorers[i].room.h), 0)
+        }
+    } else if k.key is .Enter {
+        a.files_open_row(i, hi(a.explorers[i].sel, 0).to_u64())
+    } else if k.key is .Escape {
+        if !a.explorers[i].filtering { return false }
+        a.files_filter(i, false)
+    } else if !a.explorers[i].filtering && (k.key is .Backspace || k.alt && k.key is .Left) {
+        a.files_up(i)
+    } else if a.explorers[i].filtering {
+        let was = a.explorers[i].filter.text.clone()
+        let w = a.explorers[i].filter.press(k)
+        if was != a.explorers[i].filter.text {
+            a.explorers[i].sel = 0
+            a.explorers[i].top = 0
+        }
+        a.wants(w)
+        a.caret()
+    } else { return false }
+    true
+}
+pub fn App.files_text(mut a: App, t: str) {
+    let host = a.chat_over(a.inner)
+    let i = a.files_shown(host) ?? return
+    if a.explorers[i].file != "" { return }
+    // Typing starts the filter.
+    if !a.explorers[i].filtering {
+        if t.trim() == "" { return }
+        a.files_filter(i, true)
+    }
+    a.explorers[i].filter.put(std.text.replace(std.text.replace(t, "\r", ""), "\n", " "))
+    a.explorers[i].sel = 0
+    a.explorers[i].top = 0
+    a.caret()
+}
+pub fn App.files_tip(a: App, host: str, n: u64) -> str {
+    let i = a.files_shown(host) ?? return ""
+    if n >= a.explorers[i].els.len() { return "" }
+    let k = a.explorers[i].els[n].0
+    if k == 2 { "Filter files" } else if k == 3 { "New file" } else if k == 4 { "New folder" } else if k == 5 { "Refresh" } else if k == 6 { "Copy path" } else if k == 8 { "Open in VS Code" } else if k == 9 { "Show in folder" } else if k == 11 { "Mention in chat" } else { "" }
+}
+
+// ── Painting ──
+fn App.files_el(mut a: App, mut hits: Vec<Spot2>, i: u64, r: Rect, clip: Rect, kind: i32, arg: u64) -> bool {
+    let n = a.explorers[i].els.len().to_i32()
+    a.explorers[i].els.push((kind, arg))
+    let host = a.explorers[i].host.clone()
+    let c = r.cut(clip)
+    if c.w > 0 && c.h > 0 { add(mut hits, c, .Beside(host.clone(), 1000 + n)) }
+    a.hot_part(host, 1000 + n)
+}
+fn App.files_head(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, i: u64, r: Rect) {
+    let t = a.theme.clone()
+    let k = a.scale
+    let one = hi(a.z(1.0), 1)
+    cv.fill(rect(r.x, r.bottom() - one, r.w, one), t.line)
+    let right = r.right() - a.z(8.0)
+    let file = a.explorers[i].file != ""
+    let l: Vec<(str, i32)> = if file { [("folder-open", 9i32), ("code", 8i32), ("copy", 6i32)] } else { [("arrow-clockwise", 5i32), ("folder-simple-plus", 4i32), ("plus", 3i32), ("magnifying-glass", 2i32)] }
+    for x in l {
+        right -= a.z(28.0)
+        let b = rect(right, r.y + a.z(4.0) - one / 2, a.z(28.0), a.z(28.0))
+        let on = x.1 == 2 && a.explorers[i].filtering
+        let hot = a.files_el(mut hits, i, b, cv.clip, x.1, 0)
+        if hot || on { cv.round(b, 10.0 * k, if hot { t.hover } else { t.active }, 1.0, 4.0) }
+        cv.icon(b.cx(), b.cy(), icon(x.0), 14.0 * k, if hot || on { t.fg } else { t.muted }, false)
+        right -= a.z(4.0)
+    }
+    let at = if file { a.explorers[i].file.clone() } else { a.explorers[i].dir.clone() }
+    let crumbs = crumbs_of(a.explorers[i].root, norm_path(at))
+    let x0 = r.x + a.z(6.0)
+    let room = right - x0
+    let was = cv.clip
+    cv.clip = rect(x0, r.y, hi(room, 0), r.h).cut(was)
+    let n = crumbs.len()
+    let size = 12.5 * k
+    let wide: Vec<i32> = []
+    for j in 0..n { wide.push((if j + 1 == n { cv.width(crumbs[j].0, MEDIUM, size) } else { lo(cv.width(crumbs[j].0, REGULAR, size), a.z(148.0)) }) + a.z(12.0)) }
+    // The folders give up room first.
+    let folders = 0
+    for j in 0..n { if j + 1 < n { folders += wide[j] } }
+    let free = room - a.z(15.0) * hi(n.to_i32() - 1, 0) - (if n > 0 { wide[n - 1] } else { 0 })
+    if folders > free && folders > 0 { for j in 0..n { if j + 1 < n { wide[j] = (wide[j].to_f32() * hi(free, 0).to_f32() / folders.to_f32()).to_i32_sat() } } }
+    let x = x0
+    for j in 0..n {
+        if j > 0 {
+            cv.icon(x.to_f32() + 7.5 * k, r.y.to_f32() + 17.5 * k, icon("caret-right"), 11.0 * k, mix(t.bg, t.dim, 0.55), false)
+            x += a.z(15.0)
+        }
+        let b = rect(x, r.y + a.z(5.0), wide[j], a.z(26.0))
+        if j + 1 < n {
+            let hot = a.files_el(mut hits, i, b, cv.clip, 1, j)
+            if hot { cv.round(b, 6.0 * k, t.hover, 1.0, 4.0) }
+            cv.fit(b.x + a.z(6.0), b.y + a.z(17.5), hi(b.w - a.z(10.0), 0), crumbs[j].0, REGULAR, size, if hot { t.fg } else { t.dim })
+        } else {
+            let _ = cv.text(b.x + a.z(6.0), b.y + a.z(17.5), crumbs[j].0, MEDIUM, size, t.fg)
+        }
+        x += wide[j]
+    }
+    cv.clip = was
+}
+fn App.files_empty(a: App, mut cv: Canvas, r: Rect, ic: str, words: str) {
+    let k = a.scale
+    let t = a.theme.clone()
+    cv.icon(r.cx(), (r.y + a.z(56.0)).to_f32(), icon(ic), 26.0 * k, t.dim, false)
+    let w = cv.width(words, REGULAR, 13.0 * k)
+    let _ = cv.text(r.x + (r.w - w) / 2, r.y + a.z(96.0), words, REGULAR, 13.0 * k, t.muted)
+}
+fn App.files_list_paint(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, i: u64, r: Rect) {
+    let t = a.theme.clone()
+    let k = a.scale
+    let searching = a.explorers[i].filtering && a.explorers[i].filter.text.trim() != ""
+    let l = a.files_rows(i)
+    let _ = a.files_el(mut hits, i, r, cv.clip, 16, 0)
+    if l.len() == 0 {
+        if searching { if a.explorers[i].all_known { a.files_empty(mut cv, r, "magnifying-glass", "No matching files") } }
+        else if a.explorers[i].state == 1 { a.files_empty(mut cv, r, "folder-open", "This folder is empty") }
+        else if a.explorers[i].state == 2 { a.files_empty(mut cv, r, "warning-circle", "Couldn\u{2019}t read this folder") }
+        return
+    }
+    let h = a.z(28.0)
+    a.explorers[i].tall = l.len().to_i32() * h + a.z(28.0)
+    a.explorers[i].top = held(a.explorers[i].top, 0, hi(a.explorers[i].tall - r.h, 0))
+    let dark_ = is_dark(t.bg)
+    for j in 0..l.len() {
+        let b = rect(r.x + a.z(6.0), r.y + a.z(4.0) + j.to_i32() * h - a.explorers[i].top, r.w - a.z(12.0), h)
+        if b.bottom() < r.y || b.y > r.bottom() { continue }
+        let hot = a.files_el(mut hits, i, b, cv.clip, 10, j)
+        let over = a.mx >= b.x && a.mx < b.right() && a.my >= b.y && a.my < b.bottom() && a.my >= r.y && a.hover is .Beside(_, _)
+        let dir = l[j].dir
+        if hot || over || a.explorers[i].sel == j.to_i32() { cv.round(b, 10.0 * k, t.hover, 1.0, 4.0) }
+        let ground = if hot || over { t.hover } else { t.bg }
+        let dim = dir && FL_DIM.contains(" ${l[j].name} ")
+        let (ic, c) = if dir { ("folder", t.muted) } else { file_look(l[j].name, dark_) }
+        cv.icon(b.x.to_f32() + 16.0 * k, b.y.to_f32() + 14.0 * k, icon(ic), 14.0 * k, if dim { mix(ground, c, 0.48) } else { c }, false)
+        let right = b.right() - a.z(8.0)
+        if dir {
+            cv.icon(right.to_f32() - 7.0 * k, b.y.to_f32() + 14.0 * k, icon("caret-right"), 12.0 * k, if hot || over { t.muted } else { mix(ground, t.dim, 0.7) }, false)
+            right -= a.z(22.0)
+        }
+        let mark: u8 = 0
+        for g in a.explorers[i].git { if g.0 == l[j].path { mark = g.1 } }
+        if mark != 0 {
+            let mc = if mark == 'A' || mark == 'U' { t.palette[2] } else if mark == 'D' { t.error } else { t.palette[3] }
+            let s = if mark == 'A' { "A" } else if mark == 'U' { "U" } else if mark == 'D' { "D" } else { "M" }
+            cv.mono(right - a.z(7.0), b.y + a.z(18.0), a.z(10.0), s, 11.0 * k, mc)
+            right -= a.z(15.0)
+        }
+        if !dir && (hot || over) {
+            let q = rect(right - a.z(20.0), b.y + a.z(4.0), a.z(20.0), a.z(20.0))
+            let on = a.files_el(mut hits, i, q, cv.clip, 11, j)
+            cv.round(q, 6.0 * k, mix(ground, t.fg, if on { 0.18 } else { 0.1 }), 1.0, 4.0)
+            cv.mono(q.x + a.z(6.5), q.y + a.z(14.0), a.z(12.0), "@", 11.0 * k, if on { t.fg } else { t.muted })
+            right -= a.z(28.0)
+        }
+        let x = b.x + a.z(32.0)
+        if searching {
+            let name = end_of_path(l[j].name)
+            let d = if name.len() < l[j].name.len() { l[j].name[0..l[j].name.len() - name.len() - 1].clone() } else { "" }
+            let w = lo(cv.width(name, REGULAR, 12.5 * k), right - x)
+            cv.fit(x, b.y + a.z(18.5), w + 1, name, REGULAR, 12.5 * k, t.fg)
+            cv.fit(x + w + a.z(6.0), b.y + a.z(18.5), hi(right - x - w - a.z(6.0), 0), d, REGULAR, 11.0 * k, t.dim)
+        } else {
+            cv.fit(x, b.y + a.z(18.5), hi(right - x, 0), l[j].name, REGULAR, 12.5 * k, if dim { mix(ground, t.fg, 0.48) } else { t.fg })
+        }
+    }
+    cv.bar(r, a.explorers[i].top, a.explorers[i].tall, k, t.fg)
+}
+fn App.files_text_paint(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, i: u64, r: Rect) {
+    let t = a.theme.clone()
+    let k = a.scale
+    let size = 12.5 * k
+    let step = 0.6 * size
+    let h = a.z(20.0)
+    let pad = a.z(8.0)
+    let n = a.explorers[i].lines.len()
+    let gut = round_i(std.num.max("${n}".len(), 3).to_u32().to_f32() * step + 20.0 * k)
+    let cols = std.num.max((hi(r.w - gut - a.z(16.0), 0).to_f32() / step).to_i32_sat(), 4).to_u64()
+    if a.explorers[i].cols != cols || a.explorers[i].rows.len() == 0 {
+        let rows: Vec<(u32, u32)> = []
+        for l in 0..n {
+            let len: u64 = 0
+            for c in std.text.chars(a.explorers[i].lines[l]) {
+                let u: u32 = c
+                len += if u == 9u32 { 4 } else { 1 }
+            }
+            let at: u64 = 0
+            rows.push((l.to_u32(), 0u32))
+            while len > at + cols {
+                at += cols
+                rows.push((l.to_u32(), at.to_u32()))
+            }
+        }
+        a.explorers[i].rows = move rows
+        a.explorers[i].cols = cols
+    }
+    let count = a.explorers[i].rows.len()
+    a.explorers[i].tall = count.to_i32() * h + pad + a.z(24.0)
+    if a.explorers[i].seek {
+        a.explorers[i].seek = false
+        for j in 0..count { if a.explorers[i].rows[j].0.to_u64() + 1 == a.explorers[i].line {
+            a.explorers[i].top = j.to_i32() * h + pad + h / 2 - r.h / 2
+            break
+        } }
+    }
+    a.explorers[i].top = held(a.explorers[i].top, 0, hi(a.explorers[i].tall - r.h, 0))
+    a.explorers[i].text_x = r.x + gut
+    let _ = a.files_el(mut hits, i, r, cv.clip, 15, 0)
+    let ext = ext_of(a.explorers[i].file)
+    let from = hi((a.explorers[i].top - pad) / hi(h, 1), 0).to_u64()
+    if from >= count { return }
+    // The colours: read from a way above, so that what began there (a comment, say) is known.
+    let first = a.explorers[i].rows[from].0.to_u64()
+    let lex = syntax.start(ext)
+    for l in (if first > 200 { first - 200 } else { 0u64 })..first {
+        if ext == "" || a.explorers[i].lines[l].len() >= 2000 { continue }
+        let spans: Vec<syntax.Span> = []
+        syntax.lex_line(mut lex, a.explorers[i].lines[l], mut spans)
+    }
+    let sel_a = a.explorers[i].a_
+    let sel_b = a.explorers[i].b
+    if sel_b.line < sel_a.line || sel_b.line == sel_a.line && sel_b.at < sel_a.at {
+        let s = sel_a
+        sel_a = sel_b
+        sel_b = s
+    }
+    let marked = a.explorers[i].marked
+    let line_at: u64 = 0xffffffffffff
+    let letters: Vec<u32> = []
+    let colors: Vec<u32> = []
+    for j in from..count {
+        let y = r.y + j.to_i32() * h + pad - a.explorers[i].top
+        if y > r.bottom() { break }
+        let l = a.explorers[i].rows[j].0.to_u64()
+        let begin = a.explorers[i].rows[j].1.to_u64()
+        if l != line_at {
+            line_at = l
+            let text = a.explorers[i].lines[l].clone()
+            letters = shown_letters(text)
+            colors = Vec.filled(letters.len(), t.fg)
+            if ext != "" && text.len() < 2000 {
+                let spans: Vec<syntax.Span> = []
+                syntax.lex_line(mut lex, text, mut spans)
+                for s in spans {
+                    let (c, _) = code_ink(t, s.tone, t.fg)
+                    let x: u64 = 0
+                    let y2: u64 = 0
+                    let b: u64 = 0
+                    while b < s.end && b < text.len() {
+                        let v = text.byte(b)
+                        if v < 128 || v >= 192 {
+                            let w: u64 = if v == 9 { 4 } else { 1 }
+                            if b < s.start { x += w }
+                            y2 += w
+                        }
+                        b += 1
+                    }
+                    for z in x..y2 { if z < colors.len() { colors[z] = c } }
+                }
+            }
+        }
+        let hit = l + 1 == a.explorers[i].line
+        if hit { cv.fill(rect(r.x, y, r.w, h), mix(t.bg, t.accent, 0.12)) }
+        if begin == 0 {
+            let s = "${l + 1}"
+            cv.mono(r.x + gut - a.z(12.0) - round_i(s.len().to_f32() * step), y + a.z(14.5), a.z(80.0), s, size, if hit { t.fg } else { t.dim })
+        }
+        let end = lo_u(begin + cols, letters.len())
+        if marked && l >= sel_a.line && l <= sel_b.line {
+            let x = if l == sel_a.line && sel_a.at > begin { sel_a.at } else { begin }
+            let y2 = if l == sel_b.line { lo_u(sel_b.at, end) } else { end + 1 }
+            if y2 > x { cv.fill(rect(r.x + gut + round_i((x - begin).to_f32() * step), y, round_i((y2 - x).to_f32() * step), h), mix(t.bg, t.accent, 0.3)) }
+        }
+        let clip = cv.clip
+        for z in begin..end { cv.letter(r.x + gut + round_i((z - begin).to_f32() * step), y + a.z(14.5), letters[z], false, false, size, colors[z], clip) }
+    }
+    cv.bar(r, a.explorers[i].top, a.explorers[i].tall, k, t.fg)
+}
+fn column_name(i: u64) -> str {
+    let n = i + 1
+    let s = ""
+    while n > 0 {
+        let c = ((n - 1) % 26).to_u8() + 'A'
+        let one = ""
+        one.push_byte(c)
+        s = "${one}${s}"
+        n = (n - 1) / 26
+    }
+    s
+}
+fn App.files_grid_paint(mut a: App, mut cv: Canvas, i: u64, r: Rect) {
+    let t = a.theme.clone()
+    let k = a.scale
+    let one = hi(a.z(1.0), 1)
+    let rows = a.explorers[i].grid.len()
+    if rows == 0 { return a.files_empty(mut cv, r, "file-csv", "Empty sheet") }
+    let line = a.z(29.0)
+    let top = a.z(27.0)
+    let cols: u64 = 0
+    for x in a.explorers[i].grid { if x.len() > cols { cols = x.len() } }
+    let wide: Vec<i32> = Vec.filled(cols, a.z(34.0))
+    let size = 12.5 * k
+    for j in 0..(if rows < 200 { rows } else { 200u64 }) {
+        for c in 0..a.explorers[i].grid[j].len() {
+            if a.explorers[i].grid[j][c] == "" || wide[c] >= a.z(320.0) { continue }
+            let w = cv.width(first_letters(a.explorers[i].grid[j][c], 60), REGULAR, size) + a.z(17.0)
+            if w > wide[c] { wide[c] = lo(w, a.z(320.0)) }
+        }
+    }
+    let first = hi(cv.width("${rows}", MEDIUM, 11.0 * k) + a.z(17.0), a.z(30.0))
+    a.explorers[i].tall = rows.to_i32() * line + top
+    a.explorers[i].top = held(a.explorers[i].top, 0, hi(a.explorers[i].tall - r.h, 0))
+    let was = cv.clip
+    let body = rect(r.x + first, r.y + top, r.w - first, r.h - top)
+    let from = (a.explorers[i].top / hi(line, 1)).to_u64()
+    for j in from..rows {
+        let y = body.y + j.to_i32() * line - a.explorers[i].top
+        if y > body.bottom() { break }
+        cv.clip = body.cut(was)
+        let x = body.x
+        for c in 0..cols {
+            if x < body.right() {
+                if c < a.explorers[i].grid[j].len() { cv.fit(x + a.z(8.0), y + a.z(19.0), hi(wide[c] - a.z(16.0), 0), a.explorers[i].grid[j][c], REGULAR, size, t.fg) }
+                cv.fill(rect(x + wide[c] - one, y, one, line), t.line)
+            }
+            x += wide[c]
+        }
+        cv.fill(rect(body.x, y + line - one, body.w, one), t.line)
+        cv.clip = rect(r.x, body.y, first, body.h).cut(was)
+        cv.fill(rect(r.x, y, first, line), t.sidebar)
+        cv.fill(rect(r.x, y + line - one, first, one), t.line)
+        let s = "${j + 1}"
+        cv.mono(r.x + (first - round_i(s.len().to_f32() * 6.6 * k)) / 2, y + a.z(19.0), first, s, 11.0 * k, t.dim)
+    }
+    cv.clip = rect(r.x, r.y, r.w, top).cut(was)
+    cv.fill(rect(r.x, r.y, r.w, top), t.sidebar)
+    let x = body.x
+    for c in 0..cols {
+        let l = column_name(c)
+        cv.mono(x + (wide[c] - round_i(l.len().to_f32() * 6.6 * k)) / 2, r.y + a.z(18.0), wide[c], l, 11.0 * k, t.dim)
+        cv.fill(rect(x + wide[c] - one, r.y, one, top), t.line)
+        x += wide[c]
+        if x > body.right() { break }
+    }
+    cv.clip = was
+    cv.fill(rect(r.x, r.y + top - one, r.w, one), t.line)
+    cv.fill(rect(r.x + first - one, r.y, one, r.h), t.line)
+    cv.bar(body, a.explorers[i].top, a.explorers[i].tall, k, t.fg)
+}
+/// All of the page, in the room under the panel's tabs.
+pub fn App.paint_files(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, host: str, whole: Rect) {
+    let i = a.files_shown(host) ?? return
+    a.explorers[i].els.clear()
+    let t = a.theme.clone()
+    let k = a.scale
+    let one = hi(a.z(1.0), 1)
+    let was = cv.clip
+    cv.clip = whole.cut(was)
+    cv.fill(whole, t.bg)
+    add(mut hits, whole, .Beside(host.clone(), 2))
+    a.files_head(mut cv, mut hits, i, rect(whole.x, whole.y, whole.w, a.z(36.0)))
+    let y = whole.y + a.z(36.0)
+    if a.explorers[i].file == "" && a.explorers[i].filtering {
+        let b = rect(whole.x + a.z(8.0), y + a.z(6.0), whole.w - a.z(16.0), a.z(28.0))
+        let on = a.inside(host)
+        let _ = a.files_el(mut hits, i, b, cv.clip, 12, 0)
+        cv.round(b, 10.0 * k, mix(t.bg, t.fg, 0.04), 1.0, 4.0)
+        cv.frame(b, 10.0 * k, k, if on { mix(t.bg, t.accent, 0.7) } else { mix(t.bg, t.fg, 0.14) })
+        cv.icon(b.x.to_f32() + 15.0 * k, b.cy(), icon("magnifying-glass"), 13.0 * k, t.dim, false)
+        let x = b.x + a.z(28.0)
+        let w = b.w - a.z(56.0)
+        let base = b.y + a.z(18.5)
+        if a.explorers[i].filter.text == "" { let _ = cv.text(x, base, "Filter files\u{2026}", REGULAR, 12.0 * k, t.dim) }
+        if on && a.blink_on { a.explorers[i].filter.paint(mut cv, x, base, w, 12.0 * k, t, k) } else { cv.fit(x, base, w, a.explorers[i].filter.text, REGULAR, 12.0 * k, t.fg) }
+        if a.explorers[i].filter.text != "" {
+            let q = rect(b.right() - a.z(26.0), b.y + a.z(4.0), a.z(20.0), a.z(20.0))
+            let hot = a.files_el(mut hits, i, q, cv.clip, 13, 0)
+            if hot { cv.round(q, 6.0 * k, t.hover, 1.0, 4.0) }
+            cv.icon(q.cx(), q.cy(), icon("x"), 12.0 * k, if hot { t.fg } else { t.dim }, false)
+        }
+        y += a.z(40.0) + one
+        cv.fill(rect(whole.x, y - one, whole.w, one), t.line)
+    }
+    let b = rect(whole.x, y, whole.w, hi(whole.bottom() - y, 0))
+    a.explorers[i].room = b
+    cv.clip = b.cut(was)
+    if a.explorers[i].file == "" { a.files_list_paint(mut cv, mut hits, i, b) } else {
+        let shown = a.explorers[i].shown
+        if shown == 1 { a.files_text_paint(mut cv, mut hits, i, b) } else if shown == 4 { a.files_grid_paint(mut cv, i, b) } else if shown == 2 {
+            if a.explorers[i].pic is .Some(p) {
+                let w = hi(b.w - a.z(32.0), 1)
+                let h = hi(b.h - a.z(32.0), 1)
+                let s = std.f32.min(std.f32.min(w.to_f32() / hi(p.w, 1).to_f32(), h.to_f32() / hi(p.h, 1).to_f32()), std.num.max(k, 1.0f32))
+                let fw = hi((p.w.to_f32() * s).to_i32_sat(), 1)
+                let fh = hi((p.h.to_f32() * s).to_i32_sat(), 1)
+                let fresh = if a.explorers[i].fit is .Some(f) { f.w != fw || f.h != fh } else { true }
+                if fresh { a.explorers[i].fit = .Some(p.sized(fw, fh, true)) }
+                if a.explorers[i].fit is .Some(f) { cv.picture(rect(b.x + (b.w - f.w) / 2, b.y + (b.h - f.h) / 2, f.w, f.h), f, 10.0 * k, 4.0, 1.0) }
+            }
+        } else if shown == 3 {
+            a.files_empty(mut cv, b, "warning-circle", a.explorers[i].note)
+            let y2 = b.y + a.z(112.0)
+            let l: Vec<(str, i32)> = []
+            if a.explorers[i].outside { l.push(("Open in default app", 14i32)) }
+            l.push(("Show in folder", 9i32))
+            for x in l {
+                let w = cv.width(x.0, MEDIUM, 12.0 * k) + a.z(24.0)
+                let q = rect(b.x + (b.w - w) / 2, y2, w, a.z(28.0))
+                let hot = a.files_el(mut hits, i, q, cv.clip, x.1, 0)
+                cv.round(q, 9.0 * k, mix(t.bg, t.fg, if hot { 0.14 } else { 0.08 }), 1.0, 4.0)
+                let _ = cv.text(q.x + a.z(12.0), q.y + a.z(18.5), x.0, MEDIUM, 12.0 * k, t.fg)
+                y2 += a.z(34.0)
+            }
+        }
+    }
+    cv.clip = was
+}

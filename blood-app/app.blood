@@ -132,7 +132,7 @@ pub struct App {
     /// What is done after this turn, where files can be reached.
     pub type_in: Vec<(str, str)>, pub chores: Vec<(str, str)>,
     /// What stands beside and under chats, and what of it has the keyboard.
-    pub besides: Vec<Beside>, pub inner: str, pub diffs: Vec<Diffs>,
+    pub besides: Vec<Beside>, pub inner: str, pub diffs: Vec<Diffs>, pub explorers: Vec<Files>,
     /// Terminals whose words go to a file.
     pub logs: Vec<Log>,
     /// What opens over the whole window.

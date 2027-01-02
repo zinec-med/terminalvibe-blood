@@ -304,6 +304,7 @@ pub fn App.answer(mut a: App) needs { std.sys.Random } {
         },
         .Sheet(w, id) => a.who_did(w, id, t, if mark is .Str(s) { s.clone() } else { "" }),
         .Setup(w, v) => a.set_sure(w, v, t, ""),
+        .Panel(h, w) => a.panel_said(h, w, t),
         _ => {}
     }
     a.touch()
