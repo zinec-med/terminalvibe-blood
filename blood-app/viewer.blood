@@ -11,6 +11,7 @@ const V_FLIP: u32 = 15
 const V_PREV: u32 = 17
 const V_NEXT: u32 = 18
 const V_SHUT: u32 = 19
+const V_MARK: u32 = 16
 /// `s`: how big it is next to how it fits; `x`, `y`: how far from the middle; `turn`: quarters to the right.
 pub struct Viewer { list: Vec<str>, at: u64, pic: Option<Pic>, small: Option<Pic>, bad: bool, s: f32, x: f32, y: f32, turn: u32, flip: bool, from: (f32, f32), room: (f32, f32) }
 pub fn Viewer.new() -> Viewer { Viewer { list: [], at: 0, pic: .None, small: .None, bad: false, s: 1.0, x: 0.0, y: 0.0, turn: 0, flip: false, from: (0.0, 0.0), room: (1.0, 1.0) } }
@@ -98,6 +99,7 @@ fn App.view_does(mut a: App, part: u32) {
             a.chores.push(("", "view"))
         }
         V_SHUT => a.view_shut(),
+        V_MARK => a.mark_open(),
         _ => {}
     }
 }
@@ -134,7 +136,7 @@ pub fn App.view_key(mut a: App, k: Press) {
 }
 pub fn App.view_text(mut a: App, t: str) { a.view_does(match t { "+" | "=" => V_IN, "-" => V_OUT, "0" => V_FIT, "r" => V_RIGHT, "R" => V_LEFT, "f" | "F" => V_FLIP, _ => 0 }) }
 pub fn view_tip(p: u32) -> str {
-    match p { V_OUT => "Zoom out (−)", V_IN => "Zoom in (+)", V_FIT => "Fit to screen (0)", V_LEFT => "Rotate left (Shift+R)", V_RIGHT => "Rotate right (R)", V_FLIP => "Flip (F)", V_PREV => "Previous image (←)", V_NEXT => "Next image (→)", V_SHUT => "Close (Esc)", _ => "" }
+    match p { V_MARK => "Mark up the image", V_OUT => "Zoom out (−)", V_IN => "Zoom in (+)", V_FIT => "Fit to screen (0)", V_LEFT => "Rotate left (Shift+R)", V_RIGHT => "Rotate right (R)", V_FLIP => "Flip (F)", V_PREV => "Previous image (←)", V_NEXT => "Next image (→)", V_SHUT => "Close (Esc)", _ => "" }
 }
 pub fn paint_view(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>) {
     let t = a.theme.clone()
@@ -169,6 +171,7 @@ pub fn paint_view(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>) {
     let pct = "${std.f32.round(a.viewer.s * 100.0).to_i64()}%"
     let groups: Vec<Vec<(u32, str)>> = [[(V_OUT, "magnifying-glass-minus"), (0, pct), (V_IN, "magnifying-glass-plus"), (V_FIT, "corners-in")], [(V_LEFT, "arrow-counter-clockwise"), (V_RIGHT, "arrow-clockwise"), (V_FLIP, "flip-horizontal")]]
     if a.viewer.list.len() > 1 { groups.push([(V_PREV, "caret-left"), (0, "${a.viewer.at + 1}/${a.viewer.list.len()}"), (V_NEXT, "caret-right")]) }
+    if a.viewer.pic is .Some(_) && a.viewer.at < a.viewer.list.len() && a.chat_with_file(a.viewer.list[a.viewer.at]) != "" { groups.push([(V_MARK, "pencil-simple-line")]) }
     groups.push([(V_SHUT, "x")])
     let b = a.z(28.0)
     let word_ = a.z(44.0)

@@ -1,0 +1,593 @@
+//! Marks on a picture that is about to be sent: boxes, ellipses, arrows, lines, a pen, highlight and words. Saved as
+//! a new picture that goes instead of the one it was.
+namespace terminalvibe
+
+/// `p`: where it starts and ends, or every place the pen was, in dots of the picture.
+pub struct PicMark { pub tool: i32, pub c: u32, pub w: f32, pub p: Vec<(f32, f32)>, pub text: str }
+pub struct Marking {
+    pub chat: str, pub path: str, pub pic: Pic, pub small: Option<Pic> = Option<Pic>.None,
+    pub tool: i32 = 1, pub c: u32 = 0xef4444, pub w: f32 = 1.0,
+    pub l: Vec<PicMark> = [], pub sel: i32 = -1,
+    pub past: Vec<Vec<PicMark>> = [], pub next: Vec<Vec<PicMark>> = [],
+    /// What is being done with the mouse: 1 drawing, 2 moving the picked mark.
+    pub doing: i32 = 0, pub last_x: f32 = 0.0, pub last_y: f32 = 0.0,
+    pub writing: bool = false, pub word: str = "", pub at_x: f32 = 0.0, pub at_y: f32 = 0.0,
+    pub r: Rect = Rect { x: 0, y: 0, w: 0, h: 0 },
+    pub save: bool = false, pub out: Vec<u8> = [],
+}
+
+const MK_PIC: u32 = 2
+const MK_TOOL: u32 = 20
+const MK_COLOR: u32 = 30
+const MK_WIDTH: u32 = 40
+const MK_UNDO: u32 = 50
+const MK_REDO: u32 = 51
+const MK_DEL: u32 = 52
+const MK_CANCEL: u32 = 53
+const MK_SAVE: u32 = 54
+const MK_TOOLS: [(str, str, str); 8] = [("cursor", "Select, move and delete", "v"), ("square", "Box", "b"), ("circle", "Ellipse", "o"), ("arrow-up-right", "Arrow", "a"), ("line-segment", "Line", "l"), ("pencil-simple-line", "Pen", "p"), ("highlighter", "Highlight", "h"), ("text-t", "Text", "t")]
+const MK_COLORS: [(u32, str); 6] = [(0xef4444, "Red"), (0xf59e0b, "Amber"), (0x22c55e, "Green"), (0x3b82f6, "Blue"), (0xffffff, "White"), (0x111111, "Black")]
+const MK_WIDTHS: [(f32, str); 3] = [(0.6, "Thin stroke"), (1.0, "Medium stroke"), (1.8, "Thick stroke")]
+
+/// How thick, and how big its words are, in a picture that size.
+fn mark_sizes(w: i32, h: i32) -> (f32, f32) {
+    let n = lo(w, h).to_f32()
+    (std.num.max(std.f32.round(n / 220.0), 3.0f32), std.num.max(std.f32.round(n / 26.0), 16.0f32))
+}
+fn PicMark.letters(m: PicMark, fs: f32) -> f32 { fs * if m.w < 0.9 { 0.75 } else if m.w > 1.5 { 1.5 } else { 1.0 } }
+fn PicMark.bounds(m: PicMark, mut cv: Canvas, fs: f32) -> (f32, f32, f32, f32) {
+    if m.tool == 7 {
+        let s = m.letters(fs)
+        return (m.p[0].0, m.p[0].1, m.p[0].0 + cv.width(m.text, MEDIUM, s).to_f32(), m.p[0].1 + s * 1.2)
+    }
+    let x0 = m.p[0].0
+    let y0 = m.p[0].1
+    let x1 = x0
+    let y1 = y0
+    for q in m.p {
+        x0 = fmin(x0, q.0)
+        y0 = fmin(y0, q.1)
+        x1 = fmax(x1, q.0)
+        y1 = fmax(y1, q.1)
+    }
+    (x0, y0, x1, y1)
+}
+/// On a canvas where the picture's corner is at `o` and its dots are `k` times as big.
+fn PicMark.draw(m: PicMark, mut cv: Canvas, ox: f32, oy: f32, k: f32, base: f32, fs: f32) {
+    if m.p.len() == 0 { return }
+    let lw = base * m.w * k
+    let ax = ox + m.p[0].0 * k
+    let ay = oy + m.p[0].1 * k
+    let bx = ox + m.p[m.p.len() - 1].0 * k
+    let by = oy + m.p[m.p.len() - 1].1 * k
+    let c = m.c
+    let l = fmin(ax, bx)
+    let t = fmin(ay, by)
+    let r = fmax(ax, bx)
+    let e = fmax(ay, by)
+    match m.tool {
+        1 => {
+            cv.stroke(l, t, r, t, lw, c)
+            cv.stroke(r, t, r, e, lw, c)
+            cv.stroke(r, e, l, e, lw, c)
+            cv.stroke(l, e, l, t, lw, c)
+        }
+        2 => {
+            let cx = (l + r) / 2.0
+            let cy = (t + e) / 2.0
+            let rx = (r - l) / 2.0
+            let ry = (e - t) / 2.0
+            let n = held(((rx + ry) / 3.0).to_i32_sat(), 24, 160)
+            let px = cx + rx
+            let py = cy
+            for i in 1..n + 1 {
+                let g = i.to_f32() / n.to_f32() * 6.2831853
+                let qx = cx + rx * std.f32.cos(g)
+                let qy = cy + ry * std.f32.sin(g)
+                cv.stroke(px, py, qx, qy, lw, c)
+                px = qx
+                py = qy
+            }
+        }
+        3 => {
+            let dx = bx - ax
+            let dy = by - ay
+            let len = fmax(std.f32.sqrt(dx * dx + dy * dy), 1.0)
+            let ux = dx / len
+            let uy = dy / len
+            let head = lw * 4.5
+            cv.stroke(ax, ay, bx - ux * head * 0.8, by - uy * head * 0.8, lw, c)
+            let co = 0.9004
+            let si = 0.4350
+            let tri: Vec<(f32, f32)> = [(bx, by), (bx - head * (ux * co + uy * si), by - head * (uy * co - ux * si)), (bx - head * (ux * co - uy * si), by - head * (uy * co + ux * si))]
+            cv.poly(tri.view_of(), c)
+        }
+        4 => cv.stroke(ax, ay, bx, by, lw, c),
+        5 => for i in 1..m.p.len() { cv.stroke(ox + m.p[i - 1].0 * k, oy + m.p[i - 1].1 * k, ox + m.p[i].0 * k, oy + m.p[i].1 * k, lw, c) },
+        6 => cv.shade(rect(round_i(l), round_i(t), round_i(r - l), round_i(e - t)), c, 0.35),
+        7 => {
+            let s = m.letters(fs) * k
+            let edge = fmax(s / 7.0, 2.0 * k) * 0.36
+            let dark_: u32 = if c == 0x111111 { 0xffffff } else { 0 }
+            let x = round_i(ax)
+            let y = round_i(ay + 0.92 * s)
+            for n in 0..12 {
+                let g = n.to_f32() * 0.5236
+                let _ = cv.text(x + round_i(std.f32.cos(g) * edge), y + round_i(std.f32.sin(g) * edge), m.text, MEDIUM, s, dark_)
+            }
+            let _ = cv.text(x, y, m.text, MEDIUM, s, c)
+        }
+        _ => {}
+    }
+}
+
+/// The picture that shows is to be marked; `chat` is whose message it goes with.
+pub fn App.mark_open(mut a: App) {
+    let path = a.viewer.list[a.viewer.at].clone()
+    let pic = a.viewer.pic.clone() ?? return
+    let chat = a.chat_with_file(path)
+    if chat == "" { return }
+    a.viewer = Viewer.new()
+    a.marking = [Marking { chat, path, pic }]
+    a.sheet = .Mark
+    a.all = true
+}
+/// The chat whose message being written has this file.
+pub fn App.chat_with_file(a: App, path: str) -> str {
+    for c in a.chats { for f in c.files { if f.text("path") == path { return c.id.clone() } } }
+    ""
+}
+pub fn App.mark_shut(mut a: App) {
+    a.sheet = .None
+    a.marking = []
+    a.all = true
+}
+fn Marking.place(m: Marking, x: i32, y: i32) -> (f32, f32) {
+    let f = m.r.w.to_f32() / hi(m.pic.w, 1).to_f32()
+    ((x - m.r.x).to_f32() / fmax(f, 0.001), (y - m.r.y).to_f32() / fmax(f, 0.001))
+}
+fn copy_marks(l: Vec<PicMark>) -> Vec<PicMark> {
+    let out: Vec<PicMark> = []
+    for m in l {
+        let p: Vec<(f32, f32)> = []
+        for q in m.p { p.push((q.0, q.1)) }
+        out.push(PicMark { tool: m.tool, c: m.c, w: m.w, p, text: m.text.clone() })
+    }
+    out
+}
+/// What there was is kept, so that it can come back.
+fn Marking.keep(mut m: Marking) {
+    m.past.push(copy_marks(m.l))
+    if m.past.len() > 60 { let _ = m.past.remove(0) catch { _ => return } }
+    m.next = []
+}
+fn Marking.written(mut m: Marking, keep_: bool) {
+    if !m.writing { return }
+    m.writing = false
+    let text = m.word.trim().clone()
+    m.word = ""
+    if !keep_ || text == "" { return }
+    m.keep()
+    m.l.push(PicMark { tool: 7, c: m.c, w: m.w, p: [(m.at_x, m.at_y)], text })
+}
+fn Marking.turn(mut m: Marking, redo: bool) {
+    if redo {
+        if m.next.len() == 0 { return }
+        let l = copy_marks(m.next[m.next.len() - 1])
+        m.next.truncate(m.next.len() - 1)
+        m.past.push(copy_marks(m.l))
+        m.l = move l
+    } else {
+        if m.past.len() == 0 { return }
+        let l = copy_marks(m.past[m.past.len() - 1])
+        m.past.truncate(m.past.len() - 1)
+        m.next.push(copy_marks(m.l))
+        m.l = move l
+    }
+    m.sel = -1
+}
+fn Marking.drop_picked(mut m: Marking) {
+    if m.sel < 0 || m.sel.to_u32().to_u64() >= m.l.len() { return }
+    m.keep()
+    let _ = m.l.remove(m.sel.to_u32().to_u64()) catch { _ => return }
+    m.sel = -1
+}
+
+pub fn App.mark_click(mut a: App, part: u32) {
+    if a.marking.len() == 0 { return }
+    a.all = true
+    a.caret()
+    let then = a.marking[0].click(part, a.mx, a.my, a.scale)
+    if then == 1 { a.drag = .Sheet(MK_PIC) } else if then == 2 { a.mark_shut() }
+}
+/// What is left to do: 1 the mouse drags, 2 the sheet closes.
+fn Marking.click(mut m: Marking, part: u32, mx: i32, my: i32, scale: f32) -> i32 {
+    if part == MK_PIC {
+        m.written(true)
+        let p = m.place(mx, my)
+        m.last_x = p.0
+        m.last_y = p.1
+        if m.tool == 0 {
+            m.sel = -1
+            let near = 8.0 * scale * hi(m.pic.w, 1).to_f32() / hi(m.r.w, 1).to_f32()
+            let (base, fs) = mark_sizes(m.pic.w, m.pic.h)
+            let n: i32 = 0
+            for x in m.l {
+                let hit = if x.tool == 3 || x.tool == 4 {
+                    let dx = x.p[1].0 - x.p[0].0
+                    let dy = x.p[1].1 - x.p[0].1
+                    let t = std.f32.clamp(((p.0 - x.p[0].0) * dx + (p.1 - x.p[0].1) * dy) / fmax(dx * dx + dy * dy, 1.0), 0.0, 1.0)
+                    let ex = p.0 - x.p[0].0 - t * dx
+                    let ey = p.1 - x.p[0].1 - t * dy
+                    std.f32.sqrt(ex * ex + ey * ey) <= near + base * x.w
+                } else {
+                    // (The words of a text are measured when it is painted; here about.)
+                    let b = if x.tool == 7 { (x.p[0].0, x.p[0].1, x.p[0].0 + x.letters(fs) * 0.55 * x.text.len().to_u32().to_f32(), x.p[0].1 + x.letters(fs) * 1.2) } else { mark_box(x) }
+                    p.0 >= b.0 - near && p.0 <= b.2 + near && p.1 >= b.1 - near && p.1 <= b.3 + near
+                }
+                if hit { m.sel = n }
+                n += 1
+            }
+            if m.sel >= 0 {
+                m.keep()
+                m.doing = 2
+                return 1
+            }
+        } else if m.tool == 7 {
+            m.writing = true
+            m.word = ""
+            m.at_x = p.0
+            m.at_y = p.1
+        } else {
+            m.keep()
+            m.sel = -1
+            m.l.push(PicMark { tool: m.tool, c: m.c, w: m.w, p: [(p.0, p.1), (p.0, p.1)], text: "" })
+            m.doing = 1
+            return 1
+        }
+        return 0
+    }
+    if part >= MK_TOOL && part < MK_TOOL + 8 {
+        m.written(true)
+        m.tool = (part - MK_TOOL).to_i32()
+        if m.tool != 0 { m.sel = -1 }
+    } else if part >= MK_COLOR && part < MK_COLOR + 6 {
+        m.c = MK_COLORS[(part - MK_COLOR).to_u64()].0
+        if m.sel >= 0 { m.l[m.sel.to_u32().to_u64()].c = m.c }
+    } else if part >= MK_WIDTH && part < MK_WIDTH + 3 {
+        m.w = MK_WIDTHS[(part - MK_WIDTH).to_u64()].0
+        if m.sel >= 0 { m.l[m.sel.to_u32().to_u64()].w = m.w }
+    } else if part == MK_UNDO { m.turn(false) } else if part == MK_REDO { m.turn(true) } else if part == MK_DEL { m.drop_picked() } else if part == MK_CANCEL { return 2 } else if part == MK_SAVE {
+        m.written(true)
+        if m.l.len() > 0 { m.save = true }
+    }
+    0
+}
+fn mark_box(m: PicMark) -> (f32, f32, f32, f32) {
+    let x0 = m.p[0].0
+    let y0 = m.p[0].1
+    let x1 = x0
+    let y1 = y0
+    for q in m.p {
+        x0 = fmin(x0, q.0)
+        y0 = fmin(y0, q.1)
+        x1 = fmax(x1, q.0)
+        y1 = fmax(y1, q.1)
+    }
+    (x0, y0, x1, y1)
+}
+pub fn App.mark_drag(mut a: App) {
+    if a.marking.len() == 0 { return }
+    a.all = true
+    a.marking[0].dragged(a.mx, a.my)
+}
+fn Marking.dragged(mut m: Marking, mx: i32, my: i32) {
+    let p = m.place(mx, my)
+    if m.doing == 1 && m.l.len() > 0 {
+        let n = m.l.len() - 1
+        if m.l[n].tool == 5 { m.l[n].p.push((p.0, p.1)) } else { m.l[n].p[1] = p }
+    } else if m.doing == 2 && m.sel >= 0 {
+        let n = m.sel.to_u32().to_u64()
+        if n < m.l.len() {
+            let dx = p.0 - m.last_x
+            let dy = p.1 - m.last_y
+            for j in 0..m.l[n].p.len() { m.l[n].p[j] = (m.l[n].p[j].0 + dx, m.l[n].p[j].1 + dy) }
+            m.last_x = p.0
+            m.last_y = p.1
+        }
+    }
+}
+/// The mouse is let go. A click alone draws nothing.
+pub fn App.mark_drop(mut a: App) {
+    if a.marking.len() == 0 { return }
+    a.all = true
+    a.marking[0].dropped()
+}
+fn Marking.dropped(mut m: Marking) {
+    let was = m.doing
+    m.doing = 0
+    if was == 1 && m.l.len() > 0 {
+        let n = m.l.len() - 1
+        let b = mark_box(m.l[n])
+        let far = (mark_sizes(m.pic.w, m.pic.h).0) * 2.0
+        if b.2 - b.0 <= far && b.3 - b.1 <= far && !(m.l[n].tool == 5 && m.l[n].p.len() > 6) {
+            m.l.truncate(n)
+            if m.past.len() > 0 { m.past.truncate(m.past.len() - 1) }
+        }
+    }
+}
+pub fn App.mark_text(mut a: App, t: str) {
+    if a.marking.len() == 0 { return }
+    a.all = true
+    a.marking[0].typed_(t)
+}
+fn Marking.typed_(mut m: Marking, t: str) {
+    if m.writing {
+        m.word.push(std.text.replace(std.text.replace(t, "\r", ""), "\n", " "))
+        return
+    }
+    let c = std.text.ascii_lower_str(t)
+    for i in 0..8u64 { if c == MK_TOOLS[i].2 || c == "${i + 1}" {
+        m.tool = i.to_u32().to_i32()
+        if m.tool != 0 { m.sel = -1 }
+    } }
+}
+pub fn App.mark_key(mut a: App, k: Press) {
+    if a.marking.len() == 0 { return }
+    a.all = true
+    if a.marking[0].keyed(k) { a.mark_shut() }
+}
+/// True: the sheet closes.
+fn Marking.keyed(mut m: Marking, k: Press) -> bool {
+    if m.writing {
+        if k.key is .Enter { m.written(true) } else if k.key is .Escape { m.written(false) } else if k.key is .Backspace {
+            let e = m.word.len()
+            while e > 0 {
+                e -= 1
+                let b = m.word.byte(e)
+                if b < 128 || b >= 192 { break }
+            }
+            m.word = m.word[0..e].clone()
+        } else if k.key is .Space { m.word.push(" ") }
+        return false
+    }
+    if k.key is .Escape { return true } else if k.key is .Delete || k.key is .Backspace { m.drop_picked() } else if k.ctrl && k.key is .Char { ch } {
+        if ch == 'z' || ch == 'Z' { m.turn(k.shift) } else if ch == 'y' || ch == 'Y' { m.turn(true) }
+    } else if k.key is .Enter && m.l.len() > 0 { m.save = true }
+    false
+}
+pub fn mark_tip(p: u32) -> str {
+    if p >= MK_TOOL && p < MK_TOOL + 8 { MK_TOOLS[(p - MK_TOOL).to_u64()].1.clone() } else if p >= MK_COLOR && p < MK_COLOR + 6 { MK_COLORS[(p - MK_COLOR).to_u64()].1.clone() } else if p >= MK_WIDTH && p < MK_WIDTH + 3 { MK_WIDTHS[(p - MK_WIDTH).to_u64()].1.clone() } else if p == MK_UNDO { "Undo (Ctrl+Z)" } else if p == MK_REDO { "Redo (Ctrl+Shift+Z)" } else if p == MK_DEL { "Delete selected mark (Del)" } else if p == MK_CANCEL { "Cancel (Esc)" } else if p == MK_SAVE { "Save the annotated image" } else { "" }
+}
+
+/// The picture with its marks is drawn in a buffer of its own size, with the window's canvas for its fonts.
+fn mark_flatten(m: Marking, mut cv: Canvas) -> Vec<u8> {
+    let w = m.pic.w
+    let h = m.pic.h
+    let px: Vec<u32> = []
+    for i in 0..(w * h).to_u64() { px.push(m.pic.px[i * 4].to_u32() << 16 | m.pic.px[i * 4 + 1].to_u32() << 8 | m.pic.px[i * 4 + 2].to_u32()) }
+    let was: Vec<u32> = []
+    for p in px { was.push(p) }
+    let own = std.mem.replace(mut cv.px, move px)
+    let ow = cv.w
+    let oh = cv.h
+    let clip = cv.clip
+    cv.w = w
+    cv.h = h
+    cv.clip = rect(0, 0, w, h)
+    let (base, fs) = mark_sizes(w, h)
+    for x in m.l { x.draw(mut cv, 0.0, 0.0, 1.0, base, fs) }
+    let done = std.mem.replace(mut cv.px, move own)
+    cv.w = ow
+    cv.h = oh
+    cv.clip = clip
+    // What was clear stays clear where nothing was drawn.
+    let out: Vec<u8> = []
+    for i in 0..(w * h).to_u64() {
+        let n = done[i]
+        out.push(((n >> 16) & 0xff).to_u8())
+        out.push(((n >> 8) & 0xff).to_u8())
+        out.push((n & 0xff).to_u8())
+        out.push(if n == was[i] { m.pic.px[i * 4 + 3] } else { 255 })
+    }
+    out
+}
+fn crc_of(b: Vec<u8>) -> u32 {
+    let table: Vec<u32> = []
+    for n in 0..256 {
+        let c: u32 = n.to_u32()
+        for _ in 0..8 { c = if c & 1 != 0 { 0xedb88320 ^ (c >> 1) } else { c >> 1 } }
+        table.push(c)
+    }
+    let c: u32 = 0xffffffff
+    for x in b { c = table[((c ^ x.to_u32()) & 0xff).to_u64()] ^ (c >> 8) }
+    c ^ 0xffffffff
+}
+fn put_u32(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24) & 0xff).to_u8())
+    out.push(((v >> 16) & 0xff).to_u8())
+    out.push(((v >> 8) & 0xff).to_u8())
+    out.push((v & 0xff).to_u8())
+}
+fn put_chunk(mut out: Vec<u8>, kind: str, data: Vec<u8>) {
+    put_u32(mut out, data.len().to_u32())
+    let body: Vec<u8> = []
+    body.push_str(kind)
+    for x in data { body.push(x) }
+    let crc = crc_of(body)
+    for x in body { out.push(x) }
+    put_u32(mut out, crc)
+}
+/// A PNG of pixels that have red, green, blue and cover.
+fn png_of(px: Vec<u8>, w: i32, h: i32) -> Vec<u8> {
+    let row = w.to_u64() * 4
+    let raw: Vec<u8> = []
+    for y in 0..h.to_u64() {
+        raw.push(0)
+        for x in 0..row { raw.push(px[y * row + x]) }
+    }
+    let out: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+    let head: Vec<u8> = []
+    put_u32(mut head, w.to_u32())
+    put_u32(mut head, h.to_u32())
+    for x in [8u8, 6, 0, 0, 0] { head.push(x) }
+    put_chunk(mut out, "IHDR", head)
+    put_chunk(mut out, "IDAT", std.compress.deflate.deflate_zlib(raw.view_of()))
+    put_chunk(mut out, "IEND", Vec.new())
+    out
+}
+/// The marked picture is written and goes instead of the one it was.
+pub fn App.mark_save(mut a: App) needs { std.sys.Fs, std.sys.Random } {
+    if a.marking.len() == 0 || a.marking[0].out.len() == 0 { return }
+    let bytes = png_of(a.marking[0].out, a.marking[0].pic.w, a.marking[0].pic.h)
+    let chat = a.marking[0].chat.clone()
+    let old = a.marking[0].path.clone()
+    let name = end_of_path(old)
+    let dot = std.text.rfind(name, ".") ?? 0
+    if dot > 0 { name = name[0..dot].clone() }
+    if name.ends_with("-marked") { name = name[0..name.len() - 7].clone() }
+    let size = bytes.len()
+    let path = a.keep_bytes(chat, "${name}-marked.png", bytes)
+    a.mark_shut()
+    if path == "" { return a.say("Could not save the annotated image") }
+    let c = a.chat_at(chat) ?? return
+    for f in mut a.chats[c].files {
+        if f.text("path") != old { continue }
+        f.set("path", js(path))
+        f.set("name", js(end_of_path(path)))
+        f.set("size", .Num("${size}"))
+        f.set("image", .Bool(true))
+    }
+    a.keep_draft(c)
+}
+
+pub fn paint_mark(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>) {
+    if a.marking.len() == 0 { return }
+    if a.marking[0].save {
+        a.marking[0].save = false
+        a.marking[0].out = mark_flatten(a.marking[0], mut cv)
+        a.chores.push(("", "mark-save"))
+    }
+    let t = a.theme.clone()
+    let k = a.scale
+    cv.shade(rect(0, 0, a.w, a.h), mix(0, t.bg, 0.2), 0.84)
+    add(mut hits, rect(0, 0, a.w, a.h), .Inside)
+    let f = std.f32.min(std.f32.min(a.w.to_f32() * 0.92 / hi(a.marking[0].pic.w, 1).to_f32(), a.h.to_f32() * 0.74 / hi(a.marking[0].pic.h, 1).to_f32()), k)
+    let w = hi(round_i(a.marking[0].pic.w.to_f32() * f), 1)
+    let h = hi(round_i(a.marking[0].pic.h.to_f32() * f), 1)
+    let r = rect((a.w - w) / 2, hi((a.h - h) / 2 - a.z(20.0), 0), w, h)
+    a.marking[0].r = r
+    let fresh = if a.marking[0].small is .Some(s) { s.w != w || s.h != h } else { true }
+    if fresh { a.marking[0].small = .Some(a.marking[0].pic.sized(w, h, false)) }
+    cv.shadow(r, 16.0 * k, 24.0 * k, a.z(8.0), 0.5)
+    if a.marking[0].small is .Some(s) { cv.picture(r, s, 16.0 * k, 4.0, 1.0) }
+    add(mut hits, r, .Sheet(MK_PIC))
+    let clip = cv.clip
+    cv.clip = r.cut(clip)
+    let (base, fs) = mark_sizes(a.marking[0].pic.w, a.marking[0].pic.h)
+    let ox = r.x.to_f32()
+    let oy = r.y.to_f32()
+    let s = w.to_f32() / hi(a.marking[0].pic.w, 1).to_f32()
+    for x in a.marking[0].l { x.draw(mut cv, ox, oy, s, base, fs) }
+    if a.marking[0].sel >= 0 && a.marking[0].sel.to_u32().to_u64() < a.marking[0].l.len() {
+        let b = a.marking[0].l[a.marking[0].sel.to_u32().to_u64()].bounds(mut cv, fs)
+        let pad = a.z(6.0) + round_i(base * a.marking[0].l[a.marking[0].sel.to_u32().to_u64()].w * s / 2.0)
+        cv.dashes(rect(round_i(ox + b.0 * s) - pad, round_i(oy + b.1 * s) - pad, round_i((b.2 - b.0) * s) + 2 * pad, round_i((b.3 - b.1) * s) + 2 * pad), hi(a.z(1.5), 1), t.accent)
+    }
+    if a.marking[0].writing {
+        let size = PicMark { tool: 7, c: a.marking[0].c, w: a.marking[0].w, p: [], text: "" }.letters(fs) * s
+        let x = round_i(ox + a.marking[0].at_x * s)
+        let y = round_i(oy + a.marking[0].at_y * s)
+        let shown = if a.marking[0].word == "" { "Type here" } else { a.marking[0].word.clone() }
+        let wide = cv.width(shown, MEDIUM, size)
+        let box_ = rect(x - a.z(5.0), y - a.z(1.0), wide + a.z(14.0), round_i(size * 1.2) + a.z(2.0))
+        cv.shade(box_, t.bg, 0.35)
+        cv.frame(box_, 6.0 * k, k, t.accent)
+        let _ = cv.text(x, y + round_i(0.92 * size), shown, MEDIUM, size, if a.marking[0].word == "" { mix(t.bg, a.marking[0].c, 0.5) } else { a.marking[0].c })
+        if a.blink_on { cv.fill(rect(x + (if a.marking[0].word == "" { 0 } else { wide }) + 1, y + a.z(1.0), hi(a.z(1.5), 1), round_i(size * 1.2) - a.z(2.0)), a.marking[0].c) }
+    }
+    cv.clip = clip
+    // The buttons: tools, colours, widths, history, and what ends it.
+    let b = a.z(28.0)
+    let gap = a.z(2.0)
+    let sw = a.z(8.0)
+    let cw = cv.width("Cancel", MEDIUM, 13.0 * k) + a.z(22.0)
+    let vw = cv.width("Save", MEDIUM, 13.0 * k) + a.z(24.0)
+    let first = (b + gap) * 8 + sw + (b + gap) * 3
+    let second = (b + gap) * 6 + sw + (b + gap) * 3 + sw + cw + a.z(4.0) + vw
+    let wide_ = first + sw + second + a.z(8.0)
+    let two = wide_ > a.w - a.z(24.0)
+    let bw = if two { hi(first, second) + a.z(8.0) } else { wide_ }
+    let bh = a.z(if two { 74.0 } else { 40.0 })
+    let bar = rect((a.w - bw) / 2, a.h - a.z(16.0) - bh, bw, bh)
+    cv.shadow(bar, 16.0 * k, 24.0 * k, a.z(8.0), 0.33)
+    cv.round(bar, 16.0 * k, t.bg, 1.0, 4.0)
+    cv.frame(bar, 16.0 * k, k, t.border)
+    add(mut hits, bar, .Inside)
+    let x = bar.x + a.z(4.0)
+    let y = bar.y + a.z(6.0)
+    for i in 0..8u64 {
+        let q = rect(x, y, b, b)
+        let part = MK_TOOL + i.to_u32()
+        a.mark_button(mut cv, mut hits, q, part, MK_TOOLS[i].0, a.marking[0].tool == i.to_u32().to_i32(), true)
+        x += b + gap
+    }
+    x += sw
+    for i in 0..3u64 {
+        let q = rect(x, y, b, b)
+        let part = MK_UNDO + i.to_u32()
+        a.mark_button(mut cv, mut hits, q, part, if i == 0 { "arrow-u-up-left" } else if i == 1 { "arrow-u-up-right" } else { "trash" }, false, if i == 0 { a.marking[0].past.len() > 0 } else if i == 1 { a.marking[0].next.len() > 0 } else { a.marking[0].sel >= 0 })
+        x += b + gap
+    }
+    if two {
+        x = bar.x + a.z(4.0)
+        y += b + a.z(6.0)
+    } else { x += sw }
+    let on_c = if a.marking[0].sel >= 0 && a.marking[0].sel.to_u32().to_u64() < a.marking[0].l.len() { a.marking[0].l[a.marking[0].sel.to_u32().to_u64()].c } else { a.marking[0].c }
+    let on_w = if a.marking[0].sel >= 0 && a.marking[0].sel.to_u32().to_u64() < a.marking[0].l.len() { a.marking[0].l[a.marking[0].sel.to_u32().to_u64()].w } else { a.marking[0].w }
+    for i in 0..6u64 {
+        let q = rect(x, y, b, b)
+        let part = MK_COLOR + i.to_u32()
+        let c = MK_COLORS[i].0
+        if on_c == c || a.hover is .Sheet(n) && n == part { cv.round(q, 10.0 * k, t.hover, 1.0, 4.0) }
+        let dot = rect(q.x + a.z(7.0), q.y + a.z(7.0), a.z(14.0), a.z(14.0))
+        if on_c == c {
+            cv.round(dot.inset(-a.z(3.0)), 10.0 * k, t.fg, 1.0, 2.0)
+            cv.round(dot.inset(-a.z(2.0)), 9.0 * k, t.bg, 1.0, 2.0)
+        }
+        cv.round(dot, 7.0 * k, c, 1.0, 2.0)
+        cv.frame(dot, 7.0 * k, k, mix(c, t.fg, 0.25))
+        add(mut hits, q, .Sheet(part))
+        x += b + gap
+    }
+    x += sw
+    for i in 0..3u64 {
+        let q = rect(x, y, b, b)
+        let part = MK_WIDTH + i.to_u32()
+        let on = on_w == MK_WIDTHS[i].0
+        if on || a.hover is .Sheet(n) && n == part { cv.round(q, 10.0 * k, t.hover, 1.0, 4.0) }
+        let th = hi(a.z(std.f32.round(MK_WIDTHS[i].0 * 2.5)), 1)
+        cv.round(rect(q.x + (b - a.z(14.0)) / 2, q.y + (b - th) / 2, a.z(14.0), th), th.to_f32() / 2.0, if on { t.fg } else { t.muted }, 1.0, 2.0)
+        add(mut hits, q, .Sheet(part))
+        x += b + gap
+    }
+    x += sw
+    let q = rect(x, y, cw, b)
+    if a.hover is .Sheet(n) && n == MK_CANCEL { cv.round(q, 11.0 * k, t.hover, 1.0, 4.0) }
+    cv.frame(q, 11.0 * k, k, t.border)
+    let _ = cv.text(q.x + a.z(11.0), q.y + a.z(18.6), "Cancel", MEDIUM, 13.0 * k, t.fg)
+    add(mut hits, q, .Sheet(MK_CANCEL))
+    let q2 = rect(x + cw + a.z(4.0), y, vw, b)
+    let ready = a.marking[0].l.len() > 0 || a.marking[0].writing
+    if ready { cv.round(q2, 11.0 * k, if a.hover is .Sheet(n) && n == MK_SAVE { mix(t.accent, 0xffffff, 0.15) } else { t.accent }, 1.0, 4.0) } else { cv.frame(q2, 11.0 * k, k, t.border) }
+    let _ = cv.text(q2.x + a.z(12.0), q2.y + a.z(18.6), "Save", MEDIUM, 13.0 * k, if ready { 0x0d1017 } else { mix(t.bg, t.muted, 0.6) })
+    if ready { add(mut hits, q2, .Sheet(MK_SAVE)) }
+}
+fn App.mark_button(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, q: Rect, part: u32, ic: str, on: bool, live: bool) {
+    let t = a.theme.clone()
+    let k = a.scale
+    let hot = live && a.hover is .Sheet(n) && n == part
+    if on { cv.round(q, 10.0 * k, mix(t.bg, t.fg, 0.16), 1.0, 4.0) } else if hot { cv.round(q, 10.0 * k, t.hover, 1.0, 4.0) }
+    cv.icon(q.cx(), q.cy(), icon(ic), 15.0 * k, if on || hot { t.fg } else if live { t.muted } else { mix(t.bg, t.muted, 0.4) }, false)
+    if live { add(mut hits, q, .Sheet(part)) }
+}

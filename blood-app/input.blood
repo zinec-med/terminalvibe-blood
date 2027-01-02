@@ -65,6 +65,7 @@ fn App.press(mut a: App, button: Button, clicks: u32) needs { std.sys.Random, Fr
         if h is .Sheet(p) { if left { a.sheet_click(p) } else if a.sheet is .Tasks { a.tasks_menu(p) } else if a.sheet is .Profiles && p >= 100 { a.who_menu((if p >= 1000 { p - 1000 } else { p - 100 }).to_u64()) } } else if h is .Outside {
             if a.sheet is .SignIn { a.hub_shut() }
             if a.sheet is .View { a.view_shut() }
+            if a.sheet is .Mark { a.mark_shut() }
             if a.sheet is .Html { a.big_shut() }
             a.sheet = .None
             a.all = true
@@ -208,7 +209,7 @@ fn App.pull(mut a: App) needs { FrameSys } {
     match a.drag.clone() {
         .None => {}
         .Ask(p) => a.ask_drag(p),
-        .Sheet(p) => if a.sheet is .View { a.view_drag() } else if a.sheet is .Pick { a.el_drag() } else { a.set_drag(p) },
+        .Sheet(p) => if a.sheet is .Mark { a.mark_drag() } else if a.sheet is .View { a.view_drag() } else if a.sheet is .Pick { a.el_drag() } else { a.set_drag(p) },
         .Chat(t, n) => a.chat_pull(t, n),
         .Rack => a.shelf_drag(),
         .Tools(t) => a.web_pull(t),
@@ -492,6 +493,7 @@ pub fn App.take(mut a: App, e: Happened) needs { std.sys.Random, FrameSys } {
             let was = a.drag.clone()
             a.let_go()
             if was is .Chat(t, n) { a.chat_release(t, n) }
+            if was is .Sheet(_) { if a.sheet is .Mark { a.mark_drop() } }
             if was is .Select(t) { if a.screen(t) is .Some(i) { if a.screens[i].span() is .None { a.screens[i].mark = .None } else { a.to_mark = a.copied_from(i) } } }
             if a.at(a.mx, a.my) is .Term(t) { if was is .None { let _ = a.tell_mouse(t, .Left, .Release) } }
             a.drag = .None
