@@ -140,6 +140,15 @@ pub fn App.chat_press(mut a: App, id: str, on: On, button: Button) needs { std.s
             let p = a.chat_place(a.chats[i])
             a.chats[i].moved = false
             a.chats[i].down = d.clone()
+            // A waiting message is taken by its handle.
+            if d is .Some(x) { if x is .Say(w) { if w.starts_with("queue-grip:") {
+                a.chats[i].cite = .None
+                a.chats[i].sel = .None
+                a.chats[i].down = .None
+                a.chats[i].shift = .Some((w["queue-grip:".len()..w.len()].clone(), a.mx, a.my))
+                a.drag = .Chat(id.clone(), 3)
+                return
+            } } }
             if d is .Some(x) { if x is .Pan(key) {
                 if n > 1 { a.figure_view(key, "reset", 0.0, 0.0) }
                 a.chats[i].pan = .Some((key.clone(), a.mx, a.my))
@@ -203,6 +212,7 @@ pub fn App.chat_pull(mut a: App, id: str, what: i32) {
         let at = a.input_place(a.chats[i])
         return a.chats[i].edit.take(at, 1, true)
     }
+    if what == 3 { return }
     if what == 4 {
         let p = a.chats[i].pan.clone() ?? return
         a.figure_view(p.0, "pan", (a.mx - p.1).to_f32(), (a.my - p.2).to_f32())
@@ -227,6 +237,7 @@ pub fn App.chat_pull(mut a: App, id: str, what: i32) {
     } else if a.my > a.chats[i].body.bottom() - edge { a.chats[i].top += edge }
 }
 pub fn App.chat_release(mut a: App, id: str, what: i32) needs { std.sys.Random, FrameSys } {
+    if what == 3 { return a.queue_drop(id) }
     if what != 0 { return }
     let i = a.chat_at(id) ?? return
     a.all = true
@@ -244,6 +255,33 @@ pub fn App.chat_release(mut a: App, id: str, what: i32) needs { std.sys.Random, 
     }
     a.chats[i].sel = .None
     if d is .Some(x) { a.chat_does(i, x) }
+}
+/// A waiting message was let go: it goes before or after the one it is next to.
+fn App.queue_drop(mut a: App, id: str) needs { FrameSys } {
+    let i = a.chat_at(id) ?? return
+    a.all = true
+    a.chats[i].stale = true
+    let (m, _, _) = std.mem.replace(mut a.chats[i].shift, .None) ?? return
+    let at: i32 = -1
+    for s in a.chats[i].slabs { if s.key == "queue" { at = a.chats[i].body.y + a.chats[i].col.1 + s.y - a.chats[i].top } }
+    if at == -1 { return }
+    let (n, before) = drop_row(a.chats[i].rows, m, a.my - at) ?? return
+    let to = a.chats[i].rows[n].0.clone()
+    a.chat_set(id, { mut o =>
+        let all = o.get("queuedMessages").items()
+        let it: Option<Json> = .None
+        for x in all { if x.text("id") == m { it = .Some(x.clone()) } }
+        if it is .Some(x) {
+            let l: Vec<Json> = []
+            for y in all {
+                let here = y.text("id") == to
+                if here && before { l.push(x.clone()) }
+                if y.text("id") != m { l.push(y.clone()) }
+                if here && !before { l.push(x.clone()) }
+            }
+            o.set("queuedMessages", .List(l))
+        }
+    })
 }
 /// What something that was clicked does.
 fn App.chat_does(mut a: App, i: u64, d: Deed) needs { std.sys.Random, FrameSys } {
@@ -754,7 +792,7 @@ pub fn App.chat_cursor(a: App, id: str, on: On) -> i32 {
         .Bar | .Tray => 0,
         .Btn(b) => if b == "where" || b == "send" && !a.chats[i].input_there() && a.chats[i].work() is .None { 0 } else { 1 },
         .Tick(_) | .Hint(_) | .File(_) | .Unfile(_) => 1,
-        .Body | .Zone(_) => if On.spot(a.chats[i], a.mx, a.my) is .Some(_) { 1 } else if a.chats[i].slabs.len() > 0 && a.mx >= a.chats[i].col.0 && a.mx < a.chats[i].col.0 + a.chats[i].laid.0 { 2 } else { 0 },
+        .Body | .Zone(_) => if On.spot(a.chats[i], a.mx, a.my) is .Some(d) { if d is .Pan(_) { 5 } else if d is .Say(w) { if w.starts_with("queue-grip:") { 5 } else { 1 } } else { 1 } } else if a.chats[i].slabs.len() > 0 && a.mx >= a.chats[i].col.0 && a.mx < a.chats[i].col.0 + a.chats[i].laid.0 { 2 } else { 0 },
     }
 }
 pub fn App.chat_shortcut(mut a: App, name: str) needs { std.sys.Random, std.sys.Fs } {

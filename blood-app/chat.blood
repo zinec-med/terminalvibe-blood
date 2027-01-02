@@ -11,7 +11,9 @@ pub struct Going { pub since: i64, pub sent: i64, pub awaiting: bool }
 pub struct Chat {
     pub id: str, pub edit: Quill, pub files: Vec<Json>, heavy: Vec<(str, str)>, weighed: u64, flash: Option<(str, u64, u64, u64)>, chip: Option<u64>, pub talks: Vec<Talk>, pub slabs: Vec<Slab>, lives: Vec<(Rect, str, str, str, u64)>, pub waits: Vec<(str, str, str, f32, u32)>, pan: Option<(str, i32, i32)>, rolled: u64, pub open: Vec<str>, slid: Vec<(str, i32, i32)>, pub pending: Vec<Pending>, pub live: Option<Kid>, pub going: Option<Going>, todo: Vec<Note>,
     most: u64, next: u64, seen: u64, pub loaded: bool, stale: bool, laid: (i32, i32, i64), top: i32, stick: bool, barred: bool, tall: i32, body: Rect, col: (i32, i32), input: Rect, bar: Rect, grab: i32,
-    zones: Vec<(Rect, Deed)>, tips: Vec<(Rect, str)>, tray: Option<(Rect, Sheaf)>, sel: Option<((u64, u64), (u64, u64))>, cite: Option<(i32, i32, i32)>, moved: bool, down: Option<Deed>, folded: bool, idea: str, recall: Option<(u64, str)>, editing: str, pub force: str = "", wake: u64 = 0, pub held: Vec<Note> = [], pub tree: str = "",
+    zones: Vec<(Rect, Deed)>, tips: Vec<(Rect, str)>, tray: Option<(Rect, Sheaf)>, sel: Option<((u64, u64), (u64, u64))>, cite: Option<(i32, i32, i32)>,
+    /// The messages that wait, each with its place and that of its bubble, and the one that is dragged, from where.
+    rows: Vec<(str, Rect, Rect)> = [], shift: Option<(str, i32, i32)> = Option<(str, i32, i32)>.None, moved: bool, down: Option<Deed>, folded: bool, idea: str, recall: Option<(u64, str)>, editing: str, pub force: str = "", wake: u64 = 0, pub held: Vec<Note> = [], pub tree: str = "",
     moves: bool, frame: u64, halt: bool, pub goal_at: u64 = 0, pub goal_since: i64 = 0, pub goal_tries: i32 = 0, pub goal_note: str = "", pub procs: Vec<Server> = [], procs_at: u64 = 0, pub runs: Vec<Json> = [], pub runs_at: u64 = 0, pub away: bool = false, away_at: u64 = 0, away_seen: Vec<(u64, f64, i64)> = [], bg_open: bool = false, paths: str, pub branch: str, branch_at: u64, pub sums: Option<(i64, i64)>, sums_at: u64, over: i32,
 }
 pub fn Chat.new(id: str, draft: str) -> Chat {
@@ -986,10 +988,11 @@ fn lay_chat(a: App, f: Fonts, mut c: Chat, v: Json, w: i32, high: i32) {
     let l = lay_thread(s, heads, mut c.slabs, f, a.theme, a.scale, w)
     c.talks = move s.talks
     let q = v.of("queuedMessages").items()
+    c.rows = []
     if q.len() > 0 {
         let y: i32 = 0
         if l.len() > 0 { y = l[l.len() - 1].y + l[l.len() - 1].part.h }
-        l.push(Slab { key: "queue", sig: 0, part: lay_queue(f, a.theme, a.scale, w.to_f32(), q, v.yes("queuePaused"), y > 0, a.zone, a.wall), y, asks: false })
+        l.push(Slab { key: "queue", sig: 0, part: lay_queue(mut c.rows, f, a.theme, a.scale, w.to_f32(), q, v.yes("queuePaused"), y > 0, a.zone, a.wall), y, asks: false })
     }
     c.slabs = move l
     let lives: Vec<(Rect, str, str, str, u64)> = []
@@ -1004,7 +1007,29 @@ fn lay_chat(a: App, f: Fonts, mut c: Chat, v: Json, w: i32, high: i32) {
     if c.slabs.len() < n { c.sel = .None }
     if hold != "" { for s in c.slabs { if s.key == hold { c.top = s.y + off + c.col.1 } } }
 }
-fn lay_queue(f: Fonts, t: Theme, k: f32, w: f32, q: Vec<Json>, paused: bool, after_: bool, zone: i64, now: i64) -> Sheaf {
+/// Where a message goes that is let go at `y`: by which one, and whether before it.
+fn drop_row(rows: Vec<(str, Rect, Rect)>, moved: str, y: i32) -> Option<(u64, bool)> {
+    let best: Option<u64> = .None
+    let least: i32 = 0
+    for i in 0..rows.len() {
+        let r = rows[i].1
+        let far = hi(hi(r.y - y, y - r.bottom()), 0)
+        if best is .None || far < least {
+            best = .Some(i)
+            least = far
+        }
+    }
+    let i = best ?? return .None
+    if rows[i].0 == moved { .None } else { .Some((i, y < rows[i].1.y + rows[i].1.h / 2)) }
+}
+/// A message that asks an agent to merge a pull request: its number.
+fn merge_asked(t: str) -> str {
+    let head = "Please merge GitHub PR #"
+    if !t.starts_with(head) { return "" }
+    let n = "${sum_num(t[head.len()..t.len()].clone())}"
+    if t[head.len()..t.len()].starts_with("${n} (https://") { n } else { "" }
+}
+fn lay_queue(mut rows: Vec<(str, Rect, Rect)>, f: Fonts, t: Theme, k: f32, w: f32, q: Vec<Json>, paused: bool, after_: bool, zone: i64, now: i64) -> Sheaf {
     let l = Lay.new(t, k, [])
     if after_ { l.y = 8.0 * k }
     l.y += 8.0 * k
@@ -1021,14 +1046,22 @@ fn lay_queue(f: Fonts, t: Theme, k: f32, w: f32, q: Vec<Json>, paused: bool, aft
     l.p.hits.push((r, .Say("queue-pause:")))
     l.p.tips.push((r, if paused { "Resume queue" } else { "Pause queue" }))
     l.y = y + 28.0 * k
+    let grips = q.len() > 1
+    let edge = w - if grips { 24.0 * k } else { 0.0 }
     for m in q {
         let id = m.text("id")
         l.y += 12.0 * k
         let top = l.y
-        let most = w * 0.85 - 26.0 * k
+        let most = w * 0.85 - 26.0 * k - (w - edge)
         let wide: f32 = 0.0
         let st = Style { size: 13.0, lh: 20.15, weight: REGULAR, c: t.muted, sent: true }
-        for s in std.text.split(m.text("text"), "\n") { wide = fmax(wide, f.measure(s, REGULAR, 13.0 * k)) }
+        let merge = merge_asked(m.text("text"))
+        let (replies, cites, body): (Vec<str>, Vec<str>, str) = if merge != "" { ([], [], "Merge queued for PR #${merge}") } else { sent_parts(m.text("text")) }
+        l.begin()
+        if body != "" { l.blocks(f, sent_blocks(body, is_dark(t.bg), cites), 0.0, most, st, "q${id}") }
+        let words = l.end()
+        wide = wide_ops(f, words.ops, k)
+        for r in replies { wide = fmax(wide, 21.0 * k + fmax(f.measure(first_letters(flat_line(r), 400), REGULAR, 12.0 * k), 20.0 * k + f.measure("Reply", MEDIUM, 12.0 * k))) }
         // When it goes, if that was said.
         let at_ = m.num("sendAt", 0.0).to_i64()
         let timer = m.text("scheduleMode") == "countdown"
@@ -1040,7 +1073,10 @@ fn lay_queue(f: Fonts, t: Theme, k: f32, w: f32, q: Vec<Json>, paused: bool, aft
         for x in m.of("files").items() { if x.yes("image") && x.text("path") != "" { pics.push(x.text("path")) } }
         if pics.len() > 0 { wide = fmax(wide, pics.len().to_u32().to_f32() * 38.0 * k - 6.0 * k) }
         wide = ceil_i(fmin(wide, most)).to_f32() + k
-        let x = w - wide - 13.0 * k
+        let x = edge - wide - 13.0 * k
+        // (Its frame is under what it says, and is as tall as that turns out.)
+        let back = l.p.ops.len()
+        l.p.ops.push(.Fill(rect(0, 0, 0, 0), 0))
         l.y += 9.0 * k
         if when != "" {
             let b = l.base(l.y, 16.5, 11.0, timer)
@@ -1063,23 +1099,55 @@ fn lay_queue(f: Fonts, t: Theme, k: f32, w: f32, q: Vec<Json>, paused: bool, aft
             }
             l.y += 40.0 * k
         }
-        for s in std.text.split(m.text("text"), "\n") { l.rich(f, [bit(s)], x, wide, st) }
-        l.y += 9.0 * k
-        l.p.ops.push(.Frame(rect(round_i(x - 13.0 * k), round_i(top), round_i(wide + 26.0 * k), round_i(l.y) - round_i(top)), 26.0 * k, t.border))
+        for r in replies { l.replied(f, r, x, wide) }
+        l.y = std.f32.round(l.y)
+        l.put(move words, x.to_i32())
+        l.y = l.y + 9.0 * k
+        let r = rect(round_i(x - 13.0 * k), round_i(top), round_i(wide + 26.0 * k), round_i(l.y) - round_i(top))
+        l.p.ops[back] = .Dash(r, 26.0 * k, t.border)
+        if grips {
+            let g = rect((w - 20.0 * k).to_i32(), r.y + (r.h - l.z(28.0)) / 2, l.z(20.0), l.z(28.0))
+            for hot in [true, false] {
+                l.apart()
+                l.icon(g.x.to_f32() + 3.0 * k, g.y.to_f32() + 14.0 * k, "dots-six-vertical", 14.0, if hot { t.fg } else { t.dim })
+            }
+            l.over(g)
+            l.p.hits.push((g, .Say("queue-grip:${id}")))
+            l.p.tips.push((g, "Drag to reorder"))
+        }
+        // Its buttons show under it while the mouse is on it.
         l.y += 4.0 * k
         let y = l.y
         let zone_ = rect(0, top.to_i32(), w.to_i32(), (y + 24.0 * k - top).to_i32())
         let right = w
-        for g in [("x", "Remove", "remove"), ("pencil-simple", "Edit", "edit"), ("copy", "Copy", "copy"), ("arrow-up", "Send now", "send")] {
-            let r = rect((right - 26.0 * k).to_i32(), y.to_i32(), l.z(26.0), l.z(24.0))
-            l.tool(zone_, r, g.0, 13.0, g.1, .Say("queue-${g.2}:${id}"))
+        for g in [("x", "Remove", "remove"), ("pencil-simple", "Edit", "edit"), ("copy", "Copy", "copy")] {
+            let b = rect((right - 26.0 * k).to_i32(), y.to_i32(), l.z(26.0), l.z(24.0))
+            let (on, off): (Vec<Op>, Vec<Op>) = ([.Icon(b.x.to_f32() + 13.0 * k, b.cy(), icon(g.0), 13.0 * k, t.fg)], [.Icon(b.x.to_f32() + 13.0 * k, b.cy(), icon(g.0), 13.0 * k, t.muted)])
+            l.p.ops.push(.Over(zone_, [.Over(b, move on, move off)], []))
+            l.p.hits.push((b, .Say("queue-${g.2}:${id}")))
+            l.p.tips.push((b, g.1.clone()))
             right -= 30.0 * k
         }
-        let at = day_clock(m.num("at", 0.0).to_i64(), zone)
-        let n = f.measure(at, REGULAR, 11.0 * k)
-        let b = l.base(y, 24.0, 11.0, false)
-        l.p.ops.push(.Over(zone_, [.Text(right - n - 4.0 * k, b, at, REGULAR, 11.0 * k, t.dim, NO_TEXT)], []))
+        let tw = f.measure("Send now", MEDIUM, 12.0 * k)
+        let send = rect((right - tw - 29.0 * k).to_i32(), y.to_i32(), (tw + 29.0 * k).to_i32(), l.z(24.0))
+        let b = l.base(y, 24.0, 12.0, false)
+        let (lit, plain): (Vec<Op>, Vec<Op>) = ([], [])
+        for c in [t.fg, t.muted] {
+            let o: Vec<Op> = [.Icon(send.x.to_f32() + 12.5 * k, send.cy(), icon("arrow-up"), 13.0 * k, c), .Text(send.x.to_f32() + 23.0 * k, b, "Send now", MEDIUM, 12.0 * k, c, NO_TEXT)]
+            if c == t.fg && lit.len() == 0 { lit = move o } else { plain = move o }
+        }
+        l.p.ops.push(.Over(zone_, [.Over(send, move lit, move plain)], []))
+        l.p.hits.push((send, .Say("queue-send:${id}")))
+        let said_ = m.num("at", 0.0).to_i64()
+        if said_ > 0 {
+            let at = day_clock(said_, zone)
+            let n = f.measure(at, REGULAR, 11.0 * k)
+            let tx = send.x.to_f32() - 8.0 * k - n
+            l.p.ops.push(.Over(zone_, [.Text(tx, l.base(y, 24.0, 11.0, false), at, REGULAR, 11.0 * k, t.dim, NO_TEXT)], []))
+            l.p.tips.push((rect(tx.to_i32(), y.to_i32(), n.to_i32(), l.z(24.0)), "Queued ${full_time(said_, zone)}"))
+        }
         l.y = y + 24.0 * k
+        rows.push((id, zone_, r))
     }
     l.done()
 }
@@ -1266,6 +1334,20 @@ fn App.page(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, 
             if sel is .Some(s) { if n >= s.0.0 && n <= s.1.0 { g.sel = .Some((if n == s.0.0 { s.0.1 } else { 0 }, if n == s.1.0 { s.1.1 } else { c.slabs[n].part.text.len() })) } }
             show_part(c.slabs[n].part, mut cv, mut g, mut logos, t, k, c.col.0, oy)
         }
+        // A waiting message that is dragged to another place: its bubble is at the mouse, and a line shows where it goes.
+        if c.shift is .Some(h) { for s in c.slabs { if s.key == "queue" {
+            let oy = area.y + c.col.1 + s.y - c.top
+            for row in c.rows { if row.0 == h.0 {
+                let b = row.2.by(c.col.0, oy)
+                let px = cv.picked(b, t.bg)
+                cv.shade(row.1.by(c.col.0, oy), t.bg, 0.55)
+                if drop_row(c.rows, h.0, a.my - oy) is .Some(d) {
+                    let r = c.rows[d.0].1.by(c.col.0, oy)
+                    cv.fill(rect(r.x, if d.1 { r.y } else { r.bottom() - a.z(2.0) }, r.w, a.z(2.0)), t.accent)
+                }
+                cv.carried(px, b.by(a.mx - h.1, a.my - h.2), 26.0 * k, 0.75)
+            } }
+        } } }
         for q in std.mem.replace(mut g.seen, []) { a.block_shows(mut cv, id, q.0, q.1, q.2) }
         let last: u64 = 0
         for n in 0..c.slabs.len() { if c.slabs[n].asks { last = n } }

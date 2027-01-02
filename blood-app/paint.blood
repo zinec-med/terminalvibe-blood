@@ -289,6 +289,25 @@ pub fn Canvas.wheel(mut cv: Canvas, cx: f32, cy: f32, rad: f32, f: f32 -> u32) {
     }
 }
 /// Every pixel of a place by itself; `f` counts from its corner.
+/// What is painted in `r`, moved by so much over what is there: a round piece, `alpha` of it.
+pub fn Canvas.carried(mut cv: Canvas, px: Vec<u32>, r: Rect, rad: f32, alpha: f32) {
+    let e = corner(r, rad, 4.0)
+    let q = r.cut(cv.room())
+    for y in q.y..q.y + q.h { for x in q.x..q.x + q.w {
+        let d = e.at(x.to_f32() + 0.5, y.to_f32() + 0.5)
+        if d > 0.0 - 0.5 {
+            let n = ((y - r.y) * r.w + x - r.x).to_u64()
+            if n < px.len() { cv.dot(x, y, px[n], alpha * fmin(d + 0.5, 1.0)) }
+        }
+    } }
+}
+/// The pixels of a place; `c` where nothing of it shows.
+pub fn Canvas.picked(cv: Canvas, r: Rect, c: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled((hi(r.w, 0) * hi(r.h, 0)).to_u64(), c)
+    let q = r.cut(cv.room())
+    for y in q.y..q.y + q.h { for x in q.x..q.x + q.w { out[((y - r.y) * r.w + x - r.x).to_u64()] = cv.px[(y * cv.w + x).to_u64()] } }
+    out
+}
 pub fn Canvas.each(mut cv: Canvas, r: Rect, f: (i32, i32) -> u32) {
     let q = r.cut(cv.room())
     for y in q.y..q.y + q.h { for x in q.x..q.x + q.w { cv.px[(y * cv.w + x).to_u64()] = f(x - r.x, y - r.y) } }

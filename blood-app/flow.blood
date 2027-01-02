@@ -7,7 +7,7 @@ pub enum Deed { None, Link(str), Copy(str), Fold(str), Older, Run(str), Diff(str
 pub const NO_TEXT: u64 = 0xffffffff
 pub enum Op {
     Text(f32, i32, str, u32, f32, u32, u64), Mono(f32, i32, str, f32, u32, bool, bool, u64), Shine(f32, i32, str, u32, f32),
-    Fill(Rect, u32), Round(Rect, f32, u32), Frame(Rect, f32, u32), Icon(f32, f32, u32, f32, u32), Spin(f32, f32, f32, u32), Path(Vec<(f32, f32)>, f32, u32), Logo(i32, i32, i32, str, u32),
+    Fill(Rect, u32), Round(Rect, f32, u32), Frame(Rect, f32, u32), Dash(Rect, f32, u32), Icon(f32, f32, u32, f32, u32), Spin(f32, f32, f32, u32), Path(Vec<(f32, f32)>, f32, u32), Logo(i32, i32, i32, str, u32),
     /// One way with the mouse there, another without.
     Over(Rect, Vec<Op>, Vec<Op>),
     Links(Vec<Rect>, Vec<Op>),
@@ -122,6 +122,7 @@ fn moved_ops(mut ops: Vec<Op>, x: i32, y: i32, at: u64) -> Vec<Op> {
         .Fill(r, c) => Op.Fill(r.by(x, y), c),
         .Round(r, q, c) => Op.Round(r.by(x, y), q, c),
         .Frame(r, q, c) => Op.Frame(r.by(x, y), q, c),
+        .Dash(r, q, c) => Op.Dash(r.by(x, y), q, c),
         .Icon(a, b, n, s, c) => Op.Icon(a + fx, b + fy, n, s, c),
         .Spin(a, b, s, c) => Op.Spin(a + fx, b + fy, s, c),
         .Path(p, w, c) => {
@@ -945,6 +946,7 @@ fn draw_ops(ops: Vec<Op>, mut cv: Canvas, mut s: Glance, mut logos: Logos, t: Th
         .Fill(r, c) => cv.fill(r.by(ox, oy), c),
         .Round(r, q, c) => if r.y + oy < end && r.bottom() + oy > top { cv.round(r.by(ox, oy), if q < 0.0 { r.w.to_f32() / 2.0 } else { q }, c, 1.0, if q < 0.0 { 2.0 } else { 4.0 }) },
         .Frame(r, q, c) => if r.y + oy < end && r.bottom() + oy > top { if q < 0.0 { cv.ring(r.by(ox, oy), fmax(k, 1.0), c) } else { cv.frame(r.by(ox, oy), q, k, c) } },
+        .Dash(r, q, c) => if r.y + oy < end && r.bottom() + oy > top { cv.dashed(r.by(ox, oy), q, k, c) },
         .Icon(x, y, code, size, c) => {
             let fy = y + oy.to_f32()
             if fy + size > top.to_f32() && fy - size < end.to_f32() { cv.icon(x + ox.to_f32(), fy, code, size, c, false) }

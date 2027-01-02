@@ -155,6 +155,7 @@ pub fn App.pointed(a: App, cv: Canvas) -> i32 {
         .Grip(_, d, _, _, _) => return of_grip(d),
         .Word | .Select(_) => return 2,
         .Chat(_, 1) => return 2,
+        .Chat(_, 3) | .Chat(_, 4) => return 6,
         .Window | .Frame(_) | .Thumb(_, _) => return 0,
         .Tools(t) => return if a.web_docked(t) is .Some(d) { if d.0 == "bottom" { 4 } else { 3 } } else { 0 },
         _ => {}
