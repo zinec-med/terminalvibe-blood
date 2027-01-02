@@ -10,7 +10,7 @@ const MONTH: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug"
 /// A side chat, under the one it belongs to.
 struct Bairn { id: str, title: str, work: Option<(i64, bool)>, at: i64, made: i64 }
 struct Thread {
-    id: str, key: str, title: str, folder: str, cwd: str, project: str, branch: str, draft: bool, unsent: bool, updated: i64, work: Option<(i64, bool)>, pinned: bool, open: bool, done: bool, failed: bool, settled: i64,
+    id: str, key: str, title: str, folder: str, cwd: str, project: str, branch: str, draft: bool, unsent: bool, updated: i64, work: Option<(i64, bool)>, pinned: bool, open: bool, done: bool, failed: bool, quota: str, settled: i64,
     unread: bool, off: i64, parent: str, forked: bool, agents: Vec<(str, str)>, room: str, kids: Vec<Bairn>,
 }
 /// A chat as it is kept. `room`: the workspace it is open in.
@@ -162,6 +162,7 @@ fn App.thread_rows(a: App) -> Vec<Thread> {
         out.push(Thread {
             id: e.id.clone(), key, title: if c.text("title") != "" { c.text("title") } else if !has { first_letters(std.text.split(draft, "\n")[0], 80) } else { e.label.clone() }, folder: folder.clone(), cwd: e.cwd.clone(), project: if folder == "No project" { "" } else { home }, branch,
             draft: !e.open && !has, unsent: draft != "", updated, work, pinned: c.yes("pinned"), open: c.yes("kidsOpen"), done: !busy && c.yes("unseenCompletion"), failed: !busy && (c.yes("lastFailed") || c.yes("unseenError")),
+            quota: if busy { "" } else if quota_told(c) is .Some(q) { q.1.clone() } else { "" },
             settled: if busy { 0 } else { settled_at(c, updated, now) }, unread: !busy && c.yes("unread"), off: if busy { 0 } else { put_off(c, updated, now) }, parent, forked: c.text("forkOf") != "", agents, room: e.room.clone(), kids,
         })
     }
@@ -681,6 +682,7 @@ pub fn App.shelf_hints(a: App, on: Rack, mut rows: Vec<Hint>, mut agents: Vec<Cr
             let (y, _, _) = date_of((r.updated / 1000 + a.zone) / 86400)
             rows.push(Hint { glyph: icon("clock"), text: "${day_name(r.updated, a.zone)}, ${y}, ${hour_name(r.updated, a.zone)}" })
         }
+        if r.quota != "" { rows.push(Hint { glyph: icon("warning-circle"), text: r.quota.clone() }) }
         rows.push(Hint { glyph: icon("folder"), text: if r.cwd == "" { "No project" } else { a.veil.path(r.cwd) } })
         if r.room != "" { rows.push(Hint { glyph: icon("squares-four"), text: r.room.clone() }) }
         if r.branch != "" { rows.push(Hint { glyph: icon("git-branch"), text: r.branch.clone() }) }
@@ -971,6 +973,10 @@ fn App.card(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, 
             end -= n + l.z(8.0)
             end = if r.failed { rack_state(mut cv, l, end, mid, "warning-circle", "Failed", t.error) } else if r.unread { rack_state(mut cv, l, end, mid, "bell", "Unread", t.accent) } else { rack_state(mut cv, l, end, mid, "check-circle", "Done", success(t)) }
         } else { end -= hi(n, l.z(32.0)) }
+    }
+    if r.quota != "" {
+        end -= l.z(8.0)
+        end = rack_state(mut cv, l, end, mid, "warning-circle", "Quota", warning(a.theme))
     }
     end -= l.z(8.0)
     let none = r.project == ""

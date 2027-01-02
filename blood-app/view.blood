@@ -193,7 +193,7 @@ fn tab_bar(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, g
             tx += a.z(20.0)
             // How its last answer went, at the logo's corner, until it was seen.
             let v = a.chat_of(tab.id)
-            let (sign, ink) = if a.chat_asks(tab.id) { ("question", t.accent) } else if v.yes("lastFailed") || v.yes("unseenError") { ("warning-circle", t.error) } else if v.yes("unread") { ("bell", t.accent) } else if v.yes("unseenCompletion") { ("check-circle", success(t)) } else { ("", 0u32) }
+            let (sign, ink) = if a.chat_asks(tab.id) { ("question", t.accent) } else if quota_told(v) is .Some(_) { ("warning-circle", warning(t)) } else if v.yes("lastFailed") || v.yes("unseenError") { ("warning-circle", t.error) } else if v.yes("unread") { ("bell", t.accent) } else if v.yes("unseenCompletion") { ("check-circle", success(t)) } else { ("", 0u32) }
             if sign != "" {
                 let q = rect(x0 + a.z(7.5), y0 + a.z(7.5), a.z(11.0), a.z(11.0))
                 cv.round(q, 5.5 * k, if on { t.active } else if hot { t.hover } else { hb }, 1.0, 2.0)
