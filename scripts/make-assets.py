@@ -26,7 +26,7 @@ for name, path, packed in FILES:
 # What lets agents use a page, as one script for a hidden page of the browser (see assets/hands).
 hands = {p.name: p.read_text() for p in (here / "hands").iterdir()}
 bundle = "".join(f"window.{n} = {json.dumps(hands[f].strip())};\n" for n, f in [("__act", "act.js"), ("__snapshot", "snapshot.js"), ("__run", "run.js"), ("__board", "board.js"), ("__tvOverSource", "over.js"), ("__tvDraw", "draw.js"), ("__tvPilotSystem", "pilot.txt")])
-bundle += hands["page.js"] + "\n(() => {\n" + hands["shim.js"] + "\n" + hands["hands.full.js"] + "\n})();\n" + hands["pilot.js"]
+bundle += hands["page.js"] + "\n(() => {\n" + hands["shim.js"] + "\n" + hands["hands.full.js"] + "\n})();\n" + hands["shortcut.js"] + hands["pilot.js"]
 for name, text in [("HANDS", bundle)]:
     b = text.encode()
     out.append(f"/// assets/hands: {len(b)} bytes.")

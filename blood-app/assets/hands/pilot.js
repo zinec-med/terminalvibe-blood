@@ -231,7 +231,7 @@ const tvPilot = (() => {
 
   // ── One bar's pilot ──
   class Pilot {
-    constructor(page, who) { Object.assign(this, { page, who, brain: new Brain(who), busy: false, stopped: false, steered: false, notes: [], given: [], past: [], seen: null, url: null, scale: 1, inPlace: false }); }
+    constructor(page, who) { Object.assign(this, { page, who, brain: new Brain(who), busy: false, stopped: false, steered: false, notes: [], given: [], past: [], unsaid: [], seen: null, url: null, scale: 1, inPlace: false }); }
     event(e) { app({ pilot: 'event', page: this.page, e }); }
     async call(method, params) {
       const r = await tvWant(method, { paneId: this.page, ...params, as: this.who.harness });
@@ -289,6 +289,11 @@ const tvPilot = (() => {
       this.call('act', { finish: true, action: 'release' }).catch(() => {});
       return o;
     }
+    /** Lines that need no model, run like its own. */
+    play(lines) {
+      let n = 0;
+      return this.hears({ waiting: false, next: async () => n++ ? { end: true } : { text: lines.join('\n') + '\n' } }, []);
+    }
     async work(goal) {
       const o = { ok: false, report: '', turns: 0, steps: 0 };
       const end = (ok, report, more) => Object.assign(o, { ok, report }, more);
@@ -297,9 +302,60 @@ const tvPilot = (() => {
       let now = await this.call('read', readOpts({ browser: true })).catch(e => ({ accessible: false, reason: e.message }));
       let fresh = this.brain.fresh(), failed = null, extra = [], failures = 0, talked = false, started = false, canvasAt = null, canvasThere = false;
       const log = [], kept = [], forgets = this.brain.forgets();
-      const earlier = this.brain.fresh() && this.past.length ? `Earlier in this session:\n${this.past.map(([g, r]) => `- ${clip(g, 200)} → ${clip(r, 300)}`).join('\n')}\n\n` : '';
+      // What was given with the goal is for the model to see.
+      const whole = goal, bare = !this.given.length && !goal.includes('\n\nAttached ') && !goal.includes('\n\nFollow this skill');
+      const over = turn => end(false, turn.error, turn.takeover ? { takeover: true } : {});
+      // Plain commands need no thinking. From the first part on that does, the model has it.
+      if (bare) {
+        const parts = tvShort.parts(goal), told = [];
+        for (const p of parts) {
+          const c = tvShort.plainly(p, now.outline || '');
+          if (!c) break;
+          this.seen = now.outline || '';
+          const turn = await this.play([c[0]]);
+          o.steps += turn.ran; fresh = true;
+          if (this.stopped) return stopped();
+          if (turn.error) return over(turn);
+          if (turn.page) now = turn.page;
+          failed = turn.failed;
+          if (failed !== null || this.steered) break;
+          log.push(c[0]); told.push(c[1]);
+        }
+        if (told.length === parts.length && !this.steered) { const r = told.join(' '); this.unsaid.push([goal, r]); return end(true, r); }
+      }
+      const list = (head, l) => l.length ? `${head}:\n${l.map(([g, r]) => `- ${clip(g, 200)} → ${clip(r, 300)}`).join('\n')}\n\n` : '';
+      const earlier = this.brain.fresh() && this.past.length ? list('Earlier in this session', this.past) : list('Meanwhile, done without you', this.unsaid);
+      // A goal that was reached before: what worked then, for as long as the pages are the same.
+      const alone = bare && !log.length && failed === null && tvShort.alone(whole, this.past.length > 0);
+      let recipe = alone ? tvShort.known(whole, now.url || '', now.outline || '') : null, k = 0, story = alone ? [] : null;
+      const tell = (url, page, good) => { if (story && good) { if (good.length) story.push([url, page, good]); } else story = null; };
       while (o.turns < LATE_TURNS) {
         if (this.stopped) return stopped();
+        const url = now.url || '', page = now.outline || '';
+        // Without the model, if this page is the one from then and nothing in it has to be judged.
+        let lines = [];
+        if (this.steered) { if (recipe) tvShort.drop(recipe); recipe = null; story = null; }
+        if (recipe) {
+          if (k >= recipe.turns.length) {
+            if (tvShort.ended(recipe, url, page)) { const a = tvShort.answer(recipe); this.unsaid.push([goal, a]); return end(true, a); }
+            recipe = null; // the end looks different: it says how it went
+          } else {
+            const r = tvShort.lines(recipe, k, page);
+            if (!r) recipe = null;
+            else if (tvShort.at(recipe, k, url, page) && !r[1]) {
+              this.seen = page;
+              const turn = await this.play(r[0]);
+              o.steps += turn.ran; o.turns++; k++; fresh = true; started = false;
+              if (this.stopped) { tvShort.drop(recipe); return stopped(); }
+              if (turn.error) return over(turn);
+              log.push(...turn.said.map(l => clip(l, 300)));
+              tell(url, page, turn.good);
+              now = turn.page || await this.look().catch(() => now);
+              if (turn.failed !== null) { failed = turn.failed; tvShort.drop(recipe); recipe = null; }
+              continue;
+            } else lines = r[0];
+          }
+        }
         const steer = this.steered ? this.notes.splice(0).join('\n') : null;
         this.steered = false;
         if (steer !== null && (forgets || !started)) goal += `\nThe person adds, and it counts more: ${steer}`;
@@ -307,6 +363,7 @@ const tvPilot = (() => {
         if (steer !== null && started && !forgets) t.push(`The person says: ${steer}`);
         if (forgets || !started) t.push(`${earlier}Goal: ${goal}${log.length ? `\n\nLines that have run for it so far:\n${log.slice(-40).join('\n')}` : ''}`);
         if (failed !== null) { t.push(`FAILED ${failed}\nThe lines after it did not run.`); failed = null; }
+        if (lines.length) t.push(`Last time these lines were right here:\n${lines.join('\n')}\nThe page may differ now. If they still do what the goal asks, answer with the one line: same`);
         const pictures = [];
         for (const e of extra.splice(0)) if (typeof e === 'string') t.push(e); else pictures.push(e);
         t.push(shown);
@@ -318,18 +375,31 @@ const tvPilot = (() => {
         const given = this.given.splice(0);
         if (forgets) { kept.push(...given); given.splice(0, 0, ...kept); }
         if (given.length) content = [...(Array.isArray(content) ? content : [{ type: 'text', text: content }]), ...given];
-        const turn = await this.hears(this.brain.ask(content));
+        this.unsaid = [];
+        const turn = await this.hears(this.brain.ask(content), lines);
         o.steps += turn.ran;
         if (this.stopped) return stopped();
         if (turn.error) return end(false, turn.error, turn.takeover ? { takeover: true } : {});
+        if (turn.same) k++;
+        else if (recipe && !(turn.done !== null && turn.said.length === 1)) recipe = null;
         log.push(...turn.said.filter(l => l.toLowerCase() !== 'same').map(l => clip(l, 300)));
+        tell(url, page, turn.good);
         if (this.steered) { if (turn.page) now = turn.page; extra = turn.extra; continue; }
         if (turn.ask !== null) return end(true, turn.ask, { ask: true });
-        if (turn.done !== null && turn.failed === null) return end(true, turn.done);
+        if (turn.done !== null && turn.failed === null) {
+          // Kept for the next time, unless it came to nothing.
+          if (story?.length) {
+            const last = turn.blind ? null : turn.page ? [turn.page.url || '', turn.page.outline || ''] : [url, page];
+            const r = tvShort.recipe(whole, story, turn.done, last);
+            if (r) tvShort.keep(r);
+          }
+          return end(true, turn.done);
+        }
         if (turn.talk !== null && talked) return end(true, turn.talk);
         talked = turn.talk !== null;
         failures = turn.failed !== null ? failures + 1 : 0;
         if (failures >= 6) return end(false, `It is stuck: ${turn.failed}`);
+        if (turn.failed !== null) recipe = null;
         failed = turn.failed; extra = turn.extra;
         if (turn.page) now = turn.page;
       }
@@ -337,8 +407,9 @@ const tvPilot = (() => {
     }
 
     /** One answer of the model: its lines run as they come. */
-    async hears(rx) {
-      const o = { said: [], talk: null, ran: 0, extra: [], failed: null, error: null, takeover: false, done: null, ask: null, page: null };
+    async hears(rx, offered = []) {
+      // good: the lines that worked, by name; null when one of them can't be said again. blind: the answer came with lines before it.
+      const o = { said: [], talk: null, ran: 0, extra: [], failed: null, error: null, takeover: false, done: null, ask: null, page: null, good: [], same: false, blind: false };
       const q = [], notes = [], pictures = [];
       let buf = '', ended = false, last = null, odd = null, dirty = false, snap = null;
       const take = l => {
@@ -348,6 +419,12 @@ const tvPilot = (() => {
         // A talkative model: words that are no lines are kept apart.
         if (act.a === 'bad' && this.brain.forgets() && /^(unknown action|not an action)/.test(act.why)) { odd ||= [act.why, '']; odd[1] += l + '\n'; return; }
         o.said.push(l.trim());
+        if (act.a === 'same') {
+          if (o.same) return;
+          o.same = true;
+          for (const was of offered) { const a = parse(was, this.scale); if (a) { o.said.push(was); q.push({ act: a, line: was, again: false }); } }
+          return;
+        }
         if (act.a === 'done' || act.a === 'ask') last = act.words;
         q.push({ act, line: l.trim(), again: false });
       };
@@ -368,13 +445,14 @@ const tvPilot = (() => {
             let n = 1;
             while (n < q.length && n < 80 && q[n].act.a === 'draw') n++;
             const l = q.splice(0, n);
-            dirty = true; snap = null;
+            dirty = true; snap = null; o.good = null;
             await this.draw(l, o, notes);
           } else {
             const it = q.shift();
             switch (it.act.a) {
               case 'done': case 'ask':
                 await rest();
+                o.blind = o.ran > 0;
                 o[it.act.a] = (last || '').trim();
                 return o;
               case 'when': {
@@ -388,7 +466,7 @@ const tvPilot = (() => {
                   dirty = true;
                   await new Promise(x => setTimeout(x, 120));
                 }
-                if (hit) { await rest(); o.done = it.act.answer; o.page = snap; return o; }
+                if (hit) { await rest(); o.done = it.act.answer; o.page = snap; o.good?.push(`wait ${JSON.stringify(w)}`); return o; }
                 notes.push(`"${clip(w, 60)}" did not show up, so it is not done yet.`);
                 break;
               }
@@ -446,6 +524,9 @@ const tvPilot = (() => {
               }
             }
           }
+          const what = act.a;
+          if (what === 'go' || what === 'nav' || what === 'until' || what === 'see') this.worked(o, line, '');
+          if (what === 'js' || what === 'look') o.good = null;
         } catch (e) { o.failed = `${clip(line, 120)}: ${clip(e.message, 300)}`; }
         if (o.error && o.takeover) break;
       }
@@ -457,6 +538,10 @@ const tvPilot = (() => {
       o.extra = [...notes, ...pictures];
       this.event({ type: 'turn', ran: o.ran, failed: o.failed || '' });
       return o;
+    }
+    worked(o, line, page) {
+      const l = tvShort.portable(line, page);
+      if (l === null) o.good = null; else o.good?.push(l);
     }
     async steps(q, ended, o, snap, dirty) {
       let n = 1;
@@ -476,6 +561,7 @@ const tvPilot = (() => {
       dirty = !last;
       const ok = r.ok ? part.length : Math.min(part.length, at(r) || 0);
       o.ran += ok;
+      for (const i of part.slice(0, ok)) this.worked(o, i.line, seen);
       if (ok > 0) this.inPlace = true;
       snap = r.snapshot || null;
       if (r.ok) return { snap, dirty };

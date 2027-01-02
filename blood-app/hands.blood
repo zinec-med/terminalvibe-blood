@@ -405,6 +405,9 @@ fn App.pilot_send(mut a: App, tab: str, t: str, move files: Vec<PilotFile>) need
     a.hands_sync(tab)
     let (more, pictures) = pilot_attached(files)
     let page = js(tab).write()
+    // What was reached before is done again without the model.
+    let kept = Json.parse(std.sys.Fs.read_text("${a.home}/page-recipes.json") catch { _ => "" })
+    if kept is .List(_) { a.hands_run("tvShort.load(${kept.write()})") }
     a.hands_run("tvPilot.say(${page},${pilot_who_json(who)},${js(t).write()},${js(more).write()},${Json.List(pictures).write()}).catch(e=>__tvHands(JSON.stringify({pilot:'event',page:${page},e:{type:'done',ok:false,report:String(e&&e.message||e)}})));0")
 }
 /// What is attached, as words for the agent, and the pictures apart.
@@ -530,6 +533,10 @@ pub fn App.hands_got(mut a: App, method: str, p: Json) needs { FrameSys, std.sys
         return
     }
     if pilot == "close" { return a.pilot_stop_proc(v.text("id")) }
+    if pilot == "recipes" {
+        let _ = private_text("${a.home}/page-recipes.json", v.of("list").write())
+        return
+    }
     if pilot == "event" { return a.pilot_heard(v.text("page"), v.of("e")) }
     let say = v.text("say")
     if say == "" { return }
