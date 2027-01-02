@@ -9,7 +9,7 @@ const LOOK: u32 = 1
 const GO_BACK: u32 = 2
 /// A row has two parts: itself, and its bin.
 const ROW: u32 = 100
-enum Run { Key(str), Settings, NewWs, Mode(Mode), Tab(str, str), Ws(str), Snippet(u64), NewSnippet, Page(str), Forget, Clip(u64), Thread(str), In(str), Folder, NewProject(str) }
+enum Run { Key(str), Settings, NewWs, Mode(Mode), Tab(str, str), Ws(str), Snippet(u64), NewSnippet, Page(str), Forget, Clip(u64), Thread(str), In(str), Folder, NewProject(str), MoveThread, Beside(str), GoalFor, EndAll }
 struct Found { label: str, meta: str = "", code: bool = false, glyph: str, search: str, run: Run, del: Option<u64> = Option<u64>.None, last: bool = false, sub: str = "", was_sub: str = "", was_meta: str = "" }
 pub struct Palette { mode: Mode, field: Field, all: Vec<Found>, list: Vec<u64>, sel: u64, top: i32, tall: i32, follow: bool, pub seek_q: str = "", pub seen: Vec<SeekHit> = [], goes: str = "" }
 fn Palette.high(p: Palette, i: u64, k: f32) -> i32 { round_i(if p.all[i].sub != "" { 48.0 } else if p.mode is .Projects || p.all[i].del is .Some(_) { 36.0 } else { 34.0 } * k) }
@@ -150,6 +150,19 @@ fn App.pal_gather(mut a: App) {
                     l.push(move r)
                 } }
             }
+            // What goes for the chat that is in front.
+            let t = a.active()
+            if a.is_chat(t) {
+                if a.can_move(t) { l.push(found("Move thread to project\u{2026}", "folder-open", .MoveThread)) }
+                if a.chat_at(t) is .Some(i) { if a.chats[i].branch != "" { l.push(found("All changes of this branch", "git-branch", .Beside("base"))) } }
+                l.push(found("What this chat changed", "git-diff", .Beside("all")))
+                l.push(found("Files beside the chat", "folder", .Beside("files")))
+                l.push(found("Browser beside the chat", "globe", .Beside("browser")))
+                l.push(found("Side chat", "chat-circle-dots", .Beside("side")))
+                l.push(found("Open the chat's folder in\u{2026}", "code", .Beside("about")))
+                l.push(found("Set a goal for this chat\u{2026}", "target", .GoalFor))
+            }
+            if a.keeps() { l.push(found("Quit and end all terminals", "power", .EndAll)) }
             for w in a.model.ws { l.push(found("Workspace: ${w.label()}", "squares-four", .Ws(w.id.clone()))) }
         }
         .Snippets => {
@@ -260,6 +273,26 @@ fn App.pal_pick(mut a: App, i: u64, ctrl: bool) needs { std.sys.Random, FrameSys
     match run {
         .Key(k) => { let _ = a.shortcut(k) }
         .Settings => a.open_settings("", ""),
+        .MoveThread => {
+            let t = a.active()
+            a.chores.push((t, "move-pick"))
+        }
+        .Beside(what) => {
+            let t = a.active()
+            if what == "base" || what == "all" { a.open_changes(t, what) }
+            else if what == "files" { a.open_files(t, "") }
+            else if what == "browser" { a.panel_web(t, "", "", false) }
+            else if what == "side" { a.chores.push((t, "side-new")) }
+            else { a.chores.push((t, "about-menu")) }
+        }
+        .GoalFor => {
+            let t = a.active()
+            a.goal_ask(t)
+        }
+        .EndAll => {
+            a.end_all = true
+            a.ask_quit()
+        }
         .NewWs => a.act(.AskWs, false),
         .Mode(m) => a.palette(m),
         .Tab(w, t) => {
