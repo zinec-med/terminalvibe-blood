@@ -99,7 +99,7 @@ fn elsewhere(pane: str, sessions: Vec<str>) -> Vec<(u64, f64)> needs { std.sys.F
     out
 }
 /// Whether another program writes this chat's talk right now: it uses the processor, or did in the last seconds.
-fn App.away_round(a: App, mut c: Chat) needs { std.sys.Fs } {
+fn App.away_round(mut a: App, mut c: Chat) needs { std.sys.Fs } {
     if !a.focused || a.pane(c.id) is .None || a.now < c.away_at { return }
     let sessions: Vec<str> = []
     for s in a.chat_of(c.id).of("segments").items() { if s.text("sessionId").len() >= 8 { sessions.push(s.text("sessionId")) } }
