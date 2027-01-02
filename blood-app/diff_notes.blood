@@ -1,0 +1,210 @@
+//! Comments on lines of the changes: a line's number marks it (Shift: as far as it), "+" opens a box under it, and
+//! what is written goes into the chat's message.
+namespace terminalvibe
+
+/// A comment on lines `from` to `to` of a file, which is found again by `rel` and `staged` after a reload.
+pub struct DNote { pub rel: str, pub staged: bool, pub from: u64, pub to: u64, pub mark: str, pub edit: Quill, pub room: Rect }
+
+const DN_LINE: i32 = 20
+const DN_ADD: i32 = 21
+const DN_TEXT: i32 = 22
+const DN_PUT: i32 = 23
+const DN_CANCEL: i32 = 24
+
+fn App.note_file(a: App, i: u64, n: u64) -> Option<u64> {
+    for f in 0..a.diffs[i].files.len() { if a.diffs[i].files[f].rel == a.diffs[i].notes[n].rel && a.diffs[i].files[f].staged == a.diffs[i].notes[n].staged { return .Some(f) } }
+    .None
+}
+/// The number a line is known by: the new one, else the old.
+fn App.line_number(a: App, i: u64, f: u64, j: u64) -> u32 {
+    if j >= a.diffs[i].files[f].lines.len() { return 0 }
+    let n = a.diffs[i].files[f].lines[j].new
+    if n > 0 { n } else { a.diffs[i].files[f].lines[j].old }
+}
+/// After the changes were read again: a comment stays with its line.
+pub fn App.notes_follow(mut a: App, i: u64) {
+    a.diffs[i].pick_file = -1
+    let n: u64 = 0
+    while n < a.diffs[i].notes.len() {
+        let f = a.note_file(i, n)
+        let to = a.diffs[i].notes[n].to
+        let found: Option<u64> = .None
+        if f is .Some(x) {
+            let best: u64 = 0xffffffff
+            for j in 0..a.diffs[i].files[x].lines.len() {
+                if a.diffs[i].files[x].lines[j].text != a.diffs[i].notes[n].mark { continue }
+                let far = if j > to { j - to } else { to - j }
+                if far < best {
+                    best = far
+                    found = .Some(j)
+                }
+            }
+        }
+        if found is .Some(j) {
+            let span = to - a.diffs[i].notes[n].from
+            a.diffs[i].notes[n].to = j
+            a.diffs[i].notes[n].from = if j > span { j - span } else { 0 }
+            n += 1
+        } else if a.diffs[i].notes[n].edit.text.trim() == "" {
+            let _ = a.diffs[i].notes.remove(n) catch { _ => return }
+            a.diffs[i].on = -1
+        } else { n += 1 }
+    }
+}
+/// Over a painted line: its number can be pressed, "+" shows under the mouse, and what is marked is tinted.
+pub fn App.note_line(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, i: u64, f: u64, j: u64, q: Rect, gut: i32) {
+    let t = a.theme.clone()
+    let k = a.scale
+    let marked = a.diffs[i].pick_file == f.to_u32().to_i32() && j >= std.num.min(a.diffs[i].pick_from, a.diffs[i].pick_to) && j <= std.num.max(a.diffs[i].pick_from, a.diffs[i].pick_to)
+    for n in 0..a.diffs[i].notes.len() {
+        if a.diffs[i].notes[n].rel == a.diffs[i].files[f].rel && a.diffs[i].notes[n].staged == a.diffs[i].files[f].staged && j >= a.diffs[i].notes[n].from && j <= a.diffs[i].notes[n].to { marked = true }
+    }
+    if marked { cv.shade(q, t.accent, 0.14) }
+    let _ = a.diff_el(mut hits, i, rect(q.x, q.y, gut, q.h), cv.clip, DN_LINE, f, j)
+    if a.mx >= q.x && a.mx < q.right() && a.my >= q.y && a.my < q.bottom() && a.my >= cv.clip.y && a.my < cv.clip.bottom() {
+        let s = rect(q.x + gut - a.z(14.0), q.y + a.z(1.0), a.z(18.0), a.z(18.0))
+        let hot = a.diff_el(mut hits, i, s, cv.clip, DN_ADD, f, j)
+        cv.round(s, 6.0 * k, if hot { mix(t.accent, 0xffffff, 0.15) } else { t.accent }, 1.0, 4.0)
+        cv.icon(s.cx(), s.cy(), icon("plus"), 12.0 * k, 0x0d1017, false)
+    }
+}
+/// The boxes under a line. Returns how tall they are.
+pub fn App.note_cards(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, i: u64, f: u64, j: u64, x: i32, y: i32, w: i32, top: i32, bottom: i32) -> i32 {
+    let t = a.theme.clone()
+    let k = a.scale
+    let one = hi(a.z(1.0), 1)
+    let total = 0
+    for n in 0..a.diffs[i].notes.len() {
+        if a.diffs[i].notes[n].to != j || a.diffs[i].notes[n].rel != a.diffs[i].files[f].rel || a.diffs[i].notes[n].staged != a.diffs[i].files[f].staged { continue }
+        let wide = std.num.max(a.z(80.0), std.num.min(w - a.z(28.0), a.z(640.0)))
+        a.diffs[i].notes[n].edit.lay(a.faces, (wide - a.z(26.0)).to_f32(), 13.0 * k)
+        let tall = std.num.max(a.z(54.0), a.diffs[i].notes[n].edit.rows.len().to_u32().to_i32() * a.z(20.0) + a.z(14.0))
+        let h = tall + a.z(58.0)
+        let at = y + total
+        total += h
+        if at + h <= top || at >= bottom { continue }
+        let q = rect(x, at, w, h)
+        cv.fill(q, mix(t.bg, t.fg, 0.018))
+        cv.fill(rect(q.x, q.y, a.z(4.0), q.h), t.accent)
+        let card = rect(q.x + a.z(14.0), q.y + a.z(8.0), wide, q.h - a.z(16.0))
+        cv.round(card, 13.0 * k, mix(t.bg, t.fg, 0.05), 1.0, 4.0)
+        let on = a.diffs[i].on == n.to_u32().to_i32() && a.chat_over(a.inner) == a.diffs[i].host
+        cv.frame(card, 13.0 * k, k, if on { mix(t.bg, t.accent, 0.7) } else { mix(t.bg, t.fg, 0.14) })
+        let area = rect(card.x + a.z(2.0), card.y + a.z(4.0), card.w - a.z(4.0), tall)
+        a.diffs[i].notes[n].room = area
+        let _ = a.diff_el(mut hits, i, area, cv.clip, DN_TEXT, n, DF_WHOLE)
+        let text = rect(area.x + a.z(11.0), area.y + a.z(7.0), area.w - a.z(22.0), area.h - a.z(10.0))
+        if a.diffs[i].notes[n].edit.text == "" { let _ = cv.text(text.x, text.y + a.z(14.0), "Leave a comment", REGULAR, 13.0 * k, t.dim) }
+        paint_quill(mut cv, mut a.diffs[i].notes[n].edit, text, 20.0 * k, 13.0 * k, t, mix(t.bg, t.fg, 0.05), on && a.blink_on, one)
+        let by = card.bottom() - a.z(34.0)
+        let first = a.line_number(i, f, a.diffs[i].notes[n].from)
+        let last = a.line_number(i, f, j)
+        if last > 0 { let _ = cv.text(card.x + a.z(13.0), by + a.z(17.5), if first < last && first > 0 { "Lines ${first} to ${last}" } else { "Line ${last}" }, REGULAR, 11.5 * k, t.dim) }
+        let empty = a.diffs[i].notes[n].edit.text.trim() == ""
+        let right = a.diff_word(mut cv, mut hits, i, card.right() - a.z(8.0), by, "Add to message", true, empty, DN_PUT, n)
+        let _ = a.diff_word(mut cv, mut hits, i, right - a.z(6.0), by, "Cancel", false, false, DN_CANCEL, n)
+    }
+    total
+}
+fn App.note_drop(mut a: App, i: u64, n: u64) {
+    if n >= a.diffs[i].notes.len() { return }
+    let _ = a.diffs[i].notes.remove(n) catch { _ => return }
+    let on = a.diffs[i].on
+    let gone = n.to_u32().to_i32()
+    a.diffs[i].on = if on == gone { -1 } else if on > gone { on - 1 } else { on }
+}
+/// A comment goes into the chat's message, with a chip that says where it is.
+fn App.note_put(mut a: App, i: u64, n: u64) {
+    if n >= a.diffs[i].notes.len() { return }
+    let text = a.diffs[i].notes[n].edit.text.trim().clone()
+    if text == "" {
+        a.diffs[i].on = n.to_u32().to_i32()
+        return
+    }
+    let f = a.note_file(i, n) ?? return
+    let c = a.chat_at(a.diffs[i].host) ?? return
+    let line = a.line_number(i, f, a.diffs[i].notes[n].to)
+    let first = a.line_number(i, f, a.diffs[i].notes[n].from)
+    let tail = if line > 0 { ":${line}" } else { "" }
+    let span = if first > 0 && first < line { "(lines ${first} to ${line}) " } else { "" }
+    let rel = a.diffs[i].files[f].rel.clone()
+    let mention = if rel.contains(" ") { "@\"${rel}\"${tail}" } else { "@${rel}${tail}" }
+    let chip = ob([("at", .Bool(true)), ("mention", js(mention)), ("name", js("${end_of_path(rel)}${tail}")), ("path", js(a.diffs[i].files[f].path)), ("diff", js(rel)), ("line", if line > 0 { jn(line.to_f64()) } else { js("") }), ("diffKey", js(a.diffs[i].key))])
+    let here = false
+    for x in a.chats[c].files { if x.text("mention") == mention { here = true } }
+    if !here { a.chats[c].files.push(chip) }
+    let gap = a.chats[c].edit.cur > 0 && !blank(a.chats[c].edit.text.byte(a.chats[c].edit.cur - 1).to_u32())
+    a.chats[c].edit.put("${if gap { " " } else { "" }}${mention} ${span}${text} ", a.now)
+    a.chats[c].chips()
+    a.note_drop(i, n)
+}
+/// One of the above was pressed.
+pub fn App.note_press(mut a: App, i: u64, what: i32, f: u64, h: u64) {
+    a.all = true
+    match what {
+        20 => {
+            if f >= a.diffs[i].files.len() { return }
+            let file = f.to_u32().to_i32()
+            if !(a.shift && a.diffs[i].pick_file == file) { a.diffs[i].pick_from = h }
+            a.diffs[i].pick_file = file
+            a.diffs[i].pick_to = h
+            a.diffs[i].on = -1
+        }
+        21 => {
+            if f >= a.diffs[i].files.len() || h >= a.diffs[i].files[f].lines.len() { return }
+            let from = h
+            let to = h
+            let lo_ = std.num.min(a.diffs[i].pick_from, a.diffs[i].pick_to)
+            let hi_ = std.num.max(a.diffs[i].pick_from, a.diffs[i].pick_to)
+            if a.diffs[i].pick_file == f.to_u32().to_i32() && h >= lo_ && h <= hi_ {
+                from = lo_
+                to = hi_
+            }
+            a.diffs[i].pick_file = -1
+            let rel = a.diffs[i].files[f].rel.clone()
+            let staged = a.diffs[i].files[f].staged
+            for n in 0..a.diffs[i].notes.len() { if a.diffs[i].notes[n].rel == rel && a.diffs[i].notes[n].staged == staged && a.diffs[i].notes[n].to == to {
+                a.diffs[i].on = n.to_u32().to_i32()
+                a.caret()
+                return
+            } }
+            a.diffs[i].notes.push(DNote { rel, staged, from, to, mark: a.diffs[i].files[f].lines[to].text.clone(), edit: Quill.new(), room: rect(0, 0, 0, 0) })
+            a.diffs[i].on = (a.diffs[i].notes.len() - 1).to_u32().to_i32()
+            a.caret()
+        }
+        22 => {
+            if f >= a.diffs[i].notes.len() { return }
+            a.diffs[i].on = f.to_u32().to_i32()
+            let r = a.diffs[i].notes[f].room
+            let x = (a.mx - r.x - a.z(11.0)).to_f32()
+            let y = (a.my - r.y - a.z(7.0) + a.diffs[i].notes[f].edit.top).to_f32()
+            let at = a.diffs[i].notes[f].edit.place(a.faces, x, y, 20.0 * a.scale)
+            a.diffs[i].notes[f].edit.take(at, 1, a.shift)
+            a.caret()
+        }
+        23 => a.note_put(i, f),
+        24 => a.note_drop(i, f),
+        _ => {}
+    }
+}
+/// A key while a comment is being written. False: none is.
+pub fn App.note_key(mut a: App, i: u64, k: Press) -> bool {
+    let on = a.diffs[i].on
+    if on < 0 || on.to_u32().to_u64() >= a.diffs[i].notes.len() { return false }
+    let n = on.to_u32().to_u64()
+    a.all = true
+    match k.key {
+        .Escape => {
+            if a.diffs[i].notes[n].edit.text.trim() == "" { a.note_drop(i, n) } else { a.diffs[i].on = -1 }
+        }
+        .Enter => if k.shift { a.diffs[i].notes[n].edit.put("\n", a.now) } else { a.note_put(i, n) },
+        _ => match a.diffs[i].notes[n].edit.press(a.faces, k, a.now) {
+            .Copy(t) => a.to_clip = .Some(t),
+            .Paste => a.from_clip = true,
+            .Not => return false,
+            _ => {}
+        },
+    }
+    a.caret()
+    true
+}

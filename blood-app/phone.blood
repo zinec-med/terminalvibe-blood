@@ -201,7 +201,7 @@ fn phone_request(b: [u8]) -> Option<PhoneAsk> {
         let colon = l.find(":") ?? continue
         let name = std.text.ascii_lower_str(l[0..colon].trim())
         let value = l[colon + 1..l.len()].trim().clone()
-        if name == "content-length" { length = sum_num(value).to_u64() } else if name == "if-none-match" { q.tag = value } else if name == "authorization" {
+        if name == "origin" { q.origin = value } else if name == "content-length" { length = sum_num(value).to_u64() } else if name == "if-none-match" { q.tag = value } else if name == "authorization" {
             q.token = if value.len() >= 6 && std.text.ascii_lower_str(value[0..6].clone()) == "bearer" { value[6..value.len()].clone().trim().clone() } else { value.clone() }
         }
     }
