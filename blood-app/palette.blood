@@ -311,6 +311,13 @@ pub fn App.sheet_click(mut a: App, p: u32) needs { std.sys.Random, FrameSys } {
     if a.sheet is .View { return a.view_click(p) }
     if a.sheet is .Html { return if p == 1 { a.big_shut() } else if p == 2 { a.block_press(a.clicks) } }
     if a.sheet is .Weigh {
+        if a.weigh_ring {
+            if p == 2 { a.ask_limits(true) } else if p == 3 {
+                a.sheet = .None
+                a.open_usage()
+            }
+            return
+        }
         a.sheet = .None
         if p == 1 { a.chat_act(a.weigh.clone(), "compact") }
         return
@@ -359,6 +366,7 @@ pub fn App.sheet_tip(a: App, p: u32) -> str {
     if a.sheet is .Pick | .Element { return a.el_tip(p) }
     if a.sheet is .View { return view_tip(p) }
     if a.sheet is .Html { return if p == 1 { "Close" } else { "" } }
+    if a.sheet is .Weigh && a.weigh_ring { return "" }
     if a.sheet is .Weigh { return if p == 1 { "Summarize the earlier messages to free up context" } else { "" } }
     if a.sheet is .Models { return a.picker_tip(p) }
     if a.sheet is .Profiles { return if p >= 1000 { "Profile options" } else { "" } }

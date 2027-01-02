@@ -225,6 +225,7 @@ fn run() needs { pty.PtySys, FrameSys, std.os.Libc, std.sys.Env, std.sys.Fs, std
         a.opens_tick()
         a.aloud_tick()
         a.sites_tick()
+        a.limits_read()
         a.mic_tick()
         a.shelf_tick()
         if a.now >= looked + 500 {

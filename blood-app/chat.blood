@@ -1280,16 +1280,25 @@ fn App.buttons(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, c
         Knob { on: "mode", w: 0, glyph: icon(glyph), text: name.clone(), more: "", c: if full { t.error } else { t.muted } },
         Knob { on: "genui", w: a.z(28.0), glyph: if a.plain_ui(c.id) { SLASHED } else { icon("squares-four") }, text: "", more: "", c: t.muted },
     ]
+    let quota = a.plan_top(pick.harness, pick.model)
+    if quota >= 0.0 { l.push(Knob { on: "ring", w: a.z(56.0), glyph: 0, text: "", more: "", c: 0 }) }
     let sum: i32 = 0
     for i in 0..l.len() {
-        if l[i].w == 0 {
+        if l[i].on == "ring" {
+            if a.composer_hides("ctx") { l[i].w = 0 }
+        } else if l[i].w == 0 {
             l[i].w = if l[i].on == "model" { a.z(40.0) + cv.width(l[i].text, MEDIUM, 13.0 * k) + if l[i].more == "" { 0 } else { a.z(7.0) + cv.width(l[i].more, REGULAR, 13.0 * k) } } else { a.z(36.0) + cv.width(l[i].text, MEDIUM, 12.5 * k) }
         }
-        if a.composer_hides(l[i].on) { l[i].w = 0 }
+        if l[i].on != "ring" && a.composer_hides(l[i].on) { l[i].w = 0 }
         sum += if l[i].w == 0 { 0 } else { l[i].w + a.z(4.0) }
     }
     let room = right - bx.x - a.z(39.0)
     // What there is no room for, goes: words first.
+    if sum > room && quota >= 0.0 && l[l.len() - 1].w > 0 {
+        let n = l.len() - 1
+        sum -= l[n].w + a.z(4.0)
+        l[n].w = 0
+    }
     if sum > room && l[2].w > 0 {
         sum -= l[2].w - a.z(28.0)
         l[2].text = ""
@@ -1315,7 +1324,12 @@ fn App.buttons(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, c
         let r = rect(right - b.w, y, b.w, a.z(28.0))
         let hot = on_it(a, id, .Btn(b.on.clone()))
         if hot { cv.round(r, 13.0 * k, t.hover, 1.0, 4.0) }
-        if b.on == "mic" && mic == 2 {
+        if b.on == "ring" {
+            // The model's plan limit only: the context is under the box.
+            let used = std.num.min(quota, 100.0f64)
+            let rem = (a.set.str("thread.usageDisplay") ?? "") == "remaining"
+            pill(mut cv, rect(r.x + a.z(8.0), r.y + a.z(12.0), r.w - a.z(16.0), a.z(4.0)), (if rem { 100.0 - used } else { used }) / 100.0, heat(used, t.palette[3], t.palette[1], t.fg), mix(t.surface, t.fg, 0.16))
+        } else if b.on == "mic" && mic == 2 {
             cv.round(r, 13.0 * k, mix(t.surface, t.accent, 0.16), 1.0, 4.0)
             cv.round(rect(r.x + a.z(9.0), r.y + a.z(9.0), a.z(10.0), a.z(10.0)), 4.0 * k, t.error, 1.0, 4.0)
         } else if b.on == "mic" && mic == 1 { spinner(mut cv, rect(r.x + a.z(6.0), r.y + a.z(6.0), a.z(16.0), a.z(16.0)), (a.now % 900).to_f32() / 900.0, t.muted) } else if b.on == "model" {

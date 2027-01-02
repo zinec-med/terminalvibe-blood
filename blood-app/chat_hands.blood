@@ -264,7 +264,14 @@ fn App.chat_button(mut a: App, i: u64, b: str) needs { std.sys.Random, FrameSys 
         "attach" => a.chores.push((id, "attach")),
         "ctx" => {
             a.weigh = id
+            a.weigh_ring = false
             a.sheet = .Weigh
+        }
+        "ring" => {
+            a.weigh = id
+            a.weigh_ring = true
+            a.sheet = .Weigh
+            a.ask_limits(false)
         }
         "unreply" => {
             a.chats[i].files.retain({ f => !f.yes("reply") })
@@ -575,6 +582,7 @@ pub fn App.chat_tip(a: App, id: str, on: On) -> str {
             "model" => a.with_key("Agent, model and reasoning", "pickModel"),
             "mic" => match a.mic_on(id) { 1 => "Starting dictation…", 2 => a.with_key("Stop dictation", "dictation"), 3 => "Writing down the rest…", _ => "${a.with_key("Dictate", "dictation")} · right-click to change model" },
             "genui" => if a.plain_ui(id) { "Plain text" } else { "Interactive UI" },
+            "ring" => "Plan limits",
             "ctx" => { let n = a.chat_full(a.chats[i]); if n > 0.0 { "Context ${std.f64.round(n).to_i64()}%" } else { "Context: counted at the next reply" } },
             "send" => match a.send_mode(a.chats[i], v).0 { "Save queued message" => "Save queued message (Enter)", "Queue message" => "Queue for next turn (Ctrl+Enter)", "Stop" => "Stop (Esc in the agent)", "Steer" => "Steer (Enter) · Queue (Ctrl+Enter)", "Continue" => "Continue (Enter)", _ => "Send (Enter)" },
             "cwd" => if v.yes("scratch") || a.chat_cwd(id) == "" { "Working folder: a new scratch folder" } else { "Working folder: ${a.veil.path(a.chat_cwd(id))}" },

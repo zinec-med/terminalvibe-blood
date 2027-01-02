@@ -240,7 +240,8 @@ fn App.talk_of(a: App, id: str) -> Option<(Talk, f64)> {
     }
     .None
 }
-pub fn paint_weigh(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>) {
+pub fn paint_weigh(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos) {
+    if a.weigh_ring { return paint_plan(mut a, mut cv, mut hits, mut logos) }
     let t = a.theme.clone()
     let k = a.scale
     let id = a.weigh.clone()

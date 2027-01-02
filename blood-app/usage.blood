@@ -131,6 +131,139 @@ fn Usage.clock(s: Usage, t: f64) -> str {
 
 // ── Words ──
 /// "2d 3h", "4h 5m", "6m".
+// ── The plan limit of a chat's model ──
+/// Antigravity has one set of limits for Gemini, one for the others.
+pub fn App.plan_of(a: App, harness: str, model: str) -> Vec<Json> {
+    let all: Vec<Json> = []
+    let grouped = false
+    for w in a.usage.limits.of(harness).of("windows").items() { if w.of("used").number() is .Some(_) {
+        if w.text("group") != "" { grouped = true }
+        all.push(w.clone())
+    } }
+    if !grouped { return all }
+    let m = model.lower()
+    let want = "gemini"
+    for x in ["claude", "gpt", "codex", "o1", "o3", "o4"] { if std.text.contains(m, x) { want = "3p" } }
+    let g: Vec<Json> = []
+    for w in all { if w.text("group") == want { g.push(w.clone()) } }
+    if g.len() > 0 { g } else { all }
+}
+/// The limit the meter shows: the shortest one, or the fullest. -1 without any.
+pub fn App.plan_top(a: App, harness: str, model: str) -> f64 {
+    let (mins, used, any) = (0.0f64, 0.0f64, false)
+    for w in a.plan_of(harness, model) {
+        let (m, x) = (w.num("mins", 0.0), w.num("used", 0.0))
+        let better = !any || if mins > 0.0 && m > 0.0 { m < mins } else if mins > 0.0 { false } else if m > 0.0 { true } else { x > used }
+        if better {
+            mins = m
+            used = x
+            any = true
+        }
+    }
+    if any { std.num.max(used, 0.0f64) } else { -1.0 }
+}
+/// Warmer from 70 % on.
+pub fn heat(used: f64, warn: u32, bad: u32, cool: u32) -> u32 { if used >= 70.0 { mix(warn, bad, std.num.max(0.0f64, std.num.min((used - 70.0) / 20.0, 1.0f64)).to_f32()) } else { cool } }
+
+/// The card over the composer's limit pill.
+pub fn paint_plan(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos) {
+    let t = a.theme.clone()
+    let k = a.scale
+    let id = a.weigh.clone()
+    let pick = a.pick_of(id)
+    let wins = a.plan_of(pick.harness, pick.model)
+    let plan = a.usage.limits.of(pick.harness).text("plan")
+    let chip = rect(a.w / 2, a.h - a.z(60.0), 0, 0)
+    for h in hits { if h.hit is .Chat(i, .Btn(x)) { if i == id && x == "ring" { chip = h.r } } }
+    add(mut hits, rect(0, 0, a.w, a.h), .Outside)
+    let one = hi(a.z(1.0), 1)
+    let tall: i32 = 0
+    for w in wins { tall += if w.of("resetsAt").number() is .Some(_) { 56 } else { 32 } }
+    let lh = if wins.len() == 0 { 66 } else { 14 + 30 + tall + (wins.len().to_i32() - 1) * 12 + 16 }
+    let w0 = a.z(264.0) + 2 * one
+    let h = a.z((lh + 37).to_f32()) + 2 * one
+    let y0 = chip.y - a.z(8.0) - h
+    let r = rect(hi(lo(chip.x + chip.w / 2 - w0 / 2, a.w - w0 - a.z(8.0)), a.z(8.0)), if y0 < a.z(8.0) { chip.bottom() + a.z(8.0) } else { y0 }, w0, h)
+    let g = t.surface
+    let line = mix(g, t.fg, 0.09)
+    cv.shadow(r, 16.0 * k, 32.0 * k, a.z(12.0), 0.4)
+    cv.round(r, 16.0 * k, g, 1.0, 4.0)
+    add(mut hits, r, .Inside)
+    let x = r.x + one + a.z(16.0)
+    let y = r.y + one + a.z(14.0)
+    let wide = a.z(232.0)
+    let bottom = r.bottom() - one - a.z(37.0)
+    let q = a.maker(pick.harness)
+    let ink = q.color ?? t.fg
+    if !logos.put(mut cv, q.bin, x, y + a.z(3.0), a.z(14.0), ink) { cv.icon((x + a.z(7.0)).to_f32(), (y + a.z(10.0)).to_f32(), icon("robot"), 14.0 * k, ink, false) }
+    let n = cv.text(x + a.z(22.0), y + a.z(14.6), q.name, SEMIBOLD, 13.0 * k, t.fg)
+    if plan != "" {
+        let l = cap(plan)
+        let bw = cv.width(l, MEDIUM, 11.0 * k) + a.z(12.0)
+        let b = rect(x + a.z(30.0) + n, y + a.z(2.0), bw, a.z(16.0))
+        cv.round(b, 6.0 * k, mix(g, t.fg, 0.07), 1.0, 4.0)
+        let _ = cv.text(b.x + a.z(6.0), b.y + a.z(12.0), l, MEDIUM, 11.0 * k, t.muted)
+    }
+    y += a.z(30.0)
+    let rem = (a.set.str("thread.usageDisplay") ?? "") == "remaining"
+    let t0 = a.usage.wall
+    if t0 <= 0.0 { t0 = a.wall.to_f64() }
+    if wins.len() == 0 { let _ = cv.text(x, y + a.z(14.2), "No limits are known for this agent", REGULAR, 12.0 * k, t.muted) }
+    for v in wins {
+        let used = std.f64.round(std.num.max(0.0f64, std.num.min(v.num("used", 0.0), 100.0f64)))
+        let shown = if rem { 100.0 - used } else { used }
+        let hot = heat(used, t.palette[3], t.palette[1], t.fg)
+        let at = v.num("resetsAt", 0.0)
+        let mins = v.num("mins", 0.0)
+        let even = if at > 0.0 && mins > 0.0 { std.num.max(0.0f64, std.num.min(100.0 - (at - t0) / (mins * 60000.0) * 100.0, 100.0f64)) } else { -1.0 }
+        let _ = cv.text(x, y + a.z(14.2), v.text("label"), MEDIUM, 12.0 * k, t.fg)
+        let s = "${shown.to_i64()}%${if rem { " left" } else { "" }}"
+        let _ = cv.text(x + wide - cv.width(s, REGULAR, 12.0 * k), y + a.z(14.2), s, REGULAR, 12.0 * k, hot)
+        y += a.z(24.0)
+        pill(mut cv, rect(x, y + a.z(1.0), wide, a.z(5.0)), shown / 100.0, hot, mix(g, t.fg, 0.12))
+        if even >= 0.0 {
+            let e = if rem { 100.0 - even } else { even }
+            cv.round(rect(x + (wide.to_f64() * e / 100.0).to_i32() - one, y - a.z(2.0), a.z(2.0), a.z(11.0)), one.to_f32(), mix(g, t.fg, 0.55), 1.0, 2.0)
+        }
+        y += a.z(8.0)
+        if at > 0.0 {
+            y += a.z(4.0)
+            let (d, today) = ((at.to_i64() / 1000 + a.zone) / 86400, (t0.to_i64() / 1000 + a.zone) / 86400)
+            let names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+            let day = if d == today { "" } else { "${names[((d + 4) % 7).to_u64()]} " }
+            let _ = cv.text(x, y + a.z(14.0), "Resets ${day}${day_clock(at.to_i64(), a.zone)} · in ${time_left(at - t0)}", REGULAR, 11.0 * k, t.dim)
+            if even >= 0.0 {
+                let pace = if used > even + 5.0 { "Ahead of pace" } else if used < even - 5.0 { "Under pace" } else { "On pace" }
+                let _ = cv.text(x + wide - cv.width(pace, REGULAR, 11.0 * k), y + a.z(14.0), pace, REGULAR, 11.0 * k, t.muted)
+            }
+            y += a.z(20.0)
+        }
+        y += a.z(12.0)
+    }
+    cv.fill(rect(r.x + one, bottom, r.w - 2 * one, one), line)
+    let b = rect(r.x + a.z(12.0), bottom + a.z(6.0), a.z(24.0), a.z(24.0))
+    if a.hover is .Sheet(n) && n == 2 { cv.round(b, 10.0 * k, mix(g, t.fg, 0.07), 1.0, 4.0) }
+    cv.icon(b.cx(), b.cy(), icon("arrows-clockwise"), 14.0 * k, t.muted, false)
+    add(mut hits, b, .Sheet(2))
+    let since = ((t0 - a.usage.at) / 60000.0).to_i64()
+    let l = if a.usage.busy { "Updating…" } else if a.usage.at <= 0.0 { "" } else if since < 1 { "Updated just now" } else { "Updated ${since} min ago" }
+    let _ = cv.text(b.x + a.z(30.0), b.y + a.z(15.8), l, REGULAR, 11.0 * k, t.dim)
+    let ow = cv.width("Open usage", MEDIUM, 12.0 * k)
+    let o = rect(r.right() - ow - a.z(29.0), bottom + a.z(6.0), ow + a.z(20.0), a.z(24.0))
+    if a.hover is .Sheet(n) && n == 3 { cv.round(o, 10.0 * k, mix(g, t.fg, 0.07), 1.0, 4.0) }
+    let _ = cv.text(o.x + a.z(10.0), o.y + a.z(16.2), "Open usage", MEDIUM, 12.0 * k, t.fg)
+    add(mut hits, o, .Sheet(3))
+    cv.frame(r, 16.0 * k, k, t.border)
+}
+/// A thin bar with round ends.
+pub fn pill(mut cv: Canvas, r: Rect, part: f64, ink: u32, empty: u32) {
+    let round = r.h.to_f32() / 2.0
+    cv.round(r, round, empty, 1.0, 2.0)
+    if part > 0.0 {
+        let w = lo(hi(std.f64.round(r.w.to_f64() * std.num.min(part, 1.0f64)).to_i32(), r.h), r.w)
+        cv.round(rect(r.x, r.y, w, r.h), round, ink, 1.0, 2.0)
+    }
+}
 pub fn time_left(ms: f64) -> str {
     let m = std.num.max(std.f64.round(ms / 60000.0), 0.0f64).to_i64()
     let (d, h) = (m / 1440, m % 1440 / 60)
