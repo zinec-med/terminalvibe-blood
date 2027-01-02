@@ -140,7 +140,7 @@ pub fn App.body_right(mut a: App, i: u64) needs { std.sys.Env } {
             }
         }
     }
-    l.push(chat_item(id, "arrows-in", "Compact context", "compact:"))
+    l.push(chat_item(id, "minimize-2", "Compact context", "compact:"))
     a.open_items(move l)
 }
 /// What these menus say.

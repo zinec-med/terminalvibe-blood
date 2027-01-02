@@ -269,6 +269,10 @@ pub fn App.do_chores(mut a: App) needs { FrameSys, std.sys.Fs, std.sys.Clock, st
             "attach" => a.choose_file("attach", "chat:${tab}"),
             "copy-image" => a.copy_picture(tab),
             "copy-picfile" => a.copy_pic_file(tab),
+            "goal-clear" => a.goal_does(tab, "clear"),
+            "goal-pause" => a.goal_does(tab, "pause"),
+            "goal-resume" => a.goal_does(tab, "resume"),
+            "goal-set" => if at_of(tab, "\n") is .Some(p) { a.goal_set(tab[0..p].clone(), tab[p + 1..tab.len()].clone(), []) },
             "body-menu" => if a.chat_at(tab) is .Some(i) { a.body_right(i) },
             "hints" => a.hints_ask(tab),
             "goods" => {

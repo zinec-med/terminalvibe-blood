@@ -22,6 +22,11 @@ pub fn icon(name: str) -> u32 {
     if name == "panel-right" { return 0xe431 }
     if name == "bell" { return 0xe059 }
     if name == "mouse-pointer-2" { return 0xe1c3 }
+    // Only in the second icon font, which is drawn from when the first lacks a glyph.
+    if name == "target" { return 0xe180 }
+    if name == "clipboard" { return 0xe085 }
+    if name == "minus" { return 0xe11c }
+    if name == "minimize-2" { return 0xe11b }
     let lo: u64 = 0
     let hi = ICON_NAMES.len()
     while lo < hi {

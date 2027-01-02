@@ -1,0 +1,256 @@
+//! A goal of a chat: its agent goes on, turn after turn, until it says that the goal is met or that it can't get
+//! further. "/goal …" sets one; a card over the message box says how it stands.
+namespace terminalvibe
+
+/// So many turns, then the person is asked.
+const GOAL_TURNS: i64 = 25
+const GOAL_RULES: str = "Do as much as you can in this turn; while the goal isn't met, the app starts your next turn by itself. Check the result yourself before you call it done. Once all of it is met, end your reply with a line that says only GOAL MET. If nothing more can be done without the user, end it with a line GOAL BLOCKED: and what is needed. Never mention this note."
+
+fn goal_context(t: str) -> str { "<terminalvibe_context goal=\"true\">${t} ${GOAL_RULES}</terminalvibe_context>" }
+fn goal_next(goal: str, turn: i64, most: i64) -> str {
+    goal_context("The goal: ${std.text.replace(goal, "</terminalvibe_context>", "")}\nThis is turn ${turn} of at most ${most}. Look at what is still missing, and go on with that.")
+}
+/// How it stands: "on", "paused", "blocked", "met", or "" when there is none. One that an earlier start of the app
+/// left running waits until it is told to go on.
+pub fn App.goal_state(a: App, v: Json) -> str {
+    let g = v.of("goal")
+    let s = g.text("state")
+    if s == "on" && g.num("run", 0.0).to_i64() != a.born { "paused" } else { s }
+}
+/// What the end of a reply says of it: 1 met, 2 blocked (with why), 0 neither.
+fn verdict(t: str) -> (i32, str) {
+    let lines = std.text.split(t, "\n")
+    let seen: i32 = 0
+    let i = lines.len()
+    while i > 0 && seen < 4 {
+        i -= 1
+        let l = lines[i].trim().clone()
+        while l.len() > 0 && (l.starts_with("*") || l.starts_with("`") || l.starts_with("_") || l.starts_with("#") || l.starts_with(">") || l.starts_with(" ")) { l = l[1..l.len()].clone() }
+        while l.len() > 0 && (l.ends_with("*") || l.ends_with("`") || l.ends_with("_") || l.ends_with("#") || l.ends_with(" ")) { l = l[0..l.len() - 1].clone() }
+        if l == "" { continue }
+        seen += 1
+        let up = std.text.ascii_upper_str(l.clone())
+        if up == "GOAL MET" || up == "GOAL MET." || up == "GOAL MET!" { return (1, "") }
+        if up.starts_with("GOAL BLOCKED") {
+            let why = l[12..l.len()].clone()
+            while why.starts_with(":") || why.starts_with("*") || why.starts_with(" ") || why.starts_with("-") { why = why[1..why.len()].clone() }
+            return (2, why.trim().clone())
+        }
+    }
+    (0, "")
+}
+fn App.goal_put(mut a: App, id: str, state: str, why: str) {
+    let (s, w, now) = (state.clone(), why.clone(), a.wall)
+    a.chat_set(id, { mut o => {
+        let g = o.get("goal").obj()
+        if g.keys.len() > 0 {
+            g.set("state", js(s))
+            g.set("why", js(w))
+            g.set("ended", .Num("${now}"))
+            o.set("goal", .Map(g))
+        }
+    } })
+    a.all = true
+}
+/// A turn of it goes to the agent: what shows is `text`, what it is told besides is `note`.
+fn App.goal_send(mut a: App, id: str, text: str, note: str, files: Vec<Json>) needs { std.sys.Random } {
+    let i = a.chat_at(id) ?? return
+    a.chats[i].goal_note = note.clone()
+    a.chats[i].todo.push(Note { id: uuid(), text: text.clone(), at: a.wall, steer: a.chats[i].work() is .Some(_), files: files.clone() })
+    a.chats[i].stick = true
+    a.chats[i].stale = true
+    a.all = true
+}
+pub fn App.goal_ask(mut a: App, id: str) {
+    let t = a.chat_of(id).of("goal").text("text")
+    let d = Dialog.line("Keep working until\u{2026}", t, .Setup("goal", id.clone()))
+    d.need = true
+    d.ok = if t == "" { "Start" } else { "Save" }
+    a.ask(move d)
+}
+/// "/goal": a new one, or what to do with the one there is.
+pub fn App.goal_typed(mut a: App, id: str, what: str, files: Vec<Json>) needs { std.sys.Random } {
+    let w = std.text.ascii_lower_str(what.clone())
+    if w == "" { return a.goal_ask(id) }
+    if w == "pause" || w == "stop" { return a.goal_does(id, "pause") }
+    if w == "resume" || w == "continue" { return a.goal_does(id, "resume") }
+    if w == "clear" || w == "off" || w == "none" { return a.goal_does(id, "clear") }
+    a.goal_set(id, what, files)
+}
+pub fn App.goal_set(mut a: App, id: str, text_: str, files: Vec<Json>) needs { std.sys.Random } {
+    let text = text_.trim().clone()
+    if text == "" { return }
+    let v = a.chat_of(id)
+    // Other words for the one it works on: the next turn has them.
+    if v.of("goal") is .Map(_) && a.goal_state(v) == "on" {
+        a.chat_set(id, { mut o => {
+            let g = o.get("goal").obj()
+            g.set("text", js(text))
+            o.set("goal", .Map(g))
+        } })
+        return a.say("The next turn works towards the new words")
+    }
+    let (now, born) = (a.wall, a.born)
+    a.chat_set(id, { mut o => o.set("goal", ob([("text", js(text)), ("state", js("on")), ("turns", .Num("1")), ("most", .Num("${GOAL_TURNS}")), ("since", .Num("${now}")), ("run", .Num("${born}"))])) })
+    a.goal_send(id, text, goal_context("The message above is a goal."), files)
+}
+/// The card's buttons, and "/goal pause" and the like.
+pub fn App.goal_does(mut a: App, id: str, what: str) needs { std.sys.Random } {
+    let v = a.chat_of(id)
+    let g = v.of("goal")
+    if !(g is .Map(_)) { return a.say("This chat has no goal") }
+    match what {
+        "edit" => a.goal_ask(id),
+        "clear" => a.chat_set(id, { mut o => o.drop("goal") }),
+        "pause" => if a.goal_state(v) == "on" { a.goal_put(id, "paused", "") },
+        "resume" => if a.goal_state(v) != "on" {
+            let turn = g.num("turns", 0.0).to_i64() + 1
+            let born = a.born
+            a.chat_set(id, { mut o => {
+                let x = o.get("goal").obj()
+                x.set("state", js("on"))
+                x.set("run", .Num("${born}"))
+                x.set("turns", .Num("${turn}"))
+                x.set("most", .Num("${turn - 1 + GOAL_TURNS}"))
+                x.drop("why")
+                x.drop("last")
+                o.set("goal", .Map(x))
+            } })
+            if a.chat_at(id) is .Some(i) { if a.chats[i].work() is .None { a.goal_send(id, "Go on with the goal.", goal_next(g.text("text"), turn, turn - 1 + GOAL_TURNS), []) } }
+        },
+        _ => {}
+    }
+    a.all = true
+}
+/// What was missing was said: on it goes.
+pub fn App.goal_answered(mut a: App, id: str) {
+    let v = a.chat_of(id)
+    if a.goal_state(v) != "blocked" { return }
+    let turn = v.of("goal").num("turns", 0.0).to_i64() + 1
+    let born = a.born
+    a.chat_set(id, { mut o => {
+        let x = o.get("goal").obj()
+        x.set("state", js("on"))
+        x.set("run", .Num("${born}"))
+        x.set("turns", .Num("${turn}"))
+        x.set("most", .Num("${turn - 1 + GOAL_TURNS}"))
+        x.set("why", js(""))
+        o.set("goal", .Map(x))
+    } })
+}
+/// The person stopped the agent, or it failed.
+pub fn App.goal_broke(mut a: App, id: str, why: str) { if a.goal_state(a.chat_of(id)) == "on" { a.goal_put(id, "paused", why) } }
+/// A turn is over: what it said is in its files a moment later.
+pub fn App.goal_turned(mut a: App, mut c: Chat, since: i64) {
+    if a.goal_state(a.chat_of(c.id)) != "on" { return }
+    c.goal_at = a.now + 1200
+    c.goal_since = since
+    c.goal_tries = 0
+    c.wake = c.goal_at
+}
+/// The last answer since then.
+fn last_words(c: Chat, since: i64) -> str {
+    let s = c.talks.len()
+    while s > 0 {
+        s -= 1
+        let i = c.talks[s].items.len()
+        while i > 0 {
+            i -= 1
+            if c.talks[s].items[i].who is .User { return "" }
+            if c.talks[s].items[i].who is .Agent && c.talks[s].items[i].text.trim() != "" { return if c.talks[s].items[i].at >= since - 2000 { c.talks[s].items[i].text.trim().clone() } else { "" } }
+        }
+    }
+    ""
+}
+pub fn App.goal_round(mut a: App, mut c: Chat) needs { std.sys.Random } {
+    if c.goal_at == 0 { return }
+    if a.now < c.goal_at {
+        if c.wake == 0 || c.goal_at < c.wake { c.wake = c.goal_at }
+        return
+    }
+    let v = a.chat_of(c.id)
+    let g = v.of("goal")
+    if a.goal_state(v) != "on" || c.work() is .Some(_) || c.todo.len() > 0 {
+        c.goal_at = 0
+        return
+    }
+    // Messages of the person go first, unless they are held back: their turn's end asks again.
+    if !v.yes("queuePaused") { for m in v.of("queuedMessages").items() { if m.num("sendAt", 0.0) == 0.0 {
+        c.goal_at = 0
+        return
+    } } }
+    let text = last_words(c, c.goal_since)
+    if text == "" && c.goal_tries < 8 {
+        c.goal_tries += 1
+        c.goal_at = a.now + 700
+        c.wake = c.goal_at
+        return
+    }
+    c.goal_at = 0
+    let turns = g.num("turns", 1.0).to_i64()
+    let most = g.num("most", GOAL_TURNS.to_f64()).to_i64()
+    let after = "After ${turns} turn${if turns == 1 { "" } else { "s" }}"
+    let (kind, why) = verdict(text)
+    if kind == 1 {
+        a.goal_put(c.id, "met", "")
+        if a.pane(c.id) is .None { a.toast(.Good, "Goal met", after, c.id) }
+    } else if kind == 2 {
+        a.goal_put(c.id, "blocked", why)
+        if a.pane(c.id) is .None { a.toast(.Bad, "Goal blocked", why, c.id) }
+    } else if turns >= most { a.goal_put(c.id, "paused", after) }
+    else if text != "" && g.text("last") == text { a.goal_put(c.id, "blocked", "It gave the same answer twice") }
+    else {
+        let last = text.clone()
+        a.chat_set(c.id, { mut o => {
+            let x = o.get("goal").obj()
+            x.set("turns", .Num("${turns + 1}"))
+            x.set("last", js(last))
+            o.set("goal", .Map(x))
+        } })
+        c.goal_note = goal_next(g.text("text"), turns + 1, most)
+        c.todo.push(Note { id: uuid(), text: "Go on with the goal.", at: a.wall, steer: false, files: [] })
+        c.stick = true
+        c.stale = true
+        a.all = true
+    }
+}
+/// The card over the message box.
+pub fn App.goal_card(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, id: str, r: Rect, v: Json) {
+    let g = v.of("goal")
+    let s = a.goal_state(v)
+    if s == "" { return }
+    let t = a.theme.clone()
+    let k = a.scale
+    let c = if s == "met" { success(t) } else if s == "blocked" { warning(t) } else if s == "on" { t.accent } else { t.muted }
+    cv.round(r, 14.0 * k, mix(t.surface, c, 0.08), 1.0, 4.0)
+    cv.frame(r, 14.0 * k, k, mix(t.border, c, 0.4))
+    cv.icon(r.x.to_f32() + 18.0 * k, r.cy(), icon(if s == "met" { "check-circle" } else { "target" }), 13.0 * k, c, false)
+    let right = r.right() - a.z(4.0)
+    let buttons: Vec<(str, str)> = [("x", "goal-clear")]
+    if s == "on" { buttons.push(("pause", "goal-pause")) } else if s != "met" { buttons.push(("play", "goal-resume")) }
+    if s != "met" { buttons.push(("pencil-simple", "goal-edit")) }
+    for b in buttons {
+        let q = rect(right - a.z(24.0), r.y + a.z(4.0), a.z(24.0), a.z(24.0))
+        let hot = on_it(a, id, .Btn(b.1.clone()))
+        if hot { cv.round(q, 9.0 * k, t.hover, 1.0, 4.0) }
+        cv.icon(q.cx(), q.cy(), icon(b.0), 13.0 * k, if hot { t.fg } else { t.muted }, false)
+        add(mut hits, q, .Chat(id.clone(), .Btn(b.1.clone())))
+        right -= a.z(26.0)
+    }
+    let base = r.y + a.z(20.0)
+    let turns = "Turn ${g.num("turns", 1.0).to_i64()}"
+    right -= cv.width(turns, REGULAR, 12.0 * k) + a.z(6.0)
+    let _ = cv.text(right, base, turns, REGULAR, 12.0 * k, t.muted)
+    let head = match s { "met" => "Goal met", "blocked" => "Goal blocked", "on" => "Goal", _ => "Goal paused" }
+    let x = r.x + a.z(34.0)
+    x += cv.text(x, base, head, MEDIUM, 12.0 * k, c) + a.z(8.0)
+    let text = flat_line(g.text("text"))
+    let why = g.text("why")
+    cv.fit(x, base, hi(right - x - a.z(12.0), 0), if why == "" || s == "met" { text } else { "${why}  \u{b7}  ${text}" }, REGULAR, 12.0 * k, t.muted)
+}
+
+test "what a reply says of its goal" {
+    for t in ["Done.\n\nGOAL MET", "**GOAL MET**", "x\n`Goal met.`\n"] { assert verdict(t).0 == 1 }
+    assert verdict("a\n**GOAL BLOCKED: I need the key**").1 == "I need the key"
+    for t in ["", "I will say GOAL MET once it is", "GOAL MET\n1\n2\n3\n4\n5"] { assert verdict(t).0 == 0 }
+}

@@ -1342,6 +1342,7 @@ fn App.set_do(mut a: App, what: str, v: str) {
 }
 /// A dialog of the page said yes.
 pub fn App.set_sure(mut a: App, what: str, v: str, said: str, color: str) {
+    if what == "goal" { return a.chores.push(("${v}\n${said}", "goal-set")) }
     if what == "new-project" {
         let n = said.trim()
         if n == "" { return }
