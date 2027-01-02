@@ -28,6 +28,8 @@ pub struct Web {
     k: f32 = 1.0, began: u64 = 0, heard: bool = false, idle: u64 = 0, low: bool = false, engine: str = "", ends: Vec<i32> = [],
     /// Whose page has the keyboard, whose address is typed, and where the picture of this moment has its pages.
     pub typing: str = "", pub editing: str = "", pub dock: str = "", pub docks: Vec<(str, str, f32)> = [], pub says: Vec<WebSays> = [], pub asked: bool = false,
+    /// The file field of a page that waits for its files: the page, the session, the element.
+    wish_page: str = "", wish_line: str = "", wish_node: i64 = 0,
     files: Vec<(str, str)> = [], others: u64 = 0, pub hush: bool = false, hushed: Vec<str> = [], spoke: Vec<(str, u64)> = [], opened: Vec<(str, str)> = [], pub behind: bool = false, pub found: Vec<(str, str)> = [], pub have: str = "", pub swap: bool = false, pub filled: str = "", worlds: Vec<(str, i64)> = [], pub past: Option<Past> = Option<Past>.None, pub get: Option<WebGet> = Option<WebGet>.None,
 }
 /// The browser as it is started. `$0`: where things are kept, 1 the browser that was chosen, 2 how large it draws, 3 whether memory is short, 4 its errors.
@@ -262,6 +264,8 @@ fn App.web_join(mut a: App, id: str, target: str) {
 /// What every page, and every frame that has a process of its own, is told at first.
 fn Web.settle(mut w: Web, l: str) {
     for m in ["Page.enable", "Runtime.enable", "Media.enable"] { w.go(l, m, nothing()) }
+    // A page's file fields are filled from here: the browser has no window to ask in.
+    w.go(l, "Page.setInterceptFileChooserDialog", ob([("enabled", .Bool(true))]))
     w.go(l, "Runtime.addBinding", ob([("name", js("__tv")), ("executionContextName", js("terminalvibe"))]))
     w.go(l, "Page.addScriptToEvaluateOnNewDocument", ob([("source", js("${SOUND_JS}globalThis.__tvOwn = true;${WATCH_JS}")), ("worldName", js("terminalvibe")), ("runImmediately", .Bool(true))]))
     w.go(l, "Page.addScriptToEvaluateOnNewDocument", ob([("source", js(OPEN_JS)), ("runImmediately", .Bool(true))]))
@@ -453,7 +457,7 @@ fn App.web_beside(mut a: App, from: str, new: str, url: str, behind: bool) needs
 }
 
 // ── What the browser says ──
-fn App.web_got(mut a: App, v: Json) needs { FrameSys, std.sys.Random, std.sys.Fs, std.sys.Env } {
+fn App.web_got(mut a: App, v: Json) needs { FrameSys, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Process } {
     a.web.heard = true
     let line = v.text("sessionId")
     let n = v.num("id", -1.0).to_i64()
@@ -606,6 +610,13 @@ fn App.web_got(mut a: App, v: Json) needs { FrameSys, std.sys.Random, std.sys.Fs
             if !a.web.pages[i].loading { a.web_state(id) }
         },
         "Page.windowOpen" => a.web.opened = [(id, p.text("url"))],
+        "Page.fileChooserOpened" => if id != "" {
+            let node = p.num("backendNodeId", 0.0).to_i64()
+            a.web.wish_page = id.clone()
+            a.web.wish_line = line.clone()
+            a.web.wish_node = node
+            a.web.ask(line, "DOM.describeNode", ob([("backendNodeId", .Num("${node}"))]), "chooser", id, if p.text("mode") == "selectMultiple" { "many" } else { "" })
+        },
         "Page.javascriptDialogOpening" => if id != "" {
             let from = site_of(p.text("url"))
             let off = !(a.set.get("pageDialogs").yes_or(true)) || a.web.says.len() > 8
@@ -639,10 +650,26 @@ fn App.web_state(mut a: App, id: str) {
     let l = a.web.pages[i].line.clone()
     if l != "" { a.web.ask(l, "Page.getNavigationHistory", nothing(), "state", id, "") }
 }
-fn App.web_answer(mut a: App, w: WebWait, v: Json) needs { FrameSys, std.sys.Random, std.sys.Fs } {
+fn App.web_answer(mut a: App, w: WebWait, v: Json) needs { FrameSys, std.sys.Random, std.sys.Fs, std.sys.Process } {
     let r = v.of("result")
     let id = w.page.clone()
     match w.what {
+        "chooser" => {
+            // What it takes stands in the element.
+            let l = r.of("node").of("attributes").items()
+            let (accept, folder) = ("", false)
+            let n: u64 = 0
+            while n + 1 < l.len() {
+                let k = if l[n] is .Str(s) { s.clone() } else { "" }
+                if k == "accept" { if l[n + 1] is .Str(s) { accept = s.clone() } }
+                if k == "webkitdirectory" { folder = true }
+                n += 2
+            }
+            let many = w.more == "many"
+            let given = if folder { Option<Vec<str>>.None } else { a.pilot_gives(id, many, file_kinds(accept)) }
+            if given is .Some(l) { return a.web_upload(id, l) }
+            a.choose_file(if folder { "page-folder" } else if many { "page-files" } else { "page-file" }, "page:${id}")
+        }
         "hands" => a.hands_exposed(v),
         "copyimg" => {
             let t = r.text("content")
@@ -947,7 +974,7 @@ pub fn App.web_places(mut a: App, over: Vec<i32>, seen: Vec<(str, Rect, u64)>) n
 }
 struct WebLight { id: str, url: str, of: str, at: Rect, slot: i32, win: i32, fault: i32, shown: bool, cut: Vec<i32>, deaf: bool }
 fn WebPage.clone_light(p: WebPage) -> WebLight { WebLight { id: p.id.clone(), url: p.url.clone(), of: p.of.clone(), at: p.at, slot: p.slot, win: p.win, fault: p.fault, shown: p.shown, cut: p.cut.clone(), deaf: p.deaf } }
-pub fn App.web_tick(mut a: App) needs { FrameSys, std.sys.Random, std.sys.Fs, std.sys.Env } {
+pub fn App.web_tick(mut a: App) needs { FrameSys, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Process } {
     // Pages whose tab is gone, and tabs that are looked at for the first time.
     for p in a.web.pages.clone() {
         let tab = if p.of != "" { p.of.clone() } else { p.id.clone() }
@@ -1139,6 +1166,64 @@ fn App.web_spoken(mut a: App, s: WebSays) {
     let who = "${s.page} ${s.from}"
     a.web.spoke.retain({ l => l.0 != who })
     a.web.spoke.push((who, a.now))
+}
+/// The extensions a file field takes; none: any.
+fn file_kinds(accept: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in std.text.split(accept, ",") {
+        let a = std.text.ascii_lower_str(raw.trim())
+        if a == "" { continue }
+        let many = match a {
+            "image/*" => "png jpg jpeg gif webp svg bmp avif ico tif tiff heic",
+            "video/*" => "mp4 webm mov mkv avi ogv m4v",
+            "audio/*" => "mp3 wav ogg oga opus flac m4a aac weba",
+            "image/jpeg" => "jpg jpeg",
+            "image/svg+xml" => "svg",
+            "image/tiff" => "tif tiff",
+            "text/plain" => "txt",
+            "text/markdown" => "md",
+            "text/html" => "html htm",
+            "text/javascript" => "js mjs",
+            "audio/mpeg" => "mp3",
+            "video/quicktime" => "mov",
+            "application/vnd.ms-excel" => "xls",
+            "application/msword" => "doc",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
+            "image/png" => "png",
+            "image/gif" => "gif",
+            "image/webp" => "webp",
+            "image/bmp" => "bmp",
+            "image/avif" => "avif",
+            "text/csv" => "csv",
+            "text/css" => "css",
+            "application/json" => "json",
+            "application/pdf" => "pdf",
+            "application/zip" => "zip",
+            "application/xml" | "text/xml" => "xml",
+            "video/mp4" => "mp4",
+            "video/webm" => "webm",
+            "audio/wav" => "wav",
+            "audio/ogg" => "ogg",
+            _ => if a.starts_with(".") { a[1..a.len()].clone() } else { "" },
+        }
+        // One that isn't known here: anything may be meant.
+        if many == "" {
+            let none: Vec<str> = []
+            return none
+        }
+        for e in std.text.split(many, " ") { out.push(e.clone()) }
+    }
+    out
+}
+/// The files for the field that waits.
+pub fn App.web_upload(mut a: App, id: str, l: Vec<str>) {
+    let (page, line, node) = (a.web.wish_page.clone(), a.web.wish_line.clone(), a.web.wish_node)
+    if page != id || l.len() == 0 { return }
+    a.web.wish_page = ""
+    let files: Vec<Json> = []
+    for f in l { files.push(js(f)) }
+    a.web.go(line, "DOM.setFileInputFiles", ob([("files", .List(files)), ("backendNodeId", .Num("${node}"))]))
 }
 pub fn App.web_reply(mut a: App, ok: bool, text: str) {
     a.web.asked = false

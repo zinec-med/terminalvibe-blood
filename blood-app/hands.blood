@@ -17,7 +17,7 @@ pub struct PilotNote { pub text: str, pub files: Vec<PilotFile> }
 pub struct PilotBar {
     pub tab: str, pub edit: Quill, pub open: bool = false, talk: bool = false, says: str = "", whole: str = "", kind: i32 = 0, busy: bool = false,
     hid: bool = false, past: bool = false, off: i32 = 0, up: i32 = 0, tall: i32 = 0, high: i32 = 0, sent: i64 = 0, files: Vec<PilotFile> = [], queue: Vec<PilotNote> = [],
-    recall: i64 = -1, draft: str = "", room: Rect = rect(0, 0, 0, 0), told: str = "",
+    recall: i64 = -1, given: Vec<str> = [], draft: str = "", room: Rect = rect(0, 0, 0, 0), told: str = "",
 }
 pub struct PilotPast { pub at: i64, pub text: str, pub agent: str, pub reply: str = "", pub bad: bool = false, pub steered: bool = false, pub shut: bool = false, pub files: Vec<str> = [] }
 struct PilotProc { id: str, pid: i32, to: i32, from: i32, once: bool, born: u64, rest: std.bytes.Bytes, out: std.bytes.Bytes, gone: u64, heard: Vec<str>, err: str, name: str }
@@ -339,6 +339,26 @@ pub fn App.pilot_key(mut a: App, k: Press) -> bool {
     a.ask_hint(tab)
     true
 }
+/// The attached files for a file field of the page the agent is on. One at a time: the next field gets the next one.
+pub fn App.pilot_gives(mut a: App, tab: str, many: bool, kinds: Vec<str>) -> Option<Vec<str>> {
+    let i = a.pilot_at(tab) ?? return .None
+    if !a.pilots.bars[i].busy { return .None }
+    let out: Vec<str> = []
+    let first: Option<u64> = .None
+    for n in 0..a.pilots.bars[i].given.len() {
+        let low = std.text.ascii_lower_str(a.pilots.bars[i].given[n])
+        let fits = kinds.len() == 0
+        for e in kinds { if low.ends_with(".${e}") { fits = true } }
+        if !fits { continue }
+        if first is .None { first = .Some(n) }
+        out.push(a.pilots.bars[i].given[n].clone())
+    }
+    let n = first ?? return .None
+    if many { return .Some(out) }
+    let f = a.pilots.bars[i].given.remove(n) catch { _ => return .None }
+    a.pilots.bars[i].given.push(f.clone())
+    .Some([f])
+}
 /// What is said of what the mouse is over in the bar.
 pub fn App.pilot_tip(a: App, tab: str, what: str) -> str {
     let i = a.pilot_at(tab) ?? return ""
@@ -458,6 +478,8 @@ fn App.pilot_send(mut a: App, tab: str, t: str, move files: Vec<PilotFile>) need
     if was { for j in 0..a.pilots.sent.len() { if a.pilots.sent[j].at == old { a.pilots.sent[j].steered = true } } }
     let names: Vec<str> = []
     for f in files { names.push(f.name.clone()) }
+    if !was { a.pilots.bars[i].given = [] }
+    for f in files { if !f.skill && !folder_here(f.path) { a.pilots.bars[i].given.push(f.path.clone()) } }
     a.pilots.sent.push(PilotPast { at, text: t.clone(), agent: who.harness.clone(), files: names })
     a.pilot_keep()
     a.pilot_hand_back(tab)
@@ -506,6 +528,10 @@ fn pilot_attached(files: Vec<PilotFile>) -> (str, Vec<Json>) needs { std.sys.Fs 
         } } }
         if text { out.push("\n\nAttached file ${f.name}:\n<file>\n${pilot_cut(std.text.from_utf8_lossy(b.view_of()), mut used)}\n</file>") } else { out.push("\n\nAttached file ${f.name}. It isn't text: you only know its name.") }
     }
+    for f in files { if !f.skill {
+        out.push("\n\nTo upload an attached file, click the page's own upload button or file field: the file is put in by itself.")
+        break
+    } }
     (out, pictures)
 }
 /// No more of one than 30000 letters, nor of all than 90000.
