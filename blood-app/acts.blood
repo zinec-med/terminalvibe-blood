@@ -256,6 +256,7 @@ pub fn App.paste(mut a: App, t: str) {
     if tab.starts_with("panel:") { return a.panel_text(t) }
     if a.chat_here() is .Some(i) { return a.chat_paste(i, t) }
     let i = a.screen(tab) ?? return
+    a.note_paste(tab, t)
     let b = a.screens[i].vt.encode_paste(t)
     a.send(tab, b.view_of())
     let _ = a.screens[i].to_bottom()

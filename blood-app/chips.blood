@@ -1,0 +1,330 @@
+//! "[Image #1]" and "[Pasted text #2 +8 lines]", as agents print them for what was pasted: found in a terminal, and
+//! looked up in what was pasted here or in the agent's own history.
+namespace terminalvibe
+
+pub struct Pasted { pub tab: str, pub texts: Vec<str> = [], pub files: Vec<str> = [] }
+
+fn App.pasted_of(mut a: App, tab: str) -> u64 {
+    for i in 0..a.pasted.len() { if a.pasted[i].tab == tab { return i } }
+    a.pasted.push(Pasted { tab: tab.clone() })
+    a.pasted.len() - 1
+}
+pub fn App.note_put_file(mut a: App, tab: str, path: str) {
+    let i = a.pasted_of(tab)
+    a.pasted[i].files.push(path.clone())
+    if a.pasted[i].files.len() > 20 { let _ = a.pasted[i].files.remove(0) catch { _ => return } }
+}
+pub fn App.note_paste(mut a: App, tab: str, t: str) {
+    let low = std.text.ascii_lower_str(t.trim())
+    if low.starts_with("/") || low.starts_with("~/") { for e in [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"] { if low.ends_with(e) && !low.contains("\n") { a.note_put_file(tab, t.trim()) } } }
+    let i = a.pasted_of(tab)
+    a.pasted[i].texts.push(std.text.replace(std.text.replace(t, "\r\n", "\n"), "\r", "\n"))
+    // Twenty of them, and no more than a few megabytes.
+    let n: u64 = 0
+    for x in a.pasted[i].texts { n += x.len() }
+    while a.pasted[i].texts.len() > 20 || n > 4194304 && a.pasted[i].texts.len() > 1 {
+        n -= a.pasted[i].texts[0].len()
+        let _ = a.pasted[i].texts.remove(0) catch { _ => return }
+    }
+}
+
+// ── Finding one ──
+fn number_at(s: str, from: u64) -> (u64, u64) {
+    let i = from
+    let n: u64 = 0
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' && n < 100000000 {
+        n = n * 10 + (s.byte(i) - '0').to_u64()
+        i += 1
+    }
+    (n, i)
+}
+/// A label at a byte of a text: its kind (1 a picture, 2 a text), number, lines and end.
+fn label_at(s: str, at: u64) -> Option<(u32, u64, u64, u64)> {
+    let rest = s[at..s.len()].clone()
+    let kind: u32 = if rest.starts_with("[Image #") { 1 } else if rest.starts_with("[Pasted text #") { 2 } else { return .None }
+    let from = at + if kind == 1 { 8 } else { 14 }
+    let (n, i) = number_at(s, from)
+    if i == from { return .None }
+    let lines: u64 = 0
+    if kind == 2 && s[i..s.len()].clone().starts_with(" +") {
+        let (m, j) = number_at(s, i + 2)
+        let tail = s[j..s.len()].clone()
+        if j > i + 2 && tail.starts_with(" lines]") { return .Some((kind, n, m, j + 7)) }
+        if j > i + 2 && tail.starts_with(" line]") { return .Some((kind, n, m, j + 6)) }
+        return .None
+    }
+    if i < s.len() && s.byte(i) == ']' { .Some((kind, n, lines, i + 1)) } else { .None }
+}
+/// A line of the terminal, from the first one kept, as words.
+fn Screen.said(s: Screen, row: u64) -> str {
+    let o = ""
+    for c in s.line(row) { o.push_scalar(if c < 32 { 32 } else { c }) }
+    o.trim().clone()
+}
+/// What follows the mark of a prompt at the start of a line.
+fn prompt_of(l: str) -> Option<str> {
+    for m in ["❯", "›", ">"] {
+        if l.starts_with(m) {
+            let r = l[m.len()..l.len()].clone()
+            if r.starts_with(" ") && r.trim() != "" { return .Some(r.trim().clone()) }
+        }
+    }
+    .None
+}
+fn prompt_line(l: str) -> bool { l == "❯" || l == "›" || l.starts_with("❯ ") || l.starts_with("› ") }
+/// The label at a cell. Labels wrap in the middle of a word or at a space, and an agent pads its box to the edge:
+/// any blank between two rows counts as one.
+pub fn Screen.chip(s: Screen, row: u64, col: u64) -> Option<Refer> {
+    let top = s.top()
+    let rows = s.rows()
+    if row < top || row - top >= rows { return .None }
+    let y = row - top
+    let t: Vec<u32> = []
+    let at: Vec<(u64, u64)> = []
+    // 1 where a letter has a cell of its own, 0 where it stands for what is between two rows.
+    let real: Vec<bool> = []
+    let first = if y >= 2 { y - 2 } else { 0 }
+    let last = std.num.min(y + 2, rows - 1)
+    for r in first..last + 1 {
+        let l = s.line(top + r)
+        let lead: u64 = 0
+        while lead < l.len() && (l[lead] == 0 || l[lead] == 32) { lead += 1 }
+        let skip: u64 = 0
+        if t.len() > 0 {
+            let keep = t.len()
+            while keep > 0 && t[keep - 1] == 32 { keep -= 1 }
+            if !s.vt.row_wrapped(r - 1) || keep < t.len() || lead > 0 {
+                t.truncate(keep)
+                at.truncate(keep)
+                real.truncate(keep)
+                t.push(32)
+                at.push((0, 0))
+                real.push(false)
+                skip = lead
+            }
+        }
+        for c in skip..l.len() {
+            t.push(if l[c] < 32 { 32 } else { l[c] })
+            at.push((top + r, c))
+            real.push(true)
+        }
+    }
+    let text = ""
+    let byte: Vec<u64> = []
+    for c in t {
+        byte.push(text.len())
+        text.push_scalar(c)
+    }
+    for i in 0..t.len() {
+        if t[i] != '[' { continue }
+        let (kind, n, lines, end) = label_at(text, byte[i]) ?? continue
+        let j = i
+        while j < t.len() && byte[j] < end { j += 1 }
+        let cells: Vec<(u64, u64, u64)> = []
+        let on = false
+        for k in i..j {
+            if !real[k] { continue }
+            let c = at[k]
+            if c.0 == row && c.1 == col { on = true }
+            let m = cells.len()
+            if m > 0 && cells[m - 1].0 == c.0 { cells[m - 1] = (c.0, cells[m - 1].1, c.1 + 1) } else { cells.push((c.0, c.1, c.1 + 1)) }
+        }
+        if !on { continue }
+        // The message is the nearest prompt line at or above it. None below: this is the box, not sent yet.
+        let prompt = ""
+        let from = row
+        let up = row + 1
+        while up > 0 && row + 1 - up < 40 {
+            up -= 1
+            if prompt_of(s.said(up)) is .Some(p) {
+                prompt = p
+                from = up
+                break
+            }
+        }
+        let total = s.vt.total_rows()
+        let below: Vec<u64> = []
+        let l = std.num.max(from, row) + 1
+        while l < total {
+            if prompt_line(s.said(l)) { below.push(l) }
+            l += 1
+        }
+        let later: u64 = 0
+        for k in 0..below.len() {
+            if k + 1 >= below.len() { break }
+            if prompt_of(s.said(below[k])) is .Some(p) { if p == prompt { later += 1 } }
+        }
+        let label = if kind == 1 { "Image #${n}" } else { "Pasted text #${n}" }
+        return .Some(Refer { tab: s.id.clone(), row, col, web: false, to: label.clone(), label, cells, state: 1, chip: kind, num: n, lines, prompt, draft: below.len() == 0, later })
+    }
+    .None
+}
+
+// ── Looking it up ──
+fn claude_folder(home: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let d = maker_config(home).of("claude").text("configDir")
+    let user = std.sys.Env.var("HOME") ?? "/"
+    if d.starts_with("~/") { "${user}${d[1..d.len()]}" } else if d != "" { d } else { std.sys.Env.var_non_empty("CLAUDE_CONFIG_DIR") ?? "${user}/.claude" }
+}
+/// Blank runs as one space, and the numbers of pastes left out: recalling a prompt numbers them anew.
+fn bare_paste(s: str) -> str {
+    let flat = flat_line(s)
+    let parts = std.text.split(flat, "[Pasted text #")
+    let o = parts[0].clone()
+    for i in 1..parts.len() {
+        let p = parts[i].clone()
+        let (_, j) = number_at(p, 0)
+        o.push("[Pasted text #")
+        o.push(p[j..p.len()])
+    }
+    o
+}
+fn pasted_here(text: str, n: u64, lines: u64, prompt: str, dir: str) -> str needs { std.sys.Fs } {
+    if prompt.trim() == "" { return "" }
+    let want = first_letters(bare_paste(prompt), 80)
+    let all = std.text.split(text, "\n")
+    let i = all.len()
+    while i > 0 {
+        i -= 1
+        if !std.text.contains(all[i], "pastedContents") { continue }
+        let r = Json.parse(all[i])
+        let d = r.text("display")
+        if d == "" || !bare_paste(d).starts_with(want) { continue }
+        // The labels of that message with as many lines: the one with this number, else the first.
+        let id = ""
+        let at: u64 = 0
+        while at < d.len() {
+            if label_at(d, at) is .Some(m) { if m.0 == 2 && m.2 == lines && (id == "" || m.1 == n) { id = "${m.1}" } }
+            at += 1
+        }
+        if id == "" { continue }
+        let p = r.of("pastedContents").of(id)
+        if p.text("type") != "text" { continue }
+        if p.text("content") != "" { return p.text("content") }
+        let h = p.text("contentHash")
+        if h.len() >= 8 && h.len() <= 64 && !h.contains("/") && !h.contains(".") {
+            let kept = std.sys.Fs.read_text("${dir}/paste-cache/${h}.txt") catch { _ => "" }
+            if kept != "" { return kept }
+        }
+    }
+    ""
+}
+/// The picture a session's transcript has under a number, as a data address.
+fn image_in(text: str, n: u64, want: str, trusted: bool) -> str {
+    let seq: u64 = 0
+    let fallback = ""
+    let found = ""
+    for line in std.text.split(text, "\n") {
+        if !std.text.contains(line, "\"image\"") { continue }
+        let r = Json.parse(line)
+        if r.text("type") != "user" { continue }
+        let words = ""
+        let pics: Vec<Json> = []
+        for b in r.of("message").of("content").items() {
+            if b.text("type") == "text" { words.push("${b.text("text")} ") }
+            if b.text("type") == "image" && b.of("source").text("type") == "base64" { pics.push(b.of("source")) }
+        }
+        let ids = r.of("imagePasteIds").items()
+        for i in 0..pics.len() {
+            let id = if ids.len() == pics.len() { std.num.max(sum_num(ids[i].write()), 0).to_u64() } else { seq + 1 }
+            if id > seq { seq = id }
+            if id != n { continue }
+            let url = "data:${pics[i].text("media_type")};base64,${pics[i].text("data")}"
+            // The latest: numbers start over after /clear in the same file.
+            if want != "" && flat_line(words).starts_with(want) { found = url.clone() }
+            if trusted { fallback = url.clone() }
+        }
+    }
+    if found != "" { found } else { fallback }
+}
+fn pasted_picture(dir: str, cwd: str, sid: str, n: u64, prompt: str) -> str needs { std.sys.Fs } {
+    let want = first_letters(flat_line(prompt), 80)
+    if sid != "" && !sid.contains("/") && !sid.contains(".") {
+        let p = transcript_of(dir, cwd, sid)
+        if std.sys.Fs.exists(p) ?? false {
+            let got = image_in(std.sys.Fs.read_text(p) catch { _ => "" }, n, want, true)
+            if got != "" { return got }
+        }
+    }
+    if cwd == "" { return "" }
+    // The folder's other sessions count only when the message is the one shown.
+    let some = transcript_of(dir, cwd, "x")
+    let folder = some[0..some.len() - 8].clone()
+    let seen: u64 = 0
+    for e in std.sys.Fs.list(folder) catch { _ => [] } {
+        if !e.name.ends_with(".jsonl") || seen >= 40 { continue }
+        seen += 1
+        let got = image_in(std.sys.Fs.read_text("${folder}/${e.name}") catch { _ => "" }, n, want, false)
+        if got != "" { return got }
+    }
+    ""
+}
+/// The small picture of a file for the window at the mouse.
+fn Refer.show_pic(mut o: Refer, path: str, k: f32) -> bool needs { std.sys.Fs } {
+    let none: Vec<u8> = []
+    let x = decode_pic(std.sys.Fs.read(path) ?? none) ?? return false
+    let s = std.f32.min(std.f32.min(350.0 / x.w.to_f32(), 260.0 / x.h.to_f32()), 1.0) * k
+    o.w = x.w
+    o.h = x.h
+    o.pic = .Some(x.sized(hi((x.w.to_f32() * s).to_i32(), 1), hi((x.h.to_f32() * s).to_i32(), 1), false))
+    o.file = path.clone()
+    o.state = 2
+    true
+}
+/// What a label stands for.
+pub fn App.chip_read(mut a: App, move was: Refer) -> Refer needs { std.sys.Fs, std.sys.Env } {
+    let o = move was
+    o.state = 3
+    o.why = "${o.label} wasn’t found in this pane or Claude’s history"
+    let agent = a.agent_in(o.tab)
+    let other = agent != "" && agent != "claude"
+    let dir = claude_folder(a.home)
+    let kept = a.pasted_of(o.tab)
+    let cwd = ""
+    let sid = ""
+    if a.model.of_tab(o.tab) is .Some(w) { if a.model.ws[w].tab(o.tab) is .Some(t) {
+        cwd = t.raw.str("cwd") ?? ""
+        sid = t.raw.str("claudeSessionId") ?? ""
+    } }
+    if a.screen(o.tab) is .Some(i) { if a.screens[i].cwd != "" { cwd = a.screens[i].cwd.clone() } }
+    if o.chip == 2 {
+        let text = ""
+        let j = a.pasted[kept].texts.len()
+        while j > 0 {
+            j -= 1
+            let breaks: u64 = 0
+            for c in std.text.chars(a.pasted[kept].texts[j]) { if c == '\n' { breaks += 1 } }
+            if breaks == o.lines {
+                text = a.pasted[kept].texts[j].clone()
+                break
+            }
+        }
+        if text == "" && !other { text = pasted_here(std.sys.Fs.read_text("${dir}/history.jsonl") catch { _ => "" }, o.num, o.lines, o.prompt, dir) }
+        if text != "" {
+            o.text = std.text.replace(std.text.replace(text, "\r\n", "\n"), "\r", "\n")
+            o.state = 4
+        }
+        return move o
+    }
+    // Not sent yet: the pictures of the box, in the order of their numbers, are the last ones pasted here.
+    let n = a.pasted[kept].files.len()
+    if o.draft && n > 0 {
+        let numbers: Vec<u64> = []
+        for i in 0..o.prompt.len() { if label_at(o.prompt, i) is .Some(m) { if m.0 == 1 {
+            let at: u64 = 0
+            while at < numbers.len() && numbers[at] < m.1 { at += 1 }
+            numbers.insert(at, m.1) catch { _ => {} }
+        } } }
+        let pick = n - 1
+        for i in 0..numbers.len() { if numbers[i] == o.num && numbers.len() <= n { pick = n - numbers.len() + i } }
+        if o.show_pic(a.own_path(a.pasted[kept].files[pick]), a.scale) { return move o }
+    }
+    if other { return move o }
+    let url = pasted_picture(dir, cwd, sid, o.num, o.prompt)
+    if url != "" {
+        let file = "${a.home}/pasted-view.${if url.starts_with("data:image/jpeg") { "jpg" } else if url.starts_with("data:image/gif") { "gif" } else if url.starts_with("data:image/webp") { "webp" } else { "png" }}"
+        std.sys.Fs.write(file, data_bytes(url)) catch { _ => return move o }
+        let _ = o.show_pic(file, a.scale)
+    }
+    move o
+}

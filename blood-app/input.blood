@@ -209,7 +209,7 @@ fn App.pull(mut a: App) needs { FrameSys } {
     match a.drag.clone() {
         .None => {}
         .Ask(p) => a.ask_drag(p),
-        .Sheet(p) => if a.sheet is .Mark { a.mark_drag() } else if a.sheet is .View { a.view_drag() } else if a.sheet is .Pick { a.el_drag() } else { a.set_drag(p) },
+        .Sheet(p) => if a.sheet is .Paper { a.paper_drag() } else if a.sheet is .Mark { a.mark_drag() } else if a.sheet is .View { a.view_drag() } else if a.sheet is .Pick { a.el_drag() } else { a.set_drag(p) },
         .Chat(t, n) => a.chat_pull(t, n),
         .Rack => a.shelf_drag(),
         .Tools(t) => a.web_pull(t),
@@ -572,6 +572,7 @@ fn App.dropped(mut a: App, l: Vec<str>) {
     if x.raw.yes("locked") || l.len() == 0 { return }
     let all = ""
     for p in l { all.push("${quoted(p)} ") }
+    for p in l { a.note_put_file(t, p) }
     let b = a.screens[i].vt.encode_paste(all)
     a.send(t, b.view_of())
     a.focus(t)

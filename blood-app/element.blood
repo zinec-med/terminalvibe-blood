@@ -50,7 +50,10 @@ fn el_chip(e: Json, files: Vec<Json>, t: str) -> (Json, str) {
     (ob([("at", .Bool(true)), ("element", .Map(o)), ("mention", js(m)), ("name", js(name))]), m)
 }
 /// The chat whose panel a tab is in; "" when it is in none.
-pub fn App.host_of(a: App, tab: str) -> str { "" }
+pub fn App.host_of(a: App, tab: str) -> str {
+    for b in a.besides { for p in b.pages { if p.tab == tab { return b.id.clone() } } }
+    ""
+}
 /// The chat a page belongs to: the one it is open beside.
 pub fn App.chat_of_page(a: App, page: str) -> str {
     let h = a.host_of(page)

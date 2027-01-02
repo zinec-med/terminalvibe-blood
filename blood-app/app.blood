@@ -80,6 +80,9 @@ pub struct App {
     /// Tabs whose shells are to end.
     pub ends: Vec<str>,
     pub quit: bool,
+    pub paper: Paper = Paper.new(),
+    /// What was pasted into terminals, the newest last: an agent that hasn't sent it yet has it nowhere else.
+    pub pasted: Vec<Pasted> = [],
     /// This time the terminals don't go on.
     pub end_all: bool = false,
     pub drag: Drag,

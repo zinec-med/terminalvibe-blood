@@ -1,0 +1,170 @@
+//! A pasted text, large: its words can be marked and copied.
+namespace terminalvibe
+
+/// `rows`: each as it is shown, with the line of the text it is from. A mark is a row and a letter in it.
+pub struct Paper { pub text: str, pub rows: Vec<(u64, str)>, pub cols: u64, pub top: i32, pub tall: i32, pub room: Rect, pub cw: f32, pub lh: i32, pub from: (u64, u64), pub to: (u64, u64) }
+pub fn Paper.new() -> Paper { Paper { text: "", rows: [], cols: 0, top: 0, tall: 0, room: rect(0, 0, 0, 0), cw: 1.0, lh: 1, from: (0, 0), to: (0, 0) } }
+
+const PA_BODY: u32 = 1
+
+/// A line broken where the room ends.
+fn paper_rows(l: str, most_: u64) -> Vec<str> {
+    let c: Vec<u32> = []
+    for x in std.text.chars(l) { if x == '\t' { for _ in 0..8 { c.push(32) } } else { let u: u32 = x
+        c.push(u) } }
+    let out: Vec<str> = []
+    let most = std.num.max(most_, 8)
+    let i: u64 = 0
+    while i < c.len() {
+        let e = std.num.min(i + most, c.len())
+        if e < c.len() {
+            let b = e
+            while b > i + 1 && c[b - 1] != 32 { b -= 1 }
+            if b > i + 1 { e = b }
+        }
+        let s = ""
+        for k in i..e { s.push_scalar(c[k]) }
+        out.push(s)
+        i = e
+    }
+    if out.len() == 0 { out.push("") }
+    out
+}
+fn paper_letters(s: str) -> Vec<u32> {
+    let c: Vec<u32> = []
+    for x in std.text.chars(s) {
+        let u: u32 = x
+        c.push(u)
+    }
+    c
+}
+pub fn App.paper_open(mut a: App, text: str) {
+    a.paper = Paper.new()
+    a.paper.text = text.clone()
+    a.sheet = .Paper
+    a.all = true
+}
+fn App.paper_marked(a: App) -> ((u64, u64), (u64, u64)) {
+    let f = a.paper.from
+    let t = a.paper.to
+    if f.0 < t.0 || f.0 == t.0 && f.1 <= t.1 { (f, t) } else { (t, f) }
+}
+fn App.paper_copy(mut a: App) {
+    let (f, t) = a.paper_marked()
+    if f.0 == t.0 && f.1 == t.1 || t.0 >= a.paper.rows.len() { return }
+    let out = ""
+    for y in f.0..t.0 + 1 {
+        if y > f.0 && a.paper.rows[y].0 != a.paper.rows[y - 1].0 { out.push("\n") }
+        let c = paper_letters(a.paper.rows[y].1)
+        let from = if y == f.0 { f.1 } else { 0 }
+        let to = if y == t.0 { std.num.min(t.1, c.len()) } else { c.len() }
+        for i in from..to { if i < c.len() { out.push_scalar(c[i]) } }
+    }
+    a.to_clip = .Some(out)
+}
+pub fn paint_paper(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>) {
+    let t = a.theme.clone()
+    let k = a.scale
+    let ms = 12.5 * k
+    let cw = 0.6 * ms
+    let lh = a.z(19.4)
+    let all = rect(0, 0, a.w, a.h)
+    cv.shade(all, mix(0, t.bg, 0.2), 0.84)
+    add(mut hits, all, .Outside)
+    let w = lo(a.z(900.0), (a.w.to_f32() * 0.92).to_i32())
+    let cols = ((w - a.z(38.0)).to_f32() / cw).to_i32()
+    if cols.to_u64() != a.paper.cols {
+        a.paper.cols = cols.to_u64()
+        let rows: Vec<(u64, str)> = []
+        let n: u64 = 0
+        for l in std.text.split(a.paper.text, "\n") {
+            for r in paper_rows(l.clone(), a.paper.cols) { rows.push((n, r.clone())) }
+            n += 1
+        }
+        a.paper.rows = rows
+        a.paper.from = (0, 0)
+        a.paper.to = (0, 0)
+    }
+    a.paper.tall = a.paper.rows.len().to_i32() * lh
+    let h = lo(a.paper.tall + a.z(34.0), (a.h.to_f32() * 0.86).to_i32())
+    let r = rect((a.w - w) / 2, (a.h - h) / 2, w, h)
+    cv.shadow(r, 16.0 * k, 24.0 * k, a.z(8.0), 0.5)
+    cv.round(r, 16.0 * k, t.bg, 1.0, 4.0)
+    cv.frame(r, 16.0 * k, k, t.border)
+    add(mut hits, r, .Sheet(PA_BODY))
+    let clip = r.inset(hi(a.z(1.0), 1))
+    a.paper.room = rect(r.x + a.z(19.0), r.y + a.z(17.0), w - a.z(38.0), h - a.z(34.0))
+    a.paper.cw = cw
+    a.paper.lh = lh
+    a.paper.top = held(a.paper.top, 0, hi(a.paper.tall - a.paper.room.h, 0))
+    let (f, to) = a.paper_marked()
+    let marked = f.0 != to.0 || f.1 != to.1
+    for i in 0..a.paper.rows.len() {
+        let y = a.paper.room.y + i.to_i32() * lh - a.paper.top
+        if y + lh < clip.y || y > clip.bottom() { continue }
+        let c = paper_letters(a.paper.rows[i].1)
+        if marked && i >= f.0 && i <= to.0 {
+            let from = if i == f.0 { f.1 } else { 0 }
+            let end = if i == to.0 { to.1 } else { c.len() + 1 }
+            if end > from { cv.fill(rect(a.paper.room.x + (from.to_f32() * cw).to_i32(), y, ((end - from).to_f32() * cw).to_i32(), lh).cut(clip), t.selection) }
+        }
+        let x = a.paper.room.x.to_f32()
+        for u in c {
+            if u != 32 { cv.letter(round_i(x), y + a.z(14.0), u, false, false, ms, t.fg, clip) }
+            x += cw
+        }
+    }
+    cv.bar(clip, a.paper.top, hi(a.paper.tall - a.paper.room.h, 0), k, t.fg)
+}
+/// The row and letter under the mouse.
+fn App.paper_at(a: App) -> (u64, u64) {
+    let n = a.paper.rows.len().to_i32()
+    let y = held((a.my - a.paper.room.y + a.paper.top) / hi(a.paper.lh, 1), 0, hi(n - 1, 0)).to_u64()
+    let x = round_i(std.f32.max((a.mx - a.paper.room.x).to_f32() / a.paper.cw, 0.0)).to_u64()
+    (y, std.num.min(x, if y < a.paper.rows.len() { paper_letters(a.paper.rows[y].1).len() } else { 0 }))
+}
+fn word_letter(u: u32) -> bool { u == '_' || u >= '0' && u <= '9' || u >= 'a' && u <= 'z' || u >= 'A' && u <= 'Z' || u >= 128 }
+pub fn App.paper_click(mut a: App, p: u32) {
+    if p != PA_BODY { return }
+    let at = a.paper_at()
+    if a.clicks >= 3 {
+        a.paper.from = (at.0, 0)
+        a.paper.to = (at.0, 1000000)
+    } else if a.clicks == 2 && at.0 < a.paper.rows.len() {
+        let c = paper_letters(a.paper.rows[at.0].1)
+        let f = std.num.min(at.1, c.len())
+        let e = f
+        while f > 0 && word_letter(c[f - 1]) { f -= 1 }
+        while e < c.len() && word_letter(c[e]) { e += 1 }
+        a.paper.from = (at.0, f)
+        a.paper.to = (at.0, e)
+    } else {
+        a.paper.from = at
+        a.paper.to = at
+    }
+    a.all = true
+}
+pub fn App.paper_drag(mut a: App) {
+    if a.my < a.paper.room.y { a.paper.top -= a.z(20.0) } else if a.my > a.paper.room.bottom() { a.paper.top += a.z(20.0) }
+    a.paper.to = a.paper_at()
+    a.all = true
+}
+pub fn App.paper_wheel(mut a: App, by: i32) { a.paper.top = held(a.paper.top + by, 0, hi(a.paper.tall - a.paper.room.h, 0)) }
+pub fn App.paper_key(mut a: App, k: Press) {
+    let page = a.paper.room.h - a.paper.lh
+    match k.key {
+        .Escape => { a.sheet = .None }
+        .PageDown => a.paper_wheel(page),
+        .Space => a.paper_wheel(page),
+        .PageUp => a.paper_wheel(-page),
+        .Down => a.paper_wheel(a.paper.lh * 2),
+        .Up => a.paper_wheel(-a.paper.lh * 2),
+        .Home => { a.paper.top = 0 }
+        .End => a.paper_wheel(a.paper.tall),
+        .Char { ch } => if k.ctrl && (ch == 'c' || ch == 'C') { a.paper_copy() } else if k.ctrl && (ch == 'a' || ch == 'A') {
+            a.paper.from = (0, 0)
+            a.paper.to = (if a.paper.rows.len() > 0 { a.paper.rows.len() - 1 } else { 0 }, 1000000)
+        },
+        _ => {}
+    }
+}

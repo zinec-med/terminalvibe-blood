@@ -2,7 +2,7 @@
 namespace terminalvibe
 
 /// `cells`: the line, counted from the first kept, and the cells from and to. `state` of what it shows: 0 nothing, 1 it is being read, 2 a picture, 3 why not.
-pub struct Refer { pub tab: str, pub row: u64, pub col: u64, pub web: bool, pub to: str, pub label: str, pub cells: Vec<(u64, u64, u64)>, pub state: u32, pub why: str = "", pub pic: Option<Pic> = Option<Pic>.None, pub w: i32 = 0, pub h: i32 = 0, pub x: i32 = 0, pub y: i32 = 0 }
+pub struct Refer { pub tab: str, pub row: u64, pub col: u64, pub web: bool, pub to: str, pub label: str, pub cells: Vec<(u64, u64, u64)>, pub state: u32, pub why: str = "", pub pic: Option<Pic> = Option<Pic>.None, pub w: i32 = 0, pub h: i32 = 0, pub x: i32 = 0, pub y: i32 = 0, pub chip: u32 = 0, pub num: u64 = 0, pub lines: u64 = 0, pub prompt: str = "", pub draft: bool = false, pub later: u64 = 0, pub text: str = "", pub file: str = "" }
 
 fn ends_word(c: u32, quoted: bool) -> bool {
     if c < 32 { return true }
@@ -73,6 +73,7 @@ pub fn Screen.refer(s: Screen, row: u64, col: u64) -> Option<Refer> {
     let top = s.top()
     let rows = s.rows()
     if row < top || row - top >= rows || col >= s.cols() { return .None }
+    if s.chip(row, col) is .Some(c) { return .Some(c) }
     let y = row - top
     let a = y
     while a > 0 && s.vt.row_wrapped(a - 1) { a -= 1 }
@@ -158,10 +159,14 @@ pub fn App.refer_drop(mut a: App) {
 }
 pub fn App.own_path(a: App, p: str) -> str { if p.starts_with("~/") { "${std.text.split(a.home, "/.terminalvibe")[0]}${p[1..p.len()]}" } else { p.clone() } }
 /// The picture is read, small.
-pub fn App.refer_read(mut a: App, what: str) needs { std.sys.Fs, FrameSys } {
+pub fn App.refer_read(mut a: App, what: str) needs { std.sys.Fs, std.sys.Env, FrameSys } {
     let o = a.refer.clone() ?? return
     if o.to != what { return }
     a.all = true
+    if o.chip != 0 {
+        a.refer = .Some(a.chip_read(move o))
+        return
+    }
     let p = a.own_path(what)
     o.state = 3
     o.why = if !(std.sys.Fs.exists(p) ?? false) { "File not found" } else if weight_of_file(p).to_u64() > 33554432 { "This picture is too large" } else { "This picture can't be read" }
@@ -194,7 +199,10 @@ pub fn App.refer_press(mut a: App, tab: str) -> bool needs { std.sys.Random } {
         return !a.shift && a.screens[i].hears_mouse()
     }
     a.refer_drop()
-    if o.web { a.open_link(tab, o.to, a.shift) } else if o.state != 3 { a.view_pics([a.own_path(o.to)], a.own_path(o.to)) }
+    if o.web { a.open_link(tab, o.to, a.shift) }
+    else if o.state == 4 { a.paper_open(o.text) }
+    else if o.chip != 0 { if o.state == 2 { a.view_pics([o.file.clone()], o.file) } else { a.say(o.why) } }
+    else if o.state != 3 { a.view_pics([a.own_path(o.to)], a.own_path(o.to)) }
     true
 }
 /// A web page opens in a tab here or in the system's browser, as the settings have it; `other`: the other way.
@@ -223,7 +231,31 @@ pub fn paint_refer(a: App, mut cv: Canvas) {
     let rows: Vec<Vec<Word>> = []
     let info = ""
     let two = false
-    if o.state == 2 { if o.pic.clone() is .Some(p) {
+    // A pasted text: its first lines.
+    let texts: Vec<str> = []
+    let mono = 11.5 * k
+    let cw = 0.6 * mono
+    let lh = a.z(17.25)
+    if o.state == 4 {
+        let all = std.text.split(o.text, "\n")
+        let most = (((lo(a.z(510.0), a.w - a.z(26.0)) - a.z(20.0)).to_f32() / cw).to_i32()).to_u64()
+        let fits = (a.z(264.0) / hi(lh, 1)).to_u64()
+        let wide: u64 = 0
+        for n in 0..all.len() {
+            if n >= 18 || texts.len() >= fits { break }
+            let l = first_letters(std.text.replace(all[n], "\t", "    "), std.num.max(most, 8))
+            let len = letters_in(l)
+            if len > wide { wide = len }
+            texts.push(l)
+        }
+        w = hi(round_i(wide.to_f32() * cw) + a.z(20.0), a.z(110.0))
+        h = texts.len().to_i32() * lh + a.z(16.0)
+        let chars: u64 = 0
+        for _ in std.text.chars(o.text) { chars += 1 }
+        info = "${all.len()} lines · ${chars} chars"
+        two = cv.width(info, REGULAR, sz) + gap + cv.width(hint, REGULAR, sz) > w - a.z(12.0)
+        foot = a.z(8.0) + line * if two { 3 } else { 2 } + a.z(2.0) * if two { 2 } else { 1 }
+    } else if o.state == 2 { if o.pic.clone() is .Some(p) {
         w = hi(p.w, a.z(110.0))
         h = p.h
         info = "${o.w}×${o.h}"
@@ -249,7 +281,7 @@ pub fn paint_refer(a: App, mut cv: Canvas) {
     cv.frame(r, 16.0 * k, k, t.border)
     let x = r.x + one + a.z(4.0)
     let y = r.y + one + a.z(4.0)
-    if o.state != 2 {
+    if o.state != 2 && o.state != 4 {
         cv.icon((x + a.z(6.0)).to_f32() + 7.0 * k, (y + h / 2).to_f32(), icon(if o.state == 3 { "warning-circle" } else { "circle-notch" }), 14.0 * k, if o.state == 3 { t.error } else { t.dim }, false)
         for i in 0..rows.len() {
             let at = x + a.z(28.0)
@@ -257,7 +289,17 @@ pub fn paint_refer(a: App, mut cv: Canvas) {
         }
         return
     }
-    if o.pic is .Some(p) { cv.picture(rect(x, y, p.w, p.h), p, 10.0 * k, 4.0, 1.0) }
+    if o.state == 4 {
+        let box_ = rect(x, y, w, h)
+        cv.round(box_, 10.0 * k, t.surface, 1.0, 4.0)
+        for i in 0..texts.len() {
+            let lx = (x + a.z(10.0)).to_f32()
+            for c in std.text.chars(texts[i]) {
+                if c != 32 { cv.letter(round_i(lx), y + a.z(8.0) + i.to_i32() * lh + a.z(12.4), c, false, false, mono, t.fg, box_) }
+                lx += cw
+            }
+        }
+    } else if o.pic is .Some(p) { cv.picture(rect(x, y, p.w, p.h), p, 10.0 * k, 4.0, 1.0) }
     let b = y + h + a.z(6.0) + a.z(11.6)
     cv.fit(x + a.z(6.0), b, w - a.z(12.0), o.label, MEDIUM, sz, t.muted)
     b += line + a.z(2.0)
