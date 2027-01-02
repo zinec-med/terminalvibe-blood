@@ -64,13 +64,24 @@ pub fn paint_web(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Lo
         x += step
     }
     let right = bar.right() - a.z(8.0)
-    // In a narrow pane the address comes first: buttons it has no room for go, from the left.
-    let room = held((right - x - a.z(100.0)) / a.z(32.0), 1, 4).to_u64()
-    for n in 0..room {
-        let what = ["more", "out", "pick", "ask"][n].clone()
+    // Beside a chat there are all of them at any width, and one that floats the page; in a pane the address comes
+    // first: buttons it has no room for go, from the left.
+    let side = false
+    for w in a.model.ws { for t in w.extras { if t.id == id { side = true } } }
+    let floats = false
+    if a.pane(id) is .Some(p) { if a.panes[p].float { floats = true } }
+    let shown: Vec<str> = ["more"]
+    if !floats { shown.push("out") }
+    if side && !floats { shown.push("float") }
+    shown.push("pick")
+    shown.push("ask")
+    let room = if side { shown.len() } else { held((right - x - a.z(100.0)) / a.z(32.0), 1, 4).to_u64() }
+    for n in 0..std.num.min(room, shown.len()) {
+        let what = shown[n].clone()
         right -= a.z(28.0)
-        let lit = n == 0 && a.menu is .Some(_) && a.web_menu_of(id)
-        web_button(a, mut cv, mut hits, id, rect(right, y, a.z(28.0), a.z(28.0)), [DOTS, 0xe0b9, 0xe509, 0xe47e][n], what, n == 0 || n == 3 || !blank, lit)
+        let lit = what == "more" && a.menu is .Some(_) && a.web_menu_of(id)
+        let glyph = if what == "more" { DOTS } else if what == "out" { 0xe0b9u32 } else if what == "float" { icon("picture-in-picture") } else if what == "pick" { 0xe509u32 } else { 0xe47eu32 }
+        web_button(a, mut cv, mut hits, id, rect(right, y, a.z(28.0), a.z(28.0)), glyph, what, what == "more" || what == "ask" || !blank, lit)
         right -= gap
     }
     if a.web.pages[i].zoomed() && right - x > a.z(150.0) {
@@ -365,7 +376,7 @@ pub fn App.web_tip(a: App, tab: str, what: str) -> str {
     if what.starts_with("pdel:") { return "Remove from history" }
     match what {
         "back" => "Back (Alt+Left)", "fwd" => "Forward (Alt+Right)", "reload" => if a.web_at(tab) is .Some(i) { if a.web.pages[i].loading { "Stop" } else { "Reload (Ctrl+R)" } } else { "" },
-        "ask" => "Ask the browser", "pick" => "Pick an element", "out" => "Open in new tab", "more" => "More", "zoom" => "Reset zoom (Ctrl+0)", "past-close" => "Close", _ => "",
+        "ask" => "Ask the browser", "pick" => "Pick an element", "out" => "Open in new tab", "float" => "Float", "more" => "More", "zoom" => "Reset zoom (Ctrl+0)", "past-close" => "Close", _ => "",
     }
 }
 pub fn App.web_press(mut a: App, tab: str, what: str, button: Button) needs { std.sys.Random, FrameSys } {
@@ -418,6 +429,7 @@ pub fn App.web_do(mut a: App, tab: str, what: str) needs { std.sys.Random } {
         }
         "away" | "outside" => a.chores.push((if p.bad != "" { p.bad.clone() } else { p.url }, "open")),
         "out" => { let _ = a.add_web("", p.url) }
+        "float" => a.page_float(tab),
         "zoom" => a.web_zoom(tab, 0),
         "more" => a.web_more(tab),
         "history" => a.web_past(tab),

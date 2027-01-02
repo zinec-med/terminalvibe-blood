@@ -758,6 +758,54 @@ fn digits_of(s: str) -> u64 {
     n
 }
 /// A page of the panel gets a tab of the bar.
+/// The panel's page goes over the workspace as a window of its own; docking it brings it back.
+pub fn App.page_float(mut a: App, tab: str) {
+    for n in 0..a.besides.len() {
+        for p in 0..a.besides[n].pages.len() {
+            if a.besides[n].pages[p].tab != tab { continue }
+            let host = a.besides[n].id.clone()
+            a.page_out(host, p)
+            a.float(tab)
+            a.change_tab(tab, { mut t => t.raw.set("panelOf", js(host)) })
+            // A small window shows the desktop's layout.
+            if a.web_at(tab) is .Some(i) { if a.web.pages[i].zoom == 0.0 {
+                a.web.pages[i].zoom = -2.0
+                a.web.pages[i].hand = true
+                a.web_zoomed(tab)
+            } }
+            a.changed()
+            return
+        }
+    }
+}
+/// A window that came from a panel goes back there. False: it isn't one.
+pub fn App.page_back(mut a: App, tab: str) -> bool {
+    let w = a.model.of_tab(tab) ?? return false
+    let t = a.model.ws[w].tab(tab) ?? return false
+    let host = t.raw.str("panelOf") ?? ""
+    if host == "" || !a.is_chat(host) { return false }
+    let g = a.model.ws[w].holder(tab)
+    if g == "" || a.model.ws[w].tab_count() < 2 { return false }
+    t.raw.drop("float")
+    t.raw.drop("panelOf")
+    let gone = tab.clone()
+    let next = host.clone()
+    let _ = a.model.ws[w].change(g, { mut x =>
+        x.tabs.retain({ y => y.id != gone })
+        if x.active == gone { x.active = next.clone() }
+    })
+    a.model.ws[w].active = host.clone()
+    a.front.retain({ f => f != tab })
+    if a.web_at(tab) is .Some(i) { if a.web.pages[i].zoom == -2.0 {
+        a.web.pages[i].zoom = 0.0
+        a.web.pages[i].hand = false
+        a.web_zoomed(tab)
+    } }
+    a.model.ws[w].extras.push(move t)
+    a.put_page(host, PG_WEB, "w:${tab}", tab)
+    a.changed()
+    true
+}
 fn App.page_out(mut a: App, host: str, p: u64) {
     let i = a.beside_at(host) ?? return
     if p >= a.besides[i].pages.len() { return }

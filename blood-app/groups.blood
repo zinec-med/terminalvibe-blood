@@ -207,6 +207,7 @@ pub fn App.float(mut a: App, tab: str) {
     a.changed()
 }
 pub fn App.dock_tab(mut a: App, tab: str) {
+    if a.page_back(tab) { return }
     let w = a.model.now() ?? return
     let _ = a.model.ws[w].change(a.model.ws[w].holder(tab), { mut g =>
         for i in 0..g.tabs.len() { if g.tabs[i].id == tab { g.tabs[i].raw.drop("float") } }
