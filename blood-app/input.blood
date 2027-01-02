@@ -520,9 +520,13 @@ pub fn App.take(mut a: App, e: Happened) needs { std.sys.Random, FrameSys } {
         .Focus => a.focus_window(true),
         .Files(l) => {
             a.point(e)
+            a.drag_over(false)
             a.dropped(l)
         }
-        .Over(_) => {}
+        .Over(on) => {
+            if on { a.point(e) }
+            a.drag_over(on)
+        }
         .Page(s, b) => if s != 0 { a.web_pressed(s, b) },
     }
 }
@@ -547,6 +551,12 @@ fn App.key_in_page(mut a: App, k: Press) needs { std.sys.Random, FrameSys } {
 /// Files let go over the window: their paths are typed in the terminal there.
 fn App.dropped(mut a: App, l: Vec<str>) {
     if a.dialog is .Some(_) || !(a.sheet is .None) { return }
+    if a.drop_folders(l) { return }
+    // A thread's card takes them: the thread opens, and they are attached there.
+    if a.at(a.mx, a.my) is .Shelf(on) { if on is .Card(key) {
+        a.chores.push(("${key}\n${std.text.join(l, "\n")}", "drop-card"))
+        return
+    } }
     // Onto the question box of a page: they go along with the question. Onto a page: it gets them.
     if a.at(a.mx, a.my) is .Page(tab, w) { return if w.starts_with("ask:") { a.pilot_attach(tab, l) } else { a.web_files(tab, l) } }
     let t = if a.at(a.mx, a.my) is .Term(t) { t } else { a.active() }

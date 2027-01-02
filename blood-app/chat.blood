@@ -1340,8 +1340,9 @@ fn App.composer(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut c: Chat, bx: R
     let k = a.scale
     let id = c.id.clone()
     let one = hi(a.z(1.0), 1)
-    cv.round(bx, 26.0 * k, t.surface, 1.0, 4.0)
-    cv.frame(bx, 26.0 * k, k, t.border)
+    let drop = a.drop_lights(c.id)
+    cv.round(bx, 26.0 * k, if drop { mix(t.bg, t.fg, 0.08) } else { t.surface }, 1.0, 4.0)
+    cv.frame(bx, 26.0 * k, k, if drop { t.muted } else { t.border })
     add(mut hits, bx, .Chat(id.clone(), .Input))
     if c.editing != "" {
         let y = bx.y + one + a.z(10.0)

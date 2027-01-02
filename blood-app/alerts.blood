@@ -308,6 +308,16 @@ pub fn App.do_chores(mut a: App) needs { FrameSys, std.sys.Fs, std.sys.Clock, st
                 a.errand("project", "", "d=$${1:-$$HOME}/$$2\nif [ -e \"$$d\" ]; then echo \"Error: $$d already exists.\"; elif e=$$(mkdir \"$$d\" 2>&1 && git init \"$$d\" 2>&1 >/dev/null); then echo \"$$d\"; else printf 'Error: %s' \"$$e\" | tail -n 1; fi", [p[0].clone(), p[1].clone()])
             }
             "chat-in" => a.chat_in(tab),
+            "drop-folders" => a.folders_dropped(tab),
+            "drop-card" => if at_of(tab, "\n") is .Some(p) {
+                a.open_thread(tab[0..p].clone())
+                let id = a.active()
+                if a.is_chat(id) {
+                    let l: Vec<str> = []
+                    for x in std.text.split(tab[p + 1..tab.len()].clone(), "\n") { l.push(x.clone()) }
+                    a.files_came(id, l)
+                }
+            },
             "pick-project" => a.choose_file("folder", "project:"),
             "pickcwd" => a.choose_file("folder", "chat:${tab}"),
             "store" => { let _ = write_text("${a.home}/ui-storage.json", Json.Map(a.store.clone()).write()) }
