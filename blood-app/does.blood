@@ -202,10 +202,23 @@ pub fn App.act(mut a: App, what: Act, sure: bool) needs { std.sys.Random } {
         } else { a.open_settings("", k) },
         .Setup(w, v) => a.set_sure(w, v, "", ""),
         .Sheet(w, id) => if w == "voice-drop" { a.chores.push(("", "voice-drop")) } else if a.sheet is .Tasks { a.tasks_did(w, id) } else if a.sheet is .Usage { a.usage_did(w, id) } else { a.who_did(w, id, "", "") },
-        .Quit => if sure { a.quit = true } else { a.ask_quit() },
+        .Quit => if sure { a.quit = true } else {
+            a.end_all = false
+            a.ask_quit()
+        },
     }
 }
 pub fn App.ask_quit(mut a: App) {
+    if a.keeps() {
+        let at: Vec<str> = []
+        for w in a.model.ws { for g in w.groups() { for t in g.tabs { if a.is_chat(t.id) { for c in a.chats { if c.id == t.id && c.work() is .Some(_) { at.push(strong(t.label())) } } } } } }
+        let n: u64 = 0
+        for w in a.model.ws { for g in w.groups() { for t in g.tabs { if !a.is_chat(t.id) && !t.raw.is("web") && a.screen(t.id) is .Some(_) { n += 1 } } } }
+        let said: Vec<str> = []
+        if at.len() > 0 { said.push("${if at.len() == 1 { "An agent is" } else { "Agents are" }} still at work in ${std.text.join(at, ", ")} and will be stopped.") }
+        if n > 0 { said.push("${if n == 1 { "Your terminal goes on" } else { "Your ${n} terminals go on" }} in the background, and ${if n == 1 { "is" } else { "are" }} here again when you open TerminalVibe.") }
+        return a.ask(Dialog { title: "Quit TerminalVibe?", label: if said.len() == 0 { "Nothing is running." } else { std.text.join(said, " ") }, ok: "Quit", act: .Quit })
+    }
     let l = ""
     let n: u64 = 0
     for r in a.running {

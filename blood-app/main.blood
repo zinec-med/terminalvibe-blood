@@ -25,7 +25,7 @@ fn open_app_at(home: str, from: str) -> App needs { std.sys.Fs, std.sys.Env, std
     a
 }
 /// A terminal's screen and its shell, made the first time it is wanted.
-fn App.shell_up(mut a: App, mut shells: Vec<Shell>, id: str, cols: i32, rows: i32, hooks_: str, wayland: str) -> u64 needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random } {
+fn App.shell_up(mut a: App, mut shells: Vec<Shell>, id: str, cols: i32, rows: i32, hooks_: str, wayland: str) -> u64 needs { KeepSys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random } {
     let w = a.model.of_tab(id) ?? return 0
     let t = a.model.ws[w].tab(id) ?? return 0
     let blink = !a.set.has("cursorBlink") || a.set.yes("cursorBlink")
@@ -35,6 +35,11 @@ fn App.shell_up(mut a: App, mut shells: Vec<Shell>, id: str, cols: i32, rows: i3
     a.screens.push(Screen.new(id, cols, rows, a.theme, std.num.max(0.0f64, std.num.min(a.set.num("scrollback", 10000.0), 100000.0f64)).to_u64(), a.set.str("cursorStyle") ?? "block", blink))
     if first.len() > 0 { a.screens[a.screens.len() - 1].vt.feed(first) }
     let pages = if a.set.yes("programPages") { opens_dir(a.home) } else { "" }
+    // One that went on while the app was closed.
+    if a.take_term(a.screens.len() - 1, id) is .Some(s) {
+        shells.push(move s)
+        return a.screens.len() - 1
+    }
     let argv: Vec<str> = []
     for x in t.raw.get("argv").items() { argv.push(x.words()) }
     let back = !(t.raw.get("returnToShell") is .Bool(false))
@@ -49,7 +54,7 @@ fn App.shell_up(mut a: App, mut shells: Vec<Shell>, id: str, cols: i32, rows: i3
     a.screens.len() - 1
 }
 /// The shells of the terminals in sight: started, told their size, read and written. True when something changed.
-fn serve(mut a: App, mut shells: Vec<Shell>, hooks_: str, wayland: str) needs { pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random } {
+fn serve(mut a: App, mut shells: Vec<Shell>, hooks_: str, wayland: str) needs { KeepSys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random } {
     for id in a.ends { for i in 0..shells.len() { if shells[i].id == id {
         let s = shells.swap_remove(i) catch { _ => break }
         s.end()
@@ -207,7 +212,7 @@ fn ahead(ms: i64) -> i64 needs { FrameSys } {
 }
 fn app_home() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("TERMINALVIBE_DIR") ?? "${std.sys.Env.var("HOME") ?? "/"}/.terminalvibe" }
 fn typing_in(cv: Canvas) -> bool { if cv.spot is .Some(s) { !s.off } else { false } }
-fn run(state: str, temp: bool) needs { pty.PtySys, FrameSys, std.sys.Net, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+fn run(state: str, temp: bool) needs { KeepSys, pty.PtySys, FrameSys, std.sys.Net, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
     let wayland = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
     // Another folder for what is kept, to try the app beside one that is used.
     let home = app_home()
@@ -238,6 +243,11 @@ fn run(state: str, temp: bool) needs { pty.PtySys, FrameSys, std.sys.Net, std.os
     a.zone = ahead(a.wall)
     let phone = Phone.start(mut a)
     let control = Control.start(mut a)
+    // Every terminal that went on is taken back at once; one no profile has any more ends.
+    for id in a.kept_terms() {
+        if a.model.of_tab(id) is .Some(_) { let _ = a.shell_up(mut shells, id, 80, 24, hooks_, wayland) }
+        else if !in_a_profile(a.home, a.profiles, id) { a.forget_term(id) }
+    }
     skills_sync()
     let room: Vec<u8> = []
     let before = Before { at: 0, cpu: [], idle: 0, all: 0 }
@@ -389,8 +399,10 @@ fn run(state: str, temp: bool) needs { pty.PtySys, FrameSys, std.sys.Net, std.os
     save(mut a)
     // What the command line made for this run only goes with it.
     if a.cli_state != "" { std.sys.Fs.remove(a.cli_state) catch { _ => {} } }
-    for s in move shells { s.end() }
     if hooks_ != "" { std.sys.Fs.remove_tree(hooks_) catch { _ => {} } }
+    // The terminals go on: the app leaves without closing them.
+    if a.keeps() && shells.len() > 0 && a.give_terms(shells) > 0 { KeepSys.exit() }
+    for s in move shells { s.end() }
 }
 /// What was copied goes where the keyboard is: files and pictures in a chat as such, in a terminal as a path.
 fn App.take_clip(mut a: App) needs { FrameSys, std.sys.Fs } {
@@ -415,9 +427,13 @@ fn App.take_clip(mut a: App) needs { FrameSys, std.sys.Fs } {
     if t != "" { a.paste(t) }
 }
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, pty.PtySys, FrameSys } {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, FrameSys, KeepSys } {
         let args = std.os.args()
         if args.len() > 1 && args[args.len() - 2] == "mcp-run" { return provide { std.sys.ProcSys } { run_mcp(args[args.len() - 1]) } }
+        if args.len() > 2 && args[args.len() - 2] == KEEP_WORD {
+            run_keep(args[args.len() - 1])
+            return 0
+        }
         if args.len() > 2 && args[args.len() - 2] == LISTEN {
             provide { EarSys } { run_hear(args[args.len() - 1]) }
             return 0

@@ -81,7 +81,7 @@ fn tap_says(n: u32, l: Obj) needs { std.sys.Stdio } {
     o.set("n", .Num("${n}"))
     std.sys.Stdio.write_out("${Json.Map(o).write()}\n") catch { _ => {} }
 }
-pub fn Tap.start(mut t: Tap, mut p: Vec<Shell>, home: str, v: Json, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+pub fn Tap.start(mut t: Tap, mut p: Vec<Shell>, home: str, v: Json, now: u64) needs { KeepSys, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Stdio } {
     t.close(mut p, now)
     t.n = v.num("n", 0.0).to_u32()
     t.id = v.text("id")
@@ -104,11 +104,11 @@ pub fn Tap.start(mut t: Tap, mut p: Vec<Shell>, home: str, v: Json, now: u64) ne
     let tty = pty.Pty.spawn("/bin/sh", args, pty.SpawnOptions { cwd: t.dir.clone(), env: .Overlay { set: more, unset: none }, size: pty.WinSize.new(30, 200) }) catch { _ => return tap_says(t.n, ob([("is", js("voice")), ("error", js("Claude Code could not be started."))]).obj()) }
     let pid = tty.process_id().raw()
     let fd = tty.wait_handle().as_raw_fd() ?? -1
-    p.push(Shell { id: t.id.clone(), tty: move tty, pid, fd, cols: 200, rows: 30 })
+    p.push(Shell { id: t.id.clone(), tty: .Some(move tty), pid, fd, cols: 200, rows: 30 })
     t.at = 1
     t.until = now + 15000
 }
-pub fn Tap.close(mut t: Tap, mut p: Vec<Shell>, now: u64) needs { pty.PtySys, std.os.Libc } {
+pub fn Tap.close(mut t: Tap, mut p: Vec<Shell>, now: u64) needs { KeepSys, pty.PtySys, std.os.Libc } {
     t.at = 0
     while p.len() > 0 {
         let s = p.swap_remove(0) catch { _ => break }
@@ -118,17 +118,17 @@ pub fn Tap.close(mut t: Tap, mut p: Vec<Shell>, now: u64) needs { pty.PtySys, st
     if t.id != "" { t.old.push((t.id.clone(), now + 1500)) }
     t.id = ""
 }
-fn Tap.fails(mut t: Tap, mut p: Vec<Shell>, now: u64, why: str) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
+fn Tap.fails(mut t: Tap, mut p: Vec<Shell>, now: u64, why: str) needs { KeepSys, pty.PtySys, std.os.Libc, std.sys.Stdio } {
     t.close(mut p, now)
     tap_says(t.n, ob([("is", js("voice")), ("error", js(why))]).obj())
 }
-fn Tap.keys(t: Tap, mut p: Vec<Shell>, k: str) needs { pty.PtySys, std.os.Libc } { for i in 0..p.len() { p[i].write(std.bytes.of_str(k).view_of()) } }
+fn Tap.keys(t: Tap, mut p: Vec<Shell>, k: str) needs { KeepSys, pty.PtySys, std.os.Libc } { for i in 0..p.len() { p[i].write(std.bytes.of_str(k).view_of()) } }
 fn Tap.wipe(mut t: Tap) {
     t.out = ""
     t.seen = ""
 }
 /// Ends the recording, and waits for the words. Without `keep` nothing comes.
-pub fn Tap.stop(mut t: Tap, mut p: Vec<Shell>, keep: bool, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } {
+pub fn Tap.stop(mut t: Tap, mut p: Vec<Shell>, keep: bool, now: u64) needs { KeepSys, pty.PtySys, std.os.Libc, std.sys.Stdio } {
     if !keep { return t.close(mut p, now) }
     if t.at != 6 {
         t.close(mut p, now)
@@ -141,7 +141,7 @@ pub fn Tap.stop(mut t: Tap, mut p: Vec<Shell>, keep: bool, now: u64) needs { pty
     t.until = now + if t.ended { 50 } else { 2500 }
 }
 fn gone_word(t: str) -> Json { Json.parse(t) }
-pub fn Tap.tick(mut t: Tap, mut p: Vec<Shell>, now: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+pub fn Tap.tick(mut t: Tap, mut p: Vec<Shell>, now: u64) needs { KeepSys, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let keep: Vec<(str, u64)> = []
     for o in t.old { if o.1 > now { keep.push(o.clone()) } else {
         let f = "${t.dir}/said-${o.0}"

@@ -483,7 +483,7 @@ fn Hearing.sound(mut h: Hearing) needs { EarSys, std.sys.Stdio } {
     }
     if h.quiet >= 700.0 && h.parts.len() >= 16000 || h.parts.len() >= 240000 { h.part() }
 }
-pub fn run_hear(home: str) needs { EarSys, std.sys.Fs, std.sys.Stdio, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Clock } {
+pub fn run_hear(home: str) needs { KeepSys, EarSys, std.sys.Fs, std.sys.Stdio, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Clock } {
     EarSys.begin()
     let h = Hearing { n: 0, on: false, ear: .None, parts: [], quiet: 0.0, voiced: 0, done: "", told: "", whisper: .None, which: "", later: [], rest: "", fresh: false }
     let p: Vec<Shell> = []

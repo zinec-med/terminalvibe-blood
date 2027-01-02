@@ -80,6 +80,8 @@ pub struct App {
     /// Tabs whose shells are to end.
     pub ends: Vec<str>,
     pub quit: bool,
+    /// This time the terminals don't go on.
+    pub end_all: bool = false,
     pub drag: Drag,
     /// What came from the window and waits to be done.
     pub shift: bool,

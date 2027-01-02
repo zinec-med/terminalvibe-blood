@@ -1,0 +1,96 @@
+//! Terminals that go on while the app is closed (native/keep.c): handed to their keeper when it closes, and taken
+//! back at the next start.
+namespace terminalvibe
+
+pub extern service KeepSys {
+    fn run(path: [u8]) = "tv_keep_run"
+    fn give(path: [u8], id: [u8], fd: i32, pid: i32, cols: i32, rows: i32, text: [u8]) -> i32 = "tv_keep_give"
+    fn take(path: [u8], id: [u8], mut pid: i32, mut cols: i32, mut rows: i32, mut len: i32) -> i32 = "tv_keep_take"
+    fn text(mut b: [u8]) = "tv_keep_text"
+    fn ids(path: [u8], mut b: [u8]) -> i32 = "tv_keep_ids"
+    fn forget(path: [u8], id: [u8]) = "tv_keep_forget"
+    fn read(fd: i32, mut b: [u8]) -> i32 = "tv_keep_read"
+    fn write(fd: i32, b: [u8]) = "tv_keep_write"
+    fn size(fd: i32, cols: i32, rows: i32, again: i32) = "tv_keep_size"
+    fn kill(fd: i32, pid: i32) = "tv_keep_kill"
+    fn exit() = "tv_keep_exit"
+}
+/// The word the app is started with to be a keeper.
+pub const KEEP_WORD: str = "pty-keep"
+
+pub fn run_keep(path: str) needs { KeepSys } { KeepSys.run(std.bytes.of_str(path)) }
+fn keep_door(home: str) -> str { "${home}/run/keep.sock" }
+pub fn App.keeps(a: App) -> bool { a.val("keepTerminals").truth() && !a.end_all }
+
+/// A terminal's screen with what scrolled off it, as text that makes another one the same.
+fn term_whole(mut s: Screen) -> str {
+    if !s.alternate() { return vt.format_terminal_vt(s.vt, 100000) }
+    // Both screens: the one with the history first, then the one the program took over.
+    let over = vt.format_terminal_vt(s.vt, 0)
+    let leave: Vec<u8> = []
+    leave.push_str("\x1b[?1049l")
+    s.vt.feed(leave)
+    "${vt.format_terminal_vt(s.vt, 100000)}\x1b[?1049h\x1b[H${over}"
+}
+/// The app closes: every terminal goes to the keeper. How many went.
+pub fn App.give_terms(mut a: App, shells: Vec<Shell>) -> u32 needs { KeepSys, std.sys.Fs } {
+    std.sys.Fs.create_dir_mode("${a.home}/run", 0o700) catch { _ => {} }
+    let door = keep_door(a.home)
+    let n: u32 = 0
+    for i in 0..shells.len() {
+        let id = shells[i].id.clone()
+        let k = a.screen(id) ?? continue
+        let text = term_whole(mut a.screens[k])
+        if KeepSys.give(std.bytes.of_str(door), std.bytes.of_str(id), shells[i].fd, shells[i].pid.to_i32(), shells[i].cols, shells[i].rows, std.bytes.of_str(text)) == 1 { n += 1 }
+    }
+    n
+}
+/// What the keeper holds.
+pub fn App.kept_terms(a: App) -> Vec<str> needs { KeepSys } {
+    let b: Vec<u8> = Vec.filled(20000, 0u8)
+    let n = KeepSys.ids(std.bytes.of_str(keep_door(a.home)), mut b)
+    let s = ""
+    for i in 0..n.to_u64() { s.push_byte(b[i]) }
+    let l: Vec<str> = []
+    for x in std.text.split(s, "\n") { if x != "" { l.push(x.clone()) } }
+    l
+}
+/// Whether a tab of another profile has it.
+pub fn in_a_profile(home: str, profiles: Json, id: str) -> bool needs { std.sys.Fs } {
+    for p in profiles.of("profiles").items() {
+        let at = p.text("id")
+        let file = if at == "default" || at == "" { "${home}/state.json" } else { "${home}/profiles/${at}.json" }
+        if std.text.contains(std.sys.Fs.read_text(file) catch { _ => "" }, id) { return true }
+    }
+    false
+}
+pub fn App.forget_term(a: App, id: str) needs { KeepSys } { KeepSys.forget(std.bytes.of_str(keep_door(a.home)), std.bytes.of_str(id)) }
+/// One that was kept for this tab: what it showed goes onto the screen. Its shell, if it still runs.
+pub fn App.take_term(mut a: App, n: u64, id: str) -> Option<Shell> needs { KeepSys } {
+    let pid: i32 = 0
+    let cols: i32 = 0
+    let rows: i32 = 0
+    let len: i32 = 0
+    let fd = KeepSys.take(std.bytes.of_str(keep_door(a.home)), std.bytes.of_str(id), mut pid, mut cols, mut rows, mut len)
+    if fd == -1 { return .None }
+    let text: Vec<u8> = Vec.filled(len.to_u64(), 0u8)
+    KeepSys.text(mut text)
+    if fd < 0 {
+        // It ended meanwhile: what it said is there, without a program's own screen, and a new shell starts under it.
+        let s = ""
+        for b in text { s.push_byte(b) }
+        if at_of(s, "\x1b[?1049h") is .Some(at) { s = s[0..at].clone() }
+        s.push("\x1b[0m\r\n\x1b[2m[Ended while the app was closed]\x1b[0m\r\n")
+        let v: Vec<u8> = []
+        v.push_str(s)
+        a.screens[n].vt.feed(v)
+        a.screens[n].out.clear()
+        return .None
+    }
+    a.screens[n].vt.resize(rows.to_u64(), cols.to_u64())
+    a.screens[n].vt.feed(text)
+    // What it asked of the screen was answered when it asked.
+    a.screens[n].out.clear()
+    KeepSys.size(fd, cols, rows, if a.screens[n].alternate() { 1 } else { 0 })
+    .Some(Shell { id: id.clone(), tty: .None, pid: pid.to_u32(), fd, cols, rows })
+}

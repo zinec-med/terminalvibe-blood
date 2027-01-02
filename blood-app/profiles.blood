@@ -230,7 +230,9 @@ pub fn paint_profiles(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>) {
 }
 /// Another profile's workspaces and settings; what ran here ends.
 pub fn App.other_profile(mut a: App, id: str) needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
-    for w in a.model.ws.clone() { for g in w.groups() { for t in g.tabs { a.end_tab(t.id) } } }
+    // Terminals that go on stay as they are, out of sight, until their profile is back or the app closes.
+    let keep = a.keeps()
+    for w in a.model.ws.clone() { for g in w.groups() { for t in g.tabs { if !keep || t.raw.is("web") || a.is_chat(t.id) || a.screen(t.id) is .None { a.end_tab(t.id) } } } }
     a.cli_state = ""
     a.profiles.set("active", js(id))
     write_text("${a.home}/profiles.json", a.profiles.write())

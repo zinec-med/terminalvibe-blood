@@ -2,7 +2,7 @@
 namespace terminalvibe
 
 /// A tab's shell. It has to be closed.
-pub linear struct Shell { pub id: str, pub tty: pty.Pty, pub pid: u32, pub fd: i32, pub cols: i32, pub rows: i32 }
+pub linear struct Shell { pub id: str, pub tty: Option<pty.Pty>, pub pid: u32, pub fd: i32, pub cols: i32, pub rows: i32 }
 
 const BASHRC: str = "# Interactive tabs load bashrc once; login profiles may source it again.\n[ ! -r ~/.bashrc ] || source ~/.bashrc\n# What a command ended with. PS0 is only used for a line that has one.\nPS0=\"$${PS0-}\"'$${PWD:$$((__terminal_vibe_ran=1)):0}'\n__terminal_vibe_cwd() {\n  local code=$$?\n  local dir=\"$$PWD\"\n  [ -z \"$${__terminal_vibe_ran-}\" ] || printf \"\\e]133;D;%s\\a\" \"$$code\"\n  __terminal_vibe_ran=\n  printf \"\\e]7;file://%s%s\\a\" \"$${HOSTNAME:-localhost}\" \"$${dir// /%20}\"\n  printf \"\\e]133;A\\a\"\n  return \"$$code\"\n}\nif [[ $$(declare -p PROMPT_COMMAND 2>/dev/null) == \"declare -a \"* ]]; then\n  PROMPT_COMMAND=(__terminal_vibe_cwd \"$${PROMPT_COMMAND[@]}\")\nelse\n  PROMPT_COMMAND=\"__terminal_vibe_cwd$${PROMPT_COMMAND:+;$$PROMPT_COMMAND}\"\nfi\n"
 const ZSHENV: str = "[[ ! -r $${ZDOTDIR:-$$HOME}/.zshenv ]] || source \"$${ZDOTDIR:-$$HOME}/.zshenv\"\ntypeset -g __terminal_vibe_zdotdir_set=$${+ZDOTDIR}\ntypeset -g __terminal_vibe_zdotdir=$${ZDOTDIR-}\ncompinit() { unfunction compinit; autoload -Uz compinit; local ZDOTDIR=$$__terminal_vibe_zdotdir; compinit \"$$@\" }\n"
@@ -67,27 +67,76 @@ pub fn start(id: str, cwd: str, shell: str, hooks_: str, wayland: str, pages: st
     let tty = pty.Pty.spawn(if far != "" || own { "/bin/sh" } else { sh }, args, pty.SpawnOptions { cwd: dir, env: .Overlay { set, unset }, size: pty.WinSize.new(rows.to_u16(), cols.to_u16()) }) catch { _ => return .None }
     let pid = tty.process_id().raw()
     let fd = tty.wait_handle().as_raw_fd() ?? -1
-    .Some(Shell { id: id.clone(), tty: move tty, pid, fd, cols, rows })
+    .Some(Shell { id: id.clone(), tty: .Some(move tty), pid, fd, cols, rows })
 }
-/// What its program said since, up to a good deal. False: it has ended.
-pub fn Shell.read(mut s: Shell, mut into: std.bytes.Bytes) -> bool needs { pty.PtySys, std.os.Libc } {
+fn drain(mut t: pty.Pty, mut into: std.bytes.Bytes) -> bool needs { pty.PtySys, std.os.Libc } {
     for _ in 0..64 {
-        let n = s.tty.read_within(mut into, std.time.millis(0)) catch { _ => return !s.tty.is_eof() }
-        if n == 0 { return !s.tty.is_eof() }
+        let n = t.read_within(mut into, std.time.millis(0)) catch { _ => return !t.is_eof() }
+        if n == 0 { return !t.is_eof() }
         if into.len() > 1 << 20 { break }
     }
     true
 }
-pub fn Shell.write(mut s: Shell, b: [u8]) needs { pty.PtySys, std.os.Libc } { s.tty.write_all(b) catch { _ => {} } }
-pub fn Shell.size(mut s: Shell, cols: i32, rows: i32) needs { pty.PtySys } {
+fn put_back(mut s: Shell, move p: pty.Pty) needs { pty.PtySys, std.os.Libc } {
+    let old = std.mem.replace(mut s.tty, .Some(move p))
+    match move old {
+        .Some(x) => { let _ = x.kill_and_close() }
+        .None => {}
+    }
+}
+/// What its program said since, up to a good deal. False: it has ended.
+pub fn Shell.read(mut s: Shell, mut into: std.bytes.Bytes) -> bool needs { pty.PtySys, std.os.Libc, KeepSys } {
+    let tty = std.mem.replace(mut s.tty, .None)
+    match move tty {
+        .Some(t) => {
+            let p = move t
+            let lives = drain(mut p, mut into)
+            put_back(mut s, move p)
+            lives
+        }
+        // One that was taken back from the keeper.
+        .None => {
+            let b: Vec<u8> = Vec.filled(65536, 0u8)
+            for _ in 0..16 {
+                let n = KeepSys.read(s.fd, mut b)
+                if n <= 0 { return n == 0 }
+                for i in 0..n.to_u64() { into.push_byte(b[i]) }
+            }
+            true
+        }
+    }
+}
+pub fn Shell.write(mut s: Shell, b: [u8]) needs { pty.PtySys, std.os.Libc, KeepSys } {
+    let tty = std.mem.replace(mut s.tty, .None)
+    match move tty {
+        .Some(t) => {
+            let p = move t
+            p.write_all(b) catch { _ => {} }
+            put_back(mut s, move p)
+        }
+        .None => KeepSys.write(s.fd, b),
+    }
+}
+pub fn Shell.size(mut s: Shell, cols: i32, rows: i32) needs { pty.PtySys, std.os.Libc, KeepSys } {
     if s.cols == cols && s.rows == rows { return }
     s.cols = cols
     s.rows = rows
-    s.tty.resize(pty.WinSize.new(rows.to_u16(), cols.to_u16())) catch { _ => {} }
+    let tty = std.mem.replace(mut s.tty, .None)
+    match move tty {
+        .Some(t) => {
+            let p = move t
+            p.resize(pty.WinSize.new(rows.to_u16(), cols.to_u16())) catch { _ => {} }
+            put_back(mut s, move p)
+        }
+        .None => KeepSys.size(s.fd, cols, rows, 0),
+    }
 }
-pub fn Shell.end(move s: Shell) needs { pty.PtySys, std.os.Libc } {
-    let Shell { tty, .. } = move s
-    let _ = tty.kill_and_close()
+pub fn Shell.end(move s: Shell) needs { pty.PtySys, std.os.Libc, KeepSys } {
+    let Shell { tty, fd, pid, .. } = move s
+    match move tty {
+        .Some(t) => { let _ = t.kill_and_close() }
+        .None => KeepSys.kill(fd, pid.to_i32()),
+    }
 }
 /// The folder a shell is in.
 pub fn folder_of(pid: u32) -> str needs { std.sys.Fs } { std.sys.Fs.read_link("/proc/${pid}/cwd") ?? "" }
