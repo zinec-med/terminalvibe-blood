@@ -127,6 +127,7 @@ fn queue_turn(q: Vec<Json>, now: i64) -> i32 {
 }
 /// A chat has something in its queue that waits for a time.
 fn waits_timed(v: Json) -> bool {
+    if v.of("quotaResume") is .Map(_) { return true }
     for m in v.of("queuedMessages").items() { if m.num("sendAt", 0.0) > 0.0 { return true } }
     false
 }
@@ -435,7 +436,7 @@ fn App.chat_round(mut a: App, mut c: Chat, mut room: Vec<u8>) needs { FrameSys, 
     }
     c.halt = false
     let v = a.chat_of(c.id)
-    if c.todo.len() == 0 && c.work() is .None && c.editing == "" && has_queue(v) && !v.yes("queuePaused") {
+    if c.todo.len() == 0 && c.work() is .None && c.editing == "" && has_queue(v) && !v.yes("queuePaused") && !(v.of("quotaResume") is .Map(_)) {
         let q = v.of("queuedMessages").items()
         let n = queue_turn(q, now)
         if n >= 0 {
@@ -468,6 +469,7 @@ fn App.chat_round(mut a: App, mut c: Chat, mut room: Vec<u8>) needs { FrameSys, 
             }
         }
     }
+    a.quota_round(mut c)
     // "Send now" on one that waits; one that repeats stays for its next time.
     if c.force != "" {
         let q = a.chat_of(c.id).of("queuedMessages").items()
@@ -593,6 +595,7 @@ fn App.deliver(mut a: App, mut c: Chat, n: Note) needs { FrameSys, std.sys.Proce
     a.chat_set(id, { mut o => {
         o.set("updatedAt", .Num("${now}"))
         o.drop("interruptedAt")
+        o.drop("quotaResume")
         o.drop("stopped")
     } })
     // A thread that is to have a worktree gets it before its agent starts.
@@ -719,6 +722,7 @@ fn App.chat_reads(mut a: App, mut c: Chat, mut room: Vec<u8>, seen: bool) needs 
         for i in 0..c.talks.len() { c.talks[i].items.retain({ m => m.at >= since }) }
     }
     if !came { return }
+    a.quota_reply(c)
     // How large the pictures are that were sent.
     let many = c.pending.len()
     for t in c.talks { many += t.items.len() }
@@ -1226,7 +1230,7 @@ fn App.page(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, 
         let many = if q == 0 { "" } else { "• ${q} queued" }
         let n = cv.width(l, MEDIUM, 11.0 * k)
         let m = if q == 0 { 0 } else { cv.width(many, MEDIUM, 11.0 * k) + a.z(4.0) }
-        let r = rect(bx.x + (w - n - m - a.z(33.0)) / 2, bx.y - a.z(28.0), n + m + a.z(33.0), a.z(22.0))
+        let r = rect(bx.x + (w - n - m - a.z(33.0)) / 2, bx.y - a.z(if a.quota_shows(c, v) { 64.0 } else { 28.0 }), n + m + a.z(33.0), a.z(22.0))
         let hot = on_it(a, id, .Btn("end"))
         cv.shadow(r, 11.0 * k, 12.0 * k, a.z(4.0), 0.27)
         cv.round(r, 11.0 * k, mix(t.bg, t.fg, if hot { 0.1 } else { 0.055 }), 1.0, 4.0)
@@ -1236,7 +1240,12 @@ fn App.page(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, 
         if m > 0 { let _ = cv.text(r.x + a.z(27.0) + n, r.y + a.z(14.8), many, MEDIUM, 11.0 * k, t.muted) }
         add(mut hits, r, .Chat(id.clone(), .Btn("end")))
     }
-    if !(v.of("bringBack") is .Null) && c.tray is .None { a.bring_line(mut cv, mut hits, id, bx, bx.y - a.z(if !c.stick && !fresh { 54.0 } else { 28.0 }), v) }
+    // Over the message box, from it upward: the limit's card, a side chat that waits.
+    let up = if c.tray is .None && a.quota_shows(c, v) {
+        a.quota_card(mut cv, mut hits, id, rect(bx.x, bx.y - a.z(36.0), bx.w, a.z(32.0)), v)
+        a.z(36.0)
+    } else { 0 }
+    if !(v.of("bringBack") is .Null) && c.tray is .None { a.bring_line(mut cv, mut hits, id, bx, bx.y - up - a.z(if !c.stick && !fresh { 54.0 } else { 28.0 }), v) }
     a.composer(mut cv, mut hits, mut c, bx, ih, edits, lh, focus)
     a.buttons(mut cv, mut hits, mut logos, c, bx, mode, mode_icon, pick)
     paint_hints(mut a, mut cv, mut hits, id, bx, area.y, area.h)

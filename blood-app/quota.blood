@@ -1,0 +1,283 @@
+//! A plan's limit: the reply or error that says it is reached, when it starts anew, the card over the message box,
+//! and going on by itself at that time.
+namespace terminalvibe
+
+const DAY_MS: i64 = 86400000
+
+fn after_words(t: str, from: u64, words: Vec<str>) -> Option<u64> {
+    for w in words { if from + w.len() <= t.len() && t[from..from + w.len()] == w { return .Some(from + w.len()) } }
+    .None
+}
+fn reached(t: str, from: u64) -> bool { after_words(t, from, [" reached", " exceeded"]) is .Some(_) }
+/// Whether a message says that the plan's limit is used up.
+pub fn is_quota(m: str) -> bool {
+    let t = std.text.replace(std.text.ascii_lower_str(m.trim().clone()), "\u{2019}", "'")
+    if t.starts_with("api error:") { t = t[10..t.len()].trim().clone() }
+    let warned = t.starts_with("\u{26a0}")
+    if warned {
+        t = std.text.replace(std.text.replace(t, "\u{26a0}", ""), "\u{fe0f}", "").trim().clone()
+        // "⚠ Some model quota reached": a few words may stand before it.
+        let words = std.text.split(t, " ")
+        for i in 0..(if words.len() < 6 { words.len() } else { 6u64 }) {
+            let w = words[i].clone()
+            if i > 0 && (w == "quota" || w == "limit") && i + 1 < words.len() && (words[i + 1].starts_with("reached") || words[i + 1].starts_with("exceeded")) { return true }
+        }
+    }
+    if t.starts_with("you've hit your usage limit") { return true }
+    if t.starts_with("you've hit your ") {
+        let at = find_at(t, "limit", 16) ?? return false
+        if at > 40 { return false }
+        let rest = std.text.replace(t[at + 5..t.len()].clone(), "\u{b7}", "").trim().clone()
+        return rest.starts_with("resets")
+    }
+    let from: u64 = after_words(t, 0, ["individual ", "weekly ", "session ", "daily "]) ?? 0
+    if after_words(t, from, ["quota"]) is .Some(e) { if reached(t, e) { return true } }
+    if after_words(t, 0, ["usage limit", "rate limit"]) is .Some(e) { return reached(t, e) }
+    false
+}
+/// An agent's name before its message is not part of it.
+fn bare_message(m: str) -> str {
+    for n in ["Claude Code:", "Codex:", "Antigravity CLI:", "Antigravity:", "OpenCode:", "ZCode:"] { if m.starts_with(n) { return m[n.len()..m.len()].trim().clone() } }
+    m.clone()
+}
+/// When the limit was told of, what was said, and by which agent. Nothing: all is well, or well again.
+pub fn quota_told(v: Json) -> Option<(i64, str, str)> {
+    let errors = v.of("errors").items()
+    let reply = v.of("quotaReply")
+    let last = if errors.len() > 0 { errors[errors.len() - 1].clone() } else { Json.Null }
+    let e = if reply is .Map(_) && reply.num("at", 0.0) > last.num("at", 0.0) { reply.clone() } else { last }
+    if e is .Null { return .None }
+    let at = e.num("at", 0.0).to_i64()
+    if at <= v.num("quotaRecoveredAt", 0.0).to_i64() { return .None }
+    let m = bare_message(e.text("message"))
+    if is_quota(m) { .Some((at, m, e.text("harness"))) } else { .None }
+}
+/// "2d 3h 4m" after "resets in", as milliseconds.
+fn span_after(t: str) -> i64 {
+    let at = find_at(t, "reset", 0) ?? return 0
+    at += 5
+    if at < t.len() && t.byte(at) == 's' { at += 1 }
+    let in_ = find_at(t, " in ", at) ?? return 0
+    if in_ != at { return 0 }
+    let i = in_ + 4
+    let total: i64 = 0
+    while i < t.len() {
+        while i < t.len() && t.byte(i) == ' ' { i += 1 }
+        let n: i64 = 0
+        let digits = false
+        while i < t.len() && t.byte(i) >= '0' && t.byte(i) <= '9' && n < 1000000 {
+            n = n * 10 + (t.byte(i) - '0').to_i64()
+            digits = true
+            i += 1
+        }
+        if !digits || i >= t.len() { break }
+        let u = t.byte(i)
+        let one: i64 = if u == 'd' { 86400 } else if u == 'h' { 3600 } else if u == 'm' { 60 } else if u == 's' { 1 } else { 0 }
+        if one == 0 { break }
+        total += n * one * 1000
+        i += 1
+    }
+    total
+}
+/// The month and day of a day counted from 1970.
+fn month_of(days: i64) -> (i64, i64) {
+    let z = days + 719468
+    let doe = z - z / 146097 * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    (if mp < 10 { mp + 3 } else { mp - 9 }, doy - (153 * mp + 2) / 5 + 1)
+}
+const MONTHS3: str = "jan feb mar apr may jun jul aug sep oct nov dec"
+fn digits_at(t: str, mut i: u64) -> i64 {
+    let n: i64 = 0
+    let any = false
+    while i < t.len() && t.byte(i) >= '0' && t.byte(i) <= '9' && n < 100000 {
+        n = n * 10 + (t.byte(i) - '0').to_i64()
+        any = true
+        i += 1
+    }
+    if any { n } else { -1 }
+}
+/// "resets Mar 3, 5:30pm (Europe/Paris)": the next time it is that late. The zone is taken to be this computer's,
+/// unless it is UTC. 0: the message has no such time.
+fn reset_clock(t: str, from_: i64, zone_: i64) -> i64 {
+    let at = find_at(t, "reset", 0) ?? return 0
+    let i = at + 5
+    if i < t.len() && t.byte(i) == 's' { i += 1 }
+    while i < t.len() && t.byte(i) == ' ' { i += 1 }
+    let month: i64 = 0
+    let date: i64 = 0
+    if i + 3 < t.len() && t.byte(i) >= 'a' {
+        let m = find_at(MONTHS3, t[i..i + 3].clone(), 0) ?? return 0
+        month = (m / 4).to_i64() + 1
+        while i < t.len() && t.byte(i) != ' ' { i += 1 }
+        while i < t.len() && t.byte(i) == ' ' { i += 1 }
+        date = digits_at(t, mut i)
+        while i < t.len() && (t.byte(i) == ',' || t.byte(i) == ' ') { i += 1 }
+        if i + 3 <= t.len() && t[i..i + 3] == "at " { i += 3 }
+    }
+    let h = digits_at(t, mut i)
+    if h < 1 || h > 12 { return 0 }
+    let m: i64 = 0
+    if i < t.len() && t.byte(i) == ':' {
+        i += 1
+        m = digits_at(t, mut i)
+        if m < 0 || m > 59 { return 0 }
+    }
+    while i < t.len() && t.byte(i) == ' ' { i += 1 }
+    if i + 2 > t.len() { return 0 }
+    let half = t[i..i + 2].clone()
+    if half != "am" && half != "pm" { return 0 }
+    let open = find_at(t, "(", i) ?? return 0
+    let close = find_at(t, ")", open) ?? return 0
+    let name = t[open + 1..close].trim().clone()
+    let zone: i64 = if name == "utc" || name == "gmt" || name == "etc/utc" { 0 } else { zone_ }
+    let late = ((h % 12 + if half == "pm" { 12 } else { 0 }) * 60 + m) * 60000
+    let day = (from_ + zone * 1000) / DAY_MS
+    for d in 0i32..368 {
+        let n = day + d.to_i64()
+        let then_ = n * DAY_MS - zone * 1000 + late
+        if month > 0 {
+            let (mm, dd) = month_of(n)
+            if mm != month || dd != date { continue }
+        }
+        if then_ >= from_ - 59999 { return then_ }
+    }
+    0
+}
+/// When it starts anew: as the message says, or as the plan's windows do. 0: nobody knows.
+pub fn quota_resets(at: i64, m: str, windows: Vec<Json>, zone: i64) -> i64 {
+    let t = std.text.ascii_lower_str(m.clone())
+    let s = span_after(t)
+    if s > 0 { return at + s }
+    let c = reset_clock(t, at, zone)
+    if c > 0 { return c }
+    let best: i64 = 0
+    for w in windows {
+        if w.num("used", 0.0) < 100.0 { continue }
+        let r = w.num("resetsAt", 0.0).to_i64()
+        if r > at && r > best { best = r }
+    }
+    best
+}
+/// "Mar 3, 2027, 17:00", as it is here.
+fn long_time(ms: i64, zone: i64) -> str {
+    let s = ms / 1000 + zone
+    let days = s / 86400
+    let (m, d) = month_of(days)
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    let name = MONTHS3[((m - 1) * 4).to_u64()..((m - 1) * 4 + 3).to_u64()].clone()
+    let h = s % 86400 / 3600
+    let mm = s % 3600 / 60
+    "${std.text.ascii_upper_str(name[0..1].clone())}${name[1..3]} ${d}, ${y}, ${if h < 10 { "0" } else { "" }}${h}:${if mm < 10 { "0" } else { "" }}${mm}"
+}
+/// When the limit a chat ran into is over, whether going on then is set, and by which agent it was told.
+fn App.quota_of(a: App, id: str, v: Json) -> Option<(i64, bool, str)> {
+    let (at, m, told_by) = quota_told(v) ?? return .None
+    let own = a.pick_of(id).harness
+    let set = v.of("quotaResume")
+    let when = if set is .Map(_) { set.num("sendAt", 0.0).to_i64() } else { quota_resets(at, m, a.usage.limits.of(if told_by == "" { own } else { told_by.clone() }).of("windows").items(), a.zone) }
+    if !(set is .Map(_)) && when > 0 && when <= a.wall { return .None }
+    .Some((when, set is .Map(_), told_by))
+}
+/// Whether the card stands over the message box.
+pub fn App.quota_shows(a: App, c: Chat, v: Json) -> bool { c.work() is .None && a.quota_of(c.id, v) is .Some(_) }
+/// The card over the message box.
+pub fn App.quota_card(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, id: str, r: Rect, v: Json) {
+    let (when, set, told_by) = a.quota_of(id, v) ?? return
+    let t = a.theme.clone()
+    let k = a.scale
+    let c = warning(t)
+    cv.round(r, 14.0 * k, t.surface, 1.0, 4.0)
+    cv.frame(r, 14.0 * k, k, t.border)
+    cv.icon(r.x.to_f32() + 18.0 * k, r.cy(), icon("clock"), 13.0 * k, c, false)
+    let head = if set { "Resume scheduled" } else { "Quota reached" }
+    let what = if set { "Cancel" } else { "Resume after reset" }
+    let more = if when > 0 { " \u{b7} Reset \u{b7} ${long_time(when, a.zone)}" } else { " \u{b7} Reset time unavailable" }
+    let n = cv.width(what, MEDIUM, 12.0 * k)
+    let bx = r.right() - n - a.z(14.0)
+    let base = r.y + a.z(20.0)
+    let x = r.x + a.z(34.0)
+    x += cv.text(x, base, head, MEDIUM, 12.0 * k, c)
+    cv.fit(x, base, hi(bx - x - a.z(8.0), 0), more, REGULAR, 12.0 * k, c)
+    // With no time, or one told by another agent, there is nothing to wait for.
+    let off = when <= 0 || !set && told_by != "" && told_by != a.pick_of(id).harness
+    let b = rect(bx - a.z(4.0), r.y + a.z(4.0), n + a.z(8.0), a.z(24.0))
+    let hot = !off && on_it(a, id, .Btn("quota"))
+    let _ = cv.text(bx, base, what, MEDIUM, 12.0 * k, if off { mix(t.surface, c, 0.5) } else { c })
+    if hot { cv.fill(rect(bx, base + a.z(3.0), n, hi(a.z(1.0), 1)), c) }
+    if !off { add(mut hits, b, .Chat(id.clone(), .Btn("quota"))) }
+}
+/// "Resume after reset", and its "Cancel".
+pub fn App.quota_press(mut a: App, id: str) {
+    let v = a.chat_of(id)
+    if v.of("quotaResume") is .Map(_) {
+        a.chat_set(id, { mut o => o.drop("quotaResume") })
+    } else {
+        let (when, _, _) = a.quota_of(id, v) ?? return
+        if when <= 0 { return }
+        let set = ob([("sendAt", .Num("${when}")), ("harness", js(a.pick_of(id).harness))])
+        a.chat_set(id, { mut o => o.set("quotaResume", set.clone()) })
+    }
+    a.all = true
+}
+/// Each round of a chat that waits: when the time has come it goes on; when the wait has no reason, it ends.
+pub fn App.quota_round(mut a: App, mut c: Chat) needs { std.sys.Random } {
+    let v = a.chat_of(c.id)
+    let set = v.of("quotaResume")
+    if !(set is .Map(_)) { return }
+    let h = a.pick_of(c.id).harness
+    let still = if quota_told(v) is .Some(q) { (q.2 == "" || set.text("harness") == q.2) && set.text("harness") == h } else { false }
+    let when = set.num("sendAt", 0.0).to_i64()
+    let free = c.todo.len() == 0 && c.work() is .None
+    if !free { return }
+    if still && when > a.wall {
+        let by = a.now + (when - a.wall).to_u64()
+        if c.wake == 0 || by < c.wake { c.wake = by }
+        return
+    }
+    a.chat_set(c.id, { mut o => o.drop("quotaResume") })
+    if still && when > 0 {
+        let text = "Continue from where you left off"
+        let l = v.of("stopped").items()
+        if l.len() > 0 && l[l.len() - 1].text("text") != "" { text = "Continue from where you left off. The interrupted request was: ${l[l.len() - 1].text("text")}" }
+        c.todo.push(Note { id: uuid(), text, at: a.wall, steer: false, files: [] })
+    }
+    c.stale = true
+    a.all = true
+}
+/// The last reply tells that the limit is reached, or that it is back.
+pub fn App.quota_reply(mut a: App, c: Chat) {
+    let s = c.talks.len()
+    while s > 0 {
+        s -= 1
+        let i = c.talks[s].items.len()
+        while i > 0 {
+            i -= 1
+            if !(c.talks[s].items[i].who is .Agent) { continue }
+            let text = c.talks[s].items[i].text.clone()
+            let at = c.talks[s].items[i].at
+            let v = a.chat_of(c.id)
+            if at <= v.of("quotaReply").num("at", 0.0).to_i64() || at <= v.num("quotaRecoveredAt", 0.0).to_i64() { return }
+            if is_quota(text) {
+                let l = v.of("segments").items()
+                let told_by = if s < l.len() { l[s].text("harness") } else { "" }
+                let reply = ob([("at", .Num("${at}")), ("message", js(text)), ("harness", js(told_by))])
+                a.chat_set(c.id, { mut o => o.set("quotaReply", reply.clone()) })
+            } else if c.live is .None && quota_told(v) is .Some(q) { if at > q.0 { a.chat_set(c.id, { mut o => o.set("quotaRecoveredAt", .Num("${at}")) }) } }
+            return
+        }
+    }
+}
+
+test "limits as the agents word them" {
+    assert is_quota("You've hit your limit \u{b7} resets 5pm (Europe/Paris)") && is_quota("API Error: usage limit reached") && is_quota("\u{26a0} Opus weekly limit reached") && is_quota("Weekly quota exceeded")
+    assert !is_quota("The rate of limit switches") && !is_quota("You've hit your limit of patience")
+    assert quota_resets(1000, "resets in 1h 2m", [], 0) == 1000 + 3720000
+    assert quota_resets(0, "resets 5:30pm (UTC)", [], 3600) == 63000000 && quota_resets(0, "resets Jan 3, 9am (UTC)", [], 0) == 2 * DAY_MS + 32400000
+}

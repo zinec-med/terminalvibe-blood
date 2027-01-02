@@ -315,6 +315,7 @@ fn App.chat_button(mut a: App, i: u64, b: str) needs { std.sys.Random, FrameSys 
         "side-tab" => a.chores.push((a.chats[i].id.clone(), "side-tab")),
         "side-go" => a.chores.push((a.chats[i].id.clone(), "side-go")),
         "unbring" => a.chores.push((a.chats[i].id.clone(), "unbring")),
+        "quota" => a.quota_press(a.chats[i].id.clone()),
         "end" => a.chats[i].stick = true,
         "unedit" => {
             a.chats[i].editing = ""
@@ -511,6 +512,7 @@ pub fn App.chat_act(mut a: App, id: str, what: str) needs { std.sys.Random } {
         "side-tab" => a.chores.push((a.chats[i].id.clone(), "side-tab")),
         "side-go" => a.chores.push((a.chats[i].id.clone(), "side-go")),
         "unbring" => a.chores.push((a.chats[i].id.clone(), "unbring")),
+        "quota" => a.quota_press(a.chats[i].id.clone()),
         "compact" => a.chats[i].todo.push(Note { id: uuid(), text: "/compact", at: a.wall, steer: false }),
         _ => {}
     }
