@@ -16,7 +16,7 @@ pub struct Node {
     pub sizes: Vec<f64>,
     pub kids: Vec<Node>,
 }
-pub struct Ws { pub id: str, pub active: str, pub layout: Option<Node>, pub raw: Obj, pub max: str }
+pub struct Ws { pub id: str, pub active: str, pub layout: Option<Node>, pub raw: Obj, pub max: str, pub extras: Vec<Tab> }
 /// One in the sidebar's top level: a folder or a workspace.
 @derive(Eq)
 pub struct Top { pub folder: bool, pub id: str }
@@ -229,7 +229,7 @@ pub fn Ws.new(label: str, folder: str) -> Ws needs { std.sys.Random } {
     let raw = Obj.new()
     raw.set("label", js(label))
     if folder.len() > 0 { raw.set("folderId", js(folder)) }
-    Ws { id: uuid(), active: "", layout: .None, raw, max: "" }
+    Ws { id: uuid(), active: "", layout: .None, raw, max: "", extras: [] }
 }
 pub fn Ws.label(w: Ws) -> str { if w.raw.has("label") { w.raw.get("label").words() } else { "Workspace" } }
 pub fn Ws.folder(w: Ws) -> str { w.raw.str("folderId") ?? "" }
@@ -259,6 +259,7 @@ pub fn Ws.rooms(w: Ws) -> u64 {
 pub fn Ws.tab(w: Ws, id: str) -> Option<Tab> {
     let out: Option<Tab> = .None
     w.each({ g => for t in g.tabs { if t.id == id { out = .Some(t.clone()) } } })
+    if out is .None { for t in w.extras { if t.id == id { out = .Some(t.clone()) } } }
     out
 }
 /// The id of the group a tab is in.
@@ -291,7 +292,7 @@ pub fn Model.read(v: Json) -> Model {
         if id == "" { continue }
         let raw = w.obj()
         for k in ["layout", "id", "activeTermId"] { raw.drop(k) }
-        let x = Ws { id, active: w.text("activeTermId"), layout: Node.read(w.of("layout")), raw, max: "" }
+        let x = Ws { id, active: w.text("activeTermId"), layout: Node.read(w.of("layout")), raw, max: "", extras: [] }
         if x.holder(x.active) == "" { x.active = if x.focused() is .Some(g) { g.active.clone() } else { "" } }
         m.ws.push(x)
     }
@@ -349,7 +350,10 @@ pub fn Model.folder(m: Model, id: str) -> Option<u64> {
 pub fn Model.now(m: Model) -> Option<u64> { m.find(m.active) }
 /// Where the workspace with this tab is.
 pub fn Model.of_tab(m: Model, tab: str) -> Option<u64> {
-    for i in 0..m.ws.len() { if m.ws[i].holder(tab) != "" { return .Some(i) } }
+    for i in 0..m.ws.len() {
+        if m.ws[i].holder(tab) != "" { return .Some(i) }
+        for t in m.ws[i].extras { if t.id == tab { return .Some(i) } }
+    }
     .None
 }
 /// What stands at the top level: what is pinned, or the rest.

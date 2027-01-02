@@ -25,6 +25,8 @@ pub fn App.go(mut a: App, ws: str) {
 }
 /// The keyboard goes to a tab, which is shown.
 pub fn App.focus(mut a: App, tab: str) {
+    if a.focus_inside(tab) { return }
+    a.inner = ""
     let i = a.model.now() ?? return
     let h = a.model.ws[i].holder(tab)
     if h == "" { return }
@@ -125,6 +127,7 @@ pub fn App.full(mut a: App, group: str) {
     a.changed()
 }
 pub fn App.end_tab(mut a: App, id: str) {
+    a.end_beside(id)
     a.keep_closed(id)
     a.cli.retain({ t => t != id })
     a.ends.push(id.clone())
@@ -137,6 +140,7 @@ pub fn App.end_tab(mut a: App, id: str) {
     a.chores.push((id.clone(), "forget"))
 }
 pub fn App.drop_tab(mut a: App, id: str) needs { std.sys.Random } {
+    if a.shut_inside(id) { return }
     let i = a.model.of_tab(id) ?? return
     let cwd = ""
     if a.screen(id) is .Some(s) { cwd = a.screens[s].cwd.clone() }

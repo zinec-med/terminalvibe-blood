@@ -116,6 +116,7 @@ fn App.press(mut a: App, button: Button, clicks: u32) needs { std.sys.Random, Fr
             } else if button is .Middle { if !a.tell_mouse(t, .Middle, .Press) { a.from_mark = true } } else if !a.tell_mouse(t, .Right, .Press) { a.open_menu(h) }
         }
         .Chat(t, on) => a.chat_press(t, on, button),
+        .Beside(host, part) => a.beside_press(host, part, button, clicks.to_i32()),
         .Live(t) => {
             a.focus(t)
             if button is .Right { return a.chat_press(t, .Body, button) }
@@ -160,7 +161,7 @@ fn App.click(mut a: App, h: Hit) needs { std.sys.Random, FrameSys } {
         .Settings => a.open_settings("", ""),
         .Globe(g) => { let _ = a.add_web(g, "") }
         .Flip(t) => a.flip(t),
-        .Beside(_, n) => a.later(if n == 0 { "The terminal under a chat" } else { "The panel beside a chat" }),
+        .Beside(h, n) => a.beside_press(h, n, .Left, 1),
         .Min => FrameSys.minimize(),
         .Max => FrameSys.maximize(),
         .Close => a.act(.Quit, false),
@@ -227,6 +228,7 @@ fn App.pull(mut a: App) needs { FrameSys } {
             a.touch()
         }
         .Sash(i) => a.pull_sash(i),
+        .Beside(host, part) => a.beside_drag(host, part),
         .Select(t) => if a.cell_at(t) is .Some(c) { if a.screen(t) is .Some(i) {
             if a.pane(t) is .Some(p) {
                 if a.my < a.panes[p].area.y { a.screens[i].scroll(1) } else if a.my >= a.panes[p].area.bottom() { a.screens[i].scroll(-1) }
@@ -286,6 +288,7 @@ fn App.roll(mut a: App, dy: f32) {
         return
     }
     match a.at(a.mx, a.my) {
+        .Beside(host, part) => a.beside_wheel(host, part, round_i(-dy * a.scale)),
         .Term(t) | .Thumb(t) => {
             let i = a.screen(t) ?? return
             let told = a.screens[i].hears_mouse() && !a.shift
@@ -404,6 +407,7 @@ fn App.key_down(mut a: App, k: Press) needs { std.sys.Random, FrameSys } {
         return
     }
     if a.pilot_types() { if a.pilot_key(k) { return } }
+    if a.beside_key(k) { return }
     if a.is_web(a.active()) && !a.finding() { if a.web_key(k, false) { return } }
     if a.number_key(k) { return }
     if a.picked.len() > 1 && k.key is .Escape {
@@ -421,6 +425,7 @@ fn App.key_down(mut a: App, k: Press) needs { std.sys.Random, FrameSys } {
     }
     if a.reading_key(k) { return }
     if a.shelf.typing > 0 { return a.shelf_key(k) }
+    if a.active().starts_with("panel:") { return a.panel_key(k) }
     if a.chat_here() is .Some(i) { return if a.block_key(k) {} else { a.chat_key(i, k) } }
     let app = if a.screen(a.active()) is .Some(i) { a.screens[i].vt.modes().app_cursor } else { false }
     a.typed(key_bytes(k, app))

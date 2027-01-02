@@ -201,6 +201,8 @@ pub fn App.refer_press(mut a: App, tab: str) -> bool needs { std.sys.Random } {
 pub fn App.open_link(mut a: App, tab: str, l: str, other: bool) needs { std.sys.Random } {
     let page = l.starts_with("http://") || l.starts_with("https://")
     if !page || (a.val("terminalLinkTarget").words() != "external") == other { return a.chores.push((l.clone(), "open")) }
+    // From a chat it opens beside the chat.
+    if a.is_chat(tab) { return a.panel_web(tab, l, "", false) }
     let g = if a.model.of_tab(tab) is .Some(w) { a.model.ws[w].holder(tab) } else { "" }
     let _ = a.add_web(g, l)
 }

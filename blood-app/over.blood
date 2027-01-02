@@ -174,7 +174,7 @@ pub fn App.tips(mut a: App) {
         }
         .Plus(_) => a.with_key("New terminal in this group", "newTerminal"),
         .Flip(_) => "Switch between chat and terminal",
-        .Beside(_, n) => if n == 0 { "Show the terminal" } else { "Show the panel" },
+        .Beside(h, n) => a.beside_tip(h, n),
         .Globe(_) => a.with_key("New browser tab", "browserTab"),
         .Page(t, w) => a.web_tip(t, w),
         .Right(_) => a.with_key("Split horizontal", "splitH"),

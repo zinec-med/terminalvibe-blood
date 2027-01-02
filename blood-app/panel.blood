@@ -1,0 +1,890 @@
+//! What stands beside a chat and under it: pages and the changes in a panel at its side, terminals below. The pages
+//! and terminals are tabs of the workspace that no bar shows, so all that works for a tab works for them.
+namespace terminalvibe
+
+/// How high the panel's tabs are, and those of the terminals under the chat.
+const SIDE_STRIP: f32 = 36.0
+const SIDE_LOW: f32 = 28.0
+/// The most tabs a panel holds.
+const SIDE_MOST: u64 = 12
+/// Where the panel's width is kept, of a hundred.
+const SIDE_WIDE: str = "tv-chat-panel-width"
+
+/// What a tab of the panel holds.
+const PG_WEB: i32 = 0
+const PG_FILES: i32 = 1
+const PG_CHANGES: i32 = 2
+
+pub struct BesidePage { pub kind: i32, pub key: str, pub tab: str }
+
+/// What stands beside and under one chat.
+pub struct Beside {
+    pub id: str,
+    pub pages: Vec<BesidePage> = [], pub at: u64 = 0, pub open: bool = false, pub wide: bool = false,
+    pub terms: Vec<str> = [], pub term_at: u64 = 0, pub low: bool = false, pub high: f64 = 35.0, pub made: u32 = 0,
+    /// How far the two rows of tabs are slid, and whether the open one is to be brought into sight.
+    pub slid: i32 = 0, pub slid_low: i32 = 0, pub see: bool = false,
+    /// Where all of it is, and the two parts of that.
+    pub area: Rect = Rect { x: 0, y: 0, w: 0, h: 0 }, pub side: Rect = Rect { x: 0, y: 0, w: 0, h: 0 }, pub under: Rect = Rect { x: 0, y: 0, w: 0, h: 0 },
+    /// What was there when the app was closed has been brought back.
+    pub back: bool = false,
+}
+
+pub fn App.beside_at(a: App, host: str) -> Option<u64> {
+    for i in 0..a.besides.len() { if a.besides[i].id == host { return .Some(i) } }
+    .None
+}
+fn App.beside_make(mut a: App, host: str) -> u64 {
+    if a.beside_at(host) is .Some(i) { return i }
+    a.besides.push(Beside { id: host.clone() })
+    a.besides.len() - 1
+}
+/// The chat a tab of a panel, or a terminal under it, belongs to; "" for a tab of a bar.
+pub fn App.chat_over(a: App, id: str) -> str {
+    if id.starts_with("panel:") { return id[6..id.len()].clone() }
+    if id == "" { return "" }
+    for b in a.besides {
+        for t in b.terms { if t == id { return b.id.clone() } }
+        for p in b.pages { if p.tab == id { return b.id.clone() } }
+    }
+    ""
+}
+/// What has the keyboard when this page of a panel is shown.
+fn page_id(b: Beside, i: u64) -> str {
+    if i < b.pages.len() && b.pages[i].tab != "" { b.pages[i].tab.clone() } else { "panel:${b.id}" }
+}
+/// Whether this has the keyboard inside the chat, and shows.
+pub fn App.inside(a: App, host: str) -> bool {
+    if a.inner == "" { return false }
+    let i = a.beside_at(host) ?? return false
+    if a.besides[i].low && a.besides[i].term_at < a.besides[i].terms.len() { if a.besides[i].terms[a.besides[i].term_at] == a.inner { return true } }
+    a.besides[i].open && page_id(a.besides[i], a.besides[i].at) == a.inner
+}
+/// A tab nobody's bar shows, in the workspace of the chat it belongs to.
+fn App.extra(mut a: App, host: str, move t: Tab) -> str {
+    let id = t.id.clone()
+    let w = a.model.of_tab(host) ?? return ""
+    a.model.ws[w].extras.push(move t)
+    id
+}
+fn App.extra_gone(mut a: App, id: str) {
+    for w in 0..a.model.ws.len() { a.model.ws[w].extras.retain({ t => t.id != id }) }
+    a.end_tab(id)
+}
+
+/// Gives the keyboard to something beside or under a chat, and shows it. False: it is nothing of the kind.
+pub fn App.focus_inside(mut a: App, id: str) -> bool {
+    let host = a.chat_over(id)
+    if host == "" { return false }
+    let i = a.beside_at(host) ?? return false
+    let w = a.model.of_tab(host) ?? return false
+    let moved = false
+    let found = false
+    for t in 0..a.besides[i].terms.len() { if a.besides[i].terms[t] == id {
+        moved = a.besides[i].term_at != t || !a.besides[i].low
+        a.besides[i].term_at = t
+        a.besides[i].low = true
+        found = true
+    } }
+    if !found {
+        for p in 0..a.besides[i].pages.len() { if page_id(a.besides[i], p) == id {
+            if !id.starts_with("panel:") {
+                moved = a.besides[i].at != p || !a.besides[i].open
+                a.besides[i].at = p
+            }
+            a.besides[i].open = true
+            found = true
+            break
+        } }
+        if id.starts_with("panel:") {
+            a.besides[i].open = true
+            found = true
+        }
+    }
+    if !found { return false }
+    if moved { a.besides[i].see = true }
+    let here_ = a.model.ws[w].active == host
+    if !here_ {
+        a.inner = ""
+        a.focus(host)
+    }
+    let was = a.inner.clone()
+    a.inner = id.clone()
+    a.alerts.retain({ t => t != id })
+    if moved {
+        a.find = .None
+        a.layout()
+        a.keep_panel(host)
+    }
+    if moved || !here_ || was != id { a.caret() }
+    true
+}
+
+/// Splits a chat's place into the chat, the panel at its side and the terminal under it. The sub panes are added.
+pub fn App.place_beside(mut a: App) {
+    let l: Vec<(str, str, Rect, bool)> = []
+    for i in 0..a.panes.len() { if a.panes[i].group != "" && a.is_chat(a.panes[i].tab) { l.push((a.panes[i].tab.clone(), a.panes[i].group.clone(), a.panes[i].area, a.panes[i].float)) } }
+    for x in l {
+        if a.beside_at(x.0) is .None {
+            // What it had when the app was closed comes back after this turn.
+            if !(a.chat_of(x.0).of("panelTabs") is .Map(_)) { continue }
+            let _ = a.beside_make(x.0)
+            a.chores.push((x.0.clone(), "beside-back"))
+        }
+        let i = a.beside_at(x.0) ?? continue
+        // A tab that went some other way is gone from here too.
+        let n = a.besides[i].terms.len() + a.besides[i].pages.len()
+        let there: Vec<str> = []
+        for t in a.besides[i].terms { if a.model.of_tab(t) is .Some(_) { there.push(t.clone()) } }
+        a.besides[i].terms = move there
+        let keep: Vec<str> = []
+        for p in a.besides[i].pages { if p.tab == "" || a.model.of_tab(p.tab) is .Some(_) { keep.push(p.key.clone()) } }
+        a.besides[i].pages.retain({ p => keep.contains(p.key) })
+        if a.besides[i].terms.len() + a.besides[i].pages.len() != n {
+            a.besides[i].term_at = at_most(a.besides[i].term_at, a.besides[i].terms.len())
+            a.besides[i].at = at_most(a.besides[i].at, a.besides[i].pages.len())
+        }
+        let area = x.2
+        let share = std.num.max(20.0, std.num.min(75.0, a.state.num(SIDE_WIDE, 40.0))) / 100.0
+        let w = 0
+        if a.besides[i].open { w = if a.besides[i].wide && a.besides[i].pages.len() > 0 { area.w } else { held(round_i((area.w.to_f64() * share).to_f32()), 0, area.w) } }
+        let h = if a.besides[i].low && a.besides[i].terms.len() > 0 { held(round_i((area.h.to_f64() * a.besides[i].high / 100.0).to_f32()), 0, area.h) } else { 0 }
+        a.besides[i].area = area
+        a.besides[i].side = rect(area.right() - w, area.y, w, area.h)
+        a.besides[i].under = if h > 0 { rect(area.x, area.bottom() - h, area.w - w, h) } else { rect(0, 0, 0, 0) }
+        for j in 0..a.panes.len() { if a.panes[j].tab == x.0 && a.panes[j].group != "" { a.panes[j].area = rect(area.x, area.y, area.w - w, area.h - h) } }
+        let sub: Vec<(str, Rect)> = []
+        if w > 0 && a.besides[i].pages.len() > 0 {
+            let p = a.besides[i].at
+            if a.besides[i].pages[p].tab != "" { sub.push((a.besides[i].pages[p].tab.clone(), a.page_room(a.besides[i].side, true))) }
+        }
+        if h > 0 {
+            let t = a.besides[i].terms[a.besides[i].term_at].clone()
+            let low = a.besides[i].under
+            let top = a.z(SIDE_LOW) + hi(a.z(1.0), 1)
+            let r = rect(low.x, low.y + top, low.w, hi(low.h - top, 0))
+            // Whole lines of it; what is left over goes above them.
+            let tall = hi(a.ty_of(t).h, 1)
+            let spare = hi(r.h - a.z(8.0), 0) % tall
+            sub.push((t, rect(r.x, r.y + spare, r.w, r.h - spare)))
+        }
+        for s in sub { a.panes.push(Pane { group: "", tab: s.0.clone(), rect: s.1, area: s.1, float: false }) }
+    }
+}
+fn at_most(at: u64, n: u64) -> u64 { if n == 0 { 0 } else if at >= n { n - 1 } else { at } }
+/// Under the panel's tabs, right of its line.
+pub fn App.page_room(a: App, s: Rect, strip_: bool) -> Rect {
+    let one = hi(a.z(1.0), 1)
+    let top = if strip_ { a.z(SIDE_STRIP) } else { 0 }
+    rect(s.x + one, s.y + top, hi(s.w - one, 0), hi(s.h - top, 0))
+}
+
+/// Puts a page into the panel, or shows the one with its key.
+fn App.put_page(mut a: App, host: str, kind: i32, key: str, tab: str) {
+    let i = a.beside_make(host)
+    let at = a.besides[i].pages.len()
+    for p in 0..a.besides[i].pages.len() { if a.besides[i].pages[p].key == key { at = p } }
+    if at == a.besides[i].pages.len() { a.besides[i].pages.push(BesidePage { kind, key: key.clone(), tab: tab.clone() }) }
+    a.besides[i].at = at
+    a.besides[i].open = true
+    a.besides[i].see = true
+    if a.besides[i].pages.len() > SIDE_MOST {
+        for p in 0..a.besides[i].pages.len() { if p != a.besides[i].at {
+            a.shut_page(host, p)
+            break
+        } }
+    }
+    let j = a.beside_at(host) ?? return
+    if a.model.now() is .Some(w) { if a.model.ws[w].active == host { a.inner = page_id(a.besides[j], a.besides[j].at) } }
+    a.find = .None
+    a.layout()
+    a.keep_panel(host)
+    a.caret()
+}
+/// A web page in the panel. `id`: a window the page before it opened.
+pub fn App.panel_web(mut a: App, from: str, url: str, id: str, behind: bool) needs { std.sys.Random } {
+    let h = a.chat_over(from)
+    let host = if h == "" { from.clone() } else { h }
+    let t = Tab.new("", if site_of(url) == "" { "New page" } else { first_letters(site_of(url), 28) })
+    t.raw.set("type", js("browser"))
+    t.raw.set("url", js(if url == "" { "about:blank" } else { url }))
+    if id != "" {
+        t.id = id.clone()
+        t.raw.set("id", js(id))
+    }
+    let tab = a.extra(host, move t)
+    if tab == "" { return }
+    let before = if behind { if a.beside_at(host) is .Some(i) { a.besides[i].at.to_i32() } else { -1 } } else { -1 }
+    a.put_page(host, PG_WEB, "w:${tab}", tab)
+    if before >= 0 { if a.beside_at(host) is .Some(i) {
+        a.besides[i].at = before.to_u64()
+        a.inner = page_id(a.besides[i], a.besides[i].at)
+        a.layout()
+        a.keep_panel(host)
+    } }
+    if url == "" { a.web.editing = tab.clone() }
+}
+/// A page goes; the last one takes the panel with it.
+pub fn App.shut_page(mut a: App, host: str, p: u64) {
+    let i = a.beside_at(host) ?? return
+    if p >= a.besides[i].pages.len() { return }
+    let tab = a.besides[i].pages[p].tab.clone()
+    let _ = a.besides[i].pages.remove(p) catch { _ => return }
+    if a.besides[i].at > p || a.besides[i].at >= a.besides[i].pages.len() { if a.besides[i].at > 0 { a.besides[i].at -= 1 } }
+    if a.besides[i].pages.len() == 0 {
+        a.besides[i].open = false
+        a.besides[i].wide = false
+    }
+    if tab != "" { a.extra_gone(tab) }
+    a.settle_inside(host)
+    a.layout()
+    a.keep_panel(host)
+    a.caret()
+}
+/// When what had the keyboard is gone, what shows there now has it, else the chat.
+fn App.settle_inside(mut a: App, host: str) {
+    if a.inner == "" || a.inside(host) { return }
+    if a.model.now() is .Some(w) { if a.model.ws[w].active != host { return } }
+    let i = a.beside_at(host) ?? return
+    a.inner = if a.besides[i].open && a.besides[i].pages.len() > 0 { page_id(a.besides[i], a.besides[i].at) } else { "" }
+}
+/// A page or a terminal of a panel ended, or is to close. False: it is none.
+pub fn App.shut_inside(mut a: App, id: str) -> bool {
+    let host = a.chat_over(id)
+    if host == "" { return false }
+    let i = a.beside_at(host) ?? return false
+    if id.starts_with("panel:") {
+        if a.besides[i].pages.len() == 0 { a.toggle_panel(host) } else { a.shut_page(host, a.besides[i].at) }
+        return true
+    }
+    for p in 0..a.besides[i].pages.len() { if a.besides[i].pages[p].tab == id {
+        a.shut_page(host, p)
+        return true
+    } }
+    for t in 0..a.besides[i].terms.len() { if a.besides[i].terms[t] == id {
+        let _ = a.besides[i].terms.remove(t) catch { _ => return false }
+        if a.besides[i].term_at > t || a.besides[i].term_at >= a.besides[i].terms.len() { if a.besides[i].term_at > 0 { a.besides[i].term_at -= 1 } }
+        if a.besides[i].terms.len() == 0 {
+            a.besides[i].low = false
+            a.besides[i].made = 0
+        }
+        let had = a.inner == id
+        a.extra_gone(id)
+        if had && a.besides[i].terms.len() > 0 { a.inner = a.besides[i].terms[a.besides[i].term_at].clone() }
+        a.settle_inside(host)
+        a.layout()
+        a.caret()
+        return true
+    } }
+    false
+}
+/// A chat ends, and all that stands beside it with it.
+pub fn App.end_beside(mut a: App, host: str) {
+    let i = a.beside_at(host) ?? return
+    let b = a.besides.remove(i) catch { _ => return }
+    if a.chat_over(a.inner) == "" { a.inner = "" }
+    for t in b.terms { a.extra_gone(t) }
+    for p in b.pages { if p.tab != "" { a.extra_gone(p.tab) } }
+}
+
+pub fn App.toggle_panel(mut a: App, id: str) {
+    let h = a.chat_over(id)
+    let host = if h == "" { id.clone() } else { h }
+    let i = a.beside_make(host)
+    a.besides[i].open = !a.besides[i].open
+    a.inner = ""
+    if a.besides[i].open { if a.model.now() is .Some(w) { if a.model.ws[w].active == host { a.inner = page_id(a.besides[i], a.besides[i].at) } } }
+    a.layout()
+    a.keep_panel(host)
+    a.caret()
+}
+pub fn App.toggle_low(mut a: App, id: str) needs { std.sys.Random } {
+    let h = a.chat_over(id)
+    let host = if h == "" { id.clone() } else { h }
+    let i = a.beside_make(host)
+    if a.besides[i].terms.len() == 0 { return a.new_low(host, "", "") }
+    a.besides[i].low = !a.besides[i].low
+    a.inner = if a.besides[i].low { a.besides[i].terms[at_most(a.besides[i].term_at, a.besides[i].terms.len())].clone() } else { "" }
+    a.layout()
+    a.caret()
+}
+/// A terminal under the chat, in its folder. `run`: what is typed in it.
+pub fn App.new_low(mut a: App, id: str, shell_: str, run: str) needs { std.sys.Random } {
+    let h = a.chat_over(id)
+    let host = if h == "" { id.clone() } else { h }
+    let cwd = a.chat_cwd(host)
+    let i = a.beside_make(host)
+    a.besides[i].made += 1
+    let n = a.besides[i].made
+    let t = Tab.new(cwd, if n == 1 { "Terminal" } else { "Terminal ${n}" })
+    t.raw.set("label", js(if n == 1 { "Terminal" } else { "Terminal ${n}" }))
+    t.raw.set("pinLabel", .Bool(true))
+    if shell_ != "" { t.raw.set("shell", js(shell_)) }
+    let tab = a.extra(host, move t)
+    if tab == "" { return }
+    if run != "" { a.type_in.push((tab.clone(), "${run}\r")) }
+    a.besides[i].terms.push(tab.clone())
+    a.besides[i].term_at = a.besides[i].terms.len() - 1
+    a.besides[i].low = true
+    a.besides[i].see = true
+    if a.model.now() is .Some(w) { if a.model.ws[w].active != host { a.focus(host) } }
+    a.inner = tab
+    a.layout()
+    a.caret()
+}
+
+// ── Kept with the chat ──
+fn App.keep_panel(mut a: App, host: str) {
+    let i = a.beside_at(host) ?? return
+    let l: Vec<Json> = []
+    let at: u64 = 0
+    for p in 0..a.besides[i].pages.len() {
+        if p == a.besides[i].at { at = l.len() }
+        if a.besides[i].pages[p].kind != PG_WEB { continue }
+        let tab = a.besides[i].pages[p].tab.clone()
+        let w = a.model.of_tab(tab) ?? continue
+        let t = a.model.ws[w].tab(tab) ?? continue
+        let u = t.raw.str("url") ?? ""
+        if is_blank(u) { continue }
+        let o = Obj.new()
+        o.set("kind", js("web"))
+        o.set("url", js(u))
+        l.push(.Map(o))
+    }
+    let hidden = !a.besides[i].open
+    if l.len() == 0 {
+        if a.chat_of(host).of("panelTabs") is .Map(_) { a.chat_set(host, { mut c => c.drop("panelTabs") }) }
+        return
+    }
+    let v = Obj.new()
+    v.set("v", .Num("1"))
+    v.set("hidden", .Bool(hidden))
+    v.set("active", .Num("${if at >= l.len() { l.len() - 1 } else { at }}"))
+    v.set("tabs", .List(move l))
+    let j = Json.Map(move v)
+    a.chat_set(host, { mut c => c.set("panelTabs", j.clone()) })
+}
+/// A page of a panel went somewhere.
+pub fn App.panel_moved(mut a: App, tab: str) {
+    let h = a.chat_over(tab)
+    if h != "" { a.keep_panel(h) }
+}
+/// What stood beside a chat when the app was closed.
+pub fn App.beside_back(mut a: App, host: str) needs { std.sys.Random } {
+    let i = a.beside_at(host) ?? return
+    if a.besides[i].back { return }
+    a.besides[i].back = true
+    let v = a.chat_of(host).of("panelTabs")
+    let active = v.num("active", 0.0).to_i32_sat()
+    let n: i32 = 0
+    let at: u64 = 0
+    for x in v.of("tabs").items() {
+        if n == active { at = a.besides[i].pages.len() }
+        n += 1
+        if x.text("kind") != "web" || a.besides[i].pages.len() >= SIDE_MOST { continue }
+        let u = x.text("url")
+        let t = Tab.new("", first_letters(site_of(u), 28))
+        t.raw.set("type", js("browser"))
+        t.raw.set("url", js(u))
+        let tab = a.extra(host, move t)
+        if tab != "" { a.besides[i].pages.push(BesidePage { kind: PG_WEB, key: "w:${tab}", tab }) }
+    }
+    if a.besides[i].pages.len() == 0 { return }
+    a.besides[i].at = at_most(at, a.besides[i].pages.len())
+    a.besides[i].open = !v.yes("hidden")
+    a.layout()
+}
+
+// ── Keys ──
+/// Keys that mean the same wherever in a chat, its panel or its terminals they are pressed. Whether this was one.
+pub fn App.beside_key(mut a: App, k: Press) -> bool needs { std.sys.Random } {
+    let w = a.model.now() ?? return false
+    let host = a.model.ws[w].active.clone()
+    if !a.is_chat(host) { return false }
+    let inner = if a.inside(host) { a.inner.clone() } else { "" }
+    if k.ctrl && !k.meta && k.key is .Char { ch } {
+        if !k.alt && !k.shift && (ch == 'j' || ch == 'J') {
+            a.toggle_low(host)
+            return true
+        }
+        if k.alt && !k.shift && (ch == 'b' || ch == 'B') {
+            a.toggle_panel(host)
+            return true
+        }
+        if !k.alt && !k.shift && (ch == 'w' || ch == 'W') && inner != "" && !a.plain_tab(inner) { return a.shut_inside(inner) }
+    }
+    if k.ctrl && !k.alt && k.key is .Tab && inner != "" {
+        let i = a.beside_at(host) ?? return false
+        let n = a.besides[i].terms.len()
+        for t in 0..n { if a.besides[i].terms[t] == inner {
+            let to = a.besides[i].terms[(t + if k.shift { n - 1 } else { 1 }) % n].clone()
+            let _ = a.focus_inside(to)
+            return true
+        } }
+        let m = a.besides[i].pages.len()
+        if m > 0 { a.show_page(host, (a.besides[i].at + if k.shift { m - 1 } else { 1 }) % m) }
+        return true
+    }
+    false
+}
+fn App.plain_tab(a: App, id: str) -> bool {
+    let w = a.model.of_tab(id) ?? return false
+    if a.model.ws[w].tab(id) is .Some(t) { t.plain() } else { false }
+}
+/// A key for the panel itself.
+pub fn App.panel_key(mut a: App, k: Press) needs { std.sys.Random } {
+    let host = a.chat_over(a.inner)
+    let i = a.beside_at(host) ?? return
+    if !k.ctrl && !k.alt && a.besides[i].pages.len() == 0 && k.key is .Char { ch } {
+        for s in a.starts(host) { if s.3.byte(0) == ch || s.3.byte(0) + 32 == ch { return a.start_on(host, s.0) } }
+    }
+    if k.key is .Escape { a.toggle_panel(host) }
+}
+fn App.show_page(mut a: App, host: str, p: u64) {
+    let i = a.beside_at(host) ?? return
+    if p >= a.besides[i].pages.len() { return }
+    let new = a.besides[i].at != p
+    a.besides[i].at = p
+    if new { a.besides[i].see = true }
+    let id = page_id(a.besides[i], p)
+    let _ = a.focus_inside(id)
+    if new {
+        a.find = .None
+        a.layout()
+        a.keep_panel(host)
+    }
+}
+/// What can be opened there: its number, icon, name and the letter for it.
+fn App.starts(a: App, host: str) -> Vec<(i32, str, str, str)> { [(2, "globe", "Browser", "B"), (5, "terminal", "Terminal", "T")] }
+fn App.start_on(mut a: App, host: str, what: i32) needs { std.sys.Random } {
+    match what {
+        2 => a.panel_web(host, "", "", false),
+        5 => {
+            let i = a.beside_make(host)
+            if !a.besides[i].low && a.besides[i].terms.len() > 0 { a.toggle_low(host) } else { a.new_low(host, "", "") }
+        }
+        _ => {}
+    }
+}
+
+// ── The mouse ──
+/// A press on a part of it. The parts: 0 under the chat, 1 the panel, 2 its ground, 3 its tabs' row, 4 and 5 the
+/// lines it is sized by, 6 plus, 7 all of the place, 8 a new terminal, 9 no terminals, from 100 a page's tab, 200 its
+/// cross, 300 a terminal's tab, 400 its cross, 500 what can be opened.
+pub fn App.beside_press(mut a: App, host: str, part: i32, button: Button, clicks: i32) needs { std.sys.Random } {
+    let left = button is .Left
+    let middle = button is .Middle
+    if part >= 500 { return if left { a.start_on(host, part - 500) } }
+    let i = a.beside_make(host)
+    if part >= 300 {
+        let t = (if part >= 400 { part - 400 } else { part - 300 }).to_u64()
+        if t >= a.besides[i].terms.len() { return }
+        let id = a.besides[i].terms[t].clone()
+        if middle || part >= 400 && left { a.close_low(id) } else if left {
+            let _ = a.focus_inside(id)
+            a.drag = .Beside(host.clone(), 300 + t.to_i32())
+        } else { a.low_menu(host, id) }
+        return
+    }
+    if part >= 100 {
+        let p = (if part >= 200 { part - 200 } else { part - 100 }).to_u64()
+        if middle || part >= 200 && left { a.shut_page(host, p) } else if left {
+            a.show_page(host, p)
+            a.drag = .Beside(host.clone(), 100 + p.to_i32())
+        } else { a.page_tab_menu(host, p) }
+        return
+    }
+    if !left { return }
+    match part {
+        0 => {
+            a.focus(host)
+            a.toggle_low(host)
+        }
+        1 => {
+            a.focus(host)
+            a.toggle_panel(host)
+        }
+        2 | 3 => {
+            let id = page_id(a.besides[i], a.besides[i].at)
+            let _ = a.focus_inside(id)
+        }
+        4 => if clicks == 2 {
+            a.state.set(SIDE_WIDE, .Num("40"))
+            a.touch()
+            a.layout()
+        } else { a.drag = .Beside(host.clone(), 4) },
+        5 => if clicks == 2 {
+            a.besides[i].high = 35.0
+            a.layout()
+        } else { a.drag = .Beside(host.clone(), 5) },
+        6 => {
+            let l: Vec<Item> = []
+            for s in a.starts(host) { l.push(Item { icon: icon(s.1), label: s.2.clone(), keys: s.3.clone(), act: .Panel(host.clone(), "start|${s.0}") }) }
+            a.open_items(move l)
+        }
+        7 => {
+            a.besides[i].wide = !a.besides[i].wide
+            a.layout()
+            a.caret()
+        }
+        8 => a.new_low(host, "", ""),
+        9 => a.toggle_low(host),
+        _ => {}
+    }
+}
+fn App.close_low(mut a: App, id: str) needs { std.sys.Random } { a.act(.CloseTab(id.clone()), false) }
+pub fn App.beside_drag(mut a: App, host: str, part: i32) {
+    let i = a.beside_at(host) ?? return
+    let area = a.besides[i].area
+    if part == 4 {
+        let share = std.num.max(20.0f64, std.num.min(75.0f64, (area.right() - a.mx).to_f64() * 100.0 / hi(area.w, 1).to_f64()))
+        a.state.set(SIDE_WIDE, .Num("${round_i(share.to_f32())}"))
+        a.touch()
+        a.layout()
+    } else if part == 5 {
+        a.besides[i].high = std.num.max(10.0f64, std.num.min(75.0f64, (area.bottom() - a.my).to_f64() * 100.0 / hi(area.h, 1).to_f64()))
+        a.layout()
+    } else {
+        // A tab is carried along its row.
+        if a.hover is .Beside(h, p) { if h == host && p != part && p / 100 == part / 100 { a.carry_in_row(host, part, p) } }
+    }
+}
+fn App.carry_in_row(mut a: App, host: str, part: i32, p: i32) {
+    let i = a.beside_at(host) ?? return
+    let from = (part % 100).to_u64()
+    let to = (p % 100).to_u64()
+    if part < 200 {
+        if from >= a.besides[i].pages.len() || to >= a.besides[i].pages.len() { return }
+        let x = a.besides[i].pages.remove(from) catch { _ => return }
+        a.besides[i].pages.insert(to, move x) catch { _ => return }
+        a.besides[i].at = to
+    } else {
+        if from >= a.besides[i].terms.len() || to >= a.besides[i].terms.len() { return }
+        let x = a.besides[i].terms.remove(from) catch { _ => return }
+        a.besides[i].terms.insert(to, x) catch { _ => return }
+        a.besides[i].term_at = to
+    }
+    a.drag = .Beside(host.clone(), p)
+    a.keep_panel(host)
+    a.all = true
+}
+pub fn App.beside_wheel(mut a: App, host: str, part: i32, by: i32) {
+    let i = a.beside_at(host) ?? return
+    if part >= 300 && part < 500 || part == 8 { a.besides[i].slid_low += by } else if part == 3 || part >= 100 && part < 300 { a.besides[i].slid += by }
+    a.all = true
+}
+pub fn App.beside_tip(a: App, host: str, part: i32) -> str {
+    if part == 0 { return "Toggle terminal (Ctrl+J)" }
+    if part == 1 { return "Toggle side panel (Ctrl+Alt+B)" }
+    if part == 6 { return "Open something new" }
+    if part == 7 { return if a.beside_at(host) is .Some(i) { if a.besides[i].wide { "Back beside the chat" } else { "All of the place" } } else { "" } }
+    if part == 8 { return "New terminal" }
+    if part == 9 { return "Hide terminal (Ctrl+J)" }
+    if part >= 200 && part < 300 { return "Close tab" }
+    if part >= 400 && part < 500 { return "Close terminal" }
+    ""
+}
+
+// ── Menus ──
+fn App.page_tab_menu(mut a: App, host: str, p: u64) {
+    let i = a.beside_at(host) ?? return
+    let n = a.besides[i].pages.len()
+    if p >= n { return }
+    let web_ = a.besides[i].pages[p].kind == PG_WEB
+    let l: Vec<Item> = []
+    if web_ { l.push(item(icon("arrow-square-out"), "Open in tab", .Panel(host.clone(), "out|${p}"))) }
+    l.push(Item { icon: icon("x"), label: "Close tab", keys: "Ctrl+W", sep: web_, act: .Panel(host.clone(), "shut|${p}") })
+    l.push(Item { icon: icon("x-circle"), label: "Close other tabs", off: n < 2, act: .Panel(host.clone(), "others|${p}") })
+    l.push(Item { icon: icon("arrow-line-right"), label: "Close tabs to the right", off: p + 1 == n, act: .Panel(host.clone(), "rights|${p}") })
+    l.push(Item { icon: icon("x-square"), label: "Close all tabs", keys: "Esc", act: .Panel(host.clone(), "all|0") })
+    a.open_items(move l)
+}
+fn App.low_menu(mut a: App, host: str, id: str) {
+    let i = a.beside_at(host) ?? return
+    let n = a.besides[i].terms.len()
+    let at: u64 = 0
+    for t in 0..n { if a.besides[i].terms[t] == id { at = t } }
+    a.open_items([
+        item(icon("plus"), "New terminal", .Panel(host.clone(), "term|")),
+        item(icon("pencil-simple"), "Rename", .Rename(id.clone())),
+        item(icon("eraser"), "Clear", .Clear(id.clone())),
+        Item { icon: icon("x"), label: "Close terminal", keys: "Del", sep: true, off: n < 2, act: .CloseTab(id.clone()) },
+        Item { icon: icon("x-circle"), label: "Close other terminals", off: n < 2, act: .Panel(host.clone(), "endothers|${at}") },
+        Item { icon: icon("arrow-line-right"), label: "Close terminals to the right", off: at + 1 >= n, act: .Panel(host.clone(), "endrights|${at}") },
+        Item { icon: icon("caret-down"), label: "Hide panel", keys: "Ctrl+J", sep: true, act: .Panel(host.clone(), "hide|0") },
+    ])
+}
+/// What a menu about the panel said.
+pub fn App.panel_does(mut a: App, host: str, what: str) needs { std.sys.Random } {
+    let l = std.text.split(what, "|")
+    let k = l[0].clone()
+    let v = if l.len() > 1 { l[1].clone() } else { "" }
+    let p = digits_of(v)
+    let i = a.beside_make(host)
+    match k {
+        "start" => a.start_on(host, p.to_i32()),
+        "shut" => a.shut_page(host, p),
+        "others" | "rights" => {
+            let n = a.besides[i].pages.len()
+            let q = n
+            while q > 0 {
+                q -= 1
+                if k == "others" && q != p || k == "rights" && q > p { a.shut_page(host, q) }
+            }
+        }
+        "all" => {
+            let q = a.besides[i].pages.len()
+            while q > 0 {
+                q -= 1
+                a.shut_page(host, q)
+            }
+        }
+        "out" => a.page_out(host, p),
+        "term" => a.new_low(host, v, ""),
+        "endothers" | "endrights" => {
+            let busy: Vec<str> = []
+            for t in 0..a.besides[i].terms.len() { if k == "endothers" && t != p || k == "endrights" && t > p { busy.push(a.besides[i].terms[t].clone()) } }
+            for t in busy { a.act(.CloseTab(t.clone()), false) }
+        }
+        "hide" => a.toggle_low(host),
+        _ => {}
+    }
+}
+fn digits_of(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { if s.byte(i) >= '0' && s.byte(i) <= '9' { n = n * 10 + (s.byte(i) - '0').to_u64() } }
+    n
+}
+/// A page of the panel gets a tab of the bar.
+fn App.page_out(mut a: App, host: str, p: u64) {
+    let i = a.beside_at(host) ?? return
+    if p >= a.besides[i].pages.len() { return }
+    let tab = a.besides[i].pages[p].tab.clone()
+    if tab == "" { return }
+    let w = a.model.of_tab(tab) ?? return
+    let t = a.model.ws[w].tab(tab) ?? return
+    let g = a.model.ws[w].holder(host)
+    if g == "" { return }
+    let _ = a.besides[i].pages.remove(p) catch { _ => return }
+    if a.besides[i].at > p || a.besides[i].at >= a.besides[i].pages.len() { if a.besides[i].at > 0 { a.besides[i].at -= 1 } }
+    if a.besides[i].pages.len() == 0 { a.besides[i].open = false }
+    a.model.ws[w].extras.retain({ x => x.id != tab })
+    a.inner = ""
+    let _ = a.model.ws[w].change(g, { mut x => {
+        x.tabs.push(t.clone())
+        x.active = t.id.clone()
+    } })
+    a.model.ws[w].active = tab
+    a.keep_panel(host)
+    a.changed()
+}
+
+// ── Painting ──
+fn App.hot_part(a: App, host: str, part: i32) -> bool {
+    if a.hover is .Beside(h, p) { h == host && p == part } else { false }
+}
+fn App.side_button(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, host: str, b: Rect, ic: str, part: i32) {
+    let hot = a.hot_part(host, part)
+    if hot { cv.round(b, 10.0 * a.scale, a.theme.hover, 1.0, 4.0) }
+    cv.icon(b.cx(), b.cy(), icon(ic), 15.0 * a.scale, if hot { a.theme.fg } else { a.theme.muted }, false)
+    add(mut hits, b, .Beside(host.clone(), part))
+}
+/// One tab of either row: its icon, name and, under the mouse or when open, a cross.
+fn App.side_tab(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, host: str, r: Rect, on: bool, ic: str, site: str, name: str, part: i32) {
+    let k = a.scale
+    let t = a.theme.clone()
+    let hot = a.hot_part(host, part) || a.hot_part(host, part + 100)
+    if on || hot { cv.round(r, 10.0 * k, t.hover, 1.0, 4.0) }
+    let c = if on || hot { t.fg } else { t.muted }
+    if site == "" || !logos.put(mut cv, "site:${site}", r.x + a.z(10.0), r.y + (r.h - a.z(14.0)) / 2, a.z(14.0), c) {
+        cv.icon(r.x.to_f32() + 17.0 * k, r.cy(), icon(ic), 14.0 * k, c, false)
+    }
+    cv.fit(r.x + a.z(30.0), r.y + r.h / 2 + a.z(4.3), r.w - a.z(56.0), name, REGULAR, 12.0 * k, c)
+    add(mut hits, r, .Beside(host.clone(), part))
+    if on || hot {
+        let b = rect(r.right() - a.z(24.0), r.y + (r.h - a.z(20.0)) / 2, a.z(20.0), a.z(20.0))
+        let over = a.hot_part(host, part + 100)
+        if over { cv.round(b, 6.0 * k, mix(t.hover, t.fg, 0.1), 1.0, 4.0) }
+        cv.icon(b.cx(), b.cy(), icon("x"), 12.0 * k, if over { t.fg } else { t.dim }, false)
+        add(mut hits, b, .Beside(host.clone(), part + 100))
+    }
+}
+fn App.page_name(a: App, host: str, p: u64) -> (str, str, str) {
+    let i = a.beside_at(host) ?? return ("", "", "")
+    let kind = a.besides[i].pages[p].kind
+    if kind == PG_FILES { return ("file", "", "Files") }
+    if kind == PG_CHANGES { return ("file-diff", "", "Changes") }
+    let tab = a.besides[i].pages[p].tab.clone()
+    let w = a.model.of_tab(tab) ?? return ("globe", "", "Page")
+    let t = a.model.ws[w].tab(tab) ?? return ("globe", "", "Page")
+    ("globe", origin_of(t.raw.str("url") ?? ""), t.label())
+}
+/// The row of the panel's tabs.
+fn App.side_strip(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, host: str, r: Rect) {
+    let t = a.theme.clone()
+    let k = a.scale
+    let one = hi(a.z(1.0), 1)
+    let i = a.beside_at(host) ?? return
+    let was = cv.clip
+    cv.clip = r.cut(was)
+    cv.fill(r, t.bg)
+    cv.fill(rect(r.x, r.bottom() - one, r.w, one), t.line)
+    add(mut hits, r, .Beside(host.clone(), 3))
+    let y = r.y + a.z(4.0) - one / 2
+    let end = r.right() - a.z(6.0) - a.z(28.0)
+    a.side_button(mut cv, mut hits, host, rect(end, y, a.z(28.0), a.z(28.0)), if a.besides[i].wide { "corners-in" } else { "corners-out" }, 7)
+    if a.besides[i].wide {
+        end -= a.z(28.0)
+        a.side_button(mut cv, mut hits, host, rect(end, y, a.z(28.0), a.z(28.0)), "panel-right-close", 1)
+    }
+    let room = end - a.z(30.0) - r.x - a.z(12.0)
+    let n = a.besides[i].pages.len()
+    let names: Vec<(str, str, str)> = []
+    let wide: Vec<i32> = []
+    let gap = a.z(2.0)
+    let tall = -gap
+    for p in 0..n {
+        let x = a.page_name(host, p)
+        let w = held(cv.width(x.2, REGULAR, 12.0 * k) + a.z(60.0), a.z(72.0), a.z(180.0))
+        wide.push(w)
+        tall += w + gap
+        names.push(x)
+    }
+    let slid = a.besides[i].slid
+    if a.besides[i].see {
+        let x = 0
+        for p in 0..a.besides[i].at { x += wide[p] + gap }
+        slid = hi(lo(slid, x), x + (if a.besides[i].at < n { wide[a.besides[i].at] } else { 0 }) - room)
+    }
+    slid = held(slid, 0, hi(tall - room, 0))
+    a.besides[i].slid = slid
+    a.besides[i].see = false
+    let list = rect(r.x, r.y, room + a.z(12.0), r.h)
+    cv.clip = list.cut(r.cut(was))
+    let x = r.x + a.z(6.0) - slid
+    for p in 0..n {
+        let q = rect(x, y, wide[p], a.z(28.0))
+        let l = names[p]
+        a.side_tab(mut cv, mut hits, mut logos, host, q, p == a.besides[i].at, l.0, l.1, l.2, 100 + p.to_i32())
+        x += wide[p] + gap
+    }
+    cv.clip = r.cut(was)
+    a.side_button(mut cv, mut hits, host, rect(lo(x, list.right() - a.z(6.0)) + a.z(2.0), y, a.z(28.0), a.z(28.0)), "plus", 6)
+    cv.clip = was
+}
+/// The row of the terminals under the chat.
+fn App.low_head(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, host: str, r: Rect) {
+    let t = a.theme.clone()
+    let k = a.scale
+    let i = a.beside_at(host) ?? return
+    let was = cv.clip
+    add(mut hits, r, .Beside(host.clone(), 3))
+    let y = r.y + a.z(2.0)
+    let w = a.z(128.0)
+    let g = a.z(2.0)
+    let n = a.besides[i].terms.len().to_i32()
+    let at = a.besides[i].term_at.to_i32()
+    let room = r.w - a.z(12.0) - a.z(24.0) * 2 - a.z(10.0)
+    let tall = n * (w + g) - g
+    let slid = a.besides[i].slid_low
+    if a.besides[i].see { slid = hi(lo(slid, at * (w + g)), at * (w + g) + w - room) }
+    slid = held(slid, 0, hi(tall - room, 0))
+    a.besides[i].slid_low = slid
+    a.besides[i].see = false
+    let list = rect(r.x + a.z(6.0), r.y, hi(lo(room, tall), 0), r.h)
+    cv.clip = list.cut(was)
+    for j in 0..n {
+        let id = a.besides[i].terms[j.to_u64()].clone()
+        let name = a.tab_label(id)
+        a.side_tab(mut cv, mut hits, mut logos, host, rect(list.x - slid + j * (w + g), y, w, a.z(24.0)), j == at, "terminal", "", name, 300 + j)
+    }
+    cv.clip = was
+    for x in [(list.right() + a.z(8.0), "plus", 8i32), (r.right() - a.z(30.0), "x", 9i32)] {
+        let b = rect(x.0, y, a.z(24.0), a.z(24.0))
+        let hot = a.hot_part(host, x.2)
+        if hot { cv.round(b, 10.0 * k, t.hover, 1.0, 4.0) }
+        cv.icon(b.cx(), b.cy(), icon(x.1), 13.0 * k, if hot { t.fg } else { t.muted }, false)
+        add(mut hits, b, .Beside(host.clone(), x.2))
+    }
+}
+fn App.tab_label(a: App, id: str) -> str {
+    let w = a.model.of_tab(id) ?? return "Terminal"
+    if a.model.ws[w].tab(id) is .Some(t) { t.label() } else { "Terminal" }
+}
+/// What can be opened there, while nothing is.
+fn App.side_start(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, host: str, r: Rect) {
+    let t = a.theme.clone()
+    let k = a.scale
+    cv.fill(r, t.bg)
+    add(mut hits, r, .Beside(host.clone(), 2))
+    let l = a.starts(host)
+    let w = lo(a.z(304.0), r.w - a.z(32.0))
+    let h = a.z(34.0)
+    let x = r.x + (r.w - w) / 2
+    let y = r.y + hi((r.h - h * l.len().to_i32() - a.z(40.0)) / 2, a.z(8.0))
+    let head = "Open beside the chat"
+    let hw = cv.width(head, MEDIUM, 14.0 * k)
+    let _ = cv.text(r.x + (r.w - hw) / 2, y + a.z(17.0), head, MEDIUM, 14.0 * k, t.fg)
+    y += a.z(36.0)
+    for s in l {
+        let b = rect(x, y, w, h)
+        let hot = a.hot_part(host, 500 + s.0)
+        if hot { cv.round(b, 11.0 * k, t.hover, 1.0, 4.0) }
+        cv.icon(b.x.to_f32() + 19.0 * k, b.cy(), icon(s.1), 15.0 * k, if hot { t.fg } else { t.muted }, false)
+        let _ = cv.text(b.x + a.z(38.0), b.y + a.z(21.5), s.2, MEDIUM, 13.0 * k, t.fg)
+        let q = rect(b.right() - a.z(29.0), b.y + a.z(7.0), a.z(20.0), a.z(20.0))
+        cv.round(q, 6.0 * k, mix(t.bg, t.fg, 0.09), 1.0, 4.0)
+        let kw = cv.width(s.3, MEDIUM, 11.0 * k)
+        let _ = cv.text(q.x + (q.w - kw) / 2, q.y + a.z(14.0), s.3, MEDIUM, 11.0 * k, t.muted)
+        add(mut hits, b, .Beside(host.clone(), 500 + s.0))
+        y += h
+    }
+}
+/// All of it but the chat.
+pub fn App.paint_beside(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, host: str) {
+    let i = a.beside_at(host) ?? return
+    let t = a.theme.clone()
+    let k = a.scale
+    let one = hi(a.z(1.0), 1)
+    let was = cv.clip
+    let low = a.besides[i].under
+    let side_ = a.besides[i].side
+    if low.h > 0 && a.besides[i].terms.len() > 0 {
+        let head = rect(low.x, low.y, low.w, a.z(SIDE_LOW) + one)
+        cv.clip = head.cut(was)
+        cv.fill(head, t.bg)
+        cv.fill(rect(low.x, low.y, low.w, one), t.border)
+        a.low_head(mut cv, mut hits, mut logos, host, rect(low.x, low.y + one, low.w, a.z(SIDE_LOW)))
+        cv.clip = was
+        let term = a.besides[i].terms[a.besides[i].term_at].clone()
+        if a.pane(term) is .Some(j) {
+            let p = a.panes[j].clone()
+            // (The rows that don't fill a line are left above the terminal.)
+            cv.fill(rect(low.x, head.bottom(), low.w, hi(p.area.y - head.bottom(), 0)), t.bg)
+            cv.clip = p.area.cut(was)
+            pane(a, mut cv, mut hits, p)
+            cv.clip = was
+        }
+        let grip = rect(low.x, low.y - a.z(5.0), low.w, a.z(9.0))
+        if a.hot_part(host, 5) { cv.fill(rect(low.x, low.y - a.z(2.0), low.w, a.z(2.0)), t.accent) }
+        add(mut hits, grip, .Beside(host.clone(), 5))
+    }
+    if side_.w > 0 {
+        let n = a.besides[i].pages.len()
+        cv.fill(rect(side_.x, side_.y, one, side_.h), t.line)
+        if n > 0 { a.side_strip(mut cv, mut hits, mut logos, host, rect(side_.x + one, side_.y, side_.w - one, a.z(SIDE_STRIP))) }
+        let r = a.page_room(side_, n > 0)
+        cv.clip = r.cut(was)
+        if n == 0 { a.side_start(mut cv, mut hits, host, r) } else {
+            let tab = a.besides[i].pages[a.besides[i].at].tab.clone()
+            if tab != "" { if a.pane(tab) is .Some(j) {
+                let p = a.panes[j].clone()
+                paint_web(mut a, mut cv, mut hits, mut logos, p)
+            } }
+        }
+        cv.clip = was
+        if a.hot_part(host, 4) { cv.fill(rect(side_.x, side_.y, one, side_.h), t.accent) }
+        add(mut hits, rect(side_.x - a.z(3.0), side_.y, a.z(6.0), side_.h), .Beside(host.clone(), 4))
+    }
+    cv.clip = was
+}

@@ -13,7 +13,7 @@ pub const TRASH: u32 = 0xe18e
 /// What a menu's item, a dialog's answer or a message's button does.
 pub enum Act {
     Nothing, Web(str, str), WebSaid, AskWs, MakeWs, AddFolder, Quit, Go(str), NewTab(str), NewIn(str), NewWs(str), Rename(str), RenameWs(str), RenameFolder(str), FolderFor(str), Pin(bool, str), Into(str, str),
-    Setup(str, str), Lock(str), CloseTab(str), Unlocked(str), CloseMany(Vec<str>), CloseWs(str), DropFolder(str), SplitRight(str), SplitDown(str), Full(str), Copy(str), Paste(str), All(str), Clear(str), Find(str), More(str, str), Shell(str, str), Join(str, str), Part(str), Float(str), Dock(str), Lane(str, str, Lane), LaneName(str, str), Away(str, str), Set(str, str), SnippetName, Snippet(str), Sheet(str, str), Chat(str, str), NewChat(str), NewWeb(str), Shelf(str, str),
+    Setup(str, str), Lock(str), CloseTab(str), Unlocked(str), CloseMany(Vec<str>), CloseWs(str), DropFolder(str), SplitRight(str), SplitDown(str), Full(str), Copy(str), Paste(str), All(str), Clear(str), Find(str), More(str, str), Shell(str, str), Join(str, str), Part(str), Float(str), Dock(str), Lane(str, str, Lane), LaneName(str, str), Away(str, str), Set(str, str), SnippetName, Snippet(str), Sheet(str, str), Chat(str, str), NewChat(str), NewWeb(str), Shelf(str, str), Panel(str, str),
 }
 /// `on`: it is what is chosen now: nothing to do. `check`: 1 off, 2 on, and the menu stays.
 pub const SLASHED: u32 = 0xffffffff

@@ -1088,7 +1088,9 @@ fn App.page(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, mut logos: Logos, 
         let b = rect(side_x + a.z(2.0) + n * a.z(30.0), whole.y + a.z(6.0), a.z(28.0), a.z(28.0))
         let hot = a.hover == Hit.Beside(c.id.clone(), n)
         if hot { cv.round(b, 10.0 * a.scale, a.theme.hover, 1.0, 4.0) }
-        cv.icon(b.cx(), b.cy(), icon(if n == 0 { "panel-bottom" } else { "panel-right-open" }), 15.0 * a.scale, if hot { a.theme.fg } else { a.theme.muted }, false)
+        let (low_on, side_on) = if a.beside_at(c.id) is .Some(j) { (a.besides[j].low && a.besides[j].terms.len() > 0, a.besides[j].open) } else { (false, false) }
+        if n == 0 && low_on && !hot { cv.round(b, 10.0 * a.scale, a.theme.active, 1.0, 4.0) }
+        cv.icon(b.cx(), b.cy(), icon(if n == 0 { "panel-bottom" } else if side_on { "panel-right-close" } else { "panel-right-open" }), 15.0 * a.scale, if hot || n == 0 && low_on { a.theme.fg } else { a.theme.muted }, false)
         add(mut hits, b, .Beside(c.id.clone(), n))
     }
     a.chat_foot(mut cv, mut hits, c, rect(bx.x + a.z(6.0), bx.bottom() + a.z(4.0), w - a.z(12.0), a.z(24.0)), v)

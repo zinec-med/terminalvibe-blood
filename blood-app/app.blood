@@ -131,6 +131,8 @@ pub struct App {
     pub side_spot: Option<SideSpot>,
     /// What is done after this turn, where files can be reached.
     pub type_in: Vec<(str, str)>, pub chores: Vec<(str, str)>,
+    /// What stands beside and under chats, and what of it has the keyboard.
+    pub besides: Vec<Beside>, pub inner: str,
     /// Terminals whose words go to a file.
     pub logs: Vec<Log>,
     /// What opens over the whole window.
@@ -191,7 +193,7 @@ pub struct App {
     pub rolled: str = "",
 }
 /// What the held button does.
-pub enum Drag { None, Tools(str), Window, Frame(i32), Sash(u64), Edge(i32), Select(str), Thumb(str, i32), Ask(u32), Sheet(u32), Word, Tab(str, bool), Lane(str, str, bool), Side(bool, str, bool), Grip(str, i32, i32, i32, [f64; 4]), Chat(str, i32), Rack }
+pub enum Drag { None, Tools(str), Window, Frame(i32), Sash(u64), Edge(i32), Select(str), Thumb(str, i32), Ask(u32), Sheet(u32), Word, Tab(str, bool), Lane(str, str, bool), Side(bool, str, bool), Grip(str, i32, i32, i32, [f64; 4]), Chat(str, i32), Rack, Beside(str, i32) }
 pub fn App.z(a: App, v: f32) -> i32 { round_i(v * a.scale) }
 pub fn App.type_of(a: App, mut cv: Canvas, px: f32) -> Type {
     let s = std.num.max(6.0f32, std.num.min(px, 60.0f32)) * a.scale
@@ -236,7 +238,12 @@ pub fn App.pane(a: App, tab: str) -> Option<u64> {
     .None
 }
 /// What has the keyboard.
-pub fn App.active(a: App) -> str { if a.model.now() is .Some(i) { a.model.ws[i].active.clone() } else { "" } }
+pub fn App.active(a: App) -> str {
+    let i = a.model.now() ?? return ""
+    // A page or a terminal beside a chat has it while the chat is the tab that is open.
+    if a.inner != "" && a.inside(a.model.ws[i].active) { return a.inner.clone() }
+    a.model.ws[i].active.clone()
+}
 /// The last terminal or chat of a workspace stays.
 pub fn App.stays(a: App, tab: str) -> bool {
     let i = a.model.of_tab(tab) ?? return false
@@ -311,5 +318,6 @@ pub fn App.layout(mut a: App) {
         a.sashes = []
         break
     } } }
+    a.place_beside()
     a.all = true
 }

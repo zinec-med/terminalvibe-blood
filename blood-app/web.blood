@@ -402,6 +402,7 @@ fn App.web_kept(mut a: App, id: str) {
         if title != "" { t.raw.set("title", js(title)) }
         if name != "" && !t.raw.yes("pinLabel") { t.raw.set("label", js(name)) }
     })
+    a.panel_moved(id)
 }
 /// A tab with a page, in a group; "" for the one that is used.
 pub fn App.add_web(mut a: App, group: str, url: str) -> str needs { std.sys.Random } {
@@ -427,6 +428,8 @@ pub fn App.add_web(mut a: App, group: str, url: str) -> str needs { std.sys.Rand
 }
 /// The address of a page that is to open beside the others, and nobody looks at it yet.
 fn App.web_beside(mut a: App, from: str, new: str, url: str, behind: bool) needs { std.sys.Random } {
+    // A page of a panel opens its links there.
+    if a.chat_over(from) != "" { return a.panel_web(from, url, new, behind) }
     let was = a.active()
     let w = a.model.of_tab(from) ?? return
     let g = a.model.ws[w].holder(from)

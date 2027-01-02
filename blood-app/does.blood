@@ -37,6 +37,7 @@ fn App.proc_of(a: App, tab: str) -> Option<Proc> {
 }
 pub fn App.change_tab(mut a: App, tab: str, f: |mut Tab| -> ()) {
     let w = a.model.of_tab(tab) ?? return
+    for i in 0..a.model.ws[w].extras.len() { if a.model.ws[w].extras[i].id == tab { f(mut a.model.ws[w].extras[i]) } }
     let h = a.model.ws[w].holder(tab)
     let _ = a.model.ws[w].change(h, { mut g => for i in 0..g.tabs.len() { if g.tabs[i].id == tab { f(mut g.tabs[i]) } } })
     a.touch()
@@ -58,6 +59,7 @@ pub fn App.act(mut a: App, what: Act, sure: bool) needs { std.sys.Random } {
         .NewTab(g) => a.add_tab(g),
         .Shell(g, s) => a.add_shell(g, s),
         .Chat(id, w) => a.chat_act(id, w),
+        .Panel(host, w) => a.panel_does(host, w),
         .NewChat(g) => a.new_chat(g),
         .Shelf(w, id) => a.chores.push(("${w}\t${id}", "thread")),
         .NewWeb(g) => { let _ = a.add_web(g, "") }
