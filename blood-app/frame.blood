@@ -22,6 +22,7 @@ pub extern service FrameSys {
     fn local(at: i64, mut out: [i32]) = "tv_win_local"
     fn copy(t: [u8], marked: i32) = "tv_win_copy"
     fn copy_png(t: [u8]) = "tv_win_copy_png"
+    fn copy_file(path: [u8]) = "tv_win_copy_file"
     fn fifo(path: [u8]) -> i32 = "tv_win_fifo"
     fn paste(marked: i32) -> u64 = "tv_win_paste"
     fn pasted(mut t: [u8]) = "tv_win_pasted"

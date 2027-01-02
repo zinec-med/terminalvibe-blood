@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include <time.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -42,7 +43,7 @@ static uint32_t stamp; // of the last thing the user did
 static int press_button, press_count, press_x, press_y, root_x, root_y;
 static uint32_t press_time;
 static struct { xcb_atom_t protocols, delete, ping, state, max_v, max_h, hidden, active, moveresize, change, hints, pid, name, utf8, icon, clipboard, targets, incr, plain, text, got, attention, stamp, xrm,
-    dnd_aware, dnd_enter, dnd_position, dnd_status, dnd_leave, dnd_drop, dnd_finished, dnd_selection, dnd_copy, dnd_uris, png, jpeg, bmp; } A;
+    dnd_aware, dnd_enter, dnd_position, dnd_status, dnd_leave, dnd_drop, dnd_finished, dnd_selection, dnd_copy, dnd_uris, png, jpeg, bmp, gnome; } A;
 static xcb_window_t typed_w; // the page that is typed in
 static xcb_window_t keys_w; // it has the keyboard while the app does: from the window itself, keys would go to the page under the mouse
 
@@ -175,18 +176,46 @@ static void key(xkb_keycode_t k) {
 
 // ── Copied text ──
 // [0]: what was copied; [1]: what was marked, for the middle button.
-static struct { char *t; size_t n; bool own, png; } clips[2];
+static struct { char *t; size_t n; bool own, png, file; } clips[2];
 static char *came; static size_t came_n; static bool came_over, came_parts;
 static int dnd_x, dnd_y; static xcb_window_t dnd_from; static bool dnd_files;
 
 static xcb_atom_t selection(int p) { return p ? XCB_ATOM_PRIMARY : A.clipboard; }
+// A copied file is kept as its path; others ask for it as a list of addresses.
+static size_t file_address(const char *path, char *out) {
+    static const char hex[] = "0123456789ABCDEF";
+    size_t n = 7;
+    memcpy(out, "file://", 7);
+    for (const unsigned char *c = (const unsigned char *)path; *c; c++) {
+        if (isalnum(*c) || strchr("/-._~", *c)) out[n++] = (char)*c;
+        else { out[n++] = '%'; out[n++] = hex[*c >> 4]; out[n++] = hex[*c & 15]; }
+    }
+    out[n] = 0;
+    return n;
+}
 static void serve(const xcb_selection_request_event_t *r) {
     xcb_selection_notify_event_t n = {.response_type = XCB_SELECTION_NOTIFY, .time = r->time, .requestor = r->requestor, .selection = r->selection, .target = r->target};
     int p = r->selection == XCB_ATOM_PRIMARY;
     xcb_atom_t to = r->property ? r->property : r->target;
     if (clips[p].own && clips[p].t) {
         bool words = r->target == A.utf8 || r->target == A.plain || r->target == A.text || r->target == XCB_ATOM_STRING;
-        if (r->target == A.targets) {
+        if (clips[p].file && (r->target == A.dnd_uris || r->target == A.gnome)) {
+            char *o = malloc(clips[p].n * 3 + 24);
+            xcb_atom_t got = XCB_ATOM_NONE;
+            if (o) {
+                size_t n;
+                if (r->target == A.gnome) { memcpy(o, "copy\n", 5); n = 5 + file_address(clips[p].t, o + 5); }
+                else { n = file_address(clips[p].t, o); o[n++] = '\r'; o[n++] = '\n'; }
+                xcb_change_property(C, XCB_PROP_MODE_REPLACE, r->requestor, to, r->target, 8, (uint32_t)n, o);
+                got = to;
+                free(o);
+            }
+            n.property = got;
+        } else if (clips[p].file && r->target == A.targets) {
+            xcb_atom_t l[] = {A.targets, A.dnd_uris, A.gnome, A.utf8, A.plain};
+            xcb_change_property(C, XCB_PROP_MODE_REPLACE, r->requestor, to, XCB_ATOM_ATOM, 32, 5, l);
+            n.property = to;
+        } else if (r->target == A.targets) {
             xcb_atom_t l[] = {A.targets, A.utf8, A.plain, A.text, XCB_ATOM_STRING}, pic[] = {A.targets, A.png};
             xcb_change_property(C, XCB_PROP_MODE_REPLACE, r->requestor, to, XCB_ATOM_ATOM, 32, clips[p].png ? 2 : 5, clips[p].png ? pic : l);
             n.property = to;
@@ -615,7 +644,7 @@ static void pump(void) {
 static void atoms(void) {
     static const char *const names[] = {"WM_PROTOCOLS", "WM_DELETE_WINDOW", "_NET_WM_PING", "_NET_WM_STATE", "_NET_WM_STATE_MAXIMIZED_VERT", "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_HIDDEN", "_NET_ACTIVE_WINDOW", "_NET_WM_MOVERESIZE",
         "WM_CHANGE_STATE", "_MOTIF_WM_HINTS", "_NET_WM_PID", "_NET_WM_NAME", "UTF8_STRING", "_NET_WM_ICON", "CLIPBOARD", "TARGETS", "INCR", "text/plain;charset=utf-8", "TEXT", "TV_CAME", "_NET_WM_STATE_DEMANDS_ATTENTION", "TIMESTAMP", "RESOURCE_MANAGER",
-        "XdndAware", "XdndEnter", "XdndPosition", "XdndStatus", "XdndLeave", "XdndDrop", "XdndFinished", "XdndSelection", "XdndActionCopy", "text/uri-list", "image/png", "image/jpeg", "image/bmp"};
+        "XdndAware", "XdndEnter", "XdndPosition", "XdndStatus", "XdndLeave", "XdndDrop", "XdndFinished", "XdndSelection", "XdndActionCopy", "text/uri-list", "image/png", "image/jpeg", "image/bmp", "x-special/gnome-copied-files"};
     enum { N = sizeof names / sizeof *names };
     _Static_assert(sizeof A == N * sizeof(xcb_atom_t), "a name for each");
     xcb_intern_atom_cookie_t c[N];
@@ -820,7 +849,7 @@ void tv_win_copy(const uint8_t *t, uint64_t n, int32_t marked) {
     if (!own) return;
     memcpy(own, t, n); own[n] = 0;
     free(clips[p].t);
-    clips[p].t = own; clips[p].n = n; clips[p].own = true; clips[p].png = false;
+    clips[p].t = own; clips[p].n = n; clips[p].own = true; clips[p].png = false; clips[p].file = false;
     xcb_set_selection_owner(C, W, selection(p), stamp);
     xcb_flush(C);
 }
@@ -828,6 +857,11 @@ void tv_win_copy(const uint8_t *t, uint64_t n, int32_t marked) {
 void tv_win_copy_png(const uint8_t *t, uint64_t n) {
     tv_win_copy(t, n, 0);
     clips[0].png = true;
+}
+// A file or folder, by its path: file managers paste the thing itself.
+void tv_win_copy_file(const uint8_t *path, uint64_t n) {
+    tv_win_copy(path, n, 0);
+    clips[0].file = true;
 }
 // What was copied, in one of its forms.
 static void fetch(int p, xcb_atom_t form) {

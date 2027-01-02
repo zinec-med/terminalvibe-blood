@@ -27,6 +27,7 @@ pub fn icon(name: str) -> u32 {
     if name == "clipboard" { return 0xe085 }
     if name == "minus" { return 0xe11c }
     if name == "minimize-2" { return 0xe11b }
+    if name == "files" { return 0xe0cf }
     let lo: u64 = 0
     let hi = ICON_NAMES.len()
     while lo < hi {

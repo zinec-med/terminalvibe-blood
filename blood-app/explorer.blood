@@ -402,6 +402,7 @@ pub fn App.files_does(mut a: App, host: str, what: str, v: str, said: str) {
         "code" => a.chores.push(("${host}\ncode\n${v}\n", "files-do")),
         "reveal" => a.chores.push((v.clone(), "reveal")),
         "copy" => a.to_clip = .Some(v.clone()),
+        "copyfile" => a.chores.push((v.clone(), "copy-file")),
         "copysel" => a.files_copy(i),
         "allsel" => a.files_select_all(i),
         "find" => a.files_filter(i, true),
@@ -499,6 +500,10 @@ pub fn App.files_press(mut a: App, host: str, n: u64, clicks: i32) {
         }
         8 => a.files_does(host, "code", a.explorers[i].file.clone(), ""),
         9 => a.chores.push((a.explorers[i].file.clone(), "reveal")),
+        17 => {
+            a.chores.push((a.explorers[i].file.clone(), "copy-file"))
+            a.say("Copied the file")
+        }
         10 => a.files_open_row(i, e.1),
         11 => {
             let l = a.files_rows(i)
@@ -566,7 +571,8 @@ pub fn App.files_menu(mut a: App, host: str, n: u64) {
         }
         l.push(item(icon("code"), "Open in VS Code", .Panel(host.clone(), "code|${p}")))
         l.push(item(icon("folder-open"), "Show in folder", .Panel(host.clone(), "reveal|${p}")))
-        l.push(Item { icon: icon("copy"), label: "Copy path", sep: true, act: .Panel(host.clone(), "copy|${p}") })
+        l.push(Item { icon: icon("files"), label: if dir { "Copy folder" } else { "Copy file" }, sep: true, act: .Panel(host.clone(), "copyfile|${p}") })
+        l.push(item(icon("copy"), "Copy path", .Panel(host.clone(), "copy|${p}")))
         l.push(item(icon("copy"), "Copy relative path", .Panel(host.clone(), "copy|${from_root(a.explorers[i].root, p)}")))
         l.push(Item { icon: icon("pencil-simple"), label: "Rename", sep: true, act: .Panel(host.clone(), "askrename|${p}") })
         l.push(Item { icon: icon("trash"), label: "Move to trash", danger: true, act: .Panel(host.clone(), "trash|${p}") })
@@ -660,7 +666,7 @@ pub fn App.files_tip(a: App, host: str, n: u64) -> str {
     let i = a.files_shown(host) ?? return ""
     if n >= a.explorers[i].els.len() { return "" }
     let k = a.explorers[i].els[n].0
-    if k == 2 { "Filter files" } else if k == 3 { "New file" } else if k == 4 { "New folder" } else if k == 5 { "Refresh" } else if k == 6 { "Copy path" } else if k == 8 { "Open in VS Code" } else if k == 9 { "Show in folder" } else if k == 11 { "Mention in chat" } else { "" }
+    if k == 2 { "Filter files" } else if k == 3 { "New file" } else if k == 4 { "New folder" } else if k == 5 { "Refresh" } else if k == 6 { "Copy path" } else if k == 17 { "Copy file" } else if k == 8 { "Open in VS Code" } else if k == 9 { "Show in folder" } else if k == 11 { "Mention in chat" } else { "" }
 }
 
 // ── Painting ──
@@ -679,7 +685,7 @@ fn App.files_head(mut a: App, mut cv: Canvas, mut hits: Vec<Spot2>, i: u64, r: R
     cv.fill(rect(r.x, r.bottom() - one, r.w, one), t.line)
     let right = r.right() - a.z(8.0)
     let file = a.explorers[i].file != ""
-    let l: Vec<(str, i32)> = if file { [("folder-open", 9i32), ("code", 8i32), ("copy", 6i32)] } else { [("arrow-clockwise", 5i32), ("folder-simple-plus", 4i32), ("plus", 3i32), ("magnifying-glass", 2i32)] }
+    let l: Vec<(str, i32)> = if file { [("folder-open", 9i32), ("code", 8i32), ("copy", 6i32), ("files", 17i32)] } else { [("arrow-clockwise", 5i32), ("folder-simple-plus", 4i32), ("plus", 3i32), ("magnifying-glass", 2i32)] }
     for x in l {
         right -= a.z(28.0)
         let b = rect(right, r.y + a.z(4.0) - one / 2, a.z(28.0), a.z(28.0))

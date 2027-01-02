@@ -48,7 +48,8 @@ fn App.path_items(a: App, id: str, p: str, line: str, folder: bool) -> Vec<Item>
         l.push(chat_item(id, "code", "Open in VS Code", "vscode:${p}${line}"))
         l.push(chat_item(id, "folder-open", "Show in folder", "reveal:${p}"))
     }
-    l.push(chat_item(id, "copy", "Copy path", "copy:${p}").ruled())
+    l.push(chat_item(id, "copy", if folder { "Copy folder" } else { "Copy file" }, "copyfile:${p}").ruled())
+    l.push(chat_item(id, "copy", "Copy path", "copy:${p}"))
     if rel != p { l.push(chat_item(id, "copy", "Copy relative path", "copy:${rel}")) }
     l.push(chat_item(id, "file-text", "Copy name", "copy:${end_of_path(p)}"))
     l
@@ -151,6 +152,7 @@ pub fn App.chip_does(mut a: App, i: u64, what: str, v: str) needs { std.sys.Rand
         "link" => a.open_link(id, v, false),
         "beside" => a.panel_web(id, v, "", false),
         "outside" => a.chores.push((v.clone(), "open")),
+        "copyfile" => a.chores.push((v.clone(), "copy-file")),
         "file" => a.open_file_link(id, v),
         "vscode" => a.chores.push((v.clone(), "vscode")),
         "reveal" => a.chores.push((v.clone(), "reveal")),

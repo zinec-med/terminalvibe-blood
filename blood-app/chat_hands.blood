@@ -474,7 +474,7 @@ pub fn App.chat_act(mut a: App, id: str, what: str) needs { std.sys.Random } {
             }
         }
         "check-page" | "pr-look" | "pr-mend" | "pr-auto" | "pr-merge" => a.chores.push(("${id}\t${what}", "checks")),
-        "jump" | "link" | "beside" | "outside" | "file" | "vscode" | "reveal" | "thread" | "pic" | "copypic" | "unchip" | "again" | "fork" => a.chip_does(i, what[0..n].clone(), v),
+        "jump" | "link" | "beside" | "outside" | "file" | "vscode" | "reveal" | "thread" | "pic" | "copyfile" | "copypic" | "unchip" | "again" | "fork" => a.chip_does(i, what[0..n].clone(), v),
         "cwd" => {
             a.chat_set(id, { mut o => {
                 if v == "" {
