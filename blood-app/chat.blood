@@ -870,6 +870,7 @@ fn lay_chat(a: App, f: Fonts, mut c: Chat, v: Json, w: i32, high: i32) {
     for e in v.of("errors").items() { faults.push(Fault { at: e.num("at", 0.0).to_i64(), text: e.text("message") }) }
     let stops: Vec<Fault> = []
     for e in v.of("interruptions").items() { stops.push(Fault { at: e.num("at", 0.0).to_i64(), text: e.text("why") }) }
+    let asides = a.aside_lines(v)
     let detail = a.val("thread.detail").words()
     let born: i64 = 0
     if c.live is .Some(k) { born = k.born }
@@ -883,7 +884,7 @@ fn lay_chat(a: App, f: Fonts, mut c: Chat, v: Json, w: i32, high: i32) {
     let n = c.slabs.len()
     let s = Scene {
         talks: std.mem.replace(mut c.talks, []), parts, pending: c.pending.clone(), faults, stops, doing, awaiting: if c.going is .Some(g) { g.awaiting } else { false }, alive: c.live is .Some(_), born,
-        deep: if detail == "all" { 2 } else if detail == "steps" { 1 } else { 0 }, open: c.open.clone(), cwd: a.chat_cwd(c.id), high, now: a.wall, zone: a.zone, heavy: c.heavy.clone(), known: a.blocks.known.clone(),
+        deep: if detail == "all" { 2 } else if detail == "steps" { 1 } else { 0 }, open: c.open.clone(), cwd: a.chat_cwd(c.id), high, now: a.wall, zone: a.zone, heavy: c.heavy.clone(), known: a.blocks.known.clone(), asides,
     }
     let l = lay_thread(s, heads, mut c.slabs, f, a.theme, a.scale, w)
     c.talks = move s.talks

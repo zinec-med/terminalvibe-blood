@@ -160,6 +160,27 @@ pub fn App.side_head(a: App, mut cv: Canvas, mut hits: Vec<Spot2>, id: str, r: R
     cv.fit(x, base, n + 1, name, REGULAR, 12.0 * k, if hot { t.fg } else { t.muted })
     if home_ != "" { add(mut hits, q, .Chat(id.clone(), .Btn("side-go"))) }
 }
+/// The lines about side chats, by when: those that went with a message here, and who this one was shared with.
+pub fn App.aside_lines(a: App, v: Json) -> Vec<Aside> {
+    let l: Vec<Aside> = []
+    for n in v.of("contextNotes").items() { l.push(Aside { at: n.num("at", 0.0).to_i64(), icon: "arrow-bend-down-right", text: "Included side chat", name: if n.text("title") == "" { "Side chat" } else { n.text("title") }, key: n.text("sideId"), more: "" }) }
+    for s in v.of("shares").items() {
+        if s.text("state") == "discarded" { continue }
+        let key = s.text("parentId")
+        let name = ""
+        for e in a.every_chat() { if e.id == key || key_of(e.id, e.chat) == key { name = a.thread_title(e.id) } }
+        let sent = s.text("state") == "sent"
+        l.push(Aside { at: s.num("at", 0.0).to_i64(), icon: if sent { "check-circle" } else { "arrow-bend-up-left" }, text: "Shared as context with", name: if name == "" { "a deleted thread" } else { name.clone() }, key: if name == "" { "" } else { key.clone() }, more: if sent { "sent" } else { "goes with its next message" } })
+    }
+    for i in 1..l.len() {
+        let j = i
+        while j > 0 && l[j - 1].at > l[j].at {
+            l.swap(j - 1, j)
+            j -= 1
+        }
+    }
+    l
+}
 /// What the header and the waiting line of side chats ask for.
 pub fn App.side_asks(mut a: App, tab: str, what: str) needs { std.sys.Random, std.sys.Fs } {
     match what {

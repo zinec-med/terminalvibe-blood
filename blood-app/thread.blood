@@ -14,8 +14,10 @@ pub struct Slab { pub key: str, pub sig: u64, pub part: Sheaf, pub y: i32, pub a
 /// Everything the page shows.
 pub struct Scene {
     pub talks: Vec<Talk>, pub parts: Vec<Stint>, pub pending: Vec<Pending>, pub faults: Vec<Fault>, pub stops: Vec<Fault>, pub doing: Option<Doing>,
-    pub awaiting: bool, pub alive: bool, pub born: i64, pub deep: u32, pub open: Vec<str>, pub cwd: str, pub high: i32, pub now: i64, pub zone: i64, pub heavy: Vec<(str, str)>, pub known: Lore = Lore {},
+    pub awaiting: bool, pub alive: bool, pub born: i64, pub deep: u32, pub open: Vec<str>, pub cwd: str, pub high: i32, pub now: i64, pub zone: i64, pub heavy: Vec<(str, str)>, pub known: Lore = Lore {}, pub asides: Vec<Aside> = [],
 }
+/// A line about a side chat: that it went along with a message here, or that this one was shared with another thread.
+pub struct Aside { pub at: i64, pub icon: str, pub text: str, pub name: str, pub key: str, pub more: str }
 struct Page { t: Theme, k: f32, w: f32, last: str, deep: u32, open: Vec<str>, high: i32, alive: bool, born: i64, cwd: str, zone: i64, harness: str, heavy: Vec<(str, str)>, known: Lore }
 
 pub fn in_secs(s: i64) -> str { if s < 60 { "${s}s" } else { "${s / 60}m ${s % 60}s" } }
@@ -857,6 +859,7 @@ pub fn lay_thread(v: Scene, heads: Vec<str>, mut old: Vec<Slab>, f: Fonts, t: Th
         out.push(Slab { key: "older", sig, part: move part, y: 0, asks: false })
     }
     let err: u64 = 0
+    let told: u64 = 0
     for i in 0..v.talks.len() {
         let items = v.talks[i].items.len()
         let last_seg = i + 1 == v.talks.len()
@@ -895,6 +898,10 @@ pub fn lay_thread(v: Scene, heads: Vec<str>, mut old: Vec<Slab>, f: Fonts, t: Th
             let next = if e < items { v.talks[i].items[e].at } else { 0x7fffffffffff }
             for s in v.stops { if s.at >= pts && s.at < next { stop = s.text.clone() } }
             sig = sig_str(sig, stop)
+            while told < v.asides.len() && v.asides[told].at <= pts {
+                p.aside(mut out, mut old, f, v, told, ground)
+                told += 1
+            }
             let key = "${i}:${pj}"
             let first = out.len() == 0
             let part = take_old(mut old, key, sig) ?? {
@@ -911,6 +918,11 @@ pub fn lay_thread(v: Scene, heads: Vec<str>, mut old: Vec<Slab>, f: Fonts, t: Th
             u = e
         }
     }
+    // Those of after the last turn, once nothing is under way.
+    if v.doing is .None { while told < v.asides.len() {
+        p.aside(mut out, mut old, f, v, told, ground)
+        told += 1
+    } }
     for m in v.pending {
         let sig = sig_str(sig_str(ground, m.id), p.last)
         let first = out.len() == 0
@@ -967,6 +979,42 @@ fn Page.fault(p: Page, mut out: Vec<Slab>, mut old: Vec<Slab>, f: Fonts, v: Scen
         l.icon(0.0, l.y + 10.4 * p.k, "warning-circle", 14.0, p.t.error)
         for s in std.text.split(e.text, "\n") { l.rich(f, [bit(s)], 22.0 * p.k, p.w - 22.0 * p.k, p.style(p.t.error)) }
         l.y += 12.0 * p.k
+        l.done()
+    }
+    out.push(Slab { key, sig, part: move part, y: 0, asks: false })
+}
+fn Page.aside(p: Page, mut out: Vec<Slab>, mut old: Vec<Slab>, f: Fonts, v: Scene, n: u64, ground: u64) {
+    let x = v.asides[n]
+    let sig = sig_str(sig_str(sig_str(ground, x.name), x.more), x.icon)
+    let key = "s${x.at}:${n}"
+    let part = take_old(mut old, key, sig) ?? {
+        let k = p.k
+        let l = Lay.new(p.t, k, p.open)
+        l.y = (if out.len() > 0 { 16.0 } else { 8.0 }) * k
+        let y = l.y
+        let words_ = f.measure(x.text, MEDIUM, 12.0 * k)
+        let more = if x.more == "" { 0.0 } else { f.measure(x.more, REGULAR, 12.0 * k) + 6.0 * k }
+        let used = 20.0 * k + words_ + 14.0 * k + more
+        // As much of the name as the row has room for.
+        let most = fmax(fmin(232.0 * k, p.w - used - 48.0 * k), 20.0 * k)
+        let chars = 60u64
+        let name = first_letters(x.name, chars)
+        while chars > 4 && f.measure(name, MEDIUM, 12.0 * k) > most {
+            chars -= 4
+            name = first_letters(x.name, chars)
+        }
+        let nw = f.measure(name, MEDIUM, 12.0 * k)
+        let at = p.ruled(mut l, 22.0, used + nw)
+        let base = l.base(y, 22.0, 12.0, false)
+        l.icon(at, y + 11.0 * k, x.icon, 14.0, if x.icon == "check-circle" { success(p.t) } else { p.t.muted })
+        let _ = l.say(f, at + 20.0 * k, base, x.text, MEDIUM, 12.0, p.t.muted)
+        let n0 = at + 30.0 * k + words_
+        let r = rect((n0 - 4.0 * k).to_i32(), y.to_i32(), (nw + 8.0 * k).to_i32(), l.z(22.0))
+        let _ = l.say(f, n0, base, name, MEDIUM, 12.0, if x.key == "" { p.t.muted } else { p.t.fg })
+        if x.key != "" { l.p.hits.push((r, .Thread(x.key.clone()))) }
+        l.p.tips.push((r, x.name.clone()))
+        if x.more != "" { let _ = l.say(f, n0 + nw + 10.0 * k, base, x.more, REGULAR, 12.0, p.t.dim) }
+        l.y = y + 30.0 * k
         l.done()
     }
     out.push(Slab { key, sig, part: move part, y: 0, asks: false })
